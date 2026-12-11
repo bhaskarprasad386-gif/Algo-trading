@@ -174,3 +174,25 @@ def test_qualified_research_ranking_conflict_and_bound():
         conflicts=[first,bearish],conflict_records=[{"event_id":1},{"event_id":2}],**common)
     assert collector.report()["decisions"] == {"CONFLICT":2}
     assert all(row["accepted_event_id"] is None for row in collector.report()["rows"])
+
+
+def test_explicit_risk_policy_replay_preserves_alerts_and_separates_labels():
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    rows[16]["spot"]["price"]=25897.0
+    policy={"contract":"iv-directional-risk-policy-v1","indices":{
+        s:{"early_horizon":5,"strong_horizon":15,"adverse_bps":1.0,
+           "favorable_bps":2.0,"strong_bps":10.0}
+        for s in ("NIFTY","BANKNIFTY")}}
+    baseline=replay_frames(rows,research_candidates=True)
+    report=replay_frames(rows,research_candidates=True,label_policy=policy)
+    assert report["events"]==baseline["events"]
+    assert report["private_outbox_rows"]==baseline["private_outbox_rows"]
+    research=report["qualified_setup_research"]
+    row=research["rows"][0]
+    assert row["directional_labels"]["early_adverse_target"] is True
+    assert row["directional_labels"]["strong_move_target"] is None
+    assert row["directional_labels"]["early_barrier_order"]=="ADVERSE_FIRST"
+    assert research["label_summary"]["NIFTY"]["early_adverse_target"]=={"positive":1,"negative":0,"censored":0}
+    assert {k:v for k,v in row.items() if k!="directional_labels"}==baseline["qualified_setup_research"]["rows"][0]
+    with pytest.raises(ValueError,match="requires"):
+        replay_frames(rows,label_policy=policy)

@@ -7,6 +7,7 @@ Outcome observations are source-ordered and strictly after decision time.
 from collections import Counter
 from math import isfinite
 from .research_features import accepted_signal_features
+from .research_labels import DirectionalLabelPolicy
 
 HORIZONS = (1, 3, 5, 15, 30)
 MAX_CANDIDATES = 20_000
@@ -19,9 +20,10 @@ def _key(candidate):
 
 
 class QualifiedSetupResearch:
-    def __init__(self, *, max_candidates=MAX_CANDIDATES):
+    def __init__(self, *, max_candidates=MAX_CANDIDATES, label_policy=None):
         if type(max_candidates) is not int or not 1 <= max_candidates <= MAX_CANDIDATES:
             raise ValueError("invalid qualified research limit")
+        self.label_policy = DirectionalLabelPolicy(label_policy) if label_policy is not None else None
         self.limit = max_candidates
         self.rows = []
         self.active = {"NIFTY": [], "BANKNIFTY": []}
@@ -85,9 +87,12 @@ class QualifiedSetupResearch:
                    "outcome_status": "INCOMPLETE" if eligible_reference else "REFERENCE_UNAVAILABLE"}
             self.rows.append(row)
             self.counts[decision] += 1
+            label = self.label_policy.start(candidate.underlying) if self.label_policy else None
+            if label is not None:
+                row["directional_labels"] = label.result()
             if eligible_reference:
                 self.active[candidate.underlying].append({
-                    "row": row, "mfe": 0.0, "mae": 0.0})
+                    "row": row, "mfe": 0.0, "mae": 0.0, "label": label})
 
     def advance(self, symbol, spot):
         stamp = spot.timestamp_ns
@@ -106,6 +111,9 @@ class QualifiedSetupResearch:
             pending["mfe"] = max(pending["mfe"], move)
             pending["mae"] = max(pending["mae"], -move)
             row["observations"] += 1
+            if pending["label"] is not None:
+                pending["label"].observe(signed_bps=move*10000/row["reference_spot"],source_ns=stamp)
+                row["directional_labels"] = pending["label"].result()
             if row["first_nonflat_direction"] is None and move != 0:
                 row["first_nonflat_direction"] = "FAVORABLE" if move > 0 else "ADVERSE"
             count = row["observations"]
@@ -124,7 +132,7 @@ class QualifiedSetupResearch:
         self.active[symbol] = remaining
 
     def report(self):
-        return {"contract": "iv-qualified-setup-research-v1",
+        result = {"contract": "iv-qualified-setup-research-v1",
                 "population": "QUALIFIED_CANDIDATES_BEFORE_PUBLICATION",
                 "feature_contract": "iv-accepted-signal-features-v1",
                 "condition_failed_candidates_included": False,
@@ -134,3 +142,15 @@ class QualifiedSetupResearch:
                 "decisions": dict(self.counts), "rows": self.rows,
                 "outcome_reference": "OBSERVED_SPOT_AT_EVALUATION",
                 "training_ready": False}
+        if self.label_policy is not None:
+            result["directional_label_contract"] = "iv-directional-outcome-labels-v1"
+            result["directional_label_policy"] = self.label_policy.manifest()
+            result["label_summary"] = {}
+            for symbol in self.active:
+                labels = [row["directional_labels"] for row in self.rows if row["underlying"]==symbol]
+                result["label_summary"][symbol] = {
+                    target: {"positive":sum(x[target] is True for x in labels),
+                             "negative":sum(x[target] is False for x in labels),
+                             "censored":sum(x[target] is None for x in labels)}
+                    for target in ("early_adverse_target","strong_move_target")}
+        return result

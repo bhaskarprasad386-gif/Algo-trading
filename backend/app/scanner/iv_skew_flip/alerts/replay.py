@@ -30,6 +30,7 @@ from .store import AlertCooldownStore
 from .research_features import captured_futures_context, accepted_signal_features
 from .research_dataset import QualifiedSetupResearch
 from .research_chart import ChartHistory, load_chart_history
+from .research_labels import load_label_policy
 
 IST = ZoneInfo("Asia/Kolkata")
 NS = 1_000_000_000
@@ -130,7 +131,8 @@ def _update_outcomes(active, spot):
             active.remove(event)
 
 
-def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, chart_history=None):
+def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, chart_history=None,
+                  label_policy=None):
     """Run the real alert engine + real persistence in a private transient DB.
 
     One session, complete arrival-order frame input, no sampler/runtime gate
@@ -141,13 +143,15 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
         raise ValueError("invalid frame limit")
     if chart_history is not None and not research_candidates:
         raise ValueError("chart history requires qualified candidate research")
+    if label_policy is not None and not research_candidates:
+        raise ValueError("label policy requires qualified candidate research")
     chart = None
     db = create_engine("sqlite:///:memory:")
     try:
         Base.metadata.create_all(db, tables=[IVEarlyEntryAlertEvent.__table__,
             IVEarlyEntryCooldown.__table__, IVEarlyEntryNotificationOutbox.__table__])
         store = AlertCooldownStore(sessionmaker(bind=db,expire_on_commit=False))
-        research = QualifiedSetupResearch() if research_candidates else None
+        research = QualifiedSetupResearch(label_policy=label_policy) if research_candidates else None
         engine = IVEarlyEntryAlertEngine(store, research_observer=research.observe if research else None)
         stats = {s: {"frames":0,"states":Counter(),"reasons":Counter(),
                      "store_rejections":Counter(),"accepted":Counter(),"warnings":Counter(),
@@ -292,10 +296,13 @@ def main():
     parser.add_argument("--research-candidates",action="store_true",
                         help="include bounded qualified setup features and later observed outcomes")
     parser.add_argument("--chart-history",help="optional pre-session EOD chart manifest JSON")
+    parser.add_argument("--label-policy",help="explicit offline directional barrier policy JSON")
     args = parser.parse_args()
     chart = load_chart_history(args.chart_history) if args.chart_history else None
+    labels = load_label_policy(args.label_policy) if args.label_policy else None
     report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames,
-                           research_candidates=args.research_candidates,chart_history=chart)
+                           research_candidates=args.research_candidates,chart_history=chart,
+                           label_policy=labels)
     print(json.dumps(report,sort_keys=True,allow_nan=False))
 
 

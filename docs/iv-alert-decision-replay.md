@@ -263,3 +263,31 @@ same verified observed spot reference as qualified outcome research, and do not
 alter original evaluator results, notifications, or runtime. No production
 model, collector, or chart-data download is enabled. Real coverage remains
 unverified.
+
+
+## Explicit directional-risk and strong-move target policy (offline)
+
+Use `--research-candidates --label-policy /path/to/policy.json`.
+The policy contract `iv-directional-risk-policy-v1` contains `indices` with
+separate NIFTY and BANKNIFTY dictionaries. Each specifies early_horizon
+(1/3/5/15), strong_horizon (5/15/30, greater than early), adverse_bps,
+favorable_bps and strong_bps (positive finite values, strong > favorable).
+No default thresholds are provided: select and freeze these using research
+training periods only, not held-out sessions. These are price barriers and
+distinct observed source-update horizons, not live freshness rules.
+
+Each qualifying setup gets independent early_adverse_target and
+strong_move_target labels. Observed early adverse barrier crossing remains a
+risk failure even if favorable movement came first or price later rallies.
+Small favorable and flat moves without an early adverse crossing are not
+risk failures once the early horizon completes. Early and strong outcomes
+can both be positive. Record first barrier order and exact observed hit
+identities. Missing reference/short tails are censored (null), except an
+already observed positive hit is conclusive. Labels are spot outcomes, not
+option returns, and sampled spot evidence can miss between-observation moves.
+For training, use complete-horizon cohorts or explicit censor-aware methods;
+do not naively mix incomplete positives with complete negatives.
+No target, hit timestamp, decision reason or event ID is a model feature.
+Policy and labels are optional, offline only, and never authorize alerts.
+Real data, episode grouping, leakage-safe validation, threshold calibration
+and trained-model comparison remain pending.
