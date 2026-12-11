@@ -70,11 +70,26 @@ RECORDER_COUNTERS = (
     "spool_appended", "append_ack_count", "sqlite_committed", "sqlite_duplicates",
     "spool_capacity_rejections", "replay_frames_read", "replay_pages_read",
     "recorder_errors", "append_queue_overflows", "checkpoint_writes",
+    "append_ack_timeout_count", "append_late_durable_count",
+    "append_cancelled_before_write_count", "spool_compaction_pressure_deferrals",
+    "batches", "append_fsync_count", "append_ack_total_ns", "append_fsync_total_ns",
+    "sqlite_commit_total_ns", "sqlite_commit_cpu_total_ns", "checkpoint_sync_total_ns",
+    "checkpoint_sync_cpu_total_ns", "replay_read_total_ns",
 )
+RECORDER_TIMING_GAUGES = (
+    "append_ack_max_ns", "append_fsync_max_ns", "append_queue_wait_max_ns",
+    "sqlite_commit_max_ns", "sqlite_commit_cpu_max_ns", "checkpoint_sync_max_ns",
+    "replay_read_max_ns", "identity_reservation_max_ns",
+)
+SPOOL_PHASES = ("encode", "append_lock_wait", "file_lock_wait", "write", "fsync")
+CHECKPOINT_METRICS = ("loads", "saves", "save_writes", "save_noops", "errors",
+                      "lock_wait_total_ns", "operation_total_ns")
 RECORDER_GAUGES = (
     "pending_bytes", "append_queue_depth", "append_in_flight",
     "append_queue_capacity", "append_oldest_pending_age_ns", "append_oldest_in_flight_age_ns",
-)
+    "sqlite_pending_bytes", "checkpoint_lag_bytes", "checkpoint_dirty_frames",
+    "checkpoint_dirty_age_ns",
+) + RECORDER_TIMING_GAUGES
 STATE_COUNTERS = (
     "accepted_ticks", "durable_admitted_ticks", "durable_admission_errors",
     "durable_admission_rejected", "journaled_not_live_published_ticks",
@@ -157,6 +172,68 @@ def roster_digest(value, expected):
     return hashlib.sha256(json.dumps(sorted(value), separators=(",", ":")).encode()).hexdigest()
 
 
+TELEGRAM_SYMBOLS = ("NIFTY", "BANKNIFTY")
+TELEGRAM_STATES = frozenset(("STARTING", "READY", "DISABLED", "WAITING_CONFIG",
+    "SENT", "FAILED", "RETRY", "UNCERTAIN", "SKIPPED", "LEASE_LOST", "ERROR", "UNKNOWN"))
+
+
+def extract_telegram(runtime):
+    """Expose only delivery readiness and outcome metadata, not alert content."""
+    delivery = obj(runtime.get("telegram_delivery"))
+    def item(value):
+        value = obj(value)
+        return {"status": enum(value.get("status"), TELEGRAM_STATES),
+                "last_attempt_ns": count(value.get("last_attempt_ns"))}
+    return {
+        "enabled": flag(runtime.get("telegram_alerts_enabled")),
+        "configured": flag(runtime.get("telegram_configured")),
+        "worker_alive": flag(delivery.get("worker_alive")),
+        "supported_underlyings_complete": exact_members(delivery.get("supported_underlyings"), TELEGRAM_SYMBOLS),
+        "provider_pause_until_ns": count(delivery.get("provider_pause_until_ns")),
+        "aggregate": item(delivery),
+        "by_underlying": {symbol: item(obj(delivery.get("by_underlying")).get(symbol))
+                          for symbol in TELEGRAM_SYMBOLS},
+    }
+
+
+def summarize_telegram(samples):
+    """Sampled last-outcome evidence, not a complete outbox audit."""
+    snapshots = [obj(obj(row.get("snapshot")).get("telegram")) for row in samples]
+    ready = sum(all(t.get(k) is True for k in
+                    ("enabled", "configured", "worker_alive", "supported_underlyings_complete"))
+                for t in snapshots)
+    begin_ns = samples[0]["wall_start_ms"] * 1_000_000 if samples else 0
+    results = {}
+    for symbol in TELEGRAM_SYMBOLS:
+        observed = {}
+        conflicts = set()
+        for row, snap in zip(samples, snapshots):
+            item = obj(obj(snap.get("by_underlying")).get(symbol))
+            attempt = count(item.get("last_attempt_ns"))
+            status = enum(item.get("status"), TELEGRAM_STATES)
+            if (attempt is None or status is None or
+                    not begin_ns <= attempt <= row["wall_end_ms"] * 1_000_000):
+                continue
+            if attempt in observed and observed[attempt] != status:
+                conflicts.add(attempt)
+            observed[attempt] = status
+        outcomes = {}
+        for attempt, status in observed.items():
+            if attempt not in conflicts:
+                outcomes[status] = outcomes.get(status, 0) + 1
+        results[symbol] = {
+            "sampled_distinct_attempts": len(observed),
+            "conflicting_attempts": len(conflicts),
+            "sampled_outcomes": outcomes,
+            "delivery_evidence": ("SENT_OBSERVED" if outcomes.get("SENT") else
+                                  "ATTEMPT_OBSERVED" if observed else "NO_NEW_ATTEMPT_OBSERVED"),
+        }
+    return {"ready_samples": ready, "total_samples": len(samples),
+            "readiness_complete": bool(samples) and ready == len(samples),
+            "by_underlying": results,
+            "note": "Last outcomes can be overwritten between samples. SENT means provider-reported send, not recipient read. No new attempt is not a delivery failure. Other scanners are not covered."}
+
+
 def extract(payload):
     """Allowlist diagnostics. Never include quotes, tokens, prices or error text."""
     payload = obj(payload)
@@ -225,6 +302,17 @@ def extract(payload):
             "gauges": counters(recorder, RECORDER_GAUGES),
             "admission_outstanding": count(adm.get("outstanding_depth")),
             "local_committed_sequence": count(notifications.get("local_committed_sequence")),
+            # A cached spool snapshot is intentionally returned rather than
+            # blocking a health request behind append I/O. Never present that
+            # cached view as a current physical phase sample.
+            "spool_snapshot_consistent": flag(recorder.get("spool_snapshot_consistent")),
+            "spool_phases": {
+                phase: counters(obj(recorder.get("spool")), tuple(
+                    f"{phase}_{suffix}" for suffix in ("count", "total_ns", "max_ns")))
+                for phase in SPOOL_PHASES
+            } if recorder.get("spool_snapshot_consistent") is True else {},
+            "checkpoint_metrics": counters(
+                obj(obj(journal.get("consumer_checkpoints")).get("metrics")), CHECKPOINT_METRICS),
         },
         "refresh": {
             "status": enum(health.get("status"), STATUS_VALUES),
@@ -234,6 +322,8 @@ def extract(payload):
             "last_refresh_cycle_failed": flag(health.get("last_refresh_cycle_failed")),
         },
         "chains": {},
+        "telegram": extract_telegram(runtime),
+        "last_evaluation_ns": count(runtime.get("last_evaluation_ns")),
     }
     checks["option_denominator"] = result["feed"]["option_total"] == 48 and result["feed"]["option_fresh"] is not None and result["feed"]["option_fresh"] <= 48
     checks["feed_counter_present"] = all(result["feed"][key] is not None for key in FEED_COUNTERS)
@@ -342,10 +432,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch_status(timeout=5.0):
-    # Fixed loopback address, no credentials and no redirect following.
+def fetch_status(timeout=5.0, *, url=None):
+    # Resolve the default at call time; scanner paths are fixed loopback
+    # endpoints. Preserve the isolated HTTP contract test override.
     try:
-        request = Request(URL, headers={"Accept": "application/json", "User-Agent": "algo-integrity-evidence/1"}, method="GET")
+        request = Request(URL if url is None else url, headers={"Accept": "application/json", "User-Agent": "algo-integrity-evidence/1"}, method="GET")
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
             if response.status != 200:
                 return None, "HTTP_ERROR"
@@ -395,6 +486,227 @@ def read_identity(expected_sha):
             "main_pid": pid, "start_monotonic_us": start, "restarts": restarts}
 
 
+RESOURCE_SERVICES = (SERVICE, "algo-analytics.service", "algo-diagnostics.service")
+RESOURCE_FIELDS = ("cpu_usage_usec", "cpu_throttled_usec", "memory_bytes",
+                   "oom_kills", "io_read_bytes", "io_write_bytes")
+
+
+def _numeric_fields(path):
+    fields = {}
+    for line in path.read_text(encoding="ascii").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            fields[parts[0].rstrip(":")] = int(parts[1])
+    return fields
+
+
+def read_resources(pid, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup/system.slice"),
+                   filesystem=REPO):
+    """Fixed-size read-only Linux counters; never export process names or paths."""
+    stat = (proc / str(pid) / "stat").read_text(encoding="ascii")
+    # comm can contain spaces and parentheses; fields following its final
+    # closing parenthesis use the fixed Linux /proc/<pid>/stat layout.
+    tail = stat[stat.rindex(")") + 1:].split()
+    memory = _numeric_fields(proc / "meminfo")
+    space = os.statvfs(filesystem)
+    result = {
+        "process_start_ticks": int(tail[19]),
+        "process_cpu_ticks": int(tail[11]) + int(tail[12]),
+        "clock_ticks_per_second": int(os.sysconf("SC_CLK_TCK")),
+        "process_threads": int(tail[17]),
+        "process_rss_bytes": int(tail[21]) * int(os.sysconf("SC_PAGE_SIZE")),
+        "host_memory_total_bytes": memory["MemTotal"] * 1024,
+        "host_memory_available_bytes": memory["MemAvailable"] * 1024,
+        "host_swap_total_bytes": memory["SwapTotal"] * 1024,
+        "host_swap_free_bytes": memory["SwapFree"] * 1024,
+        "disk_total_bytes": space.f_blocks * space.f_frsize,
+        "disk_available_bytes": space.f_bavail * space.f_frsize,
+        "services": {},
+    }
+    for service in RESOURCE_SERVICES:
+        root = cgroups / service
+        try:
+            cpu = _numeric_fields(root / "cpu.stat")
+            events = _numeric_fields(root / "memory.events")
+            io = {"rbytes": 0, "wbytes": 0}
+            for line in (root / "io.stat").read_text(encoding="ascii").splitlines():
+                for item in line.split()[1:]:
+                    key, _, value = item.partition("=")
+                    if key in io:
+                        io[key] += int(value)
+            result["services"][service] = {
+                "cpu_usage_usec": cpu["usage_usec"],
+                "cpu_throttled_usec": cpu.get("throttled_usec", 0),
+                "memory_bytes": int((root / "memory.current").read_text(encoding="ascii")),
+                "oom_kills": events["oom_kill"],
+                "io_read_bytes": io["rbytes"], "io_write_bytes": io["wbytes"],
+            }
+        except (OSError, ValueError, KeyError):
+            result["services"][service] = None
+    return result
+
+
+def summarize_resources(samples):
+    """Sampled resource ranges, not event-level latency or a capacity SLA."""
+    if not any("resources" in row for row in samples):
+        return None
+    scalar = ("process_start_ticks", "process_cpu_ticks", "clock_ticks_per_second",
+              "process_threads", "process_rss_bytes", "host_memory_total_bytes",
+              "host_memory_available_bytes", "host_swap_total_bytes", "host_swap_free_bytes",
+              "disk_total_bytes", "disk_available_bytes")
+    rows = [(row, obj(row.get("resources"))) for row in samples]
+    valid = [(row, data) for row, data in rows if all(count(data.get(k)) is not None for k in scalar)
+             and data["clock_ticks_per_second"] > 0 and data["process_start_ticks"] > 0]
+    cpu_percent = []
+    identity_changed = False
+    for (before, a), (after, b) in zip(valid, valid[1:]):
+        elapsed = after["offset_seconds"] - before["offset_seconds"]
+        delta = b["process_cpu_ticks"] - a["process_cpu_ticks"]
+        if (a["process_start_ticks"] != b["process_start_ticks"]
+                or a["clock_ticks_per_second"] != b["clock_ticks_per_second"] or delta < 0):
+            identity_changed = True
+        elif elapsed > 0:
+            cpu_percent.append(round(100 * delta / b["clock_ticks_per_second"] / elapsed, 3))
+    def bounds(values):
+        return {"min": min(values), "max": max(values)} if values else None
+    services = {}
+    for service in RESOURCE_SERVICES:
+        observed = [obj(obj(data.get("services")).get(service)) for _, data in valid]
+        present = [v for v in observed if all(count(v.get(k)) is not None for k in RESOURCE_FIELDS)]
+        deltas = {}
+        for k in RESOURCE_FIELDS:
+            if k == "memory_bytes":
+                continue
+            seq = [v[k] for v in present]
+            deltas[k] = (seq[-1] - seq[0] if len(seq) == len(samples) and seq
+                         and all(b >= a for a, b in zip(seq, seq[1:])) else None)
+        services[service] = {"samples": len(present), "counter_deltas": deltas,
+                             "memory_bytes": bounds([v["memory_bytes"] for v in present])}
+    latency = [number(row.get("api_duration_ms")) for row in samples]
+    return {"complete": len(valid) == len(samples) and not identity_changed
+                        and all(v is not None for v in latency),
+            "samples": len(valid), "process_identity_changed": identity_changed,
+            "process_cpu_percent_one_core": bounds(cpu_percent),
+            "api_duration_ms": bounds([v for v in latency if v is not None]),
+            "gauges": {k: bounds([data[k] for _, data in valid])
+                       for k in scalar if k not in ("process_start_ticks", "process_cpu_ticks", "clock_ticks_per_second")},
+            "services": services,
+            "note": "CPU percent is interval-average relative to one core; service counters may be unavailable. No resource threshold certification."}
+
+
+SCANNER_PATHS = {
+    "EARLY_IMPULSE_PRO": "/api/v1/early-impulse/status",
+    "POSITIONING": "/api/v1/scanner/positioning/live",
+    "VPT_X": "/api/v1/scanner/vpt-x/live",
+}
+SCANNER_COUNTERS = ("evaluations", "aligned_evaluations", "generated_signals", "observer_errors",
+                    "input_faults", "publication_failures", "publication_faults",
+                    "over_budget_cycles", "background_faults", "cycles")
+SCANNER_TELEGRAM_COUNTERS = ("sent", "unknown", "rejected", "missed", "overflow", "rate_limited",
+                             "stream_restarts")
+SCANNER_STATUS = frozenset(("AUTO ON", "CHECK HEARTBEAT", "UNAVAILABLE", "TRACKING",
+    "PARTIAL_FRAME", "FEED_OBSERVED", "WAITING_FOR_FEED", "NO_DATA", "NO_LIVE_TICKS",
+    "CALCULATED", "DEGRADED", "CALCULATION_ERROR", "PUBLICATION_ERROR", "OK", "LIVE",
+    "READY", "WAITING_CONFIG", "DISABLED", "WAITING", "MARKET_CLOSED"))
+
+
+def scanner_identity(value):
+    if type(value) is int and value >= 0:
+        value = str(value)
+    if not isinstance(value, str) or not 0 < len(value) <= 128:
+        return None
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def extract_scanner(name, payload):
+    """Strict numeric/enum allowlist for independent read-only scanner views."""
+    data = obj(payload)
+    runner = obj(data.get("runner"))
+    perf = obj(data.get("performance"))
+    health = obj(data.get("runtime_health"))
+    telegram = obj(data.get("telegram"))
+    early = name == "EARLY_IMPULSE_PRO"
+    symbols = {}
+    for symbol in TELEGRAM_SYMBOLS:
+        matches = [row for row in data.get("symbols", []) if isinstance(row, dict)
+                   and row.get("underlying") == symbol] if isinstance(data.get("symbols"), list) else []
+        row = matches[0] if len(matches) == 1 else {}
+        symbols[symbol] = {"evaluations": count(row.get("evaluations")),
+                           "faults": count(row.get("faults")),
+                           "status": enum(row.get("status"), SCANNER_STATUS)}
+    return {
+        "status": enum(data.get("status") if early else data.get("runner_status"), SCANNER_STATUS),
+        "active": flag(data.get("scanner_active")),
+        "orders_off": data.get("order_routing_enabled") is False,
+        "owns_broker_websocket": flag(data.get("owns_broker_websocket")),
+        "time_freshness_gate": flag(data.get("time_freshness_gate")),
+        "worker_heartbeat_ok": flag(data.get("worker_heartbeat_ok")),
+        "source_heartbeat_ok": flag(data.get("source_heartbeat_ok")),
+        "generation_hash": scanner_identity(data.get("feed_epoch") if early else data.get("generation")),
+        "worker_instance_hash": scanner_identity(data.get("worker_instance")),
+        "published_at_ms": count(data.get("published_at_ms")),
+        "source_published_at_ms": count(data.get("source_published_at_ms")),
+        "counters": counters({**runner, **perf, **health,
+                             "observer_errors": data.get("observer_errors")}, SCANNER_COUNTERS),
+        "timing_ms": metrics({**perf, "processing_ms": data.get("processing_ms")},
+                             ("processing_ms", "cycle_cpu_ms", "previous_wall_ms",
+                              "previous_publish_ms", "previous_background_ms")),
+        "symbols": symbols,
+        "telegram": {"status": enum(telegram.get("status"), SCANNER_STATUS),
+                     "configured": flag(telegram.get("configured")),
+                     "stream_attached": flag(telegram.get("stream_attached")),
+                     "status_age_ms": count(telegram.get("status_age_ms")),
+                     "pending": count(telegram.get("pending")),
+                     "counters": counters(telegram, SCANNER_TELEGRAM_COUNTERS)},
+    }
+
+
+def fetch_scanner(name):
+    if name not in SCANNER_PATHS:
+        raise ValueError("UNKNOWN_SCANNER")
+    return fetch_status(timeout=1.0, url="http://127.0.0.1:8000" + SCANNER_PATHS[name])
+
+
+def summarize_scanners(samples):
+    """Separate observational evidence; do not change primary IV integrity gates."""
+    result = {}
+    for name in SCANNER_PATHS:
+        attempts = [obj(row.get("scanner_observation")) for row in samples
+                    if obj(row.get("scanner_observation")).get("name") == name]
+        snapshots = [obj(row.get("snapshot")) for row in attempts if row.get("error") is None]
+        def delta(values):
+            if (len(values) != len(attempts) or len(values) < 2 or any(v is None for v in values)
+                    or any(b < a for a, b in zip(values, values[1:]))):
+                return None
+            return values[-1] - values[0]
+        identities = [(v.get("generation_hash"), v.get("worker_instance_hash")) for v in snapshots]
+        stable = bool(identities) and all(v[0] is not None for v in identities) and len(set(identities)) == 1
+        counts = {key: delta([count(obj(v.get("counters")).get(key)) for v in snapshots])
+                  if stable else None for key in SCANNER_COUNTERS}
+        symbols = {symbol: delta([count(obj(obj(v.get("symbols")).get(symbol)).get("evaluations"))
+                                  for v in snapshots]) if stable else None for symbol in TELEGRAM_SYMBOLS}
+        # Delivery counters are process/outbox-specific, not per-underlying.
+        # A reset or a failed sample invalidates a whole-window delta.
+        telegram = {key: delta([count(obj(obj(v.get("telegram")).get("counters")).get(key))
+                                for v in snapshots]) if stable else None for key in SCANNER_TELEGRAM_COUNTERS}
+        timing = {}
+        for key in ("processing_ms", "cycle_cpu_ms", "previous_wall_ms", "previous_publish_ms", "previous_background_ms"):
+            values = [number(obj(v.get("timing_ms")).get(key)) for v in snapshots]
+            valid = [v for v in values if v is not None]
+            timing[key] = {"samples": len(valid), "max": max(valid) if valid else None}
+        result[name] = {"attempts": len(attempts), "successful_samples": len(snapshots),
+                        "active_samples": sum(v.get("active") is True for v in snapshots),
+                        "orders_off_samples": sum(v.get("orders_off") is True for v in snapshots),
+                        "no_owned_socket_samples": sum(v.get("owns_broker_websocket") is False for v in snapshots),
+                        "stable_observed_identity": stable, "counter_deltas": counts,
+                        "evaluation_deltas_by_symbol": symbols, "sampled_timing_ms": timing,
+                        "telegram_ready_samples": sum(obj(v.get("telegram")).get("configured") is True
+                            and obj(v.get("telegram")).get("status") == "READY" for v in snapshots),
+                        "telegram_counter_deltas": telegram,
+                        "note": "Sampled evidence only; missing/reset counters are null. No signal or send is required in a quiet window."}
+    return result
+
+
 def series(snapshot):
     """Flatten known counters/gauges without conflating sequence distance with row count."""
     counter = {"feed." + key: count(snapshot["feed"].get(key)) for key in FEED_COUNTERS}
@@ -423,6 +735,58 @@ def series(snapshot):
         add(gauge, name + ".option", {k: v for k, v in chain["option_feed"].items() if k != "status"})
         add(gauge, name + ".broker_iv", {k: v for k, v in chain["broker_iv"].items() if k != "status"})
     return counter, gauge
+
+
+def summarize_storage(samples, deltas):
+    """Window means from counter deltas; sampled maxima are lifetime maxima."""
+    def mean_ms(total, count_key):
+        elapsed, operations = deltas.get(total), deltas.get(count_key)
+        if elapsed is None or operations is None or operations <= 0:
+            return None
+        return round(elapsed / operations / 1e6, 6)
+
+    def observed_delta(values):
+        # Optional metrics may be unavailable in external recorder mode.
+        # Do not bridge missing endpoints or a reset.
+        if len(values) != len(samples) or not values or any(v is None for v in values):
+            return None
+        if any(b < a for a, b in zip(values, values[1:])):
+            return None
+        return values[-1] - values[0]
+
+    journals = [obj(obj(row.get("snapshot")).get("journal")) for row in samples]
+    consistent = sum(j.get("spool_snapshot_consistent") is True for j in journals)
+    phases = {}
+    for phase in SPOOL_PHASES:
+        rows = [obj(obj(j.get("spool_phases")).get(phase)) for j in journals]
+        counts = [count(row.get(phase + "_count")) for row in rows]
+        totals = [count(row.get(phase + "_total_ns")) for row in rows]
+        maxima = [count(row.get(phase + "_max_ns")) for row in rows]
+        n, elapsed = observed_delta(counts), observed_delta(totals)
+        phases[phase] = {
+            "samples_present": sum(a is not None and b is not None and c is not None
+                                   for a, b, c in zip(counts, totals, maxima)),
+            "window_count": n, "window_total_ns": elapsed,
+            "window_mean_ms": round(elapsed / n / 1e6, 6) if n and elapsed is not None else None,
+            "sampled_lifetime_max_ns": max((v for v in maxima if v is not None), default=None),
+        }
+    checkpoints = {
+        key: observed_delta([count(obj(j.get("checkpoint_metrics")).get(key)) for j in journals])
+        for key in CHECKPOINT_METRICS
+    }
+    return {
+        "recorder_window_mean_ms": {
+            "append_ack_per_record": mean_ms("journal.append_ack_total_ns", "journal.append_ack_count"),
+            "append_batch_elapsed": mean_ms("journal.append_fsync_total_ns", "journal.append_fsync_count"),
+            "sqlite_commit_per_batch": mean_ms("journal.sqlite_commit_total_ns", "journal.batches"),
+            "checkpoint_sync_per_write": mean_ms("journal.checkpoint_sync_total_ns", "journal.checkpoint_writes"),
+            "replay_read_per_page": mean_ms("journal.replay_read_total_ns", "journal.replay_pages_read"),
+        },
+        "spool_consistent_samples": consistent,
+        "spool_phase_evidence": phases,
+        "checkpoint_store_counter_deltas": checkpoints,
+        "note": "Append batch elapsed includes more than fsync. Physical spool phase means require complete consistent samples. Missing optional metrics are null, not zero. Lock wait is not proof of SQLite WAL contention. No event-level p99 is inferred.",
+    }
 
 
 def summarize(samples, *, duration, interval, identity_start, identity_end, interrupted=False):
@@ -523,7 +887,8 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     # Explicit discarded/failed/admission-drop counters are separately gated;
     # this is not a proof of exchange-level loss or adjacent-stage equality.
     critical = {"state.durable_admission_errors", "state.durable_admission_rejected",
-                "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows"}
+                "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows",
+                "journal.append_ack_timeout_count", "journal.append_late_durable_count"}
     critical.update("feed." + field for field in (
         "delivery_errors", "normalized_delivery_errors", "normalizer_errors",
         "missing_callback_routes", "missing_descriptor_records",
@@ -548,17 +913,47 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     # No moving counters means no live evidence even when a health flag is true.
     if not (deltas.get("feed.ticks_received") or 0) > 0:
         failures["NO_FEED_PROGRESS"] = 1
+    # Aggregate ingress can hide a stalled sibling. Require independent
+    # progress over the full observation window; do not reject individual
+    # ticks by age, demand identical adjacent-stage counts, or assume every
+    # instrument trades during every sample.
+    required_progress = ["state.durable_admitted_ticks", "journal.append_ack_count",
+                         "journal.sqlite_committed"]
+    required_progress.extend(f"lane.{lane}.{counter}"
+                             for lane in LANES for counter in ("accepted", "processed"))
+    required_progress.extend(f"callback.{group}.{counter}"
+                             for group in sorted(GROUPS)
+                             for counter in ("accepted_batches", "processed_batches"))
+    progress_missing = [key for key in required_progress if not (deltas.get(key) or 0) > 0]
+    if progress_missing:
+        failures["INDEPENDENT_PIPELINE_NO_PROGRESS"] = len(progress_missing)
     for name in STREAMS:
         if sampler_not_advanced[name]:
             failures[name + "_SAMPLER_NOT_ADVANCING"] = sampler_not_advanced[name]
         if not (deltas.get(name + ".consumer.projection_checkpoint_batches") or 0) > 0:
             failures[name + "_NO_PROJECTION_PROGRESS"] = 1
+    storage_summary = summarize_storage(samples, deltas)
+    telegram_summary = summarize_telegram(samples)
+    evaluations = [count(obj(row.get("snapshot")).get("last_evaluation_ns")) for row in samples]
+    valid_evaluations = [v for v in evaluations if v is not None]
+    resource_summary = summarize_resources(samples)
+    if resource_summary is not None and not resource_summary["complete"]:
+        failures["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
     return {"observation_complete": not failures, "failed_checks": failures,
+            "resource_evidence": resource_summary,
+            "storage_evidence": storage_summary,
+            "iv_telegram_evidence": telegram_summary,
+            "independent_scanner_evidence": summarize_scanners(samples),
+            "iv_evaluation_evidence": {"samples_present": len(valid_evaluations),
+                "distinct_sampled_evaluation_timestamps": len(set(valid_evaluations)),
+                "note": "Sampled IV evaluation timestamps, not complete strategy execution counts or latency."},
             "sample_count": len(samples), "counter_resets": sorted(resets), "counter_deltas": deltas,
             "missing_counter_samples": sorted(missing_counter_samples), "generation_changes": generation_changes,
             "expiry_rotations": rotations, "roster_changes": roster_changes,
             "sampler_nonadvancing_samples": sampler_not_advanced,
             "integrity_counter_increases": increases,
+            "independent_progress_deltas": {key: deltas.get(key) for key in required_progress},
+            "independent_progress_missing": progress_missing,
             "sampled_gauge_min": minima, "sampled_gauge_max": maxima,
             "production_certified": False,
             "notes": ["Observed gauges are sampled values, not event-level percentiles.",
@@ -567,7 +962,8 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
 
 
 def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=read_identity,
-            fetcher=fetch_status, monotonic=time.monotonic, wall_ns=time.time_ns, sleep=time.sleep):
+            fetcher=fetch_status, monotonic=time.monotonic, wall_ns=time.time_ns, sleep=time.sleep,
+            resource_reader=None, scanner_reader=None):
     if not SHA.fullmatch(expected_sha) or phase not in PHASES or type(duration) is not int or not 900 <= duration <= 3600 or type(interval) is not int or not 10 <= interval <= 60:
         raise ValueError("INVALID_CAPTURE_CONFIGURATION")
     identity_start = identity_reader(expected_sha)
@@ -584,11 +980,28 @@ def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=r
                 sleep(next_at - now)
             offset = monotonic() - start
             wall_start = wall_ns() // 1_000_000
+            api_start = monotonic()
             payload, error = fetcher()
+            api_duration_ms = round((monotonic() - api_start) * 1000, 3)
             wall_end = wall_ns() // 1_000_000
-            samples.append({"offset_seconds": round(offset, 6), "wall_start_ms": wall_start,
-                            "wall_end_ms": wall_end, "error": error,
-                            "snapshot": None if error else extract(payload)})
+            row = {"offset_seconds": round(offset, 6), "wall_start_ms": wall_start,
+                   "wall_end_ms": wall_end, "error": error,
+                   "snapshot": None if error else extract(payload)}
+            if resource_reader is not None:
+                row["api_duration_ms"] = api_duration_ms
+                try:
+                    row["resources"] = resource_reader(identity_start["main_pid"])
+                except (OSError, ValueError, KeyError, IndexError):
+                    row["resources"] = None
+            if scanner_reader is not None and not error and isinstance(payload, dict) and payload.get("market_open") is True and payload.get("orders_enabled") is False:
+                name = tuple(SCANNER_PATHS)[len(samples) % len(SCANNER_PATHS)]
+                try:
+                    scanner_data, scanner_error = scanner_reader(name)
+                    row["scanner_observation"] = {"name": name, "error": scanner_error,
+                        "snapshot": None if scanner_error else extract_scanner(name, scanner_data)}
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    row["scanner_observation"] = {"name": name, "error": "SCANNER_READ_ERROR", "snapshot": None}
+            samples.append(row)
             if monotonic() >= end:
                 break
             if len(samples) == 1 and isinstance(payload, dict) and (payload.get("market_open") is False or payload.get("orders_enabled") is True):
@@ -734,7 +1147,8 @@ def main():
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             try:
                 report = (compare_captures(args.compare, args.expected_sha) if args.compare else
-                          capture(args.expected_sha, args.phase, args.duration_seconds, args.interval_seconds))
+                          capture(args.expected_sha, args.phase, args.duration_seconds, args.interval_seconds,
+                                  resource_reader=read_resources, scanner_reader=fetch_scanner))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 json.dump({"evidence_kind": "market_hours_integrity_observation", "status": "PRECONDITION_FAILED",
                            "production_certified": False}, stream)
