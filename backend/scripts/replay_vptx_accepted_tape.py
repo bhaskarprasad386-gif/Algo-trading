@@ -62,7 +62,7 @@ def main():
     outcome.add_argument("corpus", type=Path)
     outcome.add_argument("--sha256", required=True)
     outcome.add_argument("--source-kind", choices=["synthetic", "captured_accepted_mailbox"], required=True)
-    outcome.add_argument("--research-policy", choices=["adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", "quote_anticipation", "spot_led_transfer", "adaptive_corridor", "structural_retest", "combined_reversal"],
+    outcome.add_argument("--research-policy", choices=["sparse_calibration", "adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", "quote_anticipation", "spot_led_transfer", "adaptive_corridor", "structural_retest", "combined_reversal"],
                          help="compare one detached alternative with baseline; advanced direct disabled in both")
     args = parser.parse_args()
     if args.command == "replay" and args.advanced_entry and args.shadow:
