@@ -25,7 +25,8 @@ def _signed_flow(rows, side):
 
 
 def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICKS,
-                     fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS, swing_geometry=None):
+                     fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS, swing_geometry=None,
+                     calibrator=calibrate_geometry):
     """Six independent directional setups; O(n) capped to the upstream tape.
 
     All price geometry is oriented so the prior adverse trend points down.
@@ -39,7 +40,7 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
     slow = context[-fast_ticks-slow_ticks:-fast_ticks]
     fast = context[-fast_ticks:]
     micro = fast[-micro_ticks:]
-    calibration = calibrate_geometry(slow, last["price"])
+    calibration = calibrator(slow, last["price"])
     unit, pivot_margin = calibration["unit"], calibration["pivot_margin"]
     result = []
     windows = paired_flow_windows(slow, fast, micro)
