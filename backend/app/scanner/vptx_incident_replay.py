@@ -12,13 +12,14 @@ from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_adaptive_research import POLICIES, research_candidates
 from app.scanner.vptx_arrival_recovery import _compact_payload
 from app.scanner.vptx_quote_research import POLICY, quote_armed_entry_reason, volume_provenance
+from app.scanner.vptx_retest_research import POLICY as RETEST_POLICY, RetestScanner, frozen_retest
 from app.scanner.vptx_live_worker import (
     LiveScanner, classify_interval, observation_key, timestamp, valid_latest, quote_valid, MIN_TICKS,
 )
 
 IST = ZoneInfo("Asia/Kolkata")
 MAX_ROWS = 50000
-NAMES = ("baseline", "spread_cap", *POLICIES, "spread_cap_gradual")
+NAMES = ("baseline", "spread_cap", *POLICIES, "spread_cap_gradual", RETEST_POLICY)
 
 
 def bounded_calibration(slow, price):
@@ -35,7 +36,7 @@ def bounded_calibration(slow, price):
 
 
 def candidates(ticks, name):
-    if name == "baseline":
+    if name in ("baseline",RETEST_POLICY):
         return early_candidates(ticks)
     if name == "spread_cap":
         return early_candidates(ticks, calibrator=bounded_calibration)
@@ -45,7 +46,7 @@ def candidates(ticks, name):
 
 
 def replay(rows, symbol, start_ns, end_ns, names=NAMES):
-    scanners = {n:LiveScanner() for n in names}
+    scanners = {n:RetestScanner() if n==RETEST_POLICY else LiveScanner() for n in names}
     if POLICY in scanners:
         scanners[POLICY]._armed_entry_reason = quote_armed_entry_reason
     stats = {n:Counter() for n in names}
@@ -132,6 +133,8 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                     b[d+":control_transfer"] += 1
                 if c["setup_ready"]:
                     b[d+":setup_ready"] += 1
+                if out.get("retest_diagnostic"):
+                    count[d+":retest:"+out["retest_diagnostic"]] += 1
                 state = out["status"]
                 if state == before.get("status") or state not in {"ARMED","TRIGGERED","MISSED","INVALIDATED"}:
                     continue
@@ -140,6 +143,9 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                 frozen=((out.get("anchor") or {}).get("calibration") or {}).get("corridor_research")
                 if frozen and frozen["status"]=="EXTENDED_PREARM":
                     count[d+":extended_corridor:"+state] += 1
+                retest=frozen_retest(out)
+                if retest:
+                    count[d+":retest_anchor:"+state] += 1
                 if state != "TRIGGERED":
                     reason = out.get("lifecycle_reason")
                     if reason:
@@ -151,7 +157,7 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                         "direction":d,"pattern":c["pattern"],"price":row["price"],
                         "invalidation":out["invalidation_price"],"no_chase":out["entry_limit"],
                         "route":out.get("lifecycle_reason") or "BASELINE_ARMED",
-                        "frozen_corridor":frozen,
+                        "frozen_corridor":frozen,"frozen_retest":retest,
                         "outcome":"censored_end"}
                 if risk<=0:
                     count["invalid_geometry"] += 1
