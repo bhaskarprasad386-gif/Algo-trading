@@ -40,11 +40,40 @@ def _same_contract(rows: Sequence[OptionObservation], option_type: str) -> bool:
     )
 
 
+def _established_breakout(bars: Sequence[SpotBar], direction: str,
+                          spot: float, spot_timestamp_ns: int) -> dict[str, object] | None:
+    """Detect a completed two-close continuation, not an age or cooldown gate.
+
+    Use the preceding 13 completed bars as the reference range. One initial
+    breakout close is deliberately insufficient. Require the latest spot to
+    remain outside the range; a reclaim back into the range is not a chase.
+    This is a provisional structure rule, not a calibrated probability.
+    """
+    if len(bars) != 15 or not _positive(spot) or type(spot_timestamp_ns) is not int:
+        return None
+    if spot_timestamp_ns < bars[-1].timestamp_ns:
+        return None
+    reference = bars[:-2]
+    high, low = max(b.high for b in reference), min(b.low for b in reference)
+    closes = [b.close for b in bars[-2:]]
+    beyond = (all(close > high for close in closes) and spot > high
+              if direction == "BULLISH" else
+              all(close < low for close in closes) and spot < low)
+    if not beyond:
+        return None
+    return {"reference_high": high, "reference_low": low,
+            "breakout_closes": closes, "spot": spot,
+            "spot_timestamp_ns": spot_timestamp_ns,
+            "breakout_bar_timestamps_ns": [b.timestamp_ns for b in bars[-2:]]}
+
+
 def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], underlying: str = "NIFTY", max_consolidation_points: float = 55.0, spot_sync_tolerance_points: float = 5.0,
                          ce: Sequence[OptionObservation], pe: Sequence[OptionObservation],
                          target: Sequence[OptionObservation], direction: str,
                          live_ce: OptionObservation, live_pe: OptionObservation,
-                         live_target: OptionObservation) -> StrategyEvaluation:
+                         live_target: OptionObservation,
+                         current_spot: float | None = None,
+                         current_spot_timestamp_ns: int | None = None) -> StrategyEvaluation:
     """Evaluate independent source-event history against current live observations.
 
     CE/PE use two prior source observations. Target volume uses four prior
@@ -142,6 +171,25 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     premium_now, premium_prev = live_target.ask, tgt[-1].ask
     if not (_positive(premium_now) and _positive(premium_prev) and premium_now > premium_prev):
         return StrategyEvaluation(AlertState.WATCH, reasons=("PREMIUM_NOT_RISING",))
+    # Separate a confirmed price continuation from an early entry. Use the
+    # authoritative spot passed by the live runtime; do not infer a new move
+    # from the evaluation clock or a cached option-side spot alone.
+    if (current_spot is not None and type(current_spot_timestamp_ns) is int
+            and 0 < current_spot_timestamp_ns <= now_ns):
+        breakout = _established_breakout(last_bars, direction, current_spot,
+                                         current_spot_timestamp_ns)
+        if breakout is not None:
+            return StrategyEvaluation(AlertState.WATCH, reasons=("BREAKOUT_ALREADY_ESTABLISHED",),
+                pressure_warning={
+                    "state": "CONTINUATION", "reason": "BREAKOUT_ALREADY_ESTABLISHED",
+                    "underlying": underlying.upper(), "expiry": expiry,
+                    "strike": live_target.strike, "direction": direction,
+                    "option_type": "CE" if direction == "BULLISH" else "PE",
+                    "spot": current_spot, "iv_change_points": iv_jump,
+                    "volume_ratio": current_increment/baseline, "premium": premium_now,
+                    "source_timestamp_ns": live_target.source_timestamp_ns,
+                    "signals_allowed": False, "structure": breakout,
+                })
     if oi_pending:
         # Warning only: require real quote progression, not an OI-only change.
         # No new trade candidate, persistence claim or Telegram outbox row.

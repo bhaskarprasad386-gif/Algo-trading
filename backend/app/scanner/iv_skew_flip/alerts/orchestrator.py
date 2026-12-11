@@ -215,6 +215,7 @@ class IVEarlyEntryAlertEngine:
                     underlying=underlying, max_consolidation_points=max_consolidation_points,
                     spot_sync_tolerance_points=spot_sync_tolerance_points,
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
+                    current_spot=live_spot_price, current_spot_timestamp_ns=live_spot_stamp,
                 )
                 if result.pressure_warning is not None:
                     pressure_warnings.append(result.pressure_warning)
@@ -291,7 +292,8 @@ class IVEarlyEntryAlertEngine:
         if (not publication_block and not candidates and len(warning_directions) == 1
                 and pressure_warnings):
             ranked_warnings = sorted(pressure_warnings,
-                key=lambda item: (abs(item["strike"] - live_spot_price), item["strike"]))
+                key=lambda item: (item.get("state") != "PRE_MOVE",
+                                  abs(item["strike"] - live_spot_price), item["strike"]))
             warning = {**ranked_warnings[0], "qualified_strikes": len(ranked_warnings)}
         # Persist only valid EARLY_ENTRY transitions; store enforces durable cooldown.
         persisted = []
@@ -342,6 +344,8 @@ class IVEarlyEntryAlertEngine:
                 "wall_evaluations": wall_evaluations,
                 "qualified_candidates": qualified_count, "publication_candidates": len(candidates),
                 "pressure_warning_candidates": len(pressure_warnings),
+                "continuation_candidates": sum(item.get("state") == "CONTINUATION"
+                                               for item in pressure_warnings),
                 "pressure_warning_conflict": len(warning_directions) > 1,
                 "store_rejections": dict(Counter(str(item.get("reason") or "UNKNOWN")
                     for item in persisted if not item.get("accepted"))),

@@ -979,13 +979,13 @@ export default function IVSkewFlipPage() {
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">{(["NIFTY","BANKNIFTY"] as const).map(symbol=>{
         const live=symbol==="NIFTY"?earlyAlertLive:bankEarlyAlertLive;
         const warning=live?.pressure_warning as Row|null|undefined;
-        const visible=snapshotFresh&&marketSessionLabel!=="CLOSED"&&warning?.state==="PRE_MOVE";
+        const visible=snapshotFresh&&marketSessionLabel!=="CLOSED"&&["PRE_MOVE","CONTINUATION"].includes(String(warning?.state));
         const diagnostics=live?.evaluation_diagnostics as Row|undefined;
         return <div key={symbol} className="rounded-lg border border-slate-400/30 p-2 text-xs">
           <b className="theme-text">{symbol} • Option pressure</b>
-          {visible&&warning?<><p className="mt-1 font-bold text-amber-700 dark:text-amber-300">PRE MOVE • {String(warning.direction)} • OI PENDING</p>
+          {visible&&warning?<><p className="mt-1 font-bold text-amber-700 dark:text-amber-300">{warning.state==="CONTINUATION"?"CONTINUATION • NO NEW ENTRY":"PRE MOVE • OI PENDING"} • {String(warning.direction)}</p>
             <p className="mt-1 theme-muted">{fmt(warning.strike,0)} {String(warning.option_type)} · IV {fmt(warning.iv_change_points)} · Volume {fmt(warning.volume_ratio)}× · {fmt(warning.qualified_strikes,0)} strikes</p>
-            <p className="theme-muted">Observation {sampleTime(warning.source_timestamp_ns)} • Watch only, no entry or Telegram trade alert.</p></>:<p className="mt-1 theme-muted">{!snapshotFresh?"Status unavailable":marketSessionLabel==="CLOSED"?"Market closed":String(diagnostics?.reason??"No qualified OI-pending pressure")}</p>}
+            <p className="theme-muted">Observation {sampleTime(warning.source_timestamp_ns)} • Watch only, no entry or Telegram trade alert.</p></>:<p className="mt-1 theme-muted">{!snapshotFresh?"Status unavailable":marketSessionLabel==="CLOSED"?"Market closed":String(diagnostics?.reason??"No qualified pressure or continuation")}</p>}
         </div>;
       })}</div>
       {snapshotFresh&&n(runtime?.telegram_delivery?.provider_pause_until_ns)!==null&&Number(runtime?.telegram_delivery?.provider_pause_until_ns)/1e6>sessionClock&&<p className="rounded-lg border border-amber-500/40 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">Telegram rate limit — queued messages paused until {sampleTime(runtime?.telegram_delivery?.provider_pause_until_ns)}. No new attempts consumed during pause.</p>}

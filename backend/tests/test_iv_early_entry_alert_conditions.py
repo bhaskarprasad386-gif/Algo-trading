@@ -239,3 +239,39 @@ def test_new_falling_oi_keeps_original_entry_not_warning():
         live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1])
     assert result.state == AlertState.EARLY_ENTRY and result.candidate is not None
     assert result.pressure_warning is None
+
+
+def test_established_breakout_is_continuation_not_new_early_entry():
+    now, bars, ce, pe = setup()
+    bars[-2] = replace(bars[-2], high=25022, close=25020)
+    bars[-1] = replace(bars[-1], high=25025, close=25023)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1],
+        current_spot=25024, current_spot_timestamp_ns=now)
+    assert result.state == AlertState.WATCH and result.candidate is None
+    assert result.reasons == ("BREAKOUT_ALREADY_ESTABLISHED",)
+    assert result.pressure_warning["state"] == "CONTINUATION"
+    assert result.pressure_warning["signals_allowed"] is False
+    assert result.pressure_warning["structure"]["reference_high"] == 25010
+
+
+def test_first_breakout_close_does_not_block_early_entry():
+    now, bars, ce, pe = setup()
+    bars[-1] = replace(bars[-1], high=25022, close=25020)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1],
+        current_spot=25021, current_spot_timestamp_ns=now)
+    assert result.state == AlertState.EARLY_ENTRY
+    assert result.candidate is not None
+
+
+def test_bearish_continuation_and_reclaim_are_mirrored():
+    from app.scanner.iv_skew_flip.alerts.conditions import _established_breakout
+    now, bars, _, _ = setup()
+    bars[-2] = replace(bars[-2], low=24978, close=24980)
+    bars[-1] = replace(bars[-1], low=24975, close=24977)
+    assert _established_breakout(bars, "BEARISH", 24976, now)["reference_low"] == 24990
+    assert _established_breakout(bars, "BEARISH", 25000, now) is None
+    assert _established_breakout(bars, "BEARISH", 24976, bars[-3].timestamp_ns) is None
