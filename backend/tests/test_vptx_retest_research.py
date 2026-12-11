@@ -85,3 +85,13 @@ def test_second_no_chase_does_not_recycle_retest_anchor(side):
     assert out["status"]=="MISSED"
     assert out["lifecycle_reason"]=="NO_CHASE_BOUNDARY"
     assert not s._retests
+
+@pytest.mark.parametrize("side",[1,-1])
+def test_oversized_initial_jump_cannot_be_recovered_as_retest(side):
+    s=RetestScanner()
+    c=candidate(side)
+    step(s,c,0)
+    assert step(s,{**c,"price":100+side*10},1)["status"]=="MISSED"
+    step(s,{**c,"price":100+side*.5,"setup_ready":False},2)
+    assert not s._retests
+    assert not frozen_retest(step(s,new_setup(c,side),3))
