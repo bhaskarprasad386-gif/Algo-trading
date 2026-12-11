@@ -25,7 +25,8 @@ def test_health_progress_stall_recovery_and_closed_market():
     observe(40, 3, 4)
     observe(45, 3, 5)
     assert len(messages) == 3
-    assert "NIFTY" in messages[-1] and "NO_CALCULATION_PROGRESS" in messages[-1]
+    assert messages[-1].splitlines()[0] == "EARLY IMPULSE PRO | NIFTY"
+    assert "NO_CALCULATION_PROGRESS" in messages[-1]
     observe(46, 4, 6)
     observe(51, 5, 7)
     assert "RECOVERED" in messages[-1] and len(messages) == 4
@@ -81,6 +82,10 @@ def test_input_observation_count_alone_never_claims_calculation_is_working():
         now[0] = float(i)
         h.observe({"NIFTY": row(0, evaluations=i, current_evaluation=None),
                    "BANKNIFTY": row(i)}, market_open=True)
-    assert any("NIFTY" in m and "CALCULATION_RESULT_UNAVAILABLE" in m for m in messages)
-    assert not any("NIFTY" in m and "I AM WORKING" in m for m in messages)
-    assert any("BANKNIFTY" in m and "I AM WORKING" in m for m in messages)
+    nifty = [m for m in messages if m.splitlines()[0] == "EARLY IMPULSE PRO | NIFTY"]
+    banknifty = [m for m in messages if m.splitlines()[0] == "EARLY IMPULSE PRO | BANKNIFTY"]
+    assert len(nifty) == len(banknifty) == 1
+    assert "CALCULATION_RESULT_UNAVAILABLE" in nifty[0]
+    assert "I AM WORKING" not in nifty[0]
+    assert "I AM WORKING" in banknifty[0]
+    assert "CALCULATION_RESULT_UNAVAILABLE" not in banknifty[0]
