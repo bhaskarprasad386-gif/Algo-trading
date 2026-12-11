@@ -88,8 +88,10 @@ def _make_plan(universe: dict, specs: dict[str, tuple[str, str]]) -> _Plan:
 
 class EarlyImpulseHubAdapter:
     """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
-    def __init__(self, runner: Any):
+    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None):
         self.runner = runner
+        self.consumer_name = consumer_name
+        self._on_signal = on_signal
         self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True, latest_available=True)
         self._lock = RLock()
         self._lifecycle = RLock()
@@ -117,7 +119,7 @@ class EarlyImpulseHubAdapter:
         self._max_evaluation_ns = 0
 
     def _hub(self) -> dict:
-        return self.runner.consumer_snapshot(CONSUMER)
+        return self.runner.consumer_snapshot(self.consumer_name)
 
     def _plan_now(self) -> _Plan:
         return _make_plan(self.runner.strategy_universe_snapshot(), self._specs)
@@ -140,7 +142,7 @@ class EarlyImpulseHubAdapter:
             self._fence_locked(reason)
             owned = self._owned
         if owned:
-            retired = self.runner.unregister_consumer(CONSUMER, timeout=2.0)
+            retired = self.runner.unregister_consumer(self.consumer_name, timeout=2.0)
             with self._lock:
                 self._owned = not retired
                 if not retired:
@@ -211,11 +213,11 @@ class EarlyImpulseHubAdapter:
             self._owned = True
         try:
             self.runner.register_consumer(
-                CONSUMER, lambda record: self._on_record(record, registration), capacity=CAPACITY,
+                self.consumer_name, lambda record: self._on_record(record, registration), capacity=CAPACITY,
             )
             if self._off.is_set() or self._plan_now() != plan:
                 raise RuntimeError("universe or OFF changed during consumer registration")
-            if self._hub().get("consumers", {}).get(CONSUMER, {}).get("status") != "RUNNING":
+            if self._hub().get("consumers", {}).get(self.consumer_name, {}).get("status") != "RUNNING":
                 raise RuntimeError("Shared Runner consumer lane did not start")
         except Exception:
             self._detach("EARLY_IMPULSE_REGISTRATION_FAILED")
@@ -227,7 +229,7 @@ class EarlyImpulseHubAdapter:
                 raise ValueError("configure active Shared Runner instruments first")
             self._desired = True
             self._off.clear()
-            if self._plan is None or self._hub().get("consumers", {}).get(CONSUMER, {}).get("status") != "RUNNING":
+            if self._plan is None or self._hub().get("consumers", {}).get(self.consumer_name, {}).get("status") != "RUNNING":
                 self._start()
         return self.snapshot()
 
@@ -264,7 +266,7 @@ class EarlyImpulseHubAdapter:
             except (RuntimeError, ValueError) as exc:
                 self._detach(str(exc))
                 return self.snapshot()
-            lane = self._hub().get("consumers", {}).get(CONSUMER, {})
+            lane = self._hub().get("consumers", {}).get(self.consumer_name, {})
             with self._lock:
                 current = self._plan
             if current is None or lane.get("status") != "RUNNING" or plan.epoch != current.epoch:
@@ -281,6 +283,7 @@ class EarlyImpulseHubAdapter:
         if self._off.is_set() or not isinstance(record, MarketDataRecord):
             return
         started = monotonic_ns()
+        admitted = None
         with self._lock:
             plan = self._plan
             if self._off.is_set() or registration != self._registration or plan is None:
@@ -362,15 +365,22 @@ class EarlyImpulseHubAdapter:
                 with self.runner.strategy_epoch_guard(plan.epoch) as valid:
                     try:
                         current = (valid and not self._off.is_set()
-                                   and self._hub().get("consumers", {}).get(CONSUMER, {}).get("status") == "RUNNING"
+                                   and self._hub().get("consumers", {}).get(self.consumer_name, {}).get("status") == "RUNNING"
                                    and self._plan_now() == plan)
                     except (RuntimeError, ValueError):
                         current = False
                     if current:
-                        self.signal_runner.commit_candidate(result)
+                        if self.signal_runner.commit_candidate(result):
+                            admitted = {key: result.get(key) for key in (
+                                "underlying", "direction", "score", "grade", "entry", "invalidation", "target_1", "timestamp"
+                            )}
                     else:
                         self._fence_locked("EARLY_IMPULSE_CANDIDATE_RETIRED")
             self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns() - started)
+        # Alert admission is a bounded, nonblocking callback after all owner and
+        # scanner locks have been released. Never execute network I/O here.
+        if admitted is not None and self._on_signal is not None:
+            self._on_signal(admitted)
 
     def stop(self) -> dict:
         # Publish OFF before waiting for an in-flight lifecycle action.
@@ -382,7 +392,7 @@ class EarlyImpulseHubAdapter:
 
     def snapshot(self) -> dict:
         hub = self._hub()
-        lane = hub.get("consumers", {}).get(CONSUMER, {})
+        lane = hub.get("consumers", {}).get(self.consumer_name, {})
         with self._lock:
             plan = self._plan
             state = self.signal_runner.snapshot()
@@ -408,7 +418,7 @@ class EarlyImpulseHubAdapter:
             return {
                 "status": "RUNNING" if current else "RETIRING" if self._owned and self._off.is_set() else "WAITING" if self._desired and not self._off.is_set() else "STOPPED",
                 "desired_enabled": self._desired and not self._off.is_set(),
-                "consumer": CONSUMER, "transport": "SHARED_INDEX_CONSUMER_HUB",
+                "consumer": self.consumer_name, "transport": "SHARED_INDEX_CONSUMER_HUB",
                 "configured_roles": dict(self._roles), "last_error": self._last_error or lane.get("last_error"),
                 "local_feed": hub, "runner": state,
                 "option_context": {"selection": {plan.underlying: selection} if selection else {},
