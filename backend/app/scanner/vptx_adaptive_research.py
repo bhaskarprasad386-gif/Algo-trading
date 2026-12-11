@@ -3,7 +3,9 @@ from app.scanner.vptx_early_entry import early_candidates, FAST_TICKS, MICRO_TIC
 from app.scanner.vptx_pressure import flow_window
 from app.scanner.vptx_adaptive_geometry import calibrate_geometry
 
-POLICIES = ("adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry")
+from app.scanner.vptx_quote_research import POLICY, quote_anticipation
+
+POLICIES = ("adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", POLICY)
 LONG_SLOW = 90
 LONG_FAST = 12
 LONG_CONTEXT = 150
@@ -90,6 +92,11 @@ def research_candidates(ticks, policy, *, calibrator=calibrate_geometry):
     if policy == "adaptive_flow":
         return early_candidates(ticks, micro_ticks=adaptive_micro_count(ticks), calibrator=calibrator)
     baseline = early_candidates(ticks, calibrator=calibrator)
+    if policy == POLICY:
+        views = {side:quote_anticipation(ticks,side,baseline[0]["unit"])
+                 for side in (1,-1)} if baseline else {}
+        return [{**c, "quote_anticipation":views[1 if c["direction"]=="BUY" else -1]}
+                for c in baseline]
     if policy == "independent_geometry":
         return [independent_geometry(c) for c in baseline]
     if len(ticks) < LONG_SLOW + LONG_FAST:
