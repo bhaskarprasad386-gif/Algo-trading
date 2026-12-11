@@ -351,3 +351,30 @@ recorded. No live loader, production registry or automatic activation exists.
 The dedicated CI job uses only synthetic fixtures to test fitting, serialization,
 and held-out-row independence, not trading performance. A calibration/selection
 and untouched-test evaluation command remains separate work.
+
+
+## Offline probability calibration and frozen holdout comparison
+
+In the same isolated research venv, run two separate commands:
+```bash
+python backend/research/iv_ai/validate_iv_models.py calibrate dataset.json candidate.json --output frozen.json
+python backend/research/iv_ai/validate_iv_models.py evaluate dataset.json candidate.json --frozen frozen.json --output heldout.json
+```
+The calibration period is split chronologically into sigmoid fit and model/
+threshold selection, with one supplied-session embargo and at least five
+sessions per subpartition. The untouched test needs at least ten sessions
+per index/target. Both use minimum class/group coverage checks. Nonmonotonic
+calibrators are rejected; raw and calibrated Brier/log-loss are reported.
+The risk threshold is selected only on the calibration selection period from
+a fixed grid, minimizing adverse rate subject to retaining >=85% of safe
+and safe-strong baseline alerts and >=50% of all baseline alerts. Require
+>=2 percentage points lower adverse rate, >=30 baseline alerts, and observed
+safe/adverse/safe-strong examples. These are provisional research gates, not
+calibrated live defaults. Strong-move model selection uses Brier/log-loss.
+The test command uses the frozen model/threshold without retuning; hashes
+bind model and calibration data. Do not repeatedly tune from test outcomes.
+Suppression is evaluated only on originally accepted alerts with complete
+horizons. This does not reconstruct downstream lifecycle state, quantify
+true missed market moves, or guarantee statistical significance. Session-block
+confidence intervals, sequential walk-forward evaluation, actual data and
+live shadow validation remain required. All artifacts deny activation.
