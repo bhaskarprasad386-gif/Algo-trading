@@ -1,0 +1,198 @@
+"""Read-only pre-admission journal incident reconstruction, not live parity."""
+import argparse
+from collections import Counter, defaultdict, deque
+from datetime import datetime
+import json
+from pathlib import Path
+import sqlite3
+from zoneinfo import ZoneInfo
+
+from app.scanner.vptx_adaptive_geometry import calibrate_geometry
+from app.scanner.vptx_early_entry import early_candidates
+from app.scanner.vptx_adaptive_research import POLICIES, research_candidates
+from app.scanner.vptx_arrival_recovery import _compact_payload
+from app.scanner.vptx_live_worker import (
+    LiveScanner, classify_interval, observation_key, timestamp, valid_latest, quote_valid, MIN_TICKS,
+)
+
+IST = ZoneInfo("Asia/Kolkata")
+MAX_ROWS = 50000
+NAMES = ("baseline", "spread_cap", *POLICIES, "spread_cap_gradual")
+
+
+def bounded_calibration(slow, price):
+    """Mirror #943's 2x price-noise spread cap, holding other inputs fixed."""
+    c = calibrate_geometry(slow, price)
+    price_unit = max(.05, c["typical_move"], price*.000005)
+    spread = min(c["typical_spread"], 2*price_unit)
+    unit = max(price_unit, spread)
+    scale = unit / c["unit"]
+    return {**c, "unit":unit, "pivot_margin":c["pivot_margin"]*scale,
+            "invalidation_buffer":c["invalidation_buffer"]*scale,
+            "price_noise_unit":price_unit, "effective_geometry_spread":spread,
+            "spread_geometry_capped":c["typical_spread"]>spread}
+
+
+def candidates(ticks, name):
+    if name == "baseline":
+        return early_candidates(ticks)
+    if name == "spread_cap":
+        return early_candidates(ticks, calibrator=bounded_calibration)
+    if name == "spread_cap_gradual":
+        return research_candidates(ticks,"gradual_exhaustion",calibrator=bounded_calibration)
+    return research_candidates(ticks,name)
+
+
+def replay(rows, symbol, start_ns, end_ns, names=NAMES):
+    scanners = {n:LiveScanner() for n in names}
+    stats = {n:Counter() for n in names}
+    buckets = {n:defaultdict(Counter) for n in names}
+    entries = {n:[] for n in names}
+    pending = {n:[] for n in names}
+    ticks = deque(maxlen=179)
+    prev = None
+    key = None
+    epoch = None
+    quality = Counter()
+    for row in rows:
+        k = observation_key(row)
+        if not valid_latest(row):
+            quality["invalid_price_or_identity"] += 1
+            continue
+        if key is not None and k <= key:
+            quality["duplicate_or_nonforward_identity"] += 1
+            continue
+        key = k
+        stamp = timestamp(row)
+        source = row["timestamp_ns"]
+        if source >= end_ns:
+            # Do not break: exchange time can regress relative to canonical time.
+            quality["outside_source_end"] += 1
+            continue
+        if epoch != (row["key"],row.get("session")):
+            for n, s in scanners.items():
+                stats[n]["censored_epoch"] += len(pending[n])
+                pending[n].clear()
+                s.reset(symbol)
+            ticks.clear()
+            prev = None
+            epoch = row["key"],row.get("session")
+            quality["epochs"] += 1
+        if prev is not None:
+            ticks.append(classify_interval(prev,row))
+        prev = row
+        in_window = start_ns <= source < end_ns
+        quality["incident_rows" if in_window else "warmup_rows"] += 1
+        if len(ticks) < MIN_TICKS:
+            continue
+        minute = datetime.fromtimestamp(stamp/1000,IST).strftime("%H:%M")
+        bucket = minute[:3]+str(int(minute[3:])//5*5).zfill(2)
+        for name,scanner in scanners.items():
+            count = stats[name]
+            active = []
+            for item in pending[name]:
+                item["samples"] += 1
+                side = item["side"]
+                change = side*(row["price"]-item["price"])
+                result = ("invalidation_first" if change<=-item["risk"] else
+                          "target_first" if change>=item["risk"] else
+                          "no_touch_64" if item["samples"]>=64 else None)
+                if result:
+                    count[result] += 1
+                    item["entry"]["outcome"] = result
+                else:
+                    active.append(item)
+            pending[name] = active
+            for c in candidates(list(ticks),name):
+                before = scanner.states.get(symbol,{}).get((c["pattern"],c["direction"]),{})
+                out = scanner._lifecycle(symbol,c,stamp,stamp,event_key=str(k),
+                                         transition=True,entry_evidence=quote_valid(row),notify=False)
+                if not in_window:
+                    continue
+                d = c["direction"]
+                b = buckets[name][bucket]
+                count[d+":evaluations"] += 1
+                b[d+":evaluations"] += 1
+                for blocker in c["arm_blockers"]:
+                    count[d+":block:"+blocker] += 1
+                    b[d+":block:"+blocker] += 1
+                if c["control_shift"]:
+                    b[d+":control_transfer"] += 1
+                if c["setup_ready"]:
+                    b[d+":setup_ready"] += 1
+                state = out["status"]
+                if state == before.get("status") or state not in {"ARMED","TRIGGERED","MISSED","INVALIDATED"}:
+                    continue
+                count[d+":"+state] += 1
+                b[d+":"+state] += 1
+                if state != "TRIGGERED":
+                    reason = out.get("lifecycle_reason")
+                    if reason:
+                        count[d+":reason:"+reason] += 1
+                    continue
+                side = 1 if d=="BUY" else -1
+                risk = side*(row["price"]-out["invalidation_price"])
+                item = {"source_IST":datetime.fromtimestamp(stamp/1000,IST).isoformat(),
+                        "direction":d,"pattern":c["pattern"],"price":row["price"],
+                        "invalidation":out["invalidation_price"],"no_chase":out["entry_limit"],
+                        "outcome":"censored_end"}
+                if risk<=0:
+                    count["invalid_geometry"] += 1
+                    item["outcome"]="invalid_geometry"
+                else:
+                    pending[name].append({"price":row["price"],"side":side,"risk":risk,
+                                          "samples":0,"entry":item})
+                if len(entries[name])<100:
+                    entries[name].append(item)
+    for n in names:
+        stats[n]["censored_end"] += len(pending[n])
+    return {"quality":dict(quality),"policies":{n:{"counts":dict(stats[n]),
+             "five_minute":{b:dict(c) for b,c in sorted(buckets[n].items())},
+             "first_100_entries":entries[n]} for n in names},
+            "accepted_arrival_parity":False,"advanced_direct_enabled":False,
+            "external_notifications_sent":False,"orders_enabled":False}
+
+
+def read_rows(path, instrument, start_ns, end_ns):
+    db=sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=1)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        # Bounded read; explicit index-friendly instrument and time range.
+        sql="""SELECT timestamp_ns,payload_json FROM data_catalog
+               WHERE source='shared-index-runner' AND instrument=? AND timeframe='tick'"""
+        warm=db.execute(sql+" AND timestamp_ns<? ORDER BY timestamp_ns DESC,sequence DESC LIMIT 180",
+                        (instrument,start_ns)).fetchall()
+        body=db.execute(sql+" AND timestamp_ns>=? AND timestamp_ns<? ORDER BY timestamp_ns,sequence LIMIT ?",
+                        (instrument,start_ns,end_ns,MAX_ROWS+1)).fetchall()
+        if len(body)>MAX_ROWS:
+            raise ValueError("incident row cap exceeded; narrow interval")
+        rows=[_compact_payload(instrument,stamp,json.loads(raw)) for stamp,raw in warm+body]
+        return sorted(rows,key=observation_key)
+    finally:
+        db.close()
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("journal",type=Path)
+    parser.add_argument("--instrument",required=True)
+    parser.add_argument("--symbol",choices=("BANKNIFTY","NIFTY"),required=True)
+    parser.add_argument("--start",required=True,help="ISO local IST")
+    parser.add_argument("--end",required=True,help="ISO local IST")
+    parser.add_argument("--policies",nargs="+",choices=NAMES,default=list(NAMES))
+    args=parser.parse_args()
+    def ns(s):
+        dt=datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt=dt.replace(tzinfo=IST)
+        return int(dt.timestamp()*1e9)
+    start,end=ns(args.start),ns(args.end)
+    if not 0<end-start<=2*3600*10**9:
+        parser.error("use a positive incident interval of at most two hours")
+    rows=read_rows(args.journal,args.instrument,start,end)
+    result=replay(rows,args.symbol,start,end,tuple(dict.fromkeys(args.policies)))
+    print(json.dumps({"journal_rows":len(rows),"instrument":args.instrument,**result},allow_nan=False))
+
+
+if __name__=="__main__":
+    main()
