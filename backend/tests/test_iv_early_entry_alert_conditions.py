@@ -275,3 +275,50 @@ def test_bearish_continuation_and_reclaim_are_mirrored():
     assert _established_breakout(bars, "BEARISH", 24976, now)["reference_low"] == 24990
     assert _established_breakout(bars, "BEARISH", 25000, now) is None
     assert _established_breakout(bars, "BEARISH", 24976, bars[-3].timestamp_ns) is None
+
+
+def test_banknifty_shadow_calibration_uses_disjoint_prior_windows_and_bounded_limit():
+    from app.scanner.iv_skew_flip.alerts.conditions import consolidation_shadow
+    start = 1_800_000_000 * NS
+    ranges = (140, 180, 160, 150)
+    bars = [SpotBar(start+i*60*NS, 64600, 64600+ranges[i//15]/2,
+                    64600-ranges[i//15]/2, 64600) for i in range(60)]
+    result = consolidation_shadow(bars, fixed_limit=110,
+        session_start_ns=start, now_ns=bars[-1].timestamp_ns)
+    assert result["status"] == "READY"
+    assert result["prior_ranges"] == [140, 180, 160]
+    assert result["shadow_limit"] == 160
+    assert result["fixed_pass"] is False and result["shadow_pass"] is True
+    assert result["authorization"] == "OBSERVATION_ONLY"
+    assert result["reference_end_ns"] < bars[-15].timestamp_ns
+    wider = [replace(b, high=64700, low=64500) for b in bars]
+    capped = consolidation_shadow(wider, fixed_limit=110, session_start_ns=start,
+                                 now_ns=bars[-1].timestamp_ns)
+    assert capped["shadow_limit"] == 165
+    assert capped["shadow_pass"] is False
+
+
+def test_shadow_calibration_refuses_previous_session_and_bad_bar_order():
+    from app.scanner.iv_skew_flip.alerts.conditions import consolidation_shadow
+    start = 1_800_000_000 * NS
+    bars = [SpotBar(start+i*60*NS, 25000, 25010, 24990, 25000) for i in range(60)]
+    assert consolidation_shadow(bars, fixed_limit=55, session_start_ns=start+NS,
+                                now_ns=bars[-1].timestamp_ns)["status"] == "WARMING"
+    bars[20] = replace(bars[20], timestamp_ns=bars[19].timestamp_ns)
+    assert consolidation_shadow(bars, fixed_limit=55, session_start_ns=start,
+                                now_ns=bars[-1].timestamp_ns)["status"] == "INVALID_BAR_ORDER"
+
+
+def test_shadow_calibration_does_not_relax_live_consolidation_gate():
+    from app.scanner.iv_skew_flip.alerts.conditions import consolidation_shadow
+    now, bars, ce, pe = setup()
+    bars = [replace(b, high=25040, low=24960) for b in bars]
+    prior = [SpotBar(bars[0].timestamp_ns-(45-i)*60*NS,25000,25050,24950,25000)
+             for i in range(45)]
+    calibration = consolidation_shadow(prior+bars, fixed_limit=55,
+        session_start_ns=prior[0].timestamp_ns, now_ns=now)
+    inputs = dict(now_ns=now, expiry="2026-11-19", bars=bars, ce=ce[-3:-1],
+        pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1],live_pe=pe[-1],live_target=ce[-1])
+    assert evaluate_strategy_a(**inputs, max_consolidation_points=55).reasons == ("NOT_CONSOLIDATING",)
+    assert evaluate_strategy_a(**inputs, max_consolidation_points=calibration["shadow_limit"]).state == AlertState.EARLY_ENTRY

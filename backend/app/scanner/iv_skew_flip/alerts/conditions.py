@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from math import isfinite
+from statistics import median
 
 from ..iv_provenance import valid_alert_iv_input
 from .models import AlertCandidate, AlertState, OptionObservation, SpotBar, StrategyEvaluation
@@ -38,6 +39,45 @@ def _same_contract(rows: Sequence[OptionObservation], option_type: str) -> bool:
         and row.strike == rows[0].strike and row.token == rows[0].token
         for row in rows
     )
+
+
+def consolidation_shadow(bars: Sequence[SpotBar], *, fixed_limit: float,
+                         session_start_ns: int, now_ns: int) -> dict[str, object]:
+    """Observe bounded, non-authorizing calibration from prior spot ranges.
+
+    Three disjoint earlier 15-bar windows provide the reference. Current
+    evaluation bars never enter the proposed limit. No live gate changes.
+    """
+    result = {"status": "WARMING", "fixed_limit": fixed_limit,
+              "shadow_limit": None, "current_range": None,
+              "fixed_pass": None, "shadow_pass": None,
+              "authorization": "OBSERVATION_ONLY"}
+    if not _positive(fixed_limit):
+        return {**result, "status": "INVALID_LIMIT"}
+    recent = tuple(bars[-60:])
+    if len(recent) < 60 or any(
+        type(b.timestamp_ns) is not int or not session_start_ns <= b.timestamp_ns <= now_ns
+        for b in recent
+    ):
+        return result
+    if any(b.timestamp_ns <= a.timestamp_ns for a,b in zip(recent,recent[1:])):
+        return {**result, "status": "INVALID_BAR_ORDER"}
+    if any(not all(_positive(v) for v in (b.open,b.high,b.low,b.close))
+           or b.high < max(b.open,b.close,b.low) or b.low > min(b.open,b.close,b.high)
+           for b in recent):
+        return {**result, "status": "INVALID_BAR"}
+    def price_range(rows):
+        return max(b.high for b in rows)-min(b.low for b in rows)
+    prior_ranges = [price_range(recent[i:i+15]) for i in (0,15,30)]
+    current_range = price_range(recent[-15:])
+    # Research-only bound, not a calibrated live threshold.
+    shadow_limit = min(1.5*fixed_limit, max(fixed_limit, float(median(prior_ranges))))
+    return {**result, "status": "READY", "prior_ranges": prior_ranges,
+            "current_range": current_range, "shadow_limit": shadow_limit,
+            "fixed_pass": current_range <= fixed_limit,
+            "shadow_pass": current_range <= shadow_limit,
+            "reference_end_ns": recent[44].timestamp_ns,
+            "evaluation_end_ns": recent[-1].timestamp_ns}
 
 
 def _established_breakout(bars: Sequence[SpotBar], direction: str,

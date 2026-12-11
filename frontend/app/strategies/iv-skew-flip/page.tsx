@@ -981,11 +981,17 @@ export default function IVSkewFlipPage() {
         const warning=live?.pressure_warning as Row|null|undefined;
         const visible=snapshotFresh&&marketSessionLabel!=="CLOSED"&&["PRE_MOVE","CONTINUATION"].includes(String(warning?.state));
         const diagnostics=live?.evaluation_diagnostics as Row|undefined;
+        const calibration=diagnostics?.volatility_calibration as Row|undefined;
         return <div key={symbol} className="rounded-lg border border-slate-400/30 p-2 text-xs">
           <b className="theme-text">{symbol} • Option pressure</b>
           {visible&&warning?<><p className="mt-1 font-bold text-amber-700 dark:text-amber-300">{warning.state==="CONTINUATION"?"CONTINUATION • NO NEW ENTRY":"PRE MOVE • OI PENDING"} • {String(warning.direction)}</p>
             <p className="mt-1 theme-muted">{fmt(warning.strike,0)} {String(warning.option_type)} · IV {fmt(warning.iv_change_points)} · Volume {fmt(warning.volume_ratio)}× · {fmt(warning.qualified_strikes,0)} strikes</p>
             <p className="theme-muted">Observation {sampleTime(warning.source_timestamp_ns)} • Watch only, no entry or Telegram trade alert.</p></>:<p className="mt-1 theme-muted">{!snapshotFresh?"Status unavailable":marketSessionLabel==="CLOSED"?"Market closed":String(diagnostics?.reason??"No qualified pressure or continuation")}</p>}
+          {snapshotFresh&&marketSessionLabel!=="CLOSED"&&calibration&&<div className="mt-2 border-t theme-border pt-2 theme-muted">
+            <b>Volatility calibration • research only</b>
+            <p>{calibration.status==="READY"?`Range ${fmt(calibration.current_range)} / live ${fmt(calibration.fixed_limit)} / shadow ${fmt(calibration.shadow_limit)} pts`:String(calibration.status??"WARMING")}</p>
+            {calibration.status==="READY"&&<p>Live range: {calibration.fixed_pass===true?"PASS":"FAIL"} · Shadow range: {calibration.shadow_pass===true?"PASS":"FAIL"} · No authorization change</p>}
+          </div>}
         </div>;
       })}</div>
       {snapshotFresh&&n(runtime?.telegram_delivery?.provider_pause_until_ns)!==null&&Number(runtime?.telegram_delivery?.provider_pause_until_ns)/1e6>sessionClock&&<p className="rounded-lg border border-amber-500/40 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">Telegram rate limit — queued messages paused until {sampleTime(runtime?.telegram_delivery?.provider_pause_until_ns)}. No new attempts consumed during pause.</p>}

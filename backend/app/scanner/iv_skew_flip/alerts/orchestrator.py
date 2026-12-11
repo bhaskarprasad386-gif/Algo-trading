@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 from .aggregation import SourceMinuteAggregator
 from .data_adapter import contract_identity, option_observation
-from .conditions import evaluate_strategy_a, evaluate_strategy_b, even_strikes
+from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 
 
@@ -175,6 +175,13 @@ class IVEarlyEntryAlertEngine:
             self._sampler_history_loaded.add(underlying)
         aggregator.ingest(tuple(current.values()), spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
+        window = session_window(now)
+        calibration = (consolidation_shadow(bars, fixed_limit=max_consolidation_points,
+                       session_start_ns=window[1], now_ns=now_ns)
+                       if window is not None and window[1] <= now_ns < window[2]
+                       else {"status": "MARKET_CLOSED", "authorization": "OBSERVATION_ONLY"})
+        shadow_only = calibration.get("fixed_pass") is False and calibration.get("shadow_pass") is True
+        shadow_counts = Counter()
         # Strategy A uses at most four previous observations per leg. Do not
         # materialize and sort the entire retained session on every refresh.
         before_keys = {token: (int(getattr(live, "source_timestamp_ns", 0) or 0),
@@ -209,7 +216,7 @@ class IVEarlyEntryAlertEngine:
                 live_ce = option_observation(current[pair["CE"]])
                 live_pe = option_observation(current[pair["PE"]])
                 live_target = option_observation(current[pair[target_type]])
-                result = evaluate_strategy_a(
+                strategy_inputs = dict(
                     now_ns=now_ns, expiry=expiry, bars=bars, ce=ce, pe=pe,
                     target=token_rows.get(pair[target_type], ()), direction=direction,
                     underlying=underlying, max_consolidation_points=max_consolidation_points,
@@ -217,6 +224,18 @@ class IVEarlyEntryAlertEngine:
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
                     current_spot=live_spot_price, current_spot_timestamp_ns=live_spot_stamp,
                 )
+                result = evaluate_strategy_a(**strategy_inputs)
+                # Re-evaluate only where the range gate differs. Shadow outputs
+                # never join candidates, warnings, persistence or Telegram.
+                if shadow_only and result.reasons == ("NOT_CONSOLIDATING",):
+                    shadow = evaluate_strategy_a(**{**strategy_inputs,
+                        "max_consolidation_points": calibration["shadow_limit"]})
+                    if shadow.candidate is not None:
+                        shadow_counts["QUALIFIED_" + direction] += 1
+                    elif shadow.pressure_warning is not None:
+                        shadow_counts[str(shadow.pressure_warning.get("state", "WATCH")) + "_" + direction] += 1
+                    else:
+                        shadow_counts.update(shadow.reasons or ("WATCH",))
                 if result.pressure_warning is not None:
                     pressure_warnings.append(result.pressure_warning)
                 if result.candidate is not None:
@@ -337,6 +356,7 @@ class IVEarlyEntryAlertEngine:
                 "status": "EVALUATED", "publication_block": publication_block,
                 "spot_range_points": (max(b.high for b in bars[-15:]) - min(b.low for b in bars[-15:])) if bars else None,
                 "max_consolidation_points": max_consolidation_points,
+                "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts)},
                 "spot_sync_tolerance_points": spot_sync_tolerance_points,
                 "wall_tolerance_points": wall_tolerance_points,
                 "active_option_samples": len(current), "matched_pairs": pair_count,
