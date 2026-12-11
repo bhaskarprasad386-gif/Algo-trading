@@ -320,3 +320,34 @@ Reports include per-index class counts, censored counts and chart coverage.
 The minimum-coverage gate is not production readiness, source authentication
 or an accuracy test. Actual model fit, independent calibration, walk-forward
 comparison and verified real session coverage are still pending.
+
+
+## Standalone offline model training (research candidate only)
+
+On a separate research environment with Python 3.11, not the backend venv:
+
+```bash
+python3 -m venv /research/iv-ai-venv
+/research/iv-ai-venv/bin/pip install -r backend/research/iv_ai/requirements.txt
+/research/iv-ai-venv/bin/python backend/research/iv_ai/train_iv_models.py \
+  /research/training-dataset.json --output /research/iv-ai-candidate.json
+```
+
+The trainer fits Logistic Regression and deterministic single-thread LightGBM
+for each index and each of the two targets (eight candidate estimators).
+Fixed features, missing indicators, categorical encoding, train-only median
+imputation and train-only weighted scaling prevent fitting from held-out data.
+Correlated samples retain their normalized group weights. Minimum engineering
+coverage: 30 training sessions, 100 groups per index, 20 distinct positive
+and negative groups per target; these are provisional safety minima, not
+statistical adequacy or accuracy certification. The trainer checks partition
+dates, group weights and complete binary targets. It deliberately never reads
+calibration or test rows and does not tune thresholds. The assembler still
+requires independent real-source coverage checks before use.
+
+Artifacts are JSON with logistic parameters and LightGBM native model text,
+not pickle; exact dependency pins, training hash and model text hashes are
+recorded. No live loader, production registry or automatic activation exists.
+The dedicated CI job uses only synthetic fixtures to test fitting, serialization,
+and held-out-row independence, not trading performance. A calibration/selection
+and untouched-test evaluation command remains separate work.
