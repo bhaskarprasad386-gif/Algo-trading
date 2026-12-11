@@ -25,7 +25,7 @@ type Status = {
   calculation_window_samples?: number | null;
   time_windows?: Record<string, { ready: boolean; coverage_seconds: number; samples: number; span_seconds?: number; spot_move_bps?: number; basis_change?: number }> | null;
   current_evaluation?: { score: number; grade?: string; direction?: string; eligible: boolean; publication_ready?: boolean; rejection_reasons?: string[] } | null;
-  impulse_lifecycle?: { status?: string; active?: { direction: string; entry: number; invalidation: number; target_1: number } | null; suppressed_evaluations?: number };
+  impulse_lifecycle?: { status?: string; active?: { direction: string; entry: number; invalidation: number; target_1: number } | null; suppressed_evaluations?: number; admitted?: number; target_observations?: number; invalidation_observations?: number; exhaustion_observations?: number; uncertain_terminal_observations?: number };
   order_routing_enabled?: boolean;
   iv_scanner_dependency?: boolean;
   engines?: Engine[];
@@ -222,7 +222,9 @@ export default function EarlyImpulsePage() {
           <Metric title="Telegram" value={!liveView ? "UNKNOWN" : rootStatus?.telegram?.configured && rootStatus.telegram.running ? "READY" : "UNAVAILABLE"} subtitle={`${rootStatus?.telegram?.sent ?? 0} sent · ${(rootStatus?.telegram?.failed ?? 0) + (rootStatus?.telegram?.overflow ?? 0)} failed/dropped`}/>
           <Metric title="Health alert" value={!liveView ? "UNKNOWN" : (rootStatus?.telegram?.health?.indices?.[selectedIndex]?.status ?? "UNKNOWN").replace(/_/g, " ")} subtitle={`${rootStatus?.telegram?.health_sent ?? 0} sent · ${(rootStatus?.telegram?.health_failed ?? 0) + (rootStatus?.telegram?.health_overflow ?? 0)} failed/dropped`}/>
           <Metric title="Impulse lifecycle" value={!liveView ? "UNKNOWN" : (status?.impulse_lifecycle?.status ?? "WAITING").replace(/_/g, " ")} subtitle={status?.impulse_lifecycle?.active ? `${status.impulse_lifecycle.active.direction} · ${status.impulse_lifecycle.active.entry.toFixed(2)} reference` : `${status?.impulse_lifecycle?.suppressed_evaluations ?? 0} candidates suppressed`}/>
-          <Metric title="Signals" value={String(liveSignals)} subtitle="Retained signal history (TTL)"/>
+          <Metric title="Session entries" value={String(status?.impulse_lifecycle?.admitted ?? 0)} subtitle="Since scanner session start"/>
+          <Metric title="Observed outcomes" value={`${status?.impulse_lifecycle?.target_observations ?? 0} / ${status?.impulse_lifecycle?.invalidation_observations ?? 0} / ${status?.impulse_lifecycle?.exhaustion_observations ?? 0}`} subtitle={`Target / invalidation / exhaustion · ${status?.impulse_lifecycle?.uncertain_terminal_observations ?? 0} boundary-uncertain`}/>
+          <Metric title="Recent signals" value={String(liveSignals)} subtitle="Retained signal history (TTL)"/>
           <Metric title="Market Regime" value={liveView ? status?.market_regime ?? "UNKNOWN" : "UNKNOWN"} subtitle="Not calibrated"/><Metric title="Feed epoch" value={status?.feed_epoch == null ? "—" : String(status.feed_epoch)} subtitle="Reconnect generation"/>
         </div>
       </div>

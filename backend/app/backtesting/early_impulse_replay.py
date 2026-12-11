@@ -19,6 +19,7 @@ from app.scanner.early_impulse_clock import exchange_status, receive_status, val
 from app.scanner.early_impulse_option_record import option_row
 from app.scanner.early_impulse_provider_session import ProviderSessionFence, SessionDecision
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
+from app.scanner.early_impulse_lifecycle import POLICY
 from app.scanner.early_impulse_time_windows import HORIZONS, NS
 
 
@@ -258,7 +259,7 @@ def replay_early_impulse(
         "dataset_kind": dataset_kind, "live_accuracy_verified": False,
         "age_policy": "INFORMATION_ONLY", "calculation_window_kind": "OBSERVATION_COUNT",
         "underlying": underlying, "fixed_option_pair": option_pair,
-        "publication_policy": "OBSERVATION_IMPULSE_V1" if impulse_lifecycle else "LEGACY_COOLDOWN",
+        "publication_policy": POLICY if impulse_lifecycle else "LEGACY_COOLDOWN",
         "impulse_lifecycle": runner.snapshot().get("impulse_lifecycle"),
         "minimum_move_bps": minimum_move_bps, "counts": dict(counters),
         "horizons": report, "scanner_only": True, "order_routing_enabled": False,
