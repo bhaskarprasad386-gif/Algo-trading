@@ -2326,3 +2326,19 @@ def test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick():
             if not ticket.done():
                 ticket._resolve()
         runner.stop()
+
+
+
+def test_strategy_epoch_fence_is_separate_from_readiness_contract():
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
+    runner._running = True
+    runner._run_generation = 14
+    assert runner.strategy_epoch_snapshot() == (True, 14)
+    with runner.strategy_epoch_guard(14) as current:
+        assert current is True
+    with runner.strategy_epoch_guard(13) as current:
+        assert current is False
+    runner._stopping = True
+    assert runner.strategy_epoch_snapshot() == (False, 14)
+    with runner.strategy_epoch_guard(14) as current:
+        assert current is False

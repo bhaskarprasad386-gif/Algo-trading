@@ -3,10 +3,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, ArrowDown, ArrowUp, RefreshCw, ShieldAlert, ShieldCheck, Target, Waves } from "lucide-react";
 import { appConfig } from "@/lib/config";
+import { usePagePush } from "@/components/page-push-provider";
+import { acceptEarlyImpulsePage, canShowEarlyImpulseLive, validEarlyImpulsePage, isFreshEarlyImpulsePage, type EarlyImpulsePageModel, type EarlyImpulsePageSource } from "@/lib/early-impulse-page-state.mjs";
 
-type Engine = { id: string; name: string; weight: number; status: string; role?: string; detail?: string };
+type Engine = { id: string; name: string; weight: number; status: string; score?: number | null; role?: string; detail?: string };
+type OptionPairSelection = { underlying?: string; strike?: number; expiry?: string; expiry_type?: string; ce_key?: string; pe_key?: string };
 type Status = {
   strategy?: string;
+  indices?: Record<string, Status>;
+  telegram?: { configured?: boolean; running?: boolean; sent?: number; failed?: number; overflow?: number; health_sent?: number; health_failed?: number; health_overflow?: number; health?: { indices?: Record<string, { status?: string; last_queued?: string | null }> } };
   status?: string;
   feed_connected?: boolean;
   scanner_active?: boolean;
@@ -14,21 +19,43 @@ type Status = {
   feed_epoch?: number;
   latest_signal?: unknown;
   market_regime?: string;
+  consumer_generation?: number | null;
+  primary_window_seconds?: number | null;
+  age_policy?: string | null;
+  calculation_window_samples?: number | null;
+  time_windows?: Record<string, { ready: boolean; coverage_seconds: number; samples: number; span_seconds?: number; spot_move_bps?: number; basis_change?: number }> | null;
+  current_evaluation?: { score: number; grade?: string; direction?: string; eligible: boolean; rejection_reasons?: string[] } | null;
   order_routing_enabled?: boolean;
   iv_scanner_dependency?: boolean;
   engines?: Engine[];
   notes?: string[];
   signal_history_capacity?: number;
   suppressed_duplicate_count?: number;
+  option_pair_ready?: boolean;
+  option_pair_frame_aligned?: boolean;
+  option_pair_frame_received_ns?: string | number | null;
+  option_fresh_quote_count?: number;
+  option_available_quote_count?: number;
+  role_age_seconds?: Record<string, { receive: number | null; exchange: number | null }>;
+  option_invalid_quote_count?: number;
+  option_rejection_reasons?: Record<string, string>;
+  option_invalidation_reasons?: Record<string, string>;
+  option_context?: { selection?: Record<string, OptionPairSelection> };
 };
-type Signal = { underlying?: string; direction?: string; feed_epoch?: number; score?: number; grade?: string; timestamp?: string; entry?: number; invalidation?: number; target_1?: number; reason?: string; scanner_only?: boolean; };
+type Signal = {
+  underlying?: string; direction?: string; feed_epoch?: number; consumer_generation?: number;
+  option_pair_selection?: OptionPairSelection | null; option_pair_evaluation_usable?: boolean;
+  option_pair_frame_received_ns?: string | number | null; score?: number; grade?: string;
+  timestamp?: string; entry?: number; invalidation?: number; target_1?: number;
+  reason?: string; scanner_only?: boolean; primary_window_seconds?: number | null;
+};
 type SignalHistory = { signals?: Signal[]; signal_count?: number; capacity?: number; suppressed_duplicate_count?: number; cooldown_seconds?: number; scanner_only?: boolean; order_routing_enabled?: boolean; };
 
 const engineDetails: Engine[] = [
-  { id: "absorption", name: "Absorption Detection", weight: 30, status: "WAITING", role: "Entry-location engine", detail: "Executed pressure versus price progress, liquidity replenishment and rejection at a level." },
-  { id: "synthetic_spot", name: "Synthetic Future vs Spot", weight: 20, status: "WAITING", role: "Early pressure", detail: "Synchronized same-strike CE/PE synthetic value compared with spot; spread and quote age gates." },
+  { id: "absorption", name: "Absorption Detection", weight: 30, status: "WAITING", role: "Entry-location engine", detail: "Futures displayed top-of-book imbalance and price response (absorption proxy, not executed trade flow)." },
+  { id: "synthetic_spot", name: "Synthetic Future vs Spot", weight: 20, status: "WAITING", role: "Early pressure", detail: "Latest available index futures and spot basis / lead-lag; CE/PE is separate corroboration." },
   { id: "failed_auction", name: "Failed Auction / Rejection", weight: 15, status: "WAITING", role: "Trap filter", detail: "Sweep, failed breakout, reclaim or rejection. Avoids chasing a move after price has extended." },
-  { id: "market_impact", name: "Market Impact Efficiency", weight: 20, status: "WAITING", role: "Pressure quality", detail: "How much price progress is produced by executed flow; flags effort without progress and weak follow-through." },
+  { id: "market_impact", name: "Market Impact Efficiency", weight: 20, status: "WAITING", role: "Pressure quality", detail: "Futures price progress relative to aligned cumulative traded-volume changes." },
   { id: "cross_instrument", name: "Cross-Instrument Confirmation", weight: 15, status: "WAITING", role: "Validation", detail: "Spot and futures context. Confirmation is a quality filter, not a late mandatory trigger." },
 ];
 
@@ -45,57 +72,124 @@ function Metric({ title, value, subtitle }: { title: string; value: string; subt
 export default function EarlyImpulsePage() {
   const pageTitle = "EARLY IMPULSE PRO";
   const pageSubtitle = "Pre-move pressure, location-aware entry and liquidity-trap protection. Existing IV Scanner is not used.";
-  const [status, setStatus] = useState<Status | null>(null);
+  const pagePush = usePagePush("early-impulse");
+  const [model, setModel] = useState<EarlyImpulsePageModel | null>(null);
+  const current = useRef<EarlyImpulsePageModel | null>(null);
+  const mounted = useRef(false);
+  const request = useRef<AbortController | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [updatedAt, setUpdatedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [signalHistory, setSignalHistory] = useState<SignalHistory | null>(null);
-  const requestLock = useRef(false);
+  const [now, setNow] = useState(() => Date.now());
+  const [selectedIndex, setSelectedIndex] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
+
+  const accept = useCallback((value: unknown, source: EarlyImpulsePageSource) => {
+    const receivedAt = Date.now();
+    if (!mounted.current || !validEarlyImpulsePage(value) ||
+        !acceptEarlyImpulsePage(current.current, value, source, receivedAt)) return false;
+    const next = { value, source };
+    current.current = next;
+    setModel(next);
+    setNow(receivedAt);
+    setError(null);
+    return true;
+  }, []);
 
   const refresh = useCallback(async () => {
-    if (requestLock.current) return;
-    requestLock.current = true;
+    if (!mounted.current || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
+    const timeout = window.setTimeout(() => controller.abort(), 5000);
+    const before = current.current;
     try {
       const base = appConfig.apiBaseUrl.replace(/\/$/, "");
-      const response = await fetch(base + "/api/v1/early-impulse/status", {
-        cache: "no-store",
-        signal: AbortSignal.timeout(8000),
+      const response = await fetch(base + "/api/v1/early-impulse/page", {
+        cache: "no-store", signal: controller.signal,
       });
       if (!response.ok) throw new Error("API returned HTTP " + response.status);
-      const body = await response.json() as Status;
-      setStatus(body);
-      try {
-        const historyResponse = await fetch(base + "/api/v1/early-impulse/signals", { cache: "no-store", signal: AbortSignal.timeout(5000) });
-        if (historyResponse.ok) setSignalHistory(await historyResponse.json() as SignalHistory);
-      } catch { /* status page remains usable when history endpoint is unavailable */ }
-      setError(null);
-      setUpdatedAt(new Date().toISOString());
+      const body: unknown = await response.json();
+      if (!validEarlyImpulsePage(body) || !isFreshEarlyImpulsePage(body, Date.now())) {
+        throw new Error("Invalid or stale scanner snapshot");
+      }
+      if (!controller.signal.aborted) accept(body, "rest");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Status request failed");
+      if (mounted.current && request.current === controller && current.current === before) {
+        setError(err instanceof Error ? err.message : "Status request failed");
+      }
     } finally {
-      requestLock.current = false;
-      setLoading(false);
+      window.clearTimeout(timeout);
+      if (request.current === controller) {
+        request.current = null;
+        if (mounted.current) setLoading(false);
+      }
     }
+  }, [accept]);
+
+  useEffect(() => {
+    mounted.current = true;
+    const tick = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      mounted.current = false;
+      window.clearInterval(tick);
+      request.current?.abort();
+      request.current = null;
+    };
   }, []);
 
   useEffect(() => {
-    let disposed = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      if (disposed) return;
-      await refresh();
-      if (!disposed) timer = window.setTimeout(poll, 20000);
-    };
-    void poll();
-    return () => { disposed = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, [refresh]);
+    if (pagePush.status === "LIVE" && pagePush.data) accept(pagePush.data, "push");
+  }, [pagePush.status, pagePush.data, accept]);
 
-  const engines = status?.engines ?? engineDetails;
-  const feedReady = status?.feed_connected === true;
+  const liveView = canShowEarlyImpulseLive(model, pagePush.status, now);
+  const healthyPush = liveView && model?.source === "push" && pagePush.status === "LIVE";
+  useEffect(() => {
+    if (healthyPush) return;
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 2000);
+    return () => window.clearInterval(timer);
+  }, [healthyPush, refresh]);
+
+  const manualRefresh = () => {
+    if (healthyPush) pagePush.resync();
+    else void refresh();
+  };
+
+  const rootStatus = model?.value.status as Status | undefined;
+  const status = rootStatus?.indices?.[selectedIndex] ?? rootStatus;
+  const signalHistory = model?.value.history as SignalHistory | undefined;
+  const updatedAt = model ? new Date(model.value.generated_at_ms).toISOString() : null;
+  const engines = liveView && status?.engines ? status.engines : engineDetails;
+  const feedReady = liveView && status?.feed_connected === true;
   const liveSignals = signalHistory?.signal_count ?? status?.signal_count ?? 0;
   const recentSignals = signalHistory?.signals ?? [];
-  const backendUnavailable = !!error;
+  const currentOptionPair = Object.values(status?.option_context?.selection ?? {})[0] ?? null;
+  const statusForSignal = (signal: Signal) => rootStatus?.indices
+    ? rootStatus.indices[signal.underlying ?? ""] : status;
+  const isCurrentSignalContext = (signal: Signal) => {
+    const signalStatus = statusForSignal(signal);
+    const pair = signal.option_pair_selection;
+    const activePair = Object.values(signalStatus?.option_context?.selection ?? {})[0] ?? null;
+    return signal.option_pair_evaluation_usable === true && liveView
+      && signalStatus?.option_pair_ready === true && signalStatus?.option_pair_frame_aligned === true
+      && !!pair && !!activePair
+      && pair.underlying === activePair.underlying
+      && pair.strike === activePair.strike
+      && pair.expiry === activePair.expiry
+      && pair.expiry_type === activePair.expiry_type
+      && pair.ce_key === activePair.ce_key
+      && pair.pe_key === activePair.pe_key
+      && signal.feed_epoch != null && signal.feed_epoch === signalStatus?.feed_epoch
+      && signal.consumer_generation != null
+      && signal.consumer_generation === signalStatus?.consumer_generation
+      && signalStatus?.feed_connected === true;
+  };
+  const backendUnavailable = !liveView;
+  const optionPairReady = liveView && status?.option_pair_ready === true;
+  const optionFrameAligned = liveView && status?.option_pair_frame_aligned === true;
+  const evaluation = feedReady ? status?.current_evaluation : null;
+  const optionFrameState = !status ? "WAITING" : optionPairReady && optionFrameAligned ? "ALIGNED" : optionPairReady ? "MISALIGNED" : "WAITING";
+  const optionRejectionEntries = Object.entries(liveView ? status?.option_rejection_reasons ?? {} : {});
+  const optionInvalidationEntries = Object.entries(liveView ? status?.option_invalidation_reasons ?? {} : {});
 
   return <main className="space-y-4">
     <section className="overflow-hidden rounded-2xl border theme-border theme-surface">
@@ -106,18 +200,50 @@ export default function EarlyImpulsePage() {
             <h1 className="mt-1 text-2xl font-extrabold tracking-tight sm:text-3xl">{pageTitle}</h1>
             <p className="mt-1 max-w-3xl text-sm theme-muted">{pageSubtitle}</p>
           </div>
-          <button onClick={() => void refresh()} disabled={loading} className="inline-flex min-h-10 items-center gap-2 rounded-lg border theme-border theme-surface-2 px-3 text-xs font-semibold theme-text disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""}/> Refresh</button>
+          <button onClick={manualRefresh} disabled={loading} className="inline-flex min-h-10 items-center gap-2 rounded-lg border theme-border theme-surface-2 px-3 text-xs font-semibold theme-text disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""}/> Refresh</button>
+        </div>
+        <div className="grid grid-cols-2 gap-2 px-3 pt-3 sm:px-4">
+          {(["NIFTY", "BANKNIFTY"] as const).map(index => {
+            const row = rootStatus?.indices?.[index];
+            const selected = selectedIndex === index;
+            return <button key={index} onClick={() => setSelectedIndex(index)} aria-pressed={selected}
+              className={`rounded-xl border p-3 text-left transition ${selected ? "border-emerald-500 theme-surface-2" : "theme-border theme-surface"}`}>
+              <div className="text-sm font-bold theme-text">{index}</div>
+              <div className="mt-1 text-xs theme-muted">{!liveView || !row ? "WAITING" : row.feed_connected ? "LIVE" : row.scanner_active ? "WAITING FOR DATA" : "NO LIVE TICKS"}</div>
+              <div className="mt-1 text-lg font-bold theme-text">{liveView ? row?.current_evaluation?.score ?? "—" : "—"}</div>
+              <div className="text-xs theme-muted">Score · {row?.signal_count ?? 0} retained signals</div>
+            </button>;
+          })}
         </div>
         <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4 sm:p-4">
-          <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "Market stream available" : "Feed runner not wired yet"}/>
-          <Metric title="Scanner" value={status?.scanner_active ? "ACTIVE" : "INACTIVE"} subtitle="No signals fabricated"/>
-          <Metric title="Signals" value={String(liveSignals)} subtitle="Live confirmed signals"/>
-          <Metric title="Market Regime" value={status?.market_regime ?? "UNKNOWN"} subtitle="Trend / range detection"/><Metric title="Feed epoch" value={status?.feed_epoch == null ? "—" : String(status.feed_epoch)} subtitle="Reconnect generation"/>
+          <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "All core roles available" : "Waiting for Shared Runner observations"}/>
+          <Metric title="Scanner" value={!liveView ? "UNKNOWN" : status?.scanner_active ? "ACTIVE" : "NO LIVE TICKS"} subtitle={selectedIndex + " · Auto-selected"}/>
+          <Metric title="Telegram" value={!liveView ? "UNKNOWN" : rootStatus?.telegram?.configured && rootStatus.telegram.running ? "READY" : "UNAVAILABLE"} subtitle={`${rootStatus?.telegram?.sent ?? 0} sent · ${(rootStatus?.telegram?.failed ?? 0) + (rootStatus?.telegram?.overflow ?? 0)} failed/dropped`}/>
+          <Metric title="Health alert" value={!liveView ? "UNKNOWN" : (rootStatus?.telegram?.health?.indices?.[selectedIndex]?.status ?? "UNKNOWN").replace(/_/g, " ")} subtitle={`${rootStatus?.telegram?.health_sent ?? 0} sent · ${(rootStatus?.telegram?.health_failed ?? 0) + (rootStatus?.telegram?.health_overflow ?? 0)} failed/dropped`}/>
+          <Metric title="Signals" value={String(liveSignals)} subtitle="Retained signal history (TTL)"/>
+          <Metric title="Market Regime" value={liveView ? status?.market_regime ?? "UNKNOWN" : "UNKNOWN"} subtitle="Not calibrated"/><Metric title="Feed epoch" value={status?.feed_epoch == null ? "—" : String(status.feed_epoch)} subtitle="Reconnect generation"/>
         </div>
       </div>
-      {backendUnavailable && <div className="m-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><strong>Status unavailable:</strong> {error}. The page will not display simulated live signals.</div>}
-      {!backendUnavailable && !feedReady && <div className="m-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Feed integration pending.</strong> Strategy scoring and API contracts are scaffolded, but live shared-feed subscription and scanner runner have not been enabled. No paper trades or broker orders are sent.</div></div>}
-      <div className="px-3 pb-3 text-[10px] theme-muted sm:px-4">Last status refresh: {fmtTime(updatedAt)} IST • Auto refresh: 20s (no overlapping requests)</div>
+      {backendUnavailable && <div className="m-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><strong>Status unavailable:</strong> {error ?? "Waiting for a fresh server snapshot"}. The page will not display simulated live signals.</div>}
+      {!backendUnavailable && !feedReady && <div className="m-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Waiting for market observations.</strong> The scanner is wired to the existing Shared Runner local feed, but one or more required broker roles are not yet available. No simulated signals or broker orders are sent.</div></div>}
+      <div className="grid grid-cols-2 gap-2 p-3 pt-0 sm:grid-cols-3 sm:px-4">
+        <Metric title="ATM CE/PE Pair" value={optionPairReady ? "READY" : "WAITING"} subtitle={`${liveView ? status?.option_available_quote_count ?? status?.option_fresh_quote_count ?? 0 : 0} usable • ${liveView ? status?.option_invalid_quote_count ?? 0 : 0} invalid`}/>
+        <Metric title="Option Frame" value={optionFrameState} subtitle={optionFrameState === "MISALIGNED" ? "Pair unavailable for current contract" : optionFrameState === "ALIGNED" ? "Exact selected CE/PE pair available" : "Waiting for valid CE/PE quotes"}/>
+        <Metric title="Frame Clock (monotonic ns)" value={!liveView || status?.option_pair_frame_received_ns == null ? "—" : String(status.option_pair_frame_received_ns)} subtitle="Monotonic receive timestamp; not wall-clock time"/>
+      </div>
+      {optionFrameState === "MISALIGNED" && <div role="alert" className="mx-3 mb-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 sm:mx-4"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Option pair rejected for this frame.</strong> The selected option context is unavailable for this evaluation. Do not treat this option context as valid confirmation.</div></div>}
+      {(optionRejectionEntries.length > 0 || optionInvalidationEntries.length > 0) && <div className="mx-3 mb-3 rounded-xl border theme-border p-3 text-xs sm:mx-4"><div className="font-bold">Option rejection diagnostics</div>{optionRejectionEntries.length > 0 && <div className="mt-2"><span className="theme-muted">Pair / frame:</span><ul className="mt-1 space-y-1">{optionRejectionEntries.map(([key, reason]) => <li key={key}><span className="font-semibold">{key}:</span> {reason}</li>)}</ul></div>}{optionInvalidationEntries.length > 0 && <div className="mt-2"><span className="theme-muted">Rejected quote refreshes:</span><ul className="mt-1 space-y-1">{optionInvalidationEntries.map(([key, reason]) => <li key={key}><span className="font-semibold">{key}:</span> {reason}</li>)}</ul></div>}</div>}
+      <div className="grid grid-cols-3 gap-2 p-3 pt-0 sm:px-4">
+        {[30, 60, 180].map((horizon) => {
+          const window = liveView ? status?.time_windows?.[String(horizon)] : null;
+          const coverage = window?.coverage_seconds ?? 0;
+          return <Metric key={horizon} title={`${horizon}s coverage`} value={!feedReady ? "WAITING" : window?.ready ? "COVERED" : "PARTIAL"} subtitle={`${coverage.toFixed(1)}s / ${horizon}s actual coverage (info only)`}/>;
+        })}
+      </div>
+      {liveView && status?.age_policy === "INFORMATION_ONLY" && <div className="px-3 pb-2 text-xs theme-muted sm:px-4">Latest available broker values · up to {status.calculation_window_samples ?? 120} actual observations per instrument · time is information only.
+        {Object.entries(status?.role_age_seconds ?? {}).map(([role, age]) => <span key={role} className="ml-2">{role}: receive {age.receive == null ? "—" : age.receive.toFixed(1) + "s"}, source {age.exchange == null ? "—" : age.exchange.toFixed(1) + "s"}</span>)}
+      </div>}
+      <div className="px-3 pb-3 text-[10px] theme-muted sm:px-4">Last server snapshot: {fmtTime(updatedAt)} IST • {healthyPush ? "LIVE PAGE PUSH" : liveView ? "REST FALLBACK" : "RECONNECTING / STALE"} • Scanner-only</div>
     </section>
 
     <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
@@ -132,14 +258,15 @@ export default function EarlyImpulsePage() {
       <div className="rounded-xl border theme-border theme-surface p-3 sm:p-4">
         <div className="flex items-center gap-2 text-sm font-bold"><ShieldCheck size={17}/> Safety gates</div>
         <ul className="mt-3 space-y-2 text-xs theme-muted">
-          <li>• Fresh, synchronized data</li><li>• Valid spread / executable quotes</li><li>• Entry not extended</li><li>• Structure-based invalidation defined</li><li>• No strong opposite absorption</li><li>• Scanner-only, order routing OFF</li>
+          <li>• Latest valid broker observations</li><li>• Valid spread / executable quotes</li><li>• Entry not extended</li><li>• Structure-based invalidation defined</li><li>• No strong opposite absorption</li><li>• Scanner-only, order routing OFF</li>
         </ul>
       </div>
       <div className="rounded-xl border theme-border theme-surface p-3 sm:p-4">
         <div className="text-sm font-bold">Signal score</div>
-        <div className="mt-3 text-3xl font-extrabold">— / 100</div>
-        <div className="mt-1 text-xs theme-muted">Waiting for live engine data</div>
-        <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-300/50 dark:bg-slate-700"><div className="h-full w-0 rounded-full bg-emerald-500"/></div>
+        <div className="mt-3 text-3xl font-extrabold">{evaluation?.score ?? "—"} / 100</div>
+        <div className="mt-1 text-xs theme-muted">{evaluation ? `${evaluation.direction} · ${evaluation.grade} · ${evaluation.eligible ? "ELIGIBLE" : "NOT ELIGIBLE"}` : "Waiting for sufficient actual broker observations"}</div>
+        <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-300/50 dark:bg-slate-700"><div className="h-full rounded-full bg-emerald-500" style={{ width: `${evaluation?.score ?? 0}%` }}/></div>
+        {!!evaluation?.rejection_reasons?.length && <p className="mt-2 text-[10px] theme-muted">{evaluation.rejection_reasons.join(" · ")}</p>}
       </div>
     </section>
 
@@ -153,22 +280,35 @@ export default function EarlyImpulsePage() {
           const current = engines.find((item) => item.id === engine.id);
           return <div key={engine.id} className="grid gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_100px] sm:items-center sm:p-4">
             <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className="text-sm font-bold theme-text">{engine.name}</span><span className="rounded-md theme-surface-2 px-2 py-0.5 text-[10px] theme-muted">{engine.role}</span></div><p className="mt-1 text-xs theme-muted">{engine.detail}</p></div>
-            <div className="flex items-center justify-between gap-2 sm:justify-end"><span className="text-xs font-semibold theme-muted">{engine.weight}% weight</span><span className="rounded-md border theme-border px-2 py-1 text-[10px] font-semibold theme-muted">{current?.status ?? "WAITING"}</span></div>
+            <div className="flex items-center justify-between gap-2 sm:justify-end"><span className="text-xs font-semibold theme-muted">{engine.weight}% weight</span><span className="rounded-md border theme-border px-2 py-1 text-[10px] font-semibold theme-muted">{current?.status ?? "WAITING"}{current?.score != null ? ` · ${current.score}/100` : ""}</span></div>
           </div>;
         })}
       </div>
     </section>
 
     <section className="rounded-2xl border theme-border theme-surface">
-      <div className="border-b theme-border p-3 sm:p-4"><h2 className="text-base font-bold">Live Signals</h2><p className="mt-1 text-xs theme-muted">Only backend-generated, validated signals will appear here.</p></div>
+      <div className="border-b theme-border p-3 sm:p-4"><h2 className="text-base font-bold">Live Signals</h2><p className="mt-1 text-xs theme-muted">Only backend-generated, validated signals. Quote age is informational; disconnected feeds and stale server snapshots are not presented as live.</p></div>
       <div className="space-y-3 p-3 sm:p-4">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Metric title="History capacity" value={String(signalHistory?.capacity ?? status?.signal_history_capacity ?? "—")} subtitle="Bounded records"/>
           <Metric title="Duplicate suppressed" value={String(signalHistory?.suppressed_duplicate_count ?? status?.suppressed_duplicate_count ?? 0)} subtitle="Cooldown filter"/>
-          <Metric title="Cooldown" value={`${signalHistory?.cooldown_seconds ?? 30}s`} subtitle="Per underlying/direction"/>
+          <Metric title="Cooldown" value={`${signalHistory?.cooldown_seconds ?? 30}s`} subtitle="Per exact option pair / direction"/>
           <Metric title="Routing" value={signalHistory?.order_routing_enabled === false ? "OFF" : "OFF"} subtitle="Scanner only"/>
         </div>
-        {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[650px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Epoch</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Score</th><th className="p-2">Grade</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => <tr key={`${signal.underlying}-${signal.direction}-${signal.timestamp ?? i}`}><td className="p-2">{fmtTime(signal.timestamp)}</td><td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch && feedReady ? "text-emerald-700 dark:text-emerald-300" : "text-amber-700 dark:text-amber-300"}`}>{signal.feed_epoch == null ? "Epoch ?" : `E${signal.feed_epoch}${signal.feed_epoch === status?.feed_epoch && feedReady ? " · current" : " · historical"}`}</span></td><td className="p-2 font-semibold theme-text">{signal.underlying ?? "—"}</td><td className="p-2 font-bold">{signal.direction ?? "—"}</td><td className="p-2">{signal.score ?? "—"}</td><td className="p-2">{signal.grade ?? "—"}</td><td className="p-2">{signal.entry ?? "—"}</td><td className="p-2">{signal.invalidation ?? "—"}</td><td className="p-2">{signal.target_1 ?? "—"}</td></tr>)}</tbody></table></div> : <div className="p-8 text-center"><Activity size={28} className="mx-auto theme-muted"/><div className="mt-2 text-sm font-semibold theme-text">No live signals</div><p className="mt-1 text-xs theme-muted">Live feed/scanner is not active; history is empty by design. No demo signals.</p></div>}
+        {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[1050px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Feed / Consumer</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Option evidence</th><th className="p-2">Original CE/PE pair</th><th className="p-2">Score</th><th className="p-2">Grade</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => {
+          const pair = signal.option_pair_selection;
+          const currentContext = isCurrentSignalContext(signal);
+          const usablePair = signal.option_pair_evaluation_usable === true && !!pair;
+          return <tr key={`${signal.underlying}-${signal.direction}-${signal.timestamp ?? i}-${signal.feed_epoch ?? "no-epoch"}-${signal.consumer_generation ?? "no-generation"}`}>
+            <td className="p-2">{fmtTime(signal.timestamp)}</td>
+            <td className="p-2"><div className="font-semibold">E{signal.feed_epoch ?? "?"}{signal.feed_epoch != null && signal.feed_epoch === statusForSignal(signal)?.feed_epoch && liveView && statusForSignal(signal)?.feed_connected ? " · same epoch" : " · historical"}</div><div className="theme-muted">G{signal.consumer_generation ?? "?"}</div></td>
+            <td className="p-2 font-semibold theme-text">{signal.underlying ?? "—"}</td>
+            <td className="p-2 font-bold">{signal.direction ?? "—"}</td>
+            <td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${currentContext ? "text-emerald-700 dark:text-emerald-300" : usablePair ? "text-amber-700 dark:text-amber-300" : "theme-muted"}`}>{currentContext ? "SAME ACTIVE CONTRACT" : usablePair ? "HISTORICAL PAIR" : "NO CONFIRMATION"}</span>{usablePair && signal.option_pair_frame_received_ns != null && <div className="mt-1 theme-muted">Frame ns {signal.option_pair_frame_received_ns}</div>}</td>
+            <td className="p-2"><div className="font-semibold">{pair ? `${pair.underlying ?? signal.underlying ?? "?"} ${pair.strike ?? "?"}` : "No pair captured"}</div>{pair && <><div>{pair.expiry ?? "—"} · {pair.expiry_type ?? "—"}</div><div className="theme-muted">CE {pair.ce_key ?? "—"} / PE {pair.pe_key ?? "—"}</div></>}</td>
+            <td className="p-2">{signal.score ?? "—"}</td><td className="p-2">{signal.grade ?? "—"}</td><td className="p-2">{signal.entry ?? "—"}</td><td className="p-2">{signal.invalidation ?? "—"}</td><td className="p-2">{signal.target_1 ?? "—"}</td>
+          </tr>;
+        })}</tbody></table></div> : <div className="p-8 text-center"><Activity size={28} className="mx-auto theme-muted"/><div className="mt-2 text-sm font-semibold theme-text">No live signals</div><p className="mt-1 text-xs theme-muted">Live feed/scanner is not active; history is empty by design. No demo signals.</p></div>}
       </div>
     </section>
 
@@ -177,3 +317,5 @@ export default function EarlyImpulsePage() {
     </section>
   </main>;
 }
+
+

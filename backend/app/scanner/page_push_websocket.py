@@ -28,6 +28,7 @@ router = APIRouter(tags=["page-push"])
 PAGE_CHANNELS = frozenset({
     "iv-skew-flip",
     "weekly-swing",
+    "early-impulse",
 })
 QUEUE_SIZE = 32
 HEARTBEAT_SECONDS = 20.0

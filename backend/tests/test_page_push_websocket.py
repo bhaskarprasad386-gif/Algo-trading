@@ -6,7 +6,7 @@ from app.scanner import page_push_websocket as push
 
 
 def test_page_channels_cover_all_scanner_pages():
-    expected = {"iv-skew-flip", "weekly-swing"}
+    expected = {"iv-skew-flip", "weekly-swing", "early-impulse"}
     assert expected.issubset(push.PAGE_CHANNELS)
 
 
@@ -870,3 +870,4 @@ def test_page_enrichment_runs_on_writer_and_preserves_original_sample(monkeypatc
     publisher.close()
     assert calls and calls[0] != caller
     assert writes == [{"sampled_at_ms": 123, "diagnostic": "ready"}]
+

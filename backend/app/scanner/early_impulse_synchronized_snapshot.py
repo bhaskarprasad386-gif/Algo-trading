@@ -20,6 +20,9 @@ class TimedQuote:
     bid_qty: float | None = None
     ask_qty: float | None = None
     volume_delta: float | None = None
+    cumulative_volume: int | None = None
+    volume_segment: int | None = None
+    exchange_timestamp_ns: int | None = None
 
 
 def _valid_quote(item: Any) -> bool:
@@ -38,6 +41,7 @@ def build_synchronized_snapshot(
     max_age_ns: int = 2_000_000_000,
     max_skew_ns: int = 500_000_000,
     required_instruments: Sequence[str] = (),
+    latest_available: bool = False,
 ) -> dict[str, Any]:
     """Choose latest valid observation per instrument and fail closed on skew/age."""
     if isinstance(now_ns, bool) or not isinstance(now_ns, int) or now_ns <= 0:
@@ -54,8 +58,16 @@ def build_synchronized_snapshot(
             continue
         valid = [q for q in series if _valid_quote(q) and q.instrument.strip() == key]
         invalid_count += len(series) - len(valid)
-        if valid:
-            latest[key] = max(valid, key=lambda q: q.timestamp_ns)
+        # Preserve input chronology. Sorting or selecting max() would hide a
+        # reversed/duplicate tick and make a broken stream look well-formed.
+        chronological = all(
+            current.timestamp_ns > previous.timestamp_ns
+            for previous, current in zip(valid, valid[1:])
+        )
+        if valid and chronological:
+            latest[key] = valid[-1]
+        elif valid:
+            invalid_count += len(valid)
     missing = [name for name in required if name not in latest]
     timestamps = [q.timestamp_ns for q in latest.values() if q.timestamp_ns <= now_ns]
     future = [name for name, q in latest.items() if q.timestamp_ns > now_ns]
@@ -65,12 +77,14 @@ def build_synchronized_snapshot(
         skew = max(timestamps) - min(timestamps)
     else:
         skew = None
-    aligned = bool(latest) and not missing and not future and not stale and skew is not None and skew <= max_skew_ns
+    aligned = bool(latest) and not missing and (latest_available or (not future and not stale and skew is not None and skew <= max_skew_ns))
     quotes = {
         name: {
             "timestamp_ns": q.timestamp_ns, "price": q.price, "bid": q.bid, "ask": q.ask,
             "bid_qty": q.bid_qty, "ask_qty": q.ask_qty, "volume_delta": q.volume_delta,
             "age_ns": age_by.get(name),
+            "cumulative_volume": q.cumulative_volume, "volume_segment": q.volume_segment,
+            "exchange_timestamp_ns": q.exchange_timestamp_ns,
         }
         for name, q in latest.items()
     }
@@ -81,3 +95,5 @@ def build_synchronized_snapshot(
         "stale_instruments": stale, "invalid_observation_count": invalid_count,
         "quotes": quotes, "scanner_only": True, "order_routing_enabled": False,
     }
+
+

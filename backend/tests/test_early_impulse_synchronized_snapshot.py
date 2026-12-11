@@ -84,3 +84,23 @@ def test_snapshot_rejects_skew_one_nanosecond_over_limit():
     )
     assert result["aligned"] is False
     assert result["observed_skew_ns"] == 500_000_001
+
+
+def test_snapshot_rejects_out_of_order_history_instead_of_sorting_it():
+    result = build_synchronized_snapshot(
+        {"spot": [q("spot", 1_200_000_000), q("spot", 1_100_000_000)]},
+        now_ns=1_500_000_000, required_instruments=["spot"],
+    )
+    assert result["aligned"] is False
+    assert result["missing_instruments"] == ["spot"]
+    assert result["invalid_observation_count"] == 2
+
+
+def test_snapshot_rejects_duplicate_timestamps_in_history():
+    result = build_synchronized_snapshot(
+        {"spot": [q("spot", 1_200_000_000), q("spot", 1_200_000_000, 101)]},
+        now_ns=1_500_000_000, required_instruments=["spot"],
+    )
+    assert result["aligned"] is False
+    assert result["missing_instruments"] == ["spot"]
+    assert result["invalid_observation_count"] == 2

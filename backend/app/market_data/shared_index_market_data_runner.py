@@ -5,6 +5,7 @@ It publishes latest tick state for future strategy consumers. Application lifesp
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date, datetime
 from threading import Condition, Event, RLock, Thread
 from typing import Any, Callable, Iterable
@@ -1561,6 +1562,21 @@ class SharedIndexMarketDataRunner:
             self._lock.release()
         tapes, arrivals = captured
         return {"enabled": enabled, "generation": generation, "tapes": tapes, "arrivals": arrivals}
+
+    def strategy_epoch_snapshot(self) -> tuple[bool, int]:
+        """Cheap generation fence; do not traverse registry or analytics on tick delivery."""
+        with self._lock:
+            return self._running and not self._stopping, self._run_generation
+
+    @contextmanager
+    def strategy_epoch_guard(self, expected_generation: int):
+        """Serialize only final local signal admission with owner lifecycle changes.
+
+        Consumers must perform feature evaluation OUTSIDE this guard. It is not
+        a broker subscription or a replacement for their independent hub lane.
+        """
+        with self._lock:
+            yield self._running and not self._stopping and self._run_generation == expected_generation
 
     def readiness_snapshot(self) -> dict:
         """Return lock-only readiness flags for hot-path consumers.
