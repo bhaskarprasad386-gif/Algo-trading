@@ -10,6 +10,8 @@ from app.scanner.vptx_live_advanced import source_day
 from app.scanner.vptx_live_mailbox import MAX_FEED_BYTES
 from app.scanner.vptx_replay import MAX_CORPUS_BYTES, MAX_FRAMES, validate_frame, _reject_constant
 
+from app.scanner.vptx_spot_led_research import POLICY as SPOT_POLICY
+
 HORIZONS = (16, 32, 64)
 
 
@@ -17,7 +19,11 @@ class ObserverScanner(LiveScanner):
     """Observe the actual notification transition before the bounded ring rotates."""
     def __init__(self, enabled, *, research_policy=None):
         super().__init__(advanced_entry=enabled)
-        if research_policy is not None:
+        self.spot_led = research_policy == SPOT_POLICY
+        if self.spot_led:
+            from app.scanner.vptx_spot_led_research import armed_entry_reason
+            self._armed_entry_reason = armed_entry_reason
+        elif research_policy is not None:
             from app.scanner.vptx_adaptive_research import research_candidates
             self._entry_candidates = lambda ticks: research_candidates(ticks, research_policy)
             from app.scanner.vptx_quote_research import POLICY, quote_armed_entry_reason
@@ -27,8 +33,19 @@ class ObserverScanner(LiveScanner):
 
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
         cursor = self.notification_sequence
-        result = super()._calculate(symbol, fut_tape, spot_tape, now_ms,
-                                    transition=transition, notify=notify)
+        if self.spot_led and transition and notify:
+            from app.scanner.vptx_spot_led_research import annotate
+            evaluate = self._entry_candidates
+            self._entry_candidates = lambda ticks: annotate(
+                evaluate(ticks),ticks,fut_tape.rows,spot_tape.rows)
+            try:
+                result = super()._calculate(symbol,fut_tape,spot_tape,now_ms,
+                                            transition=transition,notify=notify)
+            finally:
+                del self._entry_candidates
+        else:
+            result = super()._calculate(symbol, fut_tape, spot_tape, now_ms,
+                                        transition=transition, notify=notify)
         if transition and notify:
             row = fut_tape.rows[-1]
             by_id = {c["signal_id"]: c for c in result["candidates"]}
@@ -39,8 +56,11 @@ class ObserverScanner(LiveScanner):
                 candidate = by_id[e["signal_id"]]
                 route = ("ADVANCED_DIRECT" if candidate["lifecycle_reason"] == "ADVANCED_DIRECT_ENTRY"
                          else "QUOTE_ANTICIPATION_RESEARCH" if candidate["lifecycle_reason"] == "QUOTE_ANTICIPATION_RESEARCH"
+                         else "SPOT_LED_TRANSFER_RESEARCH" if candidate["lifecycle_reason"] == "SPOT_LED_TRANSFER_RESEARCH"
                          else "BASELINE_ARMED")
-                entries.append({**e, "route": route})
+                entries.append({**e, "route": route,
+                                **({"spot_led_transfer":candidate["spot_led_transfer"]}
+                                   if route=="SPOT_LED_TRANSFER_RESEARCH" else {})})
             self.batch[symbol].append((observation_key(row), timestamp(row), row["price"], entries))
         return result
 
@@ -219,7 +239,7 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
         raise ValueError("expected SHA-256 required")
     if research_policy is not None:
         from app.scanner.vptx_adaptive_research import POLICIES
-        if research_policy not in POLICIES:
+        if research_policy not in (*POLICIES,SPOT_POLICY):
             raise ValueError("unknown VPT-X research policy")
     base = ObserverScanner(False)
     enabled = ObserverScanner(research_policy is None, research_policy=research_policy)
