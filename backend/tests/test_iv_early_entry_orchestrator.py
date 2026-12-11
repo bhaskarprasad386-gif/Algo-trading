@@ -376,3 +376,59 @@ def test_conflicting_directions_are_not_arbitrarily_grouped_into_entry():
     sell = replace(buy, direction="BEARISH", option_type="PE")
     result, reason = _publication_candidates([buy, sell], now=now, now_ns=stamp, spot_price=64620)
     assert result == [buy, sell] and reason is None
+
+
+def test_banknifty_qualified_wall_is_not_hidden_by_higher_oi_wall(monkeypatch):
+    from zoneinfo import ZoneInfo
+    from app.scanner.iv_skew_flip.alerts import orchestrator
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, StrategyEvaluation, AlertState, AlertCandidate
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    now_ns = int(now.timestamp()) * 10**9
+    expiry = "2026-12-29"
+    def row(side, strike, stamp, oi):
+        return OptionObservation(f"{side}-{strike}", "BANKNIFTY", expiry,
+            strike, side, stamp, stamp, stamp, 64610.0, 12.0, "BROKER_NATIVE",
+            99, 101, 100, oi, stamp, 1000, "ANGEL_ONE", stamp)
+
+    class Store(_LifecycleStore):
+        def __init__(self):
+            super().__init__()
+            self.recorded = []
+        def record(self, candidate):
+            self.recorded.append(candidate)
+            return {"accepted": True}
+        def latest(self, **kwargs):
+            return []
+
+    store = Store()
+    engine = IVEarlyEntryAlertEngine(store)
+    engine._sampler_history_loaded.add("BANKNIFTY")
+    specs = [("PE", 64200, 90000), ("PE", 64600, 20000),
+             ("CE", 64200, 10000), ("CE", 64600, 10000)]
+    history = [row(side, strike, now_ns-i*10**9, oi)
+               for side, strike, oi in specs for i in (3, 2, 1)]
+    engine.aggregators["BANKNIFTY"].ingest(history, None, now_ns=now_ns)
+    current = [row(side, strike, now_ns, oi) for side, strike, oi in specs]
+    sampler = SimpleNamespace(snapshot=lambda: {"status": "LIVE", "live_samples": current})
+    monkeypatch.setattr(orchestrator, "evaluate_strategy_a", lambda **kw: StrategyEvaluation(AlertState.WATCH))
+    tried = []
+    def strategy_b(**kw):
+        if kw["direction"] != "BULLISH":
+            return StrategyEvaluation(AlertState.WATCH)
+        strike = kw["pe_wall_history"][-1].strike
+        tried.append(strike)
+        if strike == 64200:
+            return StrategyEvaluation(AlertState.WATCH, reasons=("SPOT_NOT_AT_WALL",))
+        return StrategyEvaluation(AlertState.EARLY_ENTRY,
+            AlertCandidate("OI_WALL_REJECTION", "BANKNIFTY", expiry, strike,
+                "BULLISH", "CE", AlertState.EARLY_ENTRY, now_ns, 64610.0,
+                101, -.2, None, "qualified wall"))
+    monkeypatch.setattr(orchestrator, "evaluate_strategy_b", strategy_b)
+    result = engine.evaluate(sampler=sampler, spot=SimpleNamespace(price=64610.0, timestamp_ns=now_ns),
+        expiry=expiry, now=now, now_ns=now_ns, underlying="BANKNIFTY", strike_step=100.0)
+    assert tried == [64200, 64600]
+    assert len(store.recorded) == 1 and store.recorded[0].strike == 64600
+    assert result["state"] == "EARLY_ENTRY"
+    assert result["evaluation_diagnostics"]["wall_evaluations"]["BULLISH"] == 2
+    assert result["reason_counts"]["OI_WALL_REJECTION"]["SPOT_NOT_AT_WALL"] == 1

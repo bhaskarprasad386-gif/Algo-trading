@@ -2013,3 +2013,46 @@ def test_expired_authoritative_roster_cannot_keep_previous_signal_after_close(mo
     assert not runtime._signals[stream]["signals_allowed"]
     assert not runtime._early_move[stream]["signals_allowed"]
     assert not runtime._early_entry_alerts._last_results[stream]["signals_allowed"]
+
+
+@pytest.mark.parametrize("stream_id,index,atm", [
+    ("NIFTY_WEEKLY", "NIFTY", 100.0),
+    ("BANKNIFTY_MONTHLY", "BANKNIFTY", 200.0),
+])
+def test_runtime_iv_flip_keeps_confirmed_side_across_neutral_observations(stream_id,index,atm):
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    now_ns = 10_000_000_000
+    expiry = "2026-11-24"
+    class Feed:
+        diff = 0.0
+        def latest_quotes(self):
+            return (
+                OptionQuote(index, expiry, atm, "CE", now_ns, 100, token="ce",
+                            broker_iv=.20+self.diff/100, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+                OptionQuote(index, expiry, atm, "PE", now_ns, 100, token="pe",
+                            broker_iv=.20, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+            )
+    class Cache:
+        def enrich_available(self, stream, quotes, now_ns=None):
+            return tuple(quotes)
+    class Sampler:
+        def oi_reference(self, token, lookback_seconds=300):
+            return None
+    feed = Feed()
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now, broker_iv_cache=Cache())
+    runtime._option_feeds[stream_id] = feed
+    runtime._samplers[stream_id] = Sampler()
+    config = next(config for stream, config in CHAIN_CONFIGS if stream == stream_id)
+    statuses = []
+    directions = []
+    for diff in (-.30, -.10, .05, .25, .30, .10, -.05, -.25):
+        feed.diff = diff
+        assert runtime._evaluate_symbol(stream_id, config, now, now_ns)
+        flip = runtime._signals[stream_id]["strategies"][1]
+        statuses.append(flip["status"])
+        directions.append(flip["direction"])
+    assert statuses == ["NEUTRAL","NEUTRAL","NEUTRAL","SIGNAL","NEUTRAL","NEUTRAL","NEUTRAL","SIGNAL"]
+    assert directions[3] == "BULLISH" and directions[-1] == "BEARISH"

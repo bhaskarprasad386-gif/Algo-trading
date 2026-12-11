@@ -221,10 +221,11 @@ class IVEarlyEntryAlertEngine:
                     reasons.extend(result.reasons)
                     reason_counts["IV_VOLUME_MOMENTUM"].update(result.reasons)
 
-        # Select a persistent OI wall from three distinct source observations.
-        # Observations may arrive at irregular intervals; timestamps are kept
-        # for ordering/audit and are not forced into consecutive minute buckets.
-        def wall_history(option_type: str):
+        # Rank current-roster walls by OI, but qualify each independently.
+        # A distant or invalid high-OI wall must not hide a smaller valid
+        # support/resistance rejection. At most one qualified wall per side
+        # is published; all existing condition gates remain mandatory.
+        def wall_histories(option_type: str):
             eligible: list[tuple[int, tuple[Any, ...]]] = []
             for token, live in current.items():
                 if live.option_type != option_type or live.strike not in even_strikes([live.strike], strike_step):
@@ -236,32 +237,43 @@ class IVEarlyEntryAlertEngine:
                 )
                 if len(recent) == 3:
                     eligible.append((int(recent[-1].oi or 0), recent))
-            if not eligible:
-                return ()
-            return max(eligible, key=lambda item: item[0])[1]
-        ce_wall, pe_wall = wall_history("CE"), wall_history("PE")
+            return [history for _, history in sorted(
+                eligible, key=lambda item: (-item[0], float(item[1][-1].strike)))]
+
+        ce_walls, pe_walls = wall_histories("CE"), wall_histories("PE")
+        wall_evaluations = {"BULLISH": 0, "BEARISH": 0}
         for direction in ("BULLISH", "BEARISH"):
-            wall_rows = pe_wall if direction == "BULLISH" else ce_wall
-            wall_strike = wall_rows[-1].strike if wall_rows else None
+            histories = pe_walls if direction == "BULLISH" else ce_walls
             entry_type = "CE" if direction == "BULLISH" else "PE"
-            entry_token = by_strike.get(float(wall_strike), {}).get(entry_type) if wall_strike is not None else None
-            entry_quote = option_observation(current[entry_token]) if entry_token else None
-            if entry_quote is None:
-                reasons.append("WAITING_FOR_FRESH_ENTRY_LEG_QUOTE")
-                reason_counts["OI_WALL_REJECTION"]["WAITING_FOR_FRESH_ENTRY_LEG_QUOTE"] += 1
+            if not histories:
+                reason = "INSUFFICIENT_WALL_OR_PRICE_HISTORY"
+                reasons.append(reason)
+                reason_counts["OI_WALL_REJECTION"][reason] += 1
                 continue
-            result = evaluate_strategy_b(
-                now_ns=now_ns, expiry=expiry, spot_bars=bars,
-                ce_wall_history=ce_wall, pe_wall_history=pe_wall,
-                entry_quote=entry_quote, direction=direction,
-                underlying=underlying, wall_tolerance_points=wall_tolerance_points,
-                spot_sync_tolerance_points=spot_sync_tolerance_points,
-            )
-            if result.candidate is not None:
-                candidates.append(result.candidate)
-            elif result.reasons:
-                reasons.extend(result.reasons)
-                reason_counts["OI_WALL_REJECTION"].update(result.reasons)
+            for wall_rows in histories:
+                wall_strike = wall_rows[-1].strike
+                entry_token = by_strike.get(float(wall_strike), {}).get(entry_type)
+                entry_quote = option_observation(current[entry_token]) if entry_token else None
+                if entry_quote is None:
+                    reason = "WAITING_FOR_FRESH_ENTRY_LEG_QUOTE"
+                    reasons.append(reason)
+                    reason_counts["OI_WALL_REJECTION"][reason] += 1
+                    continue
+                wall_evaluations[direction] += 1
+                result = evaluate_strategy_b(
+                    now_ns=now_ns, expiry=expiry, spot_bars=bars,
+                    ce_wall_history=wall_rows if direction == "BEARISH" else (),
+                    pe_wall_history=wall_rows if direction == "BULLISH" else (),
+                    entry_quote=entry_quote, direction=direction,
+                    underlying=underlying, wall_tolerance_points=wall_tolerance_points,
+                    spot_sync_tolerance_points=spot_sync_tolerance_points,
+                )
+                if result.candidate is not None:
+                    candidates.append(result.candidate)
+                    break
+                if result.reasons:
+                    reasons.extend(result.reasons)
+                    reason_counts["OI_WALL_REJECTION"].update(result.reasons)
         qualified_count = len(candidates)
         candidates, publication_block = _publication_candidates(
             candidates, now=now, now_ns=now_ns, spot_price=live_spot_price,
@@ -312,6 +324,8 @@ class IVEarlyEntryAlertEngine:
                 "spot_sync_tolerance_points": spot_sync_tolerance_points,
                 "wall_tolerance_points": wall_tolerance_points,
                 "active_option_samples": len(current), "matched_pairs": pair_count,
+                "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
+                "wall_evaluations": wall_evaluations,
                 "qualified_candidates": qualified_count, "publication_candidates": len(candidates),
                 "store_rejections": dict(Counter(str(item.get("reason") or "UNKNOWN")
                     for item in persisted if not item.get("accepted"))),
