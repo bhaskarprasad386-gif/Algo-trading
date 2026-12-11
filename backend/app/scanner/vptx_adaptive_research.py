@@ -4,8 +4,9 @@ from app.scanner.vptx_pressure import flow_window
 from app.scanner.vptx_adaptive_geometry import calibrate_geometry
 
 from app.scanner.vptx_quote_research import POLICY, quote_anticipation
+from app.scanner.vptx_corridor_research import POLICY as CORRIDOR_POLICY, annotate as annotate_corridor
 
-POLICIES = ("adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", POLICY)
+POLICIES = ("adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", POLICY, CORRIDOR_POLICY)
 LONG_SLOW = 90
 LONG_FAST = 12
 LONG_CONTEXT = 150
@@ -92,6 +93,8 @@ def research_candidates(ticks, policy, *, calibrator=calibrate_geometry):
     if policy == "adaptive_flow":
         return early_candidates(ticks, micro_ticks=adaptive_micro_count(ticks), calibrator=calibrator)
     baseline = early_candidates(ticks, calibrator=calibrator)
+    if policy == CORRIDOR_POLICY:
+        return annotate_corridor(baseline,ticks)
     if policy == POLICY:
         views = {side:quote_anticipation(ticks,side,baseline[0]["unit"])
                  for side in (1,-1)} if baseline else {}
