@@ -11,7 +11,7 @@ import json
 from math import isfinite
 import re
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, monotonic_ns
 from zoneinfo import ZoneInfo
 
 from .research_features import accepted_signal_features
@@ -76,7 +76,7 @@ class IVAIShadowLane:
             if len(self._queue)>=QUEUE_LIMIT:
                 self._stats["dropped_full"]+=1
                 return False
-            self._queue.append((self._generation,candidate,event_id,now_ns,spot_price,spot_timestamp_ns))
+            self._queue.append((self._generation,candidate,event_id,now_ns,spot_price,spot_timestamp_ns,monotonic_ns()))
             self._wake.set()
             return True
         finally:
@@ -161,7 +161,8 @@ class IVAIShadowLane:
             if item is None:
                 self._wake.wait(.2)
                 continue
-            generation,candidate,event_id,now,spot,source=item
+            generation,candidate,event_id,now,spot,source,offered_ns=item
+            started_ns=monotonic_ns()
             try:
                 request=self._request(candidate,event_id,now,spot,source)
                 status,value=self._exchange(request) if request else ("unavailable",None)
@@ -175,7 +176,10 @@ class IVAIShadowLane:
                     # Research evidence only, not a decision cache. Explicitly
                     # bind to the original durable event; no next-alert reuse.
                     self._results.append({"event_id":event_id,"baseline_decision":"ACCEPTED",
-                        "features":request["features"],"prediction":value})
+                        "features":request["features"],"prediction":value,
+                        "queue_delay_ns":started_ns-offered_ns,
+                        "bridge_elapsed_ns":monotonic_ns()-offered_ns,
+                        "publication_phase":"AFTER_DURABLE_ADMISSION"})
 
     def snapshot(self):
         with self._lock:

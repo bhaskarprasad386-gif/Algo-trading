@@ -468,3 +468,29 @@ Real model artifacts, off-market resource/IPC tests, verified daily/weekly
 coverage, producer identity setup, and durable live shadow outcome collection
 remain required before an actual live pilot. Existing default runtime remains
 unwired.
+
+
+## Controlled policy review (no live veto)
+
+`shadow_policy_review.py` joins bounded shadow snapshots to the complete
+accepted baseline of a matching replay report with chart features and labels.
+It verifies original event/setup/source/expiry/decision identity, feature
+digest, frozen model and risk threshold, exact feature parity and duplicate
+consistency. Missing predictions retain the original native alert; strong
+move probability cannot override the primary risk target. Record queue and
+bridge elapsed time on shadow results, not tick age. Only complete outcome
+cohorts enter comparisons; censored and missing predictions remain visible
+in coverage accounting. Ring snapshots can be incomplete; no presumed
+successful prediction for missing events.
+
+```bash
+python backend/research/iv_ai/shadow_policy_review.py replay.json candidate.json frozen.json snapshot.json --output policy-review.json
+```
+
+Only post-admission hypothetical decisions are produced. Neither this review
+nor the bridge can veto or delay a live alert, issue orders, or use a previous
+setup's prediction for a new one. A snapshot from a production database is
+not interchangeable with replay merely because event IDs match. Durable
+prospective outcome capture, authentic session evidence, complete coverage,
+counterfactual lifecycle evaluation and measured pre-publication feasibility
+are still blockers. Do not enable live suppression from this report.
