@@ -205,3 +205,37 @@ def test_strategy_a_accepts_real_broker_native_iv_and_rejects_invalid_provenance
                     replace(ce[-1], iv_timestamp_ns=now+1),
                     replace(ce[-1], iv_timestamp_ns=True)):
         assert evaluate(invalid).state == AlertState.WATCH
+
+
+def test_cached_oi_does_not_hide_qualified_pressure_warning():
+    now, bars, ce, pe = setup()
+    live = replace(ce[-1], oi_timestamp_ns=ce[-2].oi_timestamp_ns, oi=ce[-2].oi)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=live, live_pe=pe[-1], live_target=live)
+    assert result.state == AlertState.WATCH and result.candidate is None
+    assert result.reasons == ("LIVE_OI_NOT_UPDATED",)
+    assert result.pressure_warning["state"] == "PRE_MOVE"
+    assert result.pressure_warning["signals_allowed"] is False
+    assert result.pressure_warning["volume_ratio"] == 37.0
+
+
+def test_cached_oi_does_not_create_warning_without_volume_pressure():
+    now, bars, ce, pe = setup()
+    live = replace(ce[-1], oi_timestamp_ns=ce[-2].oi_timestamp_ns, oi=ce[-2].oi,
+                   volume=ce[-2].volume+1)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=live, live_pe=pe[-1], live_target=live)
+    assert result.state == AlertState.WATCH
+    assert result.candidate is None and result.pressure_warning is None
+    assert "VOLUME_EXPANSION_MISSING" in result.reasons
+
+
+def test_new_falling_oi_keeps_original_entry_not_warning():
+    now, bars, ce, pe = setup()
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1])
+    assert result.state == AlertState.EARLY_ENTRY and result.candidate is not None
+    assert result.pressure_warning is None

@@ -976,6 +976,18 @@ export default function IVSkewFlipPage() {
         return <Metric key={stream} label={`${stream.replace("_"," ")} · opening notice`} value={status} sub={!snapshotFresh?"Runtime status unavailable":`${String(notice.session_date??"—")} • ${String(readiness[stream]??"WAITING").replaceAll("_"," ")}${delivery?.last_error?` • ${String(delivery.last_error)}`:""}`}/>;
       })}</div>
       <p className="text-xs theme-muted">One readiness notice per index per NSE trading session, after actual spot, exact option roster and native IV coverage are verified. Readiness is not a trade entry. Telegram trade alerts keep priority.</p>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">{(["NIFTY","BANKNIFTY"] as const).map(symbol=>{
+        const live=symbol==="NIFTY"?earlyAlertLive:bankEarlyAlertLive;
+        const warning=live?.pressure_warning as Row|null|undefined;
+        const visible=snapshotFresh&&marketSessionLabel!=="CLOSED"&&warning?.state==="PRE_MOVE";
+        const diagnostics=live?.evaluation_diagnostics as Row|undefined;
+        return <div key={symbol} className="rounded-lg border border-slate-400/30 p-2 text-xs">
+          <b className="theme-text">{symbol} • Option pressure</b>
+          {visible&&warning?<><p className="mt-1 font-bold text-amber-700 dark:text-amber-300">PRE MOVE • {String(warning.direction)} • OI PENDING</p>
+            <p className="mt-1 theme-muted">{fmt(warning.strike,0)} {String(warning.option_type)} · IV {fmt(warning.iv_change_points)} · Volume {fmt(warning.volume_ratio)}× · {fmt(warning.qualified_strikes,0)} strikes</p>
+            <p className="theme-muted">Observation {sampleTime(warning.source_timestamp_ns)} • Watch only, no entry or Telegram trade alert.</p></>:<p className="mt-1 theme-muted">{!snapshotFresh?"Status unavailable":marketSessionLabel==="CLOSED"?"Market closed":String(diagnostics?.reason??"No qualified OI-pending pressure")}</p>}
+        </div>;
+      })}</div>
       {snapshotFresh&&n(runtime?.telegram_delivery?.provider_pause_until_ns)!==null&&Number(runtime?.telegram_delivery?.provider_pause_until_ns)/1e6>sessionClock&&<p className="rounded-lg border border-amber-500/40 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">Telegram rate limit — queued messages paused until {sampleTime(runtime?.telegram_delivery?.provider_pause_until_ns)}. No new attempts consumed during pause.</p>}
       <div className="grid grid-cols-2 gap-2">{["NIFTY","BANKNIFTY"].map(symbol=><Metric key={symbol} label={`${symbol} Telegram`} value={!snapshotFresh?"UNKNOWN":telegramConfigured?runtime?.telegram_delivery?.worker_alive===true?"AUTO / "+String(((runtime.telegram_delivery.by_underlying??{}) as Record<string,Row>)[symbol]?.status??"READY"):"WORKER UNKNOWN":"CONFIG REQUIRED"} sub={`Last recorded delivery: ${earlyAlerts.find(row=>(row.underlying??"NIFTY")===symbol)?.delivery_status??"No saved alert"}`}/>)}</div>
       <div className="overflow-x-auto"><table className="w-full min-w-[880px] text-left text-xs">

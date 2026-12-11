@@ -117,8 +117,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     # A quote refresh does not prove that OI itself was refreshed. The target
     # leg must carry a strictly newer broker OI observation than its prior
     # event before an OI-decrease condition can authorize an alert.
-    if live_target.oi_timestamp_ns <= (tgt[-1].oi_timestamp_ns or 0):
-        return StrategyEvaluation(AlertState.WATCH, reasons=("LIVE_OI_NOT_UPDATED",))
+    oi_pending = live_target.oi_timestamp_ns <= (tgt[-1].oi_timestamp_ns or 0)
     if (abs(live_ce.spot_price-live_pe.spot_price) > spot_sync_tolerance_points
             or abs(live_target.spot_price-live_ce.spot_price) > spot_sync_tolerance_points):
         return StrategyEvaluation(AlertState.WATCH, reasons=("UNSYNCHRONIZED_SPOT",))
@@ -143,6 +142,27 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     premium_now, premium_prev = live_target.ask, tgt[-1].ask
     if not (_positive(premium_now) and _positive(premium_prev) and premium_now > premium_prev):
         return StrategyEvaluation(AlertState.WATCH, reasons=("PREMIUM_NOT_RISING",))
+    if oi_pending:
+        # Warning only: require real quote progression, not an OI-only change.
+        # No new trade candidate, persistence claim or Telegram outbox row.
+        warning = None
+        if (live_ce.source_timestamp_ns > ce3[-1].source_timestamp_ns
+                and live_pe.source_timestamp_ns > pe3[-1].source_timestamp_ns
+                and live_target.source_timestamp_ns > tgt[-1].source_timestamp_ns):
+            warning = {
+                "state": "PRE_MOVE", "reason": "OI_PENDING",
+                "underlying": underlying.upper(), "expiry": expiry,
+                "strike": live_target.strike, "direction": direction,
+                "option_type": "CE" if direction == "BULLISH" else "PE",
+                "spot": live_target.spot_price,
+                "iv_change_points": iv_jump, "volume_ratio": current_increment/baseline,
+                "premium": premium_now, "previous_premium": premium_prev,
+                "source_timestamp_ns": live_target.source_timestamp_ns,
+                "oi_timestamp_ns": live_target.oi_timestamp_ns,
+                "signals_allowed": False,
+            }
+        return StrategyEvaluation(AlertState.WATCH, reasons=("LIVE_OI_NOT_UPDATED",),
+                                  pressure_warning=warning)
     if live_target.oi is None or tgt[-1].oi is None or live_target.oi >= tgt[-1].oi:
         return StrategyEvaluation(AlertState.WATCH, reasons=("OI_NOT_DECREASING",))
     candidate = AlertCandidate(

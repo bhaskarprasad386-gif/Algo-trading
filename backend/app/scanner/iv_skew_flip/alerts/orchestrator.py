@@ -76,7 +76,7 @@ class IVEarlyEntryAlertEngine:
         result = {**previous, "state": "WATCH", "underlying": underlying,
                   "signals_allowed": False, "reason": reason, "accepted_alerts": [],
                   "evaluated_at_ns": now_ns,
-                  "reasons": [reason], "reason_counts": {},
+                  "reasons": [reason], "reason_counts": {}, "pressure_warning": None,
                   "evaluation_diagnostics": {"status": "BLOCKED", "reason": reason}}
         self._last_results[stream_id] = result
         return result
@@ -197,6 +197,7 @@ class IVEarlyEntryAlertEngine:
         reasons: list[str] = []
         reason_counts = {"IV_VOLUME_MOMENTUM": Counter(), "OI_WALL_REJECTION": Counter()}
         pair_count = 0
+        pressure_warnings: list[dict] = []
         for strike, pair in by_strike.items():
             if "CE" not in pair or "PE" not in pair:
                 reason_counts["IV_VOLUME_MOMENTUM"]["MISSING_CE_PE_PAIR"] += 1
@@ -215,6 +216,8 @@ class IVEarlyEntryAlertEngine:
                     spot_sync_tolerance_points=spot_sync_tolerance_points,
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
                 )
+                if result.pressure_warning is not None:
+                    pressure_warnings.append(result.pressure_warning)
                 if result.candidate is not None:
                     candidates.append(result.candidate)
                 elif result.reasons:
@@ -280,6 +283,16 @@ class IVEarlyEntryAlertEngine:
         )
         if publication_block:
             reasons.append(publication_block)
+        # Warning is observational only and suppressed on opposing pressure,
+        # closed sessions or any qualified entry. Never arbitrate a conflict
+        # into a directional warning.
+        warning = None
+        warning_directions = {item["direction"] for item in pressure_warnings}
+        if (not publication_block and not candidates and len(warning_directions) == 1
+                and pressure_warnings):
+            ranked_warnings = sorted(pressure_warnings,
+                key=lambda item: (abs(item["strike"] - live_spot_price), item["strike"]))
+            warning = {**ranked_warnings[0], "qualified_strikes": len(ranked_warnings)}
         # Persist only valid EARLY_ENTRY transitions; store enforces durable cooldown.
         persisted = []
         conflicts = []
@@ -308,6 +321,7 @@ class IVEarlyEntryAlertEngine:
             "calibration_status": "PILOT" if underlying == "BANKNIFTY" else "ESTABLISHED_NIFTY_RULESET",
             "signals_allowed": state == "EARLY_ENTRY",
             "accepted_alerts": persisted,
+            "pressure_warning": warning,
             "alerts": latest_alerts,
             "conflict_records": conflict_records,
             "conflicts": [
@@ -327,6 +341,8 @@ class IVEarlyEntryAlertEngine:
                 "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
                 "wall_evaluations": wall_evaluations,
                 "qualified_candidates": qualified_count, "publication_candidates": len(candidates),
+                "pressure_warning_candidates": len(pressure_warnings),
+                "pressure_warning_conflict": len(warning_directions) > 1,
                 "store_rejections": dict(Counter(str(item.get("reason") or "UNKNOWN")
                     for item in persisted if not item.get("accepted"))),
             },
