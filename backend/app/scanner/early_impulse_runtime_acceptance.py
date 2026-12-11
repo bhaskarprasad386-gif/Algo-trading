@@ -94,11 +94,14 @@ def page_errors(payload, now_ms: int, mode: str) -> list[str]:
             return sorted(set(out + ["PAGE_DUAL_INDEX_SCHEMA"]))
         if connected is not all(_object(row).get("feed_connected") is True for row in indices.values()):
             out.append("PAGE_DUAL_INDEX_READINESS")
+        raw_signals = history.get("signals")
+        if not isinstance(raw_signals, list):
+            return sorted(set(out + ["PAGE_HISTORY_BOUNDS"]))
         for name, row in indices.items():
             if not isinstance(row, dict):
                 out.append(name + ":PAGE_STATE_SCHEMA")
                 continue
-            subset = [item for item in history.get("signals", []) if isinstance(item, dict) and item.get("underlying") == name]
+            subset = [item for item in raw_signals if isinstance(item, dict) and item.get("underlying") == name]
             local = {**payload, "status": row, "history": {
                 **history, "signals": subset, "signal_count": len(subset),
                 "capacity": row.get("signal_history_capacity"),
@@ -187,13 +190,16 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str, expected_lane: str 
         summaries = {}
         page_status = _object(page.get("status"))
         page_history = _object(page.get("history"))
+        raw_signals = page_history.get("signals")
+        if not isinstance(raw_signals, list):
+            return sorted(set(out + ["PAGE_HISTORY_BOUNDS"])), {}
         for name, row in indices.items():
             row = _object(row)
             expected_lane = LANE + ":" + name.lower()
             adapter = _object(row.get("adapter"))
             if adapter.get("consumer") != expected_lane:
                 out.append(name + ":EARLY_IMPULSE_ISOLATION")
-            subset = [item for item in page_history.get("signals", []) if isinstance(item, dict) and item.get("underlying") == name]
+            subset = [item for item in raw_signals if isinstance(item, dict) and item.get("underlying") == name]
             local_status = _object(_object(page_status.get("indices")).get(name))
             local_page = {**page, "status": local_status, "history": {
                 **page_history, "signals": subset, "signal_count": len(subset),

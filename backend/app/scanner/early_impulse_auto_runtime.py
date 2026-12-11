@@ -12,12 +12,14 @@ INDICES = ("NIFTY", "BANKNIFTY")
 class EarlyImpulseAutoRuntime:
     """Two independent local lanes; one failed index does not stop its peer."""
 
-    def __init__(self, owner: Any, *, on_signal=None, alert_status=None):
+    def __init__(self, owner: Any, *, on_signal=None, alert_status=None, session_open=lambda: True):
         self.owner = owner
         self._alert_status = alert_status
+        self._session_open = session_open
         self.adapters = {
             index: EarlyImpulseHubAdapter(
-                owner, consumer_name=f"{CONSUMER}:{index.lower()}", on_signal=on_signal
+                owner, consumer_name=f"{CONSUMER}:{index.lower()}", on_signal=on_signal,
+                session_open=session_open
             )
             for index in INDICES
         }
@@ -37,6 +39,14 @@ class EarlyImpulseAutoRuntime:
     def reconcile_active_universe(self) -> None:
         with self._lock:
             if not self._desired:
+                return
+            if not self._session_open():
+                for index in tuple(self._configured):
+                    try:
+                        self.adapters[index].stop()
+                        self._configured.discard(index)
+                    except (RuntimeError, ValueError) as exc:
+                        self._errors[index] = str(exc)
                 return
             for index, adapter in self.adapters.items():
                 try:

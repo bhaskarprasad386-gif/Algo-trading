@@ -517,3 +517,17 @@ class AutoRuntimeTests(TestCase):
         self.runtime.reconcile_active_universe()
         self.assertEqual(self.runtime.snapshot()["indices"]["BANKNIFTY"]["status"], "RUNNING")
         self.assertEqual(self.owner.registrations, 2)
+
+
+    def test_market_close_retires_both_lanes_and_next_session_auto_starts(self):
+        opened = True
+        self.runtime._session_open = lambda: opened
+        self.runtime.reconcile_active_universe()
+        self.assertEqual(self.owner.registrations, 2)
+        opened = False
+        self.runtime.reconcile_active_universe()
+        self.assertTrue(self.runtime.snapshot()["desired_enabled"])
+        self.assertEqual(self.owner.hub.snapshot()["consumers"], {})
+        opened = True
+        self.runtime.reconcile_active_universe()
+        self.assertEqual(self.owner.registrations, 4)

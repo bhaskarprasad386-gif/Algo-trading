@@ -137,6 +137,7 @@ early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
     shared_index_market_data_runner,
     on_signal=early_impulse_alerts.offer,
     alert_status=early_impulse_alerts.snapshot,
+    session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
 )
 configure_shared_runner_adapter(early_impulse_shared_adapter)
 configure_page_push_snapshot("early-impulse", early_impulse_page_snapshot)

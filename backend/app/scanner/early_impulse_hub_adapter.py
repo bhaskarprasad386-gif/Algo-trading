@@ -88,10 +88,11 @@ def _make_plan(universe: dict, specs: dict[str, tuple[str, str]]) -> _Plan:
 
 class EarlyImpulseHubAdapter:
     """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
-    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None):
+    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True):
         self.runner = runner
         self.consumer_name = consumer_name
         self._on_signal = on_signal
+        self._session_open = session_open
         self._alert_callback_errors = 0
         self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True, latest_available=True)
         self._lock = RLock()
@@ -365,7 +366,7 @@ class EarlyImpulseHubAdapter:
                 # store admission are serialized with owner rotation/OFF.
                 with self.runner.strategy_epoch_guard(plan.epoch) as valid:
                     try:
-                        current = (valid and not self._off.is_set()
+                        current = (valid and not self._off.is_set() and self._session_open()
                                    and self._hub().get("consumers", {}).get(self.consumer_name, {}).get("status") == "RUNNING"
                                    and self._plan_now() == plan)
                     except (RuntimeError, ValueError):
@@ -380,7 +381,7 @@ class EarlyImpulseHubAdapter:
             self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns() - started)
         # Alert admission is a bounded, nonblocking callback after all owner and
         # scanner locks have been released. Never execute network I/O here.
-        if admitted is not None and self._on_signal is not None:
+        if admitted is not None and self._on_signal is not None and not self._off.is_set() and self._session_open():
             try:
                 self._on_signal(admitted)
             except Exception:
@@ -401,7 +402,7 @@ class EarlyImpulseHubAdapter:
         with self._lock:
             plan = self._plan
             state = self.signal_runner.snapshot()
-            current = (plan is not None and not self._off.is_set()
+            current = (plan is not None and not self._off.is_set() and self._session_open()
                        and lane.get("status") == "RUNNING"
                        and self.runner.strategy_epoch_snapshot() == (True, plan.epoch))
             if current:
