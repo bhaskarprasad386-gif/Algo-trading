@@ -13,17 +13,8 @@ POLICY = "combined_reversal"
 
 
 def bounded_calibration(slow, price):
-    """Mirror #943's 2x price-noise spread cap, holding other inputs fixed."""
-    c = calibrate_geometry(slow, price)
-    price_unit = max(.05, c["typical_move"], price*.000005)
-    spread = min(c["typical_spread"], 2*price_unit)
-    unit = max(price_unit, spread)
-    scale = unit / c["unit"]
-    return {**c, "unit":unit, "pivot_margin":c["pivot_margin"]*scale,
-            "invalidation_buffer":c["invalidation_buffer"]*scale,
-            "price_noise_unit":price_unit, "effective_geometry_spread":spread,
-            "spread_geometry_capped":c["typical_spread"]>spread}
-
+    """Consolidated #943 default calibration; no second rescaling."""
+    return calibrate_geometry(slow, price)
 
 
 def combined_candidates(ticks, *, selective=True):
