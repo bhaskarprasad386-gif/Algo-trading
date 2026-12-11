@@ -291,3 +291,32 @@ No target, hit timestamp, decision reason or event ID is a model feature.
 Policy and labels are optional, offline only, and never authorize alerts.
 Real data, episode grouping, leakage-safe validation, threshold calibration
 and trained-model comparison remain pending.
+
+
+## Multi-session chronological model dataset assembly
+
+Export individual bounded replay reports with both chart and label policies,
+then run (on copied files, not the market-data host during trading):
+
+```bash
+PYTHONPATH=backend python -m app.scanner.iv_skew_flip.alerts.research_training_data \
+  /research/reports/*.json --train-end YYYY-MM-DD --calibration-end YYYY-MM-DD \
+  --embargo-sessions 1 > /research/training-dataset.json
+```
+
+The assembler requires consistent feature/label contracts, one unique report
+per session, a single frozen label policy and explicit chronological cutoffs.
+It excludes the first configured supplied sessions in calibration and test as
+an embargo (not proof of complete exchange calendar coverage). The minimum
+two supplied sessions per partition is a structural test, not adequate
+statistical sample size. Both targets must have complete horizons. Correlated
+overlapping label intervals share a group and total sample weight one per
+index/session, preserving rows rather than dropping accepted alerts. Do not
+use group, sample weight, decision, source timestamp, outcome, or candidate ID
+as prediction inputs. Evaluation of hypothetical suppression must preserve the
+accepted-alert baseline; rejected candidates are not historical executed trades.
+Strict numeric/categorical feature allowlists exclude free diagnostic text.
+Reports include per-index class counts, censored counts and chart coverage.
+The minimum-coverage gate is not production readiness, source authentication
+or an accuracy test. Actual model fit, independent calibration, walk-forward
+comparison and verified real session coverage are still pending.
