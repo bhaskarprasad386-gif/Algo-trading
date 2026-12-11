@@ -1,11 +1,44 @@
 """Alert-only orchestration for isolated NIFTY Weekly and BANKNIFTY Monthly samplers."""
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from .aggregation import SourceMinuteAggregator
 from .data_adapter import contract_identity, option_observation
 from .conditions import evaluate_strategy_a, evaluate_strategy_b, even_strikes
+from .session_notice import session_window
+
+
+def _publication_candidates(candidates, *, now, now_ns, spot_price):
+    """Publication only: keep calculations independent of the exchange clock.
+
+    Within one directional evaluation, use the closest qualified momentum
+    strike as the representative. Preserve all qualified strike identities in
+    its evidence; never select an unqualified leg. OI-wall events stay distinct.
+    """
+    window = session_window(now)
+    if window is None or not window[1] <= now_ns < window[2]:
+        return [], "MARKET_CLOSED"
+    if len({c.direction for c in candidates}) > 1:
+        return list(candidates), None
+    momentum = [c for c in candidates if c.strategy == "IV_VOLUME_MOMENTUM"]
+    others = [c for c in candidates if c.strategy != "IV_VOLUME_MOMENTUM"]
+    if not momentum:
+        return others, None
+    ranked = sorted(momentum, key=lambda c: (abs(c.strike - spot_price), c.strike))
+    representative = ranked[0]
+    if len(ranked) > 1:
+        representative = replace(representative, metadata={**representative.metadata,
+            "qualified_momentum_strikes": [
+                {"strike": c.strike, "option_type": c.option_type,
+                 "spot": c.spot, "premium": c.premium, "iv_change_points": c.iv_change_points,
+                 "volume_ratio": c.volume_ratio,
+                 "source_changes": c.metadata.get("checks", {}).get("change_timestamps_ns", {})}
+                for c in ranked
+            ], "qualified_momentum_count": len(ranked)})
+    return [representative, *others], None
 
 
 class IVEarlyEntryAlertEngine:
@@ -42,7 +75,8 @@ class IVEarlyEntryAlertEngine:
         previous = self._last_results.get(stream_id, {})
         result = {**previous, "state": "WATCH", "underlying": underlying,
                   "signals_allowed": False, "reason": reason, "accepted_alerts": [],
-                  "evaluated_at_ns": now_ns}
+                  "evaluated_at_ns": now_ns,
+                  "reason_counts": {}, "evaluation_diagnostics": {"status": "BLOCKED", "reason": reason}}
         self._last_results[stream_id] = result
         return result
 
@@ -160,9 +194,13 @@ class IVEarlyEntryAlertEngine:
 
         candidates: list[Any] = []
         reasons: list[str] = []
+        reason_counts = {"IV_VOLUME_MOMENTUM": Counter(), "OI_WALL_REJECTION": Counter()}
+        pair_count = 0
         for strike, pair in by_strike.items():
             if "CE" not in pair or "PE" not in pair:
+                reason_counts["IV_VOLUME_MOMENTUM"]["MISSING_CE_PE_PAIR"] += 1
                 continue
+            pair_count += 1
             ce = token_rows.get(pair["CE"], ())
             pe = token_rows.get(pair["PE"], ())
             for direction, target_type in (("BULLISH", "CE"), ("BEARISH", "PE")):
@@ -180,6 +218,7 @@ class IVEarlyEntryAlertEngine:
                     candidates.append(result.candidate)
                 elif result.reasons:
                     reasons.extend(result.reasons)
+                    reason_counts["IV_VOLUME_MOMENTUM"].update(result.reasons)
 
         # Select a persistent OI wall from three distinct source observations.
         # Observations may arrive at irregular intervals; timestamps are kept
@@ -208,6 +247,7 @@ class IVEarlyEntryAlertEngine:
             entry_quote = option_observation(current[entry_token]) if entry_token else None
             if entry_quote is None:
                 reasons.append("WAITING_FOR_FRESH_ENTRY_LEG_QUOTE")
+                reason_counts["OI_WALL_REJECTION"]["WAITING_FOR_FRESH_ENTRY_LEG_QUOTE"] += 1
                 continue
             result = evaluate_strategy_b(
                 now_ns=now_ns, expiry=expiry, spot_bars=bars,
@@ -220,6 +260,13 @@ class IVEarlyEntryAlertEngine:
                 candidates.append(result.candidate)
             elif result.reasons:
                 reasons.extend(result.reasons)
+                reason_counts["OI_WALL_REJECTION"].update(result.reasons)
+        qualified_count = len(candidates)
+        candidates, publication_block = _publication_candidates(
+            candidates, now=now, now_ns=now_ns, spot_price=live_spot_price,
+        )
+        if publication_block:
+            reasons.append(publication_block)
         # Persist only valid EARLY_ENTRY transitions; store enforces durable cooldown.
         persisted = []
         conflicts = []
@@ -256,6 +303,18 @@ class IVEarlyEntryAlertEngine:
                 for item in conflicts
             ],
             "reasons": sorted(set(reasons))[-20:],
+            "reason_counts": {name: dict(counts) for name, counts in reason_counts.items()},
+            "evaluation_diagnostics": {
+                "status": "EVALUATED", "publication_block": publication_block,
+                "spot_range_points": (max(b.high for b in bars[-15:]) - min(b.low for b in bars[-15:])) if bars else None,
+                "max_consolidation_points": max_consolidation_points,
+                "spot_sync_tolerance_points": spot_sync_tolerance_points,
+                "wall_tolerance_points": wall_tolerance_points,
+                "active_option_samples": len(current), "matched_pairs": pair_count,
+                "qualified_candidates": qualified_count, "publication_candidates": len(candidates),
+                "store_rejections": dict(Counter(str(item.get("reason") or "UNKNOWN")
+                    for item in persisted if not item.get("accepted"))),
+            },
             "completed_spot_bars": len(bars),
             "completed_option_contracts": len(token_rows),
             "evaluated_at_ns": now_ns,

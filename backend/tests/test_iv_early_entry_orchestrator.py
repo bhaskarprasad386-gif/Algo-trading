@@ -328,3 +328,51 @@ def test_new_roster_and_partial_snapshot_restore_only_new_contract_identities(mo
     assert evaluations
     assert all(len(item["ce"]) == len(item["pe"]) == 1
                and all(obs.expiry == new_exp for obs in (*item["ce"], *item["pe"])) for item in evaluations)
+
+
+def test_publication_closed_session_preserves_computation_but_admits_no_candidates():
+    from zoneinfo import ZoneInfo
+    from app.scanner.iv_skew_flip.alerts.orchestrator import _publication_candidates
+    from app.scanner.iv_skew_flip.alerts.models import AlertCandidate, AlertState
+    now = datetime(2026, 12, 11, 15, 40, tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamp = int(now.timestamp()) * 10**9
+    candidate = AlertCandidate("IV_VOLUME_MOMENTUM", "NIFTY", "2026-12-15",
+        25900, "BULLISH", "CE", AlertState.EARLY_ENTRY, stamp,
+        25920, 100, .3, 3, "qualified")
+    result, reason = _publication_candidates([candidate], now=now, now_ns=stamp, spot_price=25920)
+    assert result == []
+    assert reason == "MARKET_CLOSED"
+
+
+def test_same_evaluation_volume_strikes_are_grouped_without_losing_evidence():
+    from zoneinfo import ZoneInfo
+    from app.scanner.iv_skew_flip.alerts.orchestrator import _publication_candidates
+    from app.scanner.iv_skew_flip.alerts.models import AlertCandidate, AlertState
+    now = datetime(2026, 12, 11, 14, 31, tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamp = int(now.timestamp()) * 10**9
+    candidates = [
+        AlertCandidate("IV_VOLUME_MOMENTUM", "BANKNIFTY", "2026-12-29",
+            strike, "BULLISH", "CE", AlertState.EARLY_ENTRY, stamp,
+            64620, 100, .3, 3, "qualified")
+        for strike in (64500, 64600, 64700)
+    ]
+    result, reason = _publication_candidates(candidates, now=now, now_ns=stamp, spot_price=64620)
+    assert reason is None
+    assert len(result) == 1 and result[0].strike == 64600
+    assert result[0].metadata["qualified_momentum_count"] == 3
+    assert {item["strike"] for item in result[0].metadata["qualified_momentum_strikes"]} == {64500, 64600, 64700}
+
+
+def test_conflicting_directions_are_not_arbitrarily_grouped_into_entry():
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+    from app.scanner.iv_skew_flip.alerts.orchestrator import _publication_candidates
+    from app.scanner.iv_skew_flip.alerts.models import AlertCandidate, AlertState
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamp = int(now.timestamp()) * 10**9
+    buy = AlertCandidate("IV_VOLUME_MOMENTUM", "BANKNIFTY", "2026-12-29",
+        64600, "BULLISH", "CE", AlertState.EARLY_ENTRY, stamp,
+        64620, 100, .3, 3, "qualified")
+    sell = replace(buy, direction="BEARISH", option_type="PE")
+    result, reason = _publication_candidates([buy, sell], now=now, now_ns=stamp, spot_price=64620)
+    assert result == [buy, sell] and reason is None

@@ -796,7 +796,13 @@ class IVSkewFlipRuntime:
             quotes, spot.price, now, now_ns, config, previous_diff,
         )
         if flip.value is not None and flip.status != "WAITING":
-            self._previous_atm_iv_diff[symbol] = flip.value
+            # Keep the last confirmed side through the neutral hysteresis band.
+            # A gradual -gap -> neutral -> +gap traversal must trigger once.
+            # ATM/roster changes already clear this anchor.
+            if abs(flip.value) >= config.min_flip_gap_iv_points:
+                self._previous_atm_iv_diff[symbol] = flip.value
+            elif previous_diff is None:
+                self._previous_atm_iv_diff.pop(symbol, None)
             self._previous_atm_strike[symbol] = atm_strike
         elif previous_diff is None:
             self._previous_atm_iv_diff.pop(symbol, None)
