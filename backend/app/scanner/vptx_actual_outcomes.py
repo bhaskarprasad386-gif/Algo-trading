@@ -58,7 +58,11 @@ class ObserverScanner(LiveScanner):
                          else "QUOTE_ANTICIPATION_RESEARCH" if candidate["lifecycle_reason"] == "QUOTE_ANTICIPATION_RESEARCH"
                          else "SPOT_LED_TRANSFER_RESEARCH" if candidate["lifecycle_reason"] == "SPOT_LED_TRANSFER_RESEARCH"
                          else "BASELINE_ARMED")
+                frozen=((candidate.get("anchor") or {}).get("calibration") or {}).get("corridor_research")
+                if frozen and frozen["status"]=="EXTENDED_PREARM":
+                    route="ADAPTIVE_CORRIDOR_RESEARCH"
                 entries.append({**e, "route": route,
+                                **({"frozen_corridor":frozen} if frozen else {}),
                                 **({"spot_led_transfer":candidate["spot_led_transfer"]}
                                    if route=="SPOT_LED_TRANSFER_RESEARCH" else {})})
             self.batch[symbol].append((observation_key(row), timestamp(row), row["price"], entries))
