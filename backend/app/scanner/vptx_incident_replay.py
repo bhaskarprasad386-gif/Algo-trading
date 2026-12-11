@@ -11,6 +11,7 @@ from app.scanner.vptx_adaptive_geometry import calibrate_geometry
 from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_adaptive_research import POLICIES, research_candidates
 from app.scanner.vptx_arrival_recovery import _compact_payload
+from app.scanner.vptx_quote_research import POLICY, quote_armed_entry_reason, volume_provenance
 from app.scanner.vptx_live_worker import (
     LiveScanner, classify_interval, observation_key, timestamp, valid_latest, quote_valid, MIN_TICKS,
 )
@@ -45,6 +46,8 @@ def candidates(ticks, name):
 
 def replay(rows, symbol, start_ns, end_ns, names=NAMES):
     scanners = {n:LiveScanner() for n in names}
+    if POLICY in scanners:
+        scanners[POLICY]._armed_entry_reason = quote_armed_entry_reason
     stats = {n:Counter() for n in names}
     buckets = {n:defaultdict(Counter) for n in names}
     entries = {n:[] for n in names}
@@ -86,6 +89,8 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
         prev = row
         in_window = start_ns <= source < end_ns
         quality["incident_rows" if in_window else "warmup_rows"] += 1
+        if in_window and ticks:
+            quality["volume:"+volume_provenance(ticks[-1])] += 1
         if len(ticks) < MIN_TICKS:
             continue
         minute = datetime.fromtimestamp(stamp/1000,IST).strftime("%H:%M")
@@ -139,6 +144,7 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                 item = {"source_IST":datetime.fromtimestamp(stamp/1000,IST).isoformat(),
                         "direction":d,"pattern":c["pattern"],"price":row["price"],
                         "invalidation":out["invalidation_price"],"no_chase":out["entry_limit"],
+                        "route":out.get("lifecycle_reason") or "BASELINE_ARMED",
                         "outcome":"censored_end"}
                 if risk<=0:
                     count["invalid_geometry"] += 1
