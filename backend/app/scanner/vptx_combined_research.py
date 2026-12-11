@@ -1,6 +1,7 @@
 """Predeclared combined research policy, independent of production services."""
 from app.scanner.vptx_adaptive_geometry import calibrate_geometry
 from app.scanner.vptx_early_entry import early_candidates, FAST_TICKS
+from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_adaptive_research import (adaptive_micro_count, gradual_exhaustion,
     independent_geometry, LONG_SLOW, LONG_FAST, LONG_CONTEXT)
 from app.scanner.vptx_corridor_research import annotate as corridor
@@ -25,16 +26,28 @@ def bounded_calibration(slow, price):
 
 
 
-def combined_candidates(ticks):
-    """Fixed pipeline, never choose the best detector after seeing outcomes."""
-    narrow=early_candidates(ticks,micro_ticks=adaptive_micro_count(ticks),
-                            calibrator=bounded_calibration)
-    if len(ticks)>=LONG_SLOW+LONG_FAST:
+def combined_candidates(ticks, *, selective=True):
+    """Fixed pipeline, never choose the best detector after seeing outcomes.
+
+    selective=False retains the prior full-pattern materialization as a
+    detached semantic/performance reference. No cross-observation cache.
+    """
+    long_ready=len(ticks)>=LONG_SLOW+LONG_FAST
+    micro=adaptive_micro_count(ticks)
+    narrow=early_candidates(ticks,micro_ticks=micro,calibrator=bounded_calibration,
+        patterns=PATTERNS[1:] if selective and long_ready else None)
+    if long_ready:
         wide=early_candidates(ticks,context_ticks=LONG_CONTEXT,slow_ticks=LONG_SLOW,
-            fast_ticks=LONG_FAST,micro_ticks=adaptive_micro_count(ticks,maximum=FAST_TICKS),
-            swing_geometry=gradual_exhaustion,calibrator=bounded_calibration)
-        swing={c["direction"]:c for c in wide if c["pattern"]=="SWING_EXHAUSTION"}
-        narrow=[swing[c["direction"]] if c["pattern"]=="SWING_EXHAUSTION" else c for c in narrow]
+            fast_ticks=LONG_FAST,micro_ticks=micro if selective else adaptive_micro_count(ticks,maximum=FAST_TICKS),
+            swing_geometry=gradual_exhaustion,calibrator=bounded_calibration,
+            patterns=PATTERNS[:1] if selective else None)
+        if selective:
+            chosen={(c["direction"],c["pattern"]):c for c in narrow}
+            chosen.update({(c["direction"],c["pattern"]):c for c in wide})
+            narrow=[chosen[direction,pattern] for direction in ("BUY","SELL") for pattern in PATTERNS]
+        else:
+            swing={c["direction"]:c for c in wide if c["pattern"]=="SWING_EXHAUSTION"}
+            narrow=[swing[c["direction"]] if c["pattern"]=="SWING_EXHAUSTION" else c for c in narrow]
     # Independent geometry may move the extreme used by the corridor cap.
     # Rebase the impulse to that same extreme, preserving the prior peak.
     adjusted=[]
