@@ -7,7 +7,8 @@ from pathlib import Path
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from app.scanner.vptx_adaptive_geometry import calibrate_geometry
+from app.scanner.vptx_combined_research import (POLICY as COMBINED_POLICY, CombinedScanner,
+    combined_candidates, bounded_calibration)
 from app.scanner.vptx_arbitration_research import arbitrate, record_decision, assert_accounting
 from app.scanner.vptx_actual_outcomes import OutcomeStudy, HORIZONS
 from app.scanner.vptx_early_entry import early_candidates
@@ -21,23 +22,12 @@ from app.scanner.vptx_live_worker import (
 
 IST = ZoneInfo("Asia/Kolkata")
 MAX_ROWS = 50000
-NAMES = ("baseline", "spread_cap", *POLICIES, "spread_cap_gradual", RETEST_POLICY)
-
-
-def bounded_calibration(slow, price):
-    """Mirror #943's 2x price-noise spread cap, holding other inputs fixed."""
-    c = calibrate_geometry(slow, price)
-    price_unit = max(.05, c["typical_move"], price*.000005)
-    spread = min(c["typical_spread"], 2*price_unit)
-    unit = max(price_unit, spread)
-    scale = unit / c["unit"]
-    return {**c, "unit":unit, "pivot_margin":c["pivot_margin"]*scale,
-            "invalidation_buffer":c["invalidation_buffer"]*scale,
-            "price_noise_unit":price_unit, "effective_geometry_spread":spread,
-            "spread_geometry_capped":c["typical_spread"]>spread}
+NAMES = ("baseline", "spread_cap", *POLICIES, "spread_cap_gradual", RETEST_POLICY, COMBINED_POLICY)
 
 
 def candidates(ticks, name):
+    if name==COMBINED_POLICY:
+        return combined_candidates(ticks)
     if name in ("baseline",RETEST_POLICY):
         return early_candidates(ticks)
     if name == "spread_cap":
@@ -48,7 +38,7 @@ def candidates(ticks, name):
 
 
 def replay(rows, symbol, start_ns, end_ns, names=NAMES):
-    scanners = {n:RetestScanner() if n==RETEST_POLICY else LiveScanner() for n in names}
+    scanners = {n:CombinedScanner() if n==COMBINED_POLICY else RetestScanner() if n==RETEST_POLICY else LiveScanner() for n in names}
     if POLICY in scanners:
         scanners[POLICY]._armed_entry_reason = quote_armed_entry_reason
     stats = {n:Counter() for n in names}
@@ -197,6 +187,7 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
              "five_minute":{b:dict(c) for b,c in sorted(buckets[n].items())},
              "first_100_entries":entries[n],"unified_arbitration":group_reports[n]} for n in names},
             "accepted_arrival_parity":False,"advanced_direct_enabled":False,
+            "combined_spot_context_enabled":False,
             "external_notifications_sent":False,"orders_enabled":False}
 
 
