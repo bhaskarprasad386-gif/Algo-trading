@@ -2045,11 +2045,91 @@ class IVSkewFlipRuntime:
             else:
                 self._telegram_wakeup.wait(1.0)
 
+    def _future_probe_markers(self):
+        """Best-effort change hint from existing accepted futures references.
+
+        No lifecycle scan, payload decoding, history traversal, callback or
+        broker I/O. A busy state lock is a missed hint, never a lost quote.
+        Authoritative roster/expiry/session checks still run at evaluation.
+        """
+        reader = getattr(getattr(self.shared_runner, "state", None), "try_export_latest", None)
+        if not callable(reader):
+            return None
+        contracts = tuple(self._future_contracts)
+        expected = {f"NFO:NFO:{c.token}": c.underlying for c in contracts
+                    if c.underlying in ("NIFTY", "BANKNIFTY")}
+        if not expected:
+            return None
+        capture = reader(tuple(expected))
+        if capture is None:
+            return None
+        records, failed = capture
+        if failed:
+            return None
+        markers = {}
+        for record in records:
+            key = record.instrument.value
+            underlying = expected.get(key)
+            if (underlying is None or record.underlying != underlying
+                    or record.instrument_type.value != "future"
+                    or type(record.timestamp_ns) is not int or record.timestamp_ns <= 0
+                    or record.exchange_timestamp_ns != record.timestamp_ns):
+                continue
+            markers[underlying] = (key, record.expiry, record.timestamp_ns,
+                record.provider_session_id, record.provider_sequence_number,
+                record.ltp, record.volume, record.oi, record.bid, record.ask,
+                record.bid_qty, record.ask_qty)
+        return markers
+
+    def _queue_future_changes(self, baseline, latest):
+        if baseline is None or latest is None:
+            return False
+        changed = False
+        for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+            marker = latest.get(config.symbol)
+            previous = baseline.get(config.symbol)
+            # A roster replacement must pass regular universe maintenance.
+            # Equal exchange timestamps can still carry changed depth/volume.
+            if (marker is None or previous is None or marker[:2] != previous[:2]
+                    or marker[2] < previous[2] or marker == previous):
+                continue
+            sampler = self._samplers.get(stream_id)
+            if sampler is not None:
+                self._request_alert_wakeup(stream_id, sampler)
+                changed = True
+        return changed
+
+    def _wait_for_alert_trigger(self, deadline, baseline):
+        """Wait on sampler notifications or bounded read-only futures hints."""
+        window = session_window(self.clock_datetime())
+        now_ns = self.clock_ns()
+        probe = baseline is not None and window is not None and window[1] <= now_ns < window[2]
+        if not probe:
+            return self._alert_wakeup.wait(max(0., deadline-monotonic()))
+        while not self._stop.is_set():
+            remaining = deadline-monotonic()
+            if remaining <= 0:
+                return self._alert_wakeup.is_set()
+            if self._alert_wakeup.wait(min(.1, remaining)):
+                return True
+            # Never schedule new work inside the regular maintenance margin.
+            if deadline-monotonic() <= .1:
+                return self._alert_wakeup.is_set()
+            if self._queue_future_changes(baseline, self._future_probe_markers()):
+                return True
+        return False
+
     def _run(self) -> None:
         next_run = monotonic()
         while not self._stop.is_set():
+            baseline = None
             if self.shared_runner is not None:
                 self._take_alert_wakeups()
+                try:
+                    baseline = self._future_probe_markers()
+                except Exception:
+                    # Optional hint cannot interfere with ordinary refresh.
+                    pass
             try:
                 self.refresh_once()
                 with self._lock:
@@ -2063,7 +2143,11 @@ class IVSkewFlipRuntime:
             next_run += self.refresh_seconds
             delay = max(0.0, next_run - monotonic())
             if self.shared_runner is not None and delay > 0:
-                if self._alert_wakeup.wait(delay):
+                try:
+                    triggered = self._wait_for_alert_trigger(next_run, baseline)
+                except Exception:
+                    triggered = self._alert_wakeup.wait(max(0., next_run-monotonic()))
+                if triggered:
                     if self._stop.is_set():
                         break
                     # At most one extra alert-only cycle between full refreshes.
