@@ -59,7 +59,7 @@ class QualifiedSetupResearch:
             and type(spot_timestamp_ns) is int and 0 < spot_timestamp_ns <= now_ns
             and type(spot_price) in (int, float) and isfinite(spot_price) and spot_price > 0
             and structure.get("spot") == spot_price and structure.get("spot_timestamp_ns") == spot_timestamp_ns
-            and publication_block is None)
+            and publication_block in (None, "FUTURES_DIRECTION_CONFLICT"))
         for candidate, key in zip(qualified, all_keys):
             if key in decisions:
                 decision, reason, event_id = decisions[key]

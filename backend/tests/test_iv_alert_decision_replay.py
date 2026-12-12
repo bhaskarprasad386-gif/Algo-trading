@@ -248,7 +248,8 @@ def test_shadow_offer_failure_does_not_change_durable_replay_alerts(monkeypatch)
     assert report["private_outbox_rows"]==baseline["private_outbox_rows"]==1
 
 
-def test_real_iv_publication_uses_combined_futures_before_outbox():
+@pytest.mark.parametrize("missing_oi", [False, True])
+def test_real_iv_publication_uses_combined_futures_before_outbox(missing_oi):
     from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
     from types import SimpleNamespace
     for sign in (-1,1):
@@ -260,7 +261,7 @@ def test_real_iv_publication_uses_combined_futures_before_outbox():
             price=25910+sign*7*i
             context=engine.update(underlying="NIFTY",token="101",expiry="2026-12-29",
                 quote={"underlying":"NIFTY","expiry":"2026-12-29","timestamp_ns":stamp,
-                       "price":price,"oi":1000-i*10,"volume":volume,
+                       "price":price,"oi":None if missing_oi else 1000-i*10,"volume":volume,
                        "bid":price-1,"ask":price+1,
                        "bid_qty":75 if sign>0 else 25,"ask_qty":25 if sign>0 else 75},
                 spot=SimpleNamespace(price=25900.,timestamp_ns=stamp),now_ns=stamp)
@@ -270,7 +271,11 @@ def test_real_iv_publication_uses_combined_futures_before_outbox():
             assert report["private_outbox_rows"]==0
             assert not report["events"]
             assert report["qualified_setup_research"]["decisions"]=={"PUBLICATION_BLOCKED":1}
-            assert report["qualified_setup_research"]["rows"][0]["decision_reason"]=="FUTURES_DIRECTION_CONFLICT"
+            row=report["qualified_setup_research"]["rows"][0]
+            assert row["decision_reason"]=="FUTURES_DIRECTION_CONFLICT"
+            # A blocked valid native candidate still needs outcome measurement
+            # to assess the false-veto rate; it is not an off-market setup.
+            assert row["outcomes"]["5"]["signed_move_bps"] > 0
         else:
             assert report["private_outbox_rows"]==1 and len(report["events"])==1
         assert report["telegram_sent"]==0

@@ -225,9 +225,9 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
     This function cannot create an alert or resolve competing native signals.
     """
     result = {"policy": COMBINED_POLICY, "label": "UNAVAILABLE", "direction": None}
-    flow = context.get("market_flow") or {}
-    points = flow.get("decision_points")
     try:
+        flow = context.get("market_flow") or {}
+        points = flow.get("decision_points")
         day = _day(now_ns)
         if (context.get("underlying") != underlying or context.get("session_date") != day
                 or not isinstance(context.get("future_token"), str) or not context["future_token"]
@@ -264,7 +264,10 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
                 or flow.get("source_timestamp_ns") != stamps[-1]):
             return result
         latest = context.get("latest")
-        if latest is not None and (latest.get("future_timestamp_ns") != stamps[-1]
+        if latest is None:
+            if context.get("status") != "FUTURES_OI_UNAVAILABLE" or ois[-1] is not None:
+                return result
+        elif (latest.get("future_timestamp_ns") != stamps[-1]
                 or latest.get("future_price") != prices[-1] or latest.get("oi") != ois[-1]):
             return result
         # Require a causal current spot, not a maximum age or pair-skew gate.
