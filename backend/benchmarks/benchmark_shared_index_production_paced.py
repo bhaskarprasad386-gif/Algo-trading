@@ -496,6 +496,13 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "max_commit_batch": recorder["max_batch_size"],
                     "coalesced_frames": recorder["commit_coalesced_frames"],
                     "append_fsyncs": recorder["append_fsync_count"],
+                    "append_collection_window_ms": (
+                        round(recorder["append_batch_wait_seconds"] * 1000, 3)
+                        if recorder.get("append_batch_wait_seconds") is not None else None),
+                    "append_frames_per_fsync": (
+                        round(recorder["spool_appended"] / recorder["append_fsync_count"], 3)
+                        if recorder["append_fsync_count"] and "spool_appended" in recorder else None),
+                    "append_max_group_frames": recorder.get("max_spool_append_batch_size"),
                     "replay_read_pages": recorder["replay_pages_read"],
                     "replay_read_max_ms": round(recorder["replay_read_max_ns"] / 1e6, 3),
                     "replay_isolation": recorder["spool"]["replay_isolation"],
