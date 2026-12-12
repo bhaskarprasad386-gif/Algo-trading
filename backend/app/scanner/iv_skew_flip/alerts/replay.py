@@ -32,6 +32,7 @@ from .research_features import captured_futures_context, accepted_signal_feature
 from .research_dataset import QualifiedSetupResearch
 from .research_chart import ChartHistory, load_chart_history
 from .research_labels import load_label_policy
+from .move_audit import observed_move_audit, validate_move_bps
 
 IST = ZoneInfo("Asia/Kolkata")
 NS = 1_000_000_000
@@ -202,7 +203,7 @@ def _elapsed_outcome_report(references, spot_tapes):
 
 
 def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, chart_history=None,
-                  label_policy=None):
+                  label_policy=None, move_audit_bps=None):
     """Run the real alert engine + real persistence in a private transient DB.
 
     One session, complete arrival-order frame input, no sampler/runtime gate
@@ -215,6 +216,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
         raise ValueError("chart history requires qualified candidate research")
     if label_policy is not None and not research_candidates:
         raise ValueError("label policy requires qualified candidate research")
+    if move_audit_bps is not None:
+        move_audit_bps = validate_move_bps(move_audit_bps)
     chart = None
     db = create_engine("sqlite:///:memory:")
     try:
@@ -343,6 +346,9 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
                     "evaluation_wall_ms_p95":ordered[ceil(.95*len(ordered))-1],
                     "evaluation_wall_ms_max":ordered[-1],"replay_process_cpu_ms":cpu_ms}}
         report["elapsed_outcome_audit"] = _elapsed_outcome_report(elapsed_references, spot_tapes)
+        if move_audit_bps is not None:
+            report["observed_move_audit"] = observed_move_audit(
+                spot_tapes, elapsed_references, barrier_bps=move_audit_bps)
         if research is not None:
             report["qualified_setup_research"] = research.report()
             if report["qualified_setup_research"]["decisions"].get("ACCEPTED",0) != len(events):
@@ -384,6 +390,8 @@ def main():
                         help="include bounded qualified setup features and later observed outcomes")
     parser.add_argument("--chart-history",help="optional pre-session EOD chart manifest JSON")
     parser.add_argument("--label-policy",help="explicit offline directional barrier policy JSON")
+    parser.add_argument("--move-audit-bps", type=float,
+                        help="explicit offline price displacement barrier in basis points")
     args = parser.parse_args()
     chart = load_chart_history(args.chart_history) if args.chart_history else None
     labels = load_label_policy(args.label_policy) if args.label_policy else None
@@ -392,12 +400,12 @@ def main():
         with verified_tape(args.frames,_decode) as (frames,evidence):
             report = replay_frames(frames,max_frames=args.max_frames,
                                    research_candidates=args.research_candidates,chart_history=chart,
-                                   label_policy=labels)
+                                   label_policy=labels,move_audit_bps=args.move_audit_bps)
             report["tape_verification"]=evidence
     else:
         report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames,
                                research_candidates=args.research_candidates,chart_history=chart,
-                               label_policy=labels)
+                               label_policy=labels,move_audit_bps=args.move_audit_bps)
     print(json.dumps(report,sort_keys=True,allow_nan=False))
 
 

@@ -683,3 +683,20 @@ intrahorizon extremes or real buying aggressor identity. This measures
 accepted replay alerts only, not all missed moves, false-alert rates,
 execution P&L, or production accuracy. No live freshness gate, signal
 threshold, runtime worker or broker request is changed.
+
+
+## Independent observed-move inventory (opt-in)
+
+Add `--move-audit-bps 10` to the existing replay command to inspect a
+research-only displacement barrier (10 bps is an example, not a calibrated
+default). Each index is evaluated in nonoverlapping 60-second windows
+anchored at the first observed spot. A window is censored if the supplied
+spot tape does not bracket its end or an observed interval exceeds five
+seconds. Within covered windows the first sampled crossing in each
+direction is identified independently of the scanner. The first accepted
+same-direction replay decision inside that window is matched as before,
+at, after the crossing, or no matched alert. Both directions can cross
+in a whipsaw window. Boundary selection is an explicit research choice;
+these are not all market moves, true move onset, aggressor identity,
+Telegram delivery timing or certified false-negative rates. No live
+calculation, score, freshness restriction or alert decision is changed.

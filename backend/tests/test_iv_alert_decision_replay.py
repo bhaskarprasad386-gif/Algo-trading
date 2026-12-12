@@ -397,3 +397,46 @@ def test_elapsed_audit_excludes_pre_decision_source_and_mirrors_bearish():
     assert outcome["observed_mfe_points"] == 10
     assert outcome["directional_move_points"] == 10
     assert audit["events"][0]["outcomes"]["60"]["reason"] == "NO_OBSERVED_ENDPOINT"
+
+
+def test_independent_observed_moves_classify_before_after_and_unmatched():
+    from app.scanner.iv_skew_flip.alerts.move_audit import observed_move_audit
+    tape = []
+    for anchor in (0, 65, 130):
+        tape.extend((START+(anchor+i)*NS, 25000.+(30 if i>=20 else 0))
+                    for i in range(0,61,5))
+    refs = [{"underlying":"NIFTY","direction":"BULLISH","decision_ns":START+10*NS,"event_id":1},
+            {"underlying":"NIFTY","direction":"BULLISH","decision_ns":START+90*NS,"event_id":2},
+            {"underlying":"NIFTY","direction":"BEARISH","decision_ns":START+140*NS,"event_id":3}]
+    result = observed_move_audit({"NIFTY":tape,"BANKNIFTY":[]},refs,barrier_bps=10)
+    counts = result["indices"]["NIFTY"]
+    assert counts["covered_windows"]==counts["observed_crossings"]==3
+    assert counts["before_crossing"]==counts["after_crossing"]==counts["no_matched_alert"]==1
+    assert [row["lead_seconds_to_observed_crossing"] for row in result["moves"]]==[10,-5,None]
+    assert not result["true_missed_move_rate_certified"]
+
+
+def test_observed_move_audit_censors_gaps_and_preserves_native_replay():
+    from app.scanner.iv_skew_flip.alerts.move_audit import observed_move_audit
+    sparse = [(START,64600.),(START+30*NS,64400.),(START+60*NS,64300.)]
+    result = observed_move_audit({"NIFTY":[],"BANKNIFTY":sparse},[],barrier_bps=10)
+    assert not result["moves"]
+    assert result["indices"]["BANKNIFTY"]["censored_reasons"]=={"OBSERVATION_GAP":1}
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    baseline=replay_frames(rows)
+    audited=replay_frames(rows,move_audit_bps=10)
+    assert audited["events"]==baseline["events"]
+    assert audited["private_outbox_rows"]==baseline["private_outbox_rows"]
+    assert "observed_move_audit" in audited and "observed_move_audit" not in baseline
+    with pytest.raises(ValueError,match="move audit barrier"):
+        replay_frames(rows,move_audit_bps=0)
+
+
+def test_observed_move_audit_counts_both_directions_and_exact_crossing():
+    from app.scanner.iv_skew_flip.alerts.move_audit import observed_move_audit
+    tape=[(START+i*NS, 64600.+(-100 if 10<=i<30 else 100 if i>=30 else 0))
+          for i in range(0,61,5)]
+    refs=[{"underlying":"BANKNIFTY","direction":"BEARISH","decision_ns":START+10*NS,"event_id":4}]
+    result=observed_move_audit({"NIFTY":[],"BANKNIFTY":tape},refs,barrier_bps=10)
+    assert [m["matching_status"] for m in result["moves"]]==["AT_CROSSING","NO_MATCHED_ALERT"]
+    assert result["indices"]["BANKNIFTY"]["observed_crossings"]==2
