@@ -649,15 +649,26 @@ def test_batch_profiling_callbacks_run_after_process_lock_is_released(tmp_path):
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     coordinator = SQLiteArrivalSequenceCoordinator(path, profile_callback=profile)
-    result = coordinator.run_serialized_batch(
-        source="shared-index-runner",
-        timeframe="tick",
-        count=3,
-        operation=lambda sequences: sequences,
-    )
+    try:
+        result = coordinator.run_serialized_batch(
+            source="shared-index-runner",
+            timeframe="tick",
+            count=3,
+            operation=lambda sequences: sequences,
+        )
 
-    assert len(result) == 3
-    assert observed_phases == ["lock_wait", "sequence_ledger", "event_operation", "lock_hold"]
+        assert result == (1, 2, 3)
+        # The callback only appends after acquiring the separate advisory
+        # lock. Missing phases therefore still fail if *any* callback was
+        # swallowed by the observational profiler's exception boundary.
+        assert observed_phases == [
+            "lock_wait", "sequence_ledger", "event_operation", "lock_hold",
+            "sequence_ledger_mutex_wait", "sequence_ledger_begin",
+            "sequence_ledger_statement", "sequence_ledger_commit",
+        ]
+        assert coordinator.latest_reserved_sequence(source="shared-index-runner", timeframe="tick") == 3
+    finally:
+        coordinator.close()
 
 
 def test_live_journal_enforces_full_wal_durability_and_avoids_idle_legacy_writer(tmp_path):

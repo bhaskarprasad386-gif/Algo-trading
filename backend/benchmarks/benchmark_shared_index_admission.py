@@ -47,6 +47,8 @@ def _worker(
     phase_samples: dict[str, list[float]] = {
         "lock_wait": [], "sequence_ledger": [],
         "event_operation": [], "event_shard_write": [], "lock_hold": [],
+        "sequence_ledger_mutex_wait": [], "sequence_ledger_begin": [],
+        "sequence_ledger_statement": [], "sequence_ledger_commit": [],
     }
     sample_lock = Lock()
 
