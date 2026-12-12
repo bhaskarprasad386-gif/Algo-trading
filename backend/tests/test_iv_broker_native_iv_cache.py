@@ -698,3 +698,21 @@ def test_sample_receipt_verifies_exact_value_and_independent_clock(tmp_path):
                 replace(sample,token="wrong"),replace(sample,native_iv_capture_digest=None)):
         with pytest.raises(NativeIVCaptureError):
             verify_native_sample_receipt(bad,store)
+
+
+def test_native_iv_capture_timing_is_observational_and_tracks_completed_requests():
+    universe=make_universe()
+    clock=[1_000_000_000_000]
+    client=FakeGreeksClient(greek_rows(universe))
+    cache=AngelOneBrokerIVCache(client=client,clock_ns=lambda:clock[0])
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    clock[0]+=35_000_000_000
+    cache._fetch("NIFTY_WEEKLY",universe)
+    chain=cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert chain["capture_interval_ms"]==35000
+    assert chain["last_completed_at_ns"]==clock[0]
+    assert chain["last_request_duration_ms"]>=0
+    assert chain["capture_timestamp_provenance"]=="LOCAL_REST_RESPONSE_CAPTURE_NOT_EXCHANGE_TIME"
+    assert len(client.calls)==2
+    assert cache.enrich("NIFTY_WEEKLY",live_quotes(universe,clock[0]),clock[0]+180_000_000_000) is not None

@@ -339,3 +339,18 @@ def test_wakeup_does_not_bypass_provider_pause(monkeypatch):
     monkeypatch.setattr(rt,"_process_session_notice",forbidden)
     rt._run_telegram_notifications()
     assert waits==[1.0]
+
+
+def test_native_alert_latency_diagnostics_do_not_gate_old_observations():
+    rt=IVSkewFlipRuntime(instrument_master=None,clock_ns=lambda:NS,clock_datetime=lambda:NOW)
+    row=SimpleNamespace(iv_source="ANGEL_ONE",iv=12.0,iv_timestamp_ns=NS-90_000_000_000,
+                        source_timestamp_ns=NS-2_000_000_000)
+    rt._early_entry_alerts=SimpleNamespace(evaluate=lambda **kw:{"accepted_alerts":[{"accepted":True,"event_id":1}]})
+    result=rt._evaluate_native_alert(underlying="NIFTY",sampler_snapshot={"live_samples":[row]},
+        now_ns=NS,spot=SpotSnapshot(25000,NS-1_000_000_000),
+        futures_context={"market_flow":{"source_timestamp_ns":NS-3_000_000_000}})
+    timing=rt._native_alert_timing["NIFTY"]
+    assert result["accepted_alerts"][0]["accepted"]
+    assert timing["oldest_native_iv_capture_age_ms"]==90000
+    assert timing["futures_source_age_ms"]==3000
+    assert timing["accepted_alerts"]==1 and timing["age_authorization"]=="DIAGNOSTIC_ONLY"

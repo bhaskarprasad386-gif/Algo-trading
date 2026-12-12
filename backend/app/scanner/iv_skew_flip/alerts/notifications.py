@@ -313,7 +313,20 @@ class TelegramOutboxWorker:
         # A lifecycle change after dispatch authorization cannot retract an
         # HTTP request already being issued; the database check above defines
         # the ordering boundary and minimizes that unavoidable network race.
+        send_started_ns = monotonic_ns()
         final_status, error, retry_after_seconds = delivery_outcome(sender, payload)
+        send_finished_ns = monotonic_ns()
+        observed = payload.get("observed_at_ns")
+        delivery_timing = {
+            "claim_to_dispatch_ms": round(max(0, send_started_ns-claim_started_ns)/1e6, 3),
+            "http_attempt_duration_ms": round(max(0, send_finished_ns-send_started_ns)/1e6, 3),
+            "observation_to_dispatch_ms": (
+                round((now_ns+max(0,send_started_ns-claim_started_ns)-observed)/1e6, 3)
+                if type(observed) is int and 0 < observed <= now_ns else None),
+            "observation_to_response_ms": (
+                round((now_ns+max(0,send_finished_ns-claim_started_ns)-observed)/1e6, 3)
+                if type(observed) is int and 0 < observed <= now_ns else None),
+        }
 
         session = self.session_factory()
         try:
@@ -352,7 +365,8 @@ class TelegramOutboxWorker:
                 next_attempt_ns = max(next_attempt_ns, now_ns + retry_delay_ns(1, self.base_retry_ns, retry_after_seconds))
             return {"processed": True, "status": persisted_status, "outbox_id": claimed_id,
                     "underlying": payload.get("underlying"), "event_id": payload.get("event_id"),
-                    "error": error or None, "next_attempt_ns": next_attempt_ns}
+                    "error": error or None, "next_attempt_ns": next_attempt_ns,
+                    "delivery_timing": delivery_timing}
         finally:
             session.close()
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from threading import Event, RLock, Thread
-from time import monotonic, time_ns
+from time import monotonic, monotonic_ns, time_ns
 from uuid import uuid4
 from typing import Any, Callable
 
@@ -172,6 +172,7 @@ class AngelOneBrokerIVCache:
     def _fetch(self, stream_id: str, universe: Any, generation: int | None = None) -> None:
         key = (str(universe.underlying).upper(), str(universe.expiry))
         attempted_at = self.clock_ns()
+        request_started = monotonic_ns()
         with self._lock:
             current_generation = self._roster_generation.get(stream_id)
             if generation is None:
@@ -252,6 +253,11 @@ class AngelOneBrokerIVCache:
                     "captured_at_ns": captured if staged else None,
                     "last_success_at_ns": captured if staged else previous_status.get("last_success_at_ns"),
                     "last_attempt_at_ns": attempted_at,
+                    "last_completed_at_ns": captured,
+                    "last_request_duration_ms": round(max(0, monotonic_ns()-request_started)/1e6, 3),
+                    "capture_interval_ms": (round((captured-previous_status["last_success_at_ns"])/1e6, 3)
+                        if staged and type(previous_status.get("last_success_at_ns")) is int
+                        and captured >= previous_status["last_success_at_ns"] else None),
                     "request_in_flight": False,
                     "consecutive_failures": 0 if staged else int(previous_status.get("consecutive_failures", 0)) + 1,
                     "response_rows": len(rows),
@@ -289,6 +295,8 @@ class AngelOneBrokerIVCache:
                     "expected_contracts": len(universe.contracts),
                     "fresh_contracts": 0,
                     "error": type(exc).__name__,
+                    "last_completed_at_ns": self.clock_ns(),
+                    "last_request_duration_ms": round(max(0, monotonic_ns()-request_started)/1e6, 3),
                     "request_in_flight": False,
                     "consecutive_failures": int(previous_status.get("consecutive_failures", 0)) + 1,
                     **details,
@@ -444,6 +452,10 @@ class AngelOneBrokerIVCache:
             status["available_contracts"] = len(available_items)
             status["missing_contracts"] = max(0, expected - len(available_items))
             status["age_ms"] = age_ms
+            attempt = status.get("last_attempt_at_ns")
+            status["in_flight_age_ms"] = (round((now-attempt)/1e6, 3)
+                if status.get("request_in_flight") and type(attempt) is int and 0 < attempt <= now else None)
+            status["capture_timestamp_provenance"] = "LOCAL_REST_RESPONSE_CAPTURE_NOT_EXCHANGE_TIME"
             if previous_status == "ERROR":
                 status["status"] = "DEGRADED" if fresh_items else "ERROR"
             elif not available_items:

@@ -254,6 +254,7 @@ class IVSkewFlipRuntime:
         self._pending_alert_samplers: dict[str, Any] = {}
         self._last_native_inputs: dict[str, tuple] = {}
         self._expedited_alert_cycles = 0
+        self._native_alert_timing: dict[str, dict[str, Any]] = {}
         self._thread: Thread | None = None
         self._telegram_thread: Thread | None = None
         self._rows_by_stream: dict[str, tuple[dict[str, Any], ...]] = {}
@@ -419,6 +420,7 @@ class IVSkewFlipRuntime:
             self._pending_alert_samplers.clear()
             self._last_native_inputs.clear()
             self._expedited_alert_cycles = 0
+            self._native_alert_timing.clear()
             self._thread = Thread(
                 target=self._run,
                 name="iv-skew-flip-universe-refresh",
@@ -1094,7 +1096,42 @@ class IVSkewFlipRuntime:
                 pass
         if expedited and signature is not None and self._last_native_inputs.get(symbol) == signature:
             return {}
+        started_ns = monotonic_ns()
         result = self._early_entry_alerts.evaluate(**kwargs)
+        duration_ms = round(max(0, monotonic_ns()-started_ns)/1e6, 3)
+        # Separate source timestamps and local processing duration. Age is
+        # diagnostic only and never changes admission or publication.
+        now_ns = kwargs["now_ns"]
+        def age_ms(stamp):
+            return round((now_ns-stamp)/1e6, 3) if type(stamp) is int and 0 < stamp <= now_ns else None
+        rows = tuple(snapshot.get("live_samples", ()))
+        iv_ages = [age for x in rows
+                   if getattr(x, "iv_source", None) == "ANGEL_ONE"
+                   and getattr(x, "iv", None) is not None
+                   and (age := age_ms(getattr(x, "iv_timestamp_ns", None))) is not None]
+        quote_ages = [age for x in rows
+                      if (age := age_ms(getattr(x, "source_timestamp_ns", None))) is not None]
+        flow = (kwargs.get("futures_context") or {}).get("market_flow") or {}
+        previous = self._native_alert_timing.get(symbol, {})
+        accepted = sum(item.get("accepted") is True for item in result.get("accepted_alerts", ())
+                       if isinstance(item, dict)) if isinstance(result, dict) else 0
+        self._native_alert_timing[symbol] = {
+            "evaluated_at_ns": now_ns, "path": "EXPEDITED" if expedited else "REGULAR",
+            "last_evaluation_ms": duration_ms,
+            "max_evaluation_ms": max(previous.get("max_evaluation_ms", 0), duration_ms),
+            "evaluations": previous.get("evaluations", 0)+1,
+            "accepted_alerts": previous.get("accepted_alerts", 0)+accepted,
+            "last_accepted_evaluation_ns": now_ns if accepted else previous.get("last_accepted_evaluation_ns"),
+            "last_accepted_evaluation_ms": duration_ms if accepted else previous.get("last_accepted_evaluation_ms"),
+            "option_samples": len(rows), "native_iv_available": len(iv_ages),
+            "native_iv_missing": len(rows)-len(iv_ages),
+            "oldest_native_iv_capture_age_ms": max(iv_ages, default=None),
+            "newest_native_iv_capture_age_ms": min(iv_ages, default=None),
+            "oldest_option_quote_age_ms": max(quote_ages, default=None),
+            "futures_source_age_ms": age_ms(flow.get("source_timestamp_ns")),
+            "spot_source_age_ms": age_ms(getattr(kwargs["spot"], "timestamp_ns", None)),
+            "age_authorization": "DIAGNOSTIC_ONLY",
+        }
         if signature is not None:
             self._last_native_inputs[symbol] = signature
         return result
@@ -1830,6 +1867,7 @@ class IVSkewFlipRuntime:
                     "status": str(result.get("status") or "UNKNOWN"),
                     "last_attempt_ns": now_ns,
                     "last_error": result.get("error"),
+                    "delivery_timing": result.get("delivery_timing"),
                 }
                 symbol = result.get("underlying")
                 if symbol in ("NIFTY", "BANKNIFTY"):
@@ -2191,6 +2229,8 @@ class IVSkewFlipRuntime:
             "available_contracts", "missing_contracts", "age_ms", "last_attempt_at_ns",
             "last_success_at_ns", "request_in_flight", "consecutive_failures", "response_rows",
             "error_category", "broker_error_code", "error",
+            "last_completed_at_ns", "last_request_duration_ms", "capture_interval_ms",
+            "in_flight_age_ms", "capture_timestamp_provenance",
         )
         broker = {**broker, "chains": {
             key: {field: value[field] for field in safe_chain_keys if field in value}
@@ -2355,6 +2395,8 @@ class IVSkewFlipRuntime:
                                   "provider_pause_until_ns": self._telegram_pause_until_ns or None,
                                   "supported_underlyings": ["NIFTY", "BANKNIFTY"],
                                   "by_underlying": dict(self._telegram_delivery_by_underlying)},
+            "native_alert_timing": {symbol: dict(value) for symbol, value in self._native_alert_timing.items()},
+            "expedited_alert_cycles": self._expedited_alert_cycles,
             "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {
                 "status": "UNAVAILABLE", "source": "ANGEL_ONE_OPTION_GREEKS",
                 "rest_calls_from_websocket_callback": 0,
