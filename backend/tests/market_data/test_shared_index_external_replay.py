@@ -1251,3 +1251,81 @@ def test_spawned_iv_decision_crash_before_and_after_commit_real_journal(tmp_path
     finally:
         pub.stop()
         journal.close()
+
+
+def test_scanner_shadow_spot_future_projection_atomic_restart(tmp_path):
+    from app.scanner.external_spot_future_projection import (
+        CONTRACT, WINDOW, open_shadow_projection, reduce_spot_future,
+    )
+    from app.market_data.shared_index_external_projection import read_projection_snapshot
+
+    path, mailbox, private = tmp_path / "journal.sqlite3", tmp_path / "feed.json", tmp_path / "scanner"
+    private.mkdir()
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        now = time_ns()
+        day = 86_400_000_000_000
+        records = [_record(0, now - (i % 2) * day) for i in range(WINDOW + 5)]
+        # Preserve unique callback identity even when the source timestamp repeats.
+        records = [replace(record, received_at_wall_ns=now + i, provider_sequence_number=i + 1,
+                           provider_session_id="scanner-shadow-test", ltp=22000. + i)
+                   for i, record in enumerate(records)]
+        _ingest(journal, records)
+        assert _wait(lambda: _manifest_sequence(journal) == len(records))
+        assert pub.publish_once()
+        reader = ExternalFeedReplayReader(path, mailbox)
+        consumer, checkpoint = open_shadow_projection(reader, private, page_size=8)
+        db = private / "scanner-spot-future-shadow.sqlite3"
+        with checkpoint:
+            assert consumer.consume_once(reduce_spot_future) == 8
+            saved = read_projection_snapshot(db, reducer_contract=CONTRACT)
+            assert saved.sequence == 8
+            def fail(page, prior):
+                reduce_spot_future(page, prior)
+                raise RuntimeError("injected reducer failure")
+            with pytest.raises(RuntimeError, match="injected"):
+                consumer.consume_once(fail)
+            assert read_projection_snapshot(db, reducer_contract=CONTRACT) == saved
+        assert pub.publish_once()
+        consumer, checkpoint = open_shadow_projection(reader, private, page_size=8)
+        with checkpoint:
+            while consumer.consume_once(reduce_spot_future):
+                pass
+            snap = read_projection_snapshot(db, reducer_contract=CONTRACT)
+            assert snap.sequence == len(records)
+            assert snap.state["observations"] == len(records)
+            lane = snap.state["lanes"]["NIFTY:index"]
+            assert lane["observations"] == len(records)
+            assert [r["journal_sequence"] for r in lane["rows"]] == list(range(len(records)-WINDOW+1, len(records)+1))
+            assert [r["canonical_ns"] for r in lane["rows"]] == [r.timestamp_ns for r in records[-WINDOW:]]
+            assert snap.state["options_skipped"] == 0
+            assert sum(v["observations"] for v in snap.state["lanes"].values()) == len(records)
+    finally:
+        journal.close()
+
+
+def test_scanner_shadow_projection_skip_options_and_keep_legacy_proof_explicit():
+    from app.scanner.external_spot_future_projection import reduce_spot_future
+    from app.market_data.contracts import OptionType
+    from app.market_data.shared_index_external_replay import ExternalReplayPage, ExternalObservation
+
+    now = time_ns()
+    option = MarketDataRecord(InstrumentKey("NFO", "NFO", "12345"), "NIFTYOPT",
+                              InstrumentType.OPTION, now, ltp=100., underlying="NIFTY",
+                              strike=22000., option_type=OptionType.CALL, expiry="2026-12-29")
+    future = MarketDataRecord(InstrumentKey("NFO", "NFO", "12346"), "BANKNIFTYFUT",
+                              InstrumentType.FUTURE, now-100, ltp=50000., underlying="BANKNIFTY",
+                              expiry="2026-12-29")
+    page = ExternalReplayPage("a"*32, 3, 0, (ExternalObservation(1, _record(0, now)),
+                             ExternalObservation(2, option), ExternalObservation(3, future)),
+                             (("legacy.sqlite3", 3, 1, 2, None),))
+    result = reduce_spot_future(page, {})
+    assert result["observations"] == 3 and result["options_skipped"] == 1
+    assert result["receipt_only"] is False
+    assert result["lanes"]["BANKNIFTY:future"]["rows"][0]["journal_sequence"] == 3
+    assert result["lanes"]["NIFTY:index"]["observations"] == 1
+    bad = replace(page, after_sequence=2)
+    with pytest.raises(ExternalReplayUnavailable, match="predecessor"):
+        reduce_spot_future(bad, result)

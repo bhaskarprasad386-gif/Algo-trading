@@ -1,0 +1,7 @@
+# Cross-shard ordered scanner gap recovery
+
+Batch 6B. Both VPT-X and Positioning share the same accepted-ordinal recovery engine. Previously it calculated a whole daily shard before moving to the next, so late exchange-time observations on older daily shards could be calculated after higher global arrival sequences.
+
+Each recovery turn now reads at most one indexed shard page (32 rows). Before calculating a page, collect the smallest 32 global sequences across the complete captured shard inventory. At most 64 candidates exist temporarily in the merge; retained payload buffer is at most 32 per pending gap. The global cursor advances in strictly increasing sequence order, with additional passes when there may be more rows. Duplicate sequences and invalid ranges fence the gap; read errors retry the same shard without duplicating calculations. Callback I/O failure fences rather than replaying potentially mutated private state. Existing accepted-ordinal count validation, generation fencing and non-actionable replay remain.
+
+Trade-off: large gaps spanning many shards may require repeated indexed passes, deliberately preferring bounded memory and one-query worker cycles over bulk scans or extra threads. This is not a receipt-backed committed-prefix proof; full external consumer migration still pending. No source-age rejection, new broker connection, writer, production flag or strategy formula change. Three regression cases: interleaved 70 observations across pages, duplicate cross-shard sequence, transient read failure.
