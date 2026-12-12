@@ -124,7 +124,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                          live_ce: OptionObservation, live_pe: OptionObservation,
                          live_target: OptionObservation,
                          current_spot: float | None = None,
-                         current_spot_timestamp_ns: int | None = None) -> StrategyEvaluation:
+                         current_spot_timestamp_ns: int | None = None,
+                         early_futures: dict | None = None) -> StrategyEvaluation:
     """Evaluate independent source-event history against current live observations.
 
     CE/PE use two prior source observations. Target volume uses four prior
@@ -242,7 +243,22 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                     "source_timestamp_ns": live_target.source_timestamp_ns,
                     "signals_allowed": False, "structure": breakout,
                 })
-    if oi_pending:
+    # All native IV/volume/structure checks above remain mandatory.
+    # Joint early pressure does not need a refreshed or falling OI reading.
+    joint_early = bool(
+        early_futures and early_futures.get("label") == "EARLY_PRESSURE"
+        and early_futures.get("direction") == direction
+        and all(live.source_timestamp_ns > prior[-1].source_timestamp_ns
+                for live, prior in ((live_ce, ce3), (live_pe, pe3), (live_target, tgt)))
+        and _positive(live_target.ltp) and _positive(tgt[-1].ltp)
+        and live_target.ltp > tgt[-1].ltp
+        and live_target.ltp >= tgt[-1].ask
+        and live_target.ltp >= live_target.bid
+        and live_target.ask > live_target.bid
+        and tgt[-1].ask > tgt[-1].bid
+        and live_target.ask-live_target.bid <= 2*(tgt[-1].ask-tgt[-1].bid)
+    )
+    if oi_pending and not joint_early:
         # Warning only: require real quote progression, not an OI-only change.
         # No new trade candidate, persistence claim or Telegram outbox row.
         warning = None
@@ -264,14 +280,16 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         return StrategyEvaluation(AlertState.WATCH,
                                   reasons=("OI_MISSING" if oi_missing else "LIVE_OI_NOT_UPDATED",),
                                   pressure_warning=warning)
-    if live_target.oi is None or tgt[-1].oi is None or live_target.oi >= tgt[-1].oi:
+    if not joint_early and (live_target.oi is None or tgt[-1].oi is None or live_target.oi >= tgt[-1].oi):
         return StrategyEvaluation(AlertState.WATCH, reasons=("OI_NOT_DECREASING",))
     candidate = AlertCandidate(
         "IV_VOLUME_MOMENTUM", underlying.upper(), expiry, live_target.strike, direction,
         "CE" if direction == "BULLISH" else "PE", AlertState.EARLY_ENTRY, now_ns,
         live_target.spot_price, float(premium_now), iv_jump,
         current_increment/baseline,
-        "IV expansion, observed-interval volume surge, rising premium and falling OI before confirmed breakout",
+        ("Joint IV/option traded participation and futures early liquidity pressure before confirmed breakout"
+         if joint_early else
+         "IV expansion, observed-interval volume surge, rising premium and falling OI before confirmed breakout"),
         {
             "checks": {
                 "spot_bars_minimum": {"threshold": 15, "actual": len(last_bars), "passed": len(last_bars) >= 15},
@@ -289,12 +307,21 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                 "iv_change_points": {"threshold_min": threshold, "actual": iv_jump, "opposite_max": 0.05, "opposite_actual": opposite_jump, "passed": iv_jump >= threshold and opposite_jump <= 0.05},
                 "volume_expansion": {"threshold_min_ratio": 2.5, "baseline_increment": baseline, "live_increment": current_increment, "actual_ratio": current_increment/baseline, "passed": current_increment >= 2.5*baseline},
                 "premium_rising": {"previous_ask": premium_prev, "live_ask": premium_now, "passed": premium_now > premium_prev},
-                "oi_falling": {"previous": tgt[-1].oi, "live": live_target.oi, "passed": live_target.oi < tgt[-1].oi},
+                "oi_falling": {"previous": tgt[-1].oi, "live": live_target.oi,
+                    "required": not joint_early,
+                    "passed": (live_target.oi < tgt[-1].oi
+                               if live_target.oi is not None and tgt[-1].oi is not None else False)},
                 "iv_provenance": {"actual": [row.iv_input for row in live_rows], "sources": [row.iv_source for row in live_rows], "capture_timestamps_ns": [row.iv_timestamp_ns for row in live_rows], "passed": True},
                 "market_depth": {"required": "positive bid/ask; ask >= bid", "passed": True},
                 "same_strike_expiry": {"strike": live_target.strike, "expiry": expiry, "passed": True},
                 "spot_sync": {"threshold_max_points": spot_sync_tolerance_points, "actual_max_points": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)), "passed": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)) <= spot_sync_tolerance_points},
             },
+            **({"joint_early_pressure": early_futures,
+                "option_trade_evidence": {"previous_ltp": tgt[-1].ltp,
+                    "live_ltp": live_target.ltp, "previous_ask": tgt[-1].ask,
+                    "volume_increment": current_increment,
+                    "provenance": "SAMPLED_TRADE_INFERENCE"}}
+               if joint_early else {}),
             "live_quotes": {
                 "ce": {"bid": live_ce.bid, "ask": live_ce.ask, "iv": live_ce.iv, "oi": live_ce.oi, "volume": live_ce.volume},
                 "pe": {"bid": live_pe.bid, "ask": live_pe.ask, "iv": live_pe.iv, "oi": live_pe.oi, "volume": live_pe.volume},

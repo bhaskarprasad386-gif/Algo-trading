@@ -10,7 +10,8 @@ from .data_adapter import contract_identity, option_observation
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
-from ..futures_context import directional_alignment, unavailable_context, combined_alert_decision
+from ..futures_context import (directional_alignment, unavailable_context,
+                               combined_alert_decision, combined_directional_evidence)
 
 
 def _publication_candidates(candidates, *, now, now_ns, spot_price):
@@ -225,6 +226,11 @@ class IVEarlyEntryAlertEngine:
             if row.option_type in {"CE", "PE"} and row.strike in even_strikes([row.strike], strike_step):
                 by_strike.setdefault(float(row.strike), {})[row.option_type] = token
 
+        # Compute once per index evaluation, not once per strike or direction.
+        futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
+        early_futures = combined_directional_evidence(
+            futures_shadow, underlying=underlying, now_ns=now_ns,
+            spot_price=live_spot_price, spot_stamp=live_spot_stamp, early_only=True)
         candidates: list[Any] = []
         reasons: list[str] = []
         reason_counts = {"IV_VOLUME_MOMENTUM": Counter(), "OI_WALL_REJECTION": Counter()}
@@ -248,6 +254,7 @@ class IVEarlyEntryAlertEngine:
                     spot_sync_tolerance_points=spot_sync_tolerance_points,
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
                     current_spot=live_spot_price, current_spot_timestamp_ns=live_spot_stamp,
+                    early_futures=early_futures,
                 )
                 result = evaluate_strategy_a(**strategy_inputs)
                 # Re-evaluate only where the range gate differs. Shadow outputs
@@ -333,7 +340,6 @@ class IVEarlyEntryAlertEngine:
         # replay can compare outcomes without recomputing from later candles.
         directional = {direction: directional_context(structure, direction)
                        for direction in ("BULLISH", "BEARISH")}
-        futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
         futures_directional = {
             direction: {**directional_alignment(futures_shadow, direction),
                         "combined_decision": combined_alert_decision(
@@ -438,6 +444,7 @@ class IVEarlyEntryAlertEngine:
                 "market_structure": structure,
                 "futures_positioning_shadow": futures_shadow,
                 "futures_directional_alignment": futures_directional,
+                "futures_early_pressure": early_futures,
                 "directional_context": directional,
                 "spot_sync_tolerance_points": spot_sync_tolerance_points,
                 "wall_tolerance_points": wall_tolerance_points,

@@ -279,3 +279,42 @@ def test_real_iv_publication_uses_combined_futures_before_outbox(missing_oi):
         else:
             assert report["private_outbox_rows"]==1 and len(report["events"])==1
         assert report["telegram_sent"]==0
+
+
+@pytest.mark.parametrize("symbol,base,expiry", [
+    ("NIFTY",25900.0,"2026-12-15"),
+    ("BANKNIFTY",64600.0,"2026-12-29"),
+])
+@pytest.mark.parametrize("side", ["CE","PE"])
+@pytest.mark.parametrize("missing_oi", [False,True])
+@pytest.mark.parametrize("depletion", [False,True])
+def test_joint_early_pressure_replay_without_price_breakout(symbol,base,expiry,side,missing_oi,depletion):
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from types import SimpleNamespace
+    rows=list(frames(symbol,base,expiry))
+    last=rows[15]
+    for row in last["live_samples"]:
+        wanted=row["option_type"]==side
+        row.update(iv=10.5 if wanted else 10.0,
+                   bid=104 if wanted else 99, ask=105 if wanted else 100,
+                   ltp=105 if wanted else 100,
+                   volume=350 if wanted else 250,
+                   oi=None if missing_oi else 1000,
+                   oi_timestamp_ns=None if missing_oi else rows[14]["now_ns"])
+    end=last["now_ns"]
+    engine=FuturesPositioningContext()
+    sign=1 if side=="CE" else -1
+    for i, volume in enumerate((100,110,150)):
+        stamp=end-(2-i)*NS
+        price=base+10+(sign if i==2 else 0)
+        bq=75 if sign>0 else (25 if i==2 and depletion else 75)
+        aq=75 if sign<0 else (25 if i==2 and depletion else 75)
+        context=engine.update(underlying=symbol,token="101",expiry="2026-12-29",
+            quote={"underlying":symbol,"expiry":"2026-12-29","timestamp_ns":stamp,
+                   "price":price,"oi":None if missing_oi else 1000,"volume":volume,
+                   "bid":base+9,"ask":base+11,"bid_qty":bq,"ask_qty":aq},
+            spot=SimpleNamespace(price=base,timestamp_ns=stamp),now_ns=stamp)
+    last["futures_context"]=context
+    report=replay_frames(rows)
+    assert report["private_outbox_rows"] == int(depletion)
+    assert report["telegram_sent"]==0

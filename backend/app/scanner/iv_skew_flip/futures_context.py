@@ -1,7 +1,7 @@
 """Read-only futures positioning/basis evidence for IV alerts.
 
 Two bounded index states; no feed ownership, storage or I/O.
-Combined pressure can veto an otherwise qualified IV alert, never create one.
+Combined pressure can qualify a joint IV setup or veto a conflicting one.
 Price/OI inference uses observed changed OI snapshots, not a fabricated
 exchange OI update time. Basis pairs can be asynchronous; skew is diagnostic.
 """
@@ -215,7 +215,8 @@ MIN_BOOK_IMBALANCE = 0.2
 MAX_SPREAD_MULTIPLE = 2.0
 
 
-def combined_directional_evidence(context, *, underlying, now_ns, spot_price, spot_stamp):
+def combined_directional_evidence(context, *, underlying, now_ns, spot_price, spot_stamp,
+                                  early_only=False):
     """Recompute a bounded futures consensus from raw point-in-time evidence.
 
     Positive confirmation/veto requires directional price participation, book
@@ -234,7 +235,8 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
                 or not isinstance(context.get("future_expiry"), str)
                 or datetime.strptime(context["future_expiry"], "%Y-%m-%d").date().isoformat() != context["future_expiry"]
                 or context["future_expiry"] < day or flow.get("status") != "OBSERVED"
-                or not isinstance(points, (tuple, list)) or len(points) != 4):
+                or not isinstance(points, (tuple, list))
+                or len(points) not in ((3, 4) if early_only else (4,))):
             return result
         stamps, seen, prices, volumes, spreads, books, spots, spot_stamps, ois = ([] for _ in range(9))
         for p in points:
@@ -277,6 +279,51 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
                 or _day(spot_stamp) != day
                 or (spot_stamp == spot_stamps[-1] and current_spot != spots[-1])):
             return result
+        if early_only:
+            # Distinct sampled quotes: baseline and current traded participation.
+            # No minimum price move; displayed depletion is not execution proof.
+            a, b, z = points[-3:]
+            baseline = (b["volume"]-a["volume"])*NS/(b["source_timestamp_ns"]-a["source_timestamp_ns"])
+            traded = z["volume"]-b["volume"]
+            rate = traded*NS/(z["source_timestamp_ns"]-b["source_timestamp_ns"])
+            ratio = rate/baseline if baseline > 0 else None
+            dp = z["price"]-b["price"]
+            net_bps = (z["price"]-a["price"])/a["price"]*10000
+            basis_delta = (z["price"]-z["spot_price"])-(b["price"]-b["spot_price"])
+            basis_known = z["spot_timestamp_ns"] > b["spot_timestamp_ns"]
+            side = None
+            side_checks = {}
+            for sign, direction in ((1, "BULLISH"), (-1, "BEARISH")):
+                touch = z["price"] >= b["ask"] if sign > 0 else z["price"] <= b["bid"]
+                depletion = (z["ask_qty"] < b["ask_qty"] and z["bid_qty"] >= b["bid_qty"]
+                             if sign > 0 else
+                             z["bid_qty"] < b["bid_qty"] and z["ask_qty"] >= b["ask_qty"])
+                quote_support = (z["ask"] >= b["ask"] and z["bid"] >= b["bid"]
+                                 if sign > 0 else
+                                 z["bid"] <= b["bid"] and z["ask"] <= b["ask"])
+                checks = {
+                    "traded_volume_expansion": traded > 0 and ratio is not None and ratio >= MIN_VOLUME_RATE_RATIO,
+                    "trade_at_previous_touch": touch,
+                    "opposing_depth_depletion": depletion,
+                    "supporting_quote": quote_support,
+                    "book_imbalance": sign*books[-1] >= MIN_BOOK_IMBALANCE,
+                    "spread_quality": spreads[-2] > 0 and 0 < spreads[-1] <= MAX_SPREAD_MULTIPLE*spreads[-2],
+                    "no_chase": abs(net_bps) <= MOVE_NOISE_BPS,
+                    "no_opposite_price": sign*dp >= 0,
+                    "basis_not_opposed": not basis_known or sign*basis_delta >= 0,
+                    "no_spot_reversal": sign*(current_spot-z["spot_price"])/z["spot_price"]*10000 >= -MOVE_NOISE_BPS,
+                }
+                side_checks[direction] = checks
+                if all(checks.values()):
+                    side = direction
+            return {**result, "policy": "IV_FUTURES_EARLY_PRESSURE_V1",
+                    "label": "EARLY_PRESSURE" if side else "MIXED", "direction": side,
+                    "checks_by_direction": side_checks, "volume_increment": traded,
+                    "volume_rate_ratio": ratio, "price_change_points": dp,
+                    "net_move_bps": net_bps, "basis_change_points": basis_delta if basis_known else None,
+                    "oi_change": z["oi"]-b["oi"] if z["oi"] is not None and b["oi"] is not None else None,
+                    "source_timestamp_ns": stamps[-1],
+                    "provenance": "SAMPLED_TRADE_AND_DISPLAYED_BOOK_INFERENCE"}
         baseline_rate = (volumes[1]-volumes[0])*NS/(stamps[1]-stamps[0])
         recent_rate = (volumes[3]-volumes[1])*NS/(stamps[3]-stamps[1])
         rate_ratio = recent_rate/baseline_rate if baseline_rate > 0 else None
