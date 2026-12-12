@@ -1152,6 +1152,9 @@ class EarlyImpulseLiveRunner:
                 "age_policy": "INFORMATION_ONLY" if self._latest_available else "STRICT",
                 "calculation_window_kind": "OBSERVATION_COUNT" if self._latest_available else "LEGACY",
                 "calculation_window_samples": MAX_HISTORY if self._latest_available else None,
+                "futures_intelligence_enabled": self._futures_intelligence,
+                "futures_pressure_status": (self._pressure_latest.status if self._pressure_latest is not None else "UNAVAILABLE"),
+                "futures_basis_computations": self._basis_cache.computations,
                 "available_quote_count": len(latest),
                 "exchange_age_seconds_by_instrument": {key: (option_now_wall - q.exchange_timestamp_ns) / NS
                     if type(q.exchange_timestamp_ns) is int and q.exchange_timestamp_ns > 0 else None for key, q in latest.items()},

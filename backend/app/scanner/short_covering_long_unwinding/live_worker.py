@@ -396,7 +396,8 @@ class PositioningScanner:
                 "worker_instance":self.instance,"symbols":symbols,"strategy":STRATEGY,
                 "notification_stream":self.notifications.snapshot(),
                 "scanner_only":True,"order_routing_enabled":False,"owns_broker_websocket":False,
-                "time_freshness_gate":False}
+                "time_freshness_gate":False,
+                "futures_intelligence_enabled":self.futures_intelligence}
 
     def rebuild_session(self,symbol):
         old=self.sessions[symbol]
@@ -539,7 +540,8 @@ class Runtime:
                 "worker_instance":self.scanner.instance,"input_status":status,"source_published_at_ms":None,
                 "symbols":[self.scanner.empty(s,status) for s in SYMBOLS],
                 "scanner_only":True,"order_routing_enabled":False,"owns_broker_websocket":False,
-                "time_freshness_gate":False}
+                "time_freshness_gate":False,
+                "futures_intelligence_enabled":self.scanner.futures_intelligence}
 
     def performance(self,cpu):
         # Current calculation plus prior complete cycle (publication and

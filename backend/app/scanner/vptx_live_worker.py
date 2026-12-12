@@ -978,6 +978,7 @@ class LiveScanner:
                                         "events": list(self.notification_events)},
                 "scanner_only": True, "order_routing_enabled": False,
                 "advanced_entry_enabled": self.advanced_entry,
+                "futures_intelligence_enabled": self.futures_intelligence,
                 "owns_broker_websocket": False, "subscription_enabled": False}
 
 
