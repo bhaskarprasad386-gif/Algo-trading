@@ -113,7 +113,9 @@ class AlertCooldownStore:
             return None
         try:
             bars = candidate.metadata["checks"]["history_timestamps_ns"]["spot_bars"][-15:]
-            if (len(bars) != 15 or any(type(stamp) is not int or stamp <= 0 for stamp in bars)
+            short = candidate.metadata.get("short_joint_geometry") == "OBSERVED_SPOT_BARS_V1"
+            if ((len(bars) not in (2, 3) if short else len(bars) != 15)
+                    or any(type(stamp) is not int or stamp <= 0 for stamp in bars)
                     or any(b <= a for a,b in zip(bars,bars[1:]))):
                 return None
         except (KeyError, TypeError, ValueError):
@@ -129,7 +131,9 @@ class AlertCooldownStore:
             bars = tuple(checks["history_timestamps_ns"]["spot_bars"][-15:])
             geometry = checks["consolidation_geometry"]
             low, high = geometry["low"], geometry["high"]
-            if (len(bars) != 15 or any(type(v) is not int or v <= 0 for v in bars)
+            short = metadata.get("short_joint_geometry") == "OBSERVED_SPOT_BARS_V1"
+            if ((len(bars) not in (2, 3) if short else len(bars) != 15)
+                    or any(type(v) is not int or v <= 0 for v in bars)
                     or any(b <= a for a,b in zip(bars,bars[1:]))
                     or any(type(v) not in (int,float) or not isfinite(v) or v <= 0
                            for v in (low,high)) or low > high):

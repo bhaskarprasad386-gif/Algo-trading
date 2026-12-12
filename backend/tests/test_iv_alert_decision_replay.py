@@ -318,3 +318,42 @@ def test_joint_early_pressure_replay_without_price_breakout(symbol,base,expiry,s
     report=replay_frames(rows)
     assert report["private_outbox_rows"] == int(depletion)
     assert report["telegram_sent"]==0
+
+
+@pytest.mark.parametrize("symbol,base,expiry", [
+    ("NIFTY",25900.0,"2026-12-15"),
+    ("BANKNIFTY",64600.0,"2026-12-29"),
+])
+@pytest.mark.parametrize("side", ["CE","PE"])
+@pytest.mark.parametrize("joint", [False,True])
+def test_short_joint_path_admits_before_fifteen_spot_bars(symbol,base,expiry,side,joint):
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from types import SimpleNamespace
+    rows=list(frames(symbol,base,expiry))[:3]
+    last=rows[-1]
+    for row in last["live_samples"]:
+        wanted=row["option_type"]==side
+        row.update(iv=10.5 if wanted else 10.0,
+                   bid=104 if wanted else 99, ask=105 if wanted else 100,
+                   ltp=105 if wanted else 100, volume=220 if wanted else 120,
+                   oi=None, oi_timestamp_ns=None)
+    end=last["now_ns"]
+    if joint:
+        engine=FuturesPositioningContext()
+        sign=1 if side=="CE" else -1
+        for i, volume in enumerate((100,110,150)):
+            stamp=end-(2-i)*NS
+            context=engine.update(underlying=symbol,token="101",expiry="2026-12-29",
+                quote={"underlying":symbol,"expiry":"2026-12-29","timestamp_ns":stamp,
+                       "price":base+10+(sign if i==2 else 0),"oi":None,"volume":volume,
+                       "bid":base+9,"ask":base+11,
+                       "bid_qty":25 if sign<0 and i==2 else 75,
+                       "ask_qty":25 if sign>0 and i==2 else 75},
+                spot=SimpleNamespace(price=base,timestamp_ns=stamp),now_ns=stamp)
+        last["futures_context"]=context
+    report=replay_frames(rows,research_candidates=True)
+    assert report["private_outbox_rows"]==int(joint)
+    assert report["telegram_sent"]==0
+    if joint:
+        expected="BULLISH" if side=="CE" else "BEARISH"
+        assert report["indices"][symbol]["accepted"]["IV_VOLUME_MOMENTUM:"+expected]==1
