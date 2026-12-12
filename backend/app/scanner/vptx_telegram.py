@@ -63,6 +63,8 @@ def alert_message(events, *, allow_warning=False):
     stages = {e["status"] for e in events}
     warning = stages == {"ARMED"} and allow_warning
     if not warning and stages != {"TRIGGERED"}:
+        if not allow_warning:
+            raise ValueError("VPT-X delivery is early-entry only")
         raise ValueError("Invalid VPT-X delivery stage")
     stage = "PRE-ARM WARNING (UNCONFIRMED)" if warning else "EARLY ENTRY"
     patterns = sorted({e["pattern"].replace("_", " ") for e in events})
