@@ -7,7 +7,7 @@ journal copy, application startup, broker calls, model fitting or deletion.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing,contextmanager
+from contextlib import closing,contextmanager,ExitStack
 from datetime import date,datetime,time
 import gzip
 import fcntl
@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 IST=ZoneInfo("Asia/Kolkata")
 NS=10**9
 SYMBOLS=("NIFTY","BANKNIFTY")
+SPOT_KEYS={"NIFTY":"NSE:NSE:99926000","BANKNIFTY":"NSE:NSE:99926009"}
 MAX_ALERTS=4000
 MAX_METADATA=65536
 MAX_RAW=8*1024*1024
@@ -62,7 +63,36 @@ def _json(value):
     return json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
 
 
-def _outcomes(conn,row,end):
+def _journal_ticks(conn,row,end):
+    # Use the existing per-instrument timestamp index. Never scan all
+    # option/futures payloads or copy the daily journal.
+    for stamp,seq,raw in conn.execute("""SELECT timestamp_ns,sequence,
+        CASE WHEN length(CAST(payload_json AS BLOB))<=65536 THEN payload_json ELSE NULL END
+        FROM data_catalog WHERE source='shared-index-runner' AND instrument=?
+        AND timeframe='tick' AND timestamp_ns>? AND timestamp_ns<?
+        ORDER BY timestamp_ns,sequence LIMIT 1000""",
+        (SPOT_KEYS[row["underlying"]],row["observed_at_ns"],end)):
+        if type(seq) is not int or seq<=0 or raw is None:
+            continue
+        try:
+            payload=json.loads(raw)
+            if not isinstance(payload,dict):
+                continue
+            if (payload.get("instrument_type")!="index" or
+                    payload.get("exchange_timestamp_ns")!=stamp or
+                    payload.get("timestamp_ns")!=stamp or
+                    ":".join(str(payload.get(k)) for k in ("exchange","segment","token"))!=SPOT_KEYS[row["underlying"]]
+                    or payload.get("underlying") not in (None,row["underlying"])):
+                continue
+            received=payload.get("received_at_wall_ns")
+            if received is None:
+                received=payload.get("journal_received_at_ns")
+            yield {"source_timestamp_ns":stamp,"received_at_ns":received,"price":payload.get("ltp")}
+        except (ValueError,TypeError,RecursionError):
+            continue
+
+
+def _outcomes(conn,row,end,*,journal=None):
     base=row["spot"]
     if not _num(base) or not 0<base<1e9 or row["direction"] not in {"BULLISH","BEARISH"}:
         return {"quality":"REFERENCE_UNAVAILABLE","observations":0,"horizons":{}}
@@ -72,11 +102,13 @@ def _outcomes(conn,row,end):
     first=None
     previous=row["observed_at_ns"]
     horizons={}
-    for obs in conn.execute("""SELECT source_timestamp_ns,received_at_ns,price
+    observations=(_journal_ticks(journal,row,end) if journal is not None else
+        conn.execute("""SELECT source_timestamp_ns,received_at_ns,price
         FROM iv_spot_observations WHERE underlying=? AND source_timestamp_ns>?
         AND source_timestamp_ns<? AND received_at_ns>? AND received_at_ns<?
         ORDER BY source_timestamp_ns LIMIT 1000""",
-        (row["underlying"],row["observed_at_ns"],end,row["observed_at_ns"],end)):
+        (row["underlying"],row["observed_at_ns"],end,row["observed_at_ns"],end)))
+    for obs in observations:
         stamp=obs["source_timestamp_ns"]
         received=obs["received_at_ns"]
         if (type(stamp) is not int or type(received) is not int or
@@ -98,11 +130,49 @@ def _outcomes(conn,row,end):
                 "signed_move_bps":round(move,8),"mfe_bps":round(mfe,8),"mae_bps":round(mae,8)}
         if count==30:
             break
-    return {"quality":"SAVED_SOURCE_ORDER_ONLY","observations":count,
+    return {"quality":"JOURNAL_SOURCE_ORDER_ONLY" if journal is not None else "SAVED_SOURCE_ORDER_ONLY",
+            "observations":count,
             "first_nonflat_direction":first,"horizons":horizons}
 
 
-def extract(path,day,*,allow_live_read=False,timeout_seconds=60):
+def _closed_identity(path):
+    if any(Path(str(path)+s).exists() for s in ("-wal","-shm","-journal")):
+        raise ValueError("closed backup required; SQLite sidecars present")
+    s=path.stat()
+    return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+
+
+def _readonly(stack,path,deadline):
+    conn=stack.enter_context(closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=1)))
+    conn.row_factory=sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    conn.execute("PRAGMA temp_store=FILE")
+    conn.execute("PRAGMA cache_size=-4096")
+    conn.set_progress_handler(lambda:int(monotonic()>deadline),1000)
+    conn.execute("BEGIN")
+    return conn
+
+
+def _group_complete(rows):
+    # Connected outcome intervals per index; not independent observations.
+    # Incomplete rows remain ungrouped and cannot be treated as negatives.
+    for symbol in SYMBOLS:
+        end=0
+        group=0
+        own=sorted((r for r in rows if r["underlying"]==symbol),
+                   key=lambda r:(r["decision_ns"],r["event_id"]))
+        for row in own:
+            row["correlation_group"]=None
+            if row["outcome"]["observations"]!=30:
+                continue
+            if row["decision_ns"]>end:
+                group+=1
+                end=0
+            end=max(end,row["outcome"]["horizons"]["30"]["source_ns"])
+            row["correlation_group"]=f"{symbol}:{group}"
+
+
+def extract(path,day,*,allow_live_read=False,timeout_seconds=60,journal_path=None):
     if type(day) is not date or not 1<=timeout_seconds<=90:
         raise ValueError("invalid export bounds")
     local=datetime.now(IST)
@@ -111,22 +181,20 @@ def extract(path,day,*,allow_live_read=False,timeout_seconds=60):
     source=Path(path).resolve(strict=True)
     if not source.is_file():
         raise ValueError("regular database required")
-    if not allow_live_read and any(Path(str(source)+s).exists() for s in ("-wal","-shm","-journal")):
-        raise ValueError("closed backup required; SQLite sidecars present")
-    before=source.stat()
+    journal_source=Path(journal_path).resolve(strict=True) if journal_path is not None else None
+    if journal_source is not None and (not journal_source.is_file() or journal_source==source):
+        raise ValueError("distinct regular journal database required")
+    sources=[source]+([journal_source] if journal_source is not None else [])
+    identities={p:_closed_identity(p) for p in sources} if not allow_live_read else {}
     start,end=(int(datetime.combine(day,t,IST).timestamp())*NS for t in (time(9,15),time(15,30)))
     deadline=monotonic()+timeout_seconds
     rows=[]
     row_bytes=0
     counts={s:{"saved_entries":0,"complete_30_updates":0,"first_adverse":0,
                "feature_errors":0} for s in SYMBOLS}
-    with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=1)) as conn:
-        conn.row_factory=sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA temp_store=FILE")
-        conn.execute("PRAGMA cache_size=-4096")
-        conn.set_progress_handler(lambda:int(monotonic()>deadline),1000)
-        conn.execute("BEGIN")
+    with ExitStack() as stack:
+        conn=_readonly(stack,source,deadline)
+        journal=_readonly(stack,journal_source,deadline) if journal_source is not None else None
         for symbol in SYMBOLS:
             # Include later invalidated/expired accepted entries, not just
             # currently EARLY_ENTRY. Never use lifecycle state as a predictor.
@@ -169,11 +237,12 @@ def extract(path,day,*,allow_live_read=False,timeout_seconds=60):
                 except (ValueError,TypeError,OverflowError,RecursionError):
                     features=None
                     c["feature_errors"]+=1
-                outcome=_outcomes(conn,row,end)
+                outcome=_outcomes(conn,row,end,journal=journal)
                 c["complete_30_updates"]+=int(outcome["observations"]==30)
                 c["first_adverse"]+=int(outcome.get("first_nonflat_direction")=="ADVERSE")
                 compact={"event_id":row["id"],"underlying":symbol,
                     "expiry":row["expiry"],"strike":row["strike"],"decision_ns":row["observed_at_ns"],
+                    "reference_spot":row["spot"] if _num(row["spot"]) and 0<row["spot"]<1e9 else None,
                     "strategy":row["strategy"],"direction":row["direction"],
                     "saved_state":row["state"],
                     "delivery_status":row["delivery_status"] if row["delivery_status"] in DELIVERY else "UNKNOWN",
@@ -183,18 +252,22 @@ def extract(path,day,*,allow_live_read=False,timeout_seconds=60):
                     raise ValueError("incremental export byte limit; no partial report")
                 rows.append(compact)
         conn.rollback()
-    if not allow_live_read:
-        if any(Path(str(source)+s).exists() for s in ("-wal","-shm","-journal")):
-            raise ValueError("backup acquired SQLite sidecars during export")
-        after=source.stat()
-        if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(
-                after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+        if journal is not None:
+            journal.rollback()
+    for path,identity in identities.items():
+        if _closed_identity(path)!=identity:
             raise ValueError("source changed during export")
+    _group_complete(rows)
+    for symbol in SYMBOLS:
+        counts[symbol]["complete_correlation_groups"]=len({r["correlation_group"] for r in rows
+            if r["underlying"]==symbol and r["correlation_group"] is not None})
     if not rows:
         raise ValueError("no saved entry evidence for session")
     return {"contract":"iv-compact-saved-alert-evidence-v1","session_date":day.isoformat(),
         "population":"SAVED_ACCEPTED_ENTRY_STATES_ONLY","indices":counts,"rows":rows,
         "source":"READ_ONLY_SQLITE_SNAPSHOT" if allow_live_read else "CLOSED_SQLITE_BACKUP",
+        "outcome_source":"SHARED_INDEX_JOURNAL" if journal_source is not None else "IV_SPOT_TABLE",
+        "cross_database_atomic_snapshot":False,
         "chart_history_available":False,"exact_evaluator_frame_parity":False,
         "missed_market_moves_measured":False,"training_ready":False,
         "source_authenticity_certified":False,"live_accuracy_certified":False}
@@ -235,7 +308,7 @@ def _save_locked(report,root,*,min_free=MIN_FREE):
         if count>=MAX_FILES:
             raise ValueError("export file count limit")
     day=date.fromisoformat(report["session_date"]).isoformat()
-    dest=root/(day+".json.gz")
+    dest=root/(day+("-journal" if report.get("outcome_source")=="SHARED_INDEX_JOURNAL" else "")+".json.gz")
     raw=_json(report)+b"\n"
     if len(raw)>MAX_RAW:
         raise ValueError("uncompressed export bound")
@@ -282,14 +355,16 @@ def main():
     parser.add_argument("--session",required=True,type=date.fromisoformat)
     parser.add_argument("--output-directory",required=True)
     parser.add_argument("--allow-live-read",action="store_true")
+    parser.add_argument("--journal",help="explicit shared-index daily journal for outcomes; no mixing with IV spot rows")
     args=parser.parse_args()
     _cli_limits()
     with _exclusive_directory(args.output_directory) as root:
-        if (root/(args.session.isoformat()+".json.gz")).exists():
+        suffix="-journal" if args.journal else ""
+        if (root/(args.session.isoformat()+suffix+".json.gz")).exists():
             raise FileExistsError("session evidence already exists")
         if shutil.disk_usage(root).free<MIN_FREE:
             raise ValueError("disk reserve reached before extraction")
-        report=extract(args.sqlite,args.session,allow_live_read=args.allow_live_read)
+        report=extract(args.sqlite,args.session,allow_live_read=args.allow_live_read,journal_path=args.journal)
         summary=_save_locked(report,root)
     print(json.dumps(summary,sort_keys=True,allow_nan=False))
 

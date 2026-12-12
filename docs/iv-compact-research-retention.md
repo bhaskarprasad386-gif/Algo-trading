@@ -62,3 +62,26 @@ child-only resource limits without importing app.*. Delivery states
 UNCERTAIN, RETRY and WAITING_CONFIG are preserved rather than collapsed
 to UNKNOWN. These tests use synthetic evidence, not market-hours or
 production certification.
+
+
+## Explicit shared-journal recovery (no second raw copy)
+
+Production operator evidence for 2026-12-11 showed 17 saved NIFTY
+entries, zero persisted IV spot rows and 30 distinct later index updates
+recoverable per entry from the shared daily journal. Use --journal with
+the actual daily shard path to select journal-only outcomes for the
+entire report. This is not silent fallback or merging two spot sources.
+The two SQLite read snapshots are not atomically synchronized. Check
+operator session identity and run outside market hours; no invented
+exchange timestamps, no timestamp duplicates, no futures/option prices
+as index labels. The explicit journal mode writes DATE-journal.json.gz
+rather than replacing DATE.json.gz. Overlapping complete outcome intervals
+are grouped per index; incomplete rows remain ungrouped. No training
+permission or evaluator parity follows from recovered outcomes.
+
+Example (after code review; off-market only):
+    nice -n 15 ionice -c 3 timeout -k 5s 90s python3 scripts/export_iv_compact_evidence.py --sqlite /opt/Algo-Trading/backend/algo_trading.db --session 2026-12-11 --journal /opt/Algo-Trading/backend/shared_index_observations_2026_12_11.sqlite3 --output-directory /var/tmp/iv-compact-research --allow-live-read
+
+The existing file cap and directory budget apply to both export variants.
+Do not schedule both variants daily. The reported group counts are
+descriptive, not proof of independent samples.

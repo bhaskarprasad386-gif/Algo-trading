@@ -159,3 +159,42 @@ def test_resource_limits_are_applied_only_in_child_process():
     assert all(0<soft<=ceiling and soft==hard for (soft,hard),ceiling in
                zip(limits,(192*1024*1024,30,16*1024*1024)))
     assert resource.getrlimit(resource.RLIMIT_AS)==before
+
+
+def test_journal_recovers_missing_spot_and_groups_overlapping_alerts(tmp_path):
+    source=fixture(tmp_path)
+    with closing(sqlite3.connect(source)) as c:
+        c.execute("DELETE FROM iv_spot_observations")
+        c.commit()
+    journal=tmp_path/"shared.sqlite"
+    with closing(sqlite3.connect(journal)) as c:
+        c.execute("""CREATE TABLE data_catalog(source TEXT,instrument TEXT,timeframe TEXT,
+            timestamp_ns INTEGER,sequence INTEGER,payload_json TEXT,
+            PRIMARY KEY(source,instrument,timeframe,timestamp_ns,sequence))""")
+        seq=0
+        for i in range(1,31):
+            stamp=STAMP+i*10**9
+            p={"exchange":"NSE","segment":"NSE","token":"99926000","underlying":"NIFTY",
+               "instrument_type":"index","timestamp_ns":stamp,"exchange_timestamp_ns":stamp,
+               "received_at_wall_ns":stamp,"ltp":25899 if i==1 else 25900+i}
+            for payload in ({**p,"instrument_type":"future"},p,p):
+                seq+=1
+                c.execute("INSERT INTO data_catalog VALUES (?,?,?,?,?,?)",
+                    ("shared-index-runner","NSE:NSE:99926000","tick",stamp,seq,json.dumps(payload)))
+        c.commit()
+    missing=MOD["extract"](source,DAY)
+    assert missing["indices"]["NIFTY"]["complete_30_updates"]==0
+    recovered=MOD["extract"](source,DAY,journal_path=journal)
+    assert recovered["outcome_source"]=="SHARED_INDEX_JOURNAL"
+    assert recovered["indices"]["NIFTY"]["complete_30_updates"]==2
+    assert recovered["indices"]["NIFTY"]["complete_correlation_groups"]==1
+    assert recovered["rows"][0]["outcome"]["quality"]=="JOURNAL_SOURCE_ORDER_ONLY"
+    assert recovered["rows"][0]["outcome"]["first_nonflat_direction"]=="ADVERSE"
+    assert recovered["rows"][0]["outcome"]["horizons"]["30"]["source_ns"]==STAMP+30*10**9
+    assert recovered["rows"][0]["reference_spot"]==25900
+    assert not recovered["training_ready"]
+    root=tmp_path/"exports"
+    old=MOD["save"](missing,root,min_free=0)
+    new=MOD["save"](recovered,root,min_free=0)
+    assert old["path"]!=new["path"]
+    assert new["path"].endswith("-journal.json.gz")
