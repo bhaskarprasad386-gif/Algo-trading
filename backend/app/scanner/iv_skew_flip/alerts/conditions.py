@@ -291,7 +291,9 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         and _positive(live_target.ltp) and _positive(tgt[-1].ltp)
         and live_target.ltp > tgt[-1].ltp
         and live_target.ltp >= tgt[-1].ask
-        and live_target.ltp >= live_target.bid
+        # Both CE and PE entries buy the target premium. An LTP at/below
+        # the repriced bid is ambiguous, even after reaching the prior ask.
+        and live_target.ltp > live_target.bid
         and live_target.ask > live_target.bid
         and tgt[-1].ask > tgt[-1].bid
         and live_target.ask-live_target.bid <= 2*(tgt[-1].ask-tgt[-1].bid)
@@ -360,6 +362,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
             **({"joint_early_pressure": early_futures,
                 "option_trade_evidence": {"previous_ltp": tgt[-1].ltp,
                     "live_ltp": live_target.ltp, "previous_ask": tgt[-1].ask,
+                    "current_bid": live_target.bid, "current_ask": live_target.ask,
                     "volume_increment": current_increment,
                     "provenance": "SAMPLED_TRADE_INFERENCE"}}
                if joint_early else {}),

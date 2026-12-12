@@ -322,6 +322,12 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
             side_checks = {}
             for sign, direction in ((1, "BULLISH"), (-1, "BEARISH")):
                 touch = z["price"] >= b["ask"] if sign > 0 else z["price"] <= b["bid"]
+                # A repriced book can place the last trade at the opposite
+                # current touch even though it crossed the previous touch.
+                # That is ambiguous sampled trade direction, not reliable
+                # aggressive participation. Never infer spoofing or a fill.
+                current_touch_consistent = (z["price"] > z["bid"] if sign > 0
+                                            else z["price"] < z["ask"])
                 depletion = (z["ask_qty"] < b["ask_qty"] and z["bid_qty"] >= b["bid_qty"]
                              if sign > 0 else
                              z["bid_qty"] < b["bid_qty"] and z["ask_qty"] >= b["ask_qty"])
@@ -331,6 +337,7 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
                 checks = {
                     "traded_volume_expansion": traded > 0 and ratio is not None and ratio >= MIN_VOLUME_RATE_RATIO,
                     "trade_at_previous_touch": touch,
+                    "trade_not_at_opposite_current_touch": current_touch_consistent,
                     "opposing_depth_depletion": depletion,
                     "supporting_quote": quote_support,
                     "book_imbalance": sign*books[-1] >= MIN_BOOK_IMBALANCE,
@@ -350,6 +357,9 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
                     "net_move_bps": net_bps, "basis_change_points": basis_delta if basis_known else None,
                     "oi_change": z["oi"]-b["oi"] if z["oi"] is not None and b["oi"] is not None else None,
                     "source_timestamp_ns": stamps[-1],
+                    "touch_evidence": {"previous_bid": b["bid"], "previous_ask": b["ask"],
+                                       "current_bid": z["bid"], "current_ask": z["ask"],
+                                       "last_trade_price": z["price"]},
                     "provenance": "SAMPLED_TRADE_AND_DISPLAYED_BOOK_INFERENCE"}
         baseline_rate = (volumes[1]-volumes[0])*NS/(stamps[1]-stamps[0])
         recent_rate = (volumes[3]-volumes[1])*NS/(stamps[3]-stamps[1])
