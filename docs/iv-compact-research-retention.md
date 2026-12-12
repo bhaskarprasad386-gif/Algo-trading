@@ -54,3 +54,11 @@ automatically. A lock cannot protect against unrelated processes filling
 the disk or operators using different directories. The read-only snapshot
 can temporarily retain WAL pages, so do not run during exchange special
 sessions either; the ordinary-hours guard alone is not an exchange calendar.
+
+
+Failure regression now covers a genuinely killed child holding the
+directory lock, unchanged completed-file digest after kill, and independent
+child-only resource limits without importing app.*. Delivery states
+UNCERTAIN, RETRY and WAITING_CONFIG are preserved rather than collapsed
+to UNKNOWN. These tests use synthetic evidence, not market-hours or
+production certification.

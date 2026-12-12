@@ -102,3 +102,60 @@ def test_closed_backup_sidecars_and_symlink_directory_refused(tmp_path):
     with pytest.raises(OSError):
         MOD["save"](report,link,min_free=0)
     assert not list(root.iterdir())
+
+
+def test_actual_delivery_states_are_retained(tmp_path):
+    path=fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as c:
+        c.execute("UPDATE iv_early_entry_alert_events SET delivery_status='UNCERTAIN' WHERE id=1")
+        c.execute("UPDATE iv_early_entry_alert_events SET delivery_status='WAITING_CONFIG' WHERE id=2")
+        c.commit()
+    report=MOD["extract"](path,DAY)
+    assert [r["delivery_status"] for r in report["rows"]]==["UNCERTAIN","WAITING_CONFIG"]
+
+
+def test_child_kill_releases_directory_lock_and_preserves_completed_export(tmp_path):
+    import subprocess
+    import sys
+    import select
+    import hashlib
+    report=MOD["extract"](fixture(tmp_path),DAY)
+    root=tmp_path/"exports"
+    path=Path(MOD["save"](report,root,min_free=0)["path"])
+    before=hashlib.sha256(path.read_bytes()).hexdigest()
+    code = ("import runpy,sys,time; m=runpy.run_path(sys.argv[1]); "
+            "lease=m['_exclusive_directory'](sys.argv[2]); lease.__enter__(); "
+            "print('LOCKED',flush=True); time.sleep(30)")
+    script=Path(__file__).resolve().parents[1]/"scripts/export_iv_compact_evidence.py"
+    child=subprocess.Popen([sys.executable,"-c",code,str(script),str(root)],
+                           stdout=subprocess.PIPE,text=True)
+    try:
+        assert select.select([child.stdout],[],[],5)[0]
+        assert child.stdout.readline().strip()=="LOCKED"
+        with pytest.raises(ValueError,match="another compact export"):
+            MOD["save"](report,root,min_free=0)
+    finally:
+        child.kill()
+        child.wait(timeout=5)
+        child.stdout.close()
+    with MOD["_exclusive_directory"](root):
+        assert hashlib.sha256(path.read_bytes()).hexdigest()==before
+    assert sorted(p.name for p in root.iterdir())==[DAY.isoformat()+".json.gz"]
+
+
+def test_resource_limits_are_applied_only_in_child_process():
+    import subprocess
+    import sys
+    import resource
+    before=resource.getrlimit(resource.RLIMIT_AS)
+    script=Path(__file__).resolve().parents[1]/"scripts/export_iv_compact_evidence.py"
+    code=("import runpy,sys,resource,json; m=runpy.run_path(sys.argv[1]); "
+          "m['_cli_limits'](); print(json.dumps([resource.getrlimit(k) for k in "
+          "(resource.RLIMIT_AS,resource.RLIMIT_CPU,resource.RLIMIT_FSIZE)])); "
+          "assert not any(n=='app' or n.startswith('app.') for n in sys.modules)")
+    result=subprocess.run([sys.executable,"-c",code,str(script)],
+                          capture_output=True,text=True,timeout=10,check=True)
+    limits=json.loads(result.stdout)
+    assert all(0<soft<=ceiling and soft==hard for (soft,hard),ceiling in
+               zip(limits,(192*1024*1024,30,16*1024*1024)))
+    assert resource.getrlimit(resource.RLIMIT_AS)==before

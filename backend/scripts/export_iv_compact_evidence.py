@@ -46,7 +46,8 @@ CATEGORIES={
 NUMERIC={"iv_change_points","volume_ratio","strike_distance_bps","option_oi_change_pct",
     "regime_efficiency","support_distance_bps","resistance_distance_bps",
     "basis_change_bps","futures_price_change_bps","futures_oi_change"}
-DELIVERY={"PENDING","SENT","FAILED","SENDING","SKIPPED","DISABLED"}
+DELIVERY={"PENDING","SENT","FAILED","SENDING","SKIPPED","DISABLED",
+          "RETRY","WAITING_CONFIG","UNCERTAIN"}
 # Load the existing pure feature whitelist without importing the application
 # package (its __init__ imports the store and runtime dependencies).
 FEATURES=runpy.run_path(str(Path(__file__).resolve().parents[1]/
@@ -63,7 +64,7 @@ def _json(value):
 
 def _outcomes(conn,row,end):
     base=row["spot"]
-    if not _num(base) or base<=0 or row["direction"] not in {"BULLISH","BEARISH"}:
+    if not _num(base) or not 0<base<1e9 or row["direction"] not in {"BULLISH","BEARISH"}:
         return {"quality":"REFERENCE_UNAVAILABLE","observations":0,"horizons":{}}
     side=1 if row["direction"]=="BULLISH" else -1
     count=0
@@ -80,11 +81,13 @@ def _outcomes(conn,row,end):
         received=obs["received_at_ns"]
         if (type(stamp) is not int or type(received) is not int or
                 not previous<stamp<end or not stamp<=received<end or
-                not _num(obs["price"]) or obs["price"]<=0):
+                not _num(obs["price"]) or not 0<obs["price"]<1e9):
             continue
         previous=stamp
         count+=1
         move=side*(obs["price"]-base)/base*10000
+        if not isfinite(move):
+            return {"quality":"INVALID_EXCURSION","observations":0,"horizons":{}}
         mfe=max(mfe,move)
         mae=max(mae,-move)
         if first is None and move:
