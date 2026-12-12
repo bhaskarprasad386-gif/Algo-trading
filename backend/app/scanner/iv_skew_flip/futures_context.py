@@ -242,6 +242,60 @@ MIN_BOOK_IMBALANCE = 0.2
 MAX_SPREAD_MULTIPLE = 2.0
 
 
+def _sampled_liquidity_evidence(points, sign):
+    """Describe same-price displayed depth changes, not execution attribution.
+
+    Called only after the bounded point series has passed identity, volume,
+    book and source-order checks. A refill cannot establish who traded or
+    whether displayed size was cancelled/replaced. No new alert authority.
+    """
+    touch_key, qty_key = ("ask", "ask_qty") if sign > 0 else ("bid", "bid_qty")
+    intervals = []
+    for previous, current in zip(points, points[1:]):
+        volume = current["volume"] - previous["volume"]
+        progress = sign * (current["price"] - previous["price"])
+        same_level = current[touch_key] == previous[touch_key]
+        depth_change = current[qty_key] - previous[qty_key] if same_level else None
+        reached = (current["price"] >= previous[touch_key] if sign > 0
+                   else current["price"] <= previous[touch_key])
+        if not same_level:
+            label = "LEVEL_CHANGED_DEPTH_NOT_COMPARABLE"
+        elif volume <= 0:
+            label = "BOOK_ONLY_CHANGE" if depth_change else "NO_TRADED_PARTICIPATION"
+        elif reached and progress <= 0 and depth_change > 0:
+            label = "REFILL_WITH_STALLED_TRADE"
+        elif reached and progress <= 0 and depth_change == 0:
+            label = "PERSISTENT_DEPTH_WITH_STALLED_TRADE"
+        elif reached and progress >= 0 and depth_change < 0:
+            label = "SAME_LEVEL_DEPLETION_WITH_TRADE"
+        else:
+            label = "MIXED"
+        intervals.append({
+            "from_source_ns": previous["source_timestamp_ns"],
+            "to_source_ns": current["source_timestamp_ns"],
+            "status": label, "volume_increment": volume,
+            "directional_price_progress_points": progress,
+            "previous_opposing_touch": previous[touch_key],
+            "current_opposing_touch": current[touch_key],
+            "same_level_depth_change": depth_change,
+        })
+    stalled = {"REFILL_WITH_STALLED_TRADE", "PERSISTENT_DEPTH_WITH_STALLED_TRADE"}
+    latest = intervals[-1]
+    prior = intervals[:-1]
+    # Release is only a descriptive transition at the SAME opposing price
+    # level, not a prediction. Require immediately preceding stalled evidence.
+    release = (bool(prior) and prior[-1]["status"] in stalled
+               and latest["status"] == "SAME_LEVEL_DEPLETION_WITH_TRADE"
+               and prior[-1]["current_opposing_touch"] == latest["current_opposing_touch"])
+    return {"latest_status": latest["status"],
+            "refill_intervals": sum(row["status"] == "REFILL_WITH_STALLED_TRADE" for row in intervals),
+            "stalled_participation_intervals": sum(row["status"] in stalled for row in intervals),
+            "possible_absorption_release": release,
+            "intervals": intervals,
+            "authorization": "DIAGNOSTIC_ONLY",
+            "provenance": "SAMPLED_DISPLAYED_DEPTH_AND_CUMULATIVE_VOLUME_NOT_EXECUTION_PROOF"}
+
+
 def combined_directional_evidence(context, *, underlying, now_ns, spot_price, spot_stamp,
                                   early_only=False):
     """Recompute a bounded futures consensus from raw point-in-time evidence.
@@ -320,6 +374,7 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
             basis_known = z["spot_timestamp_ns"] > b["spot_timestamp_ns"]
             side = None
             side_checks = {}
+            liquidity = {}
             for sign, direction in ((1, "BULLISH"), (-1, "BEARISH")):
                 touch = z["price"] >= b["ask"] if sign > 0 else z["price"] <= b["bid"]
                 # A repriced book can place the last trade at the opposite
@@ -348,11 +403,13 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
                     "no_spot_reversal": sign*(current_spot-z["spot_price"])/z["spot_price"]*10000 >= -MOVE_NOISE_BPS,
                 }
                 side_checks[direction] = checks
+                liquidity[direction] = _sampled_liquidity_evidence(points, sign)
                 if all(checks.values()):
                     side = direction
             return {**result, "policy": "IV_FUTURES_EARLY_PRESSURE_V1",
                     "label": "EARLY_PRESSURE" if side else "MIXED", "direction": side,
-                    "checks_by_direction": side_checks, "volume_increment": traded,
+                    "checks_by_direction": side_checks, "liquidity_by_direction": liquidity,
+                    "volume_increment": traded,
                     "volume_rate_ratio": ratio, "price_change_points": dp,
                     "net_move_bps": net_bps, "basis_change_points": basis_delta if basis_known else None,
                     "oi_change": z["oi"]-b["oi"] if z["oi"] is not None and b["oi"] is not None else None,

@@ -700,3 +700,17 @@ in a whipsaw window. Boundary selection is an explicit research choice;
 these are not all market moves, true move onset, aggressor identity,
 Telegram delivery timing or certified false-negative rates. No live
 calculation, score, freshness restriction or alert decision is changed.
+
+
+## Sampled liquidity refill diagnostics
+
+The early Futures evidence reports per-direction same-price displayed opposing
+depth changes across the existing three/four source observations. Increasing
+or unchanged opposing depth with traded cumulative-volume growth, a reached
+touch and stalled directional price is a possible refill/persistence pattern.
+A subsequent same-level depletion is a possible release, not proof of
+absorption, execution, or future direction. Changed touch prices are not
+compared as same-level depth; book-only changes without volume are separate.
+No new gate, score, history window, broker request or alert authority is
+introduced. Existing joint-entry depletion and other conditions remain
+mandatory, and native fallback is unchanged.

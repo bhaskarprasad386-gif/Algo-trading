@@ -181,3 +181,50 @@ def test_advance_history_seeds_three_distinct_buckets_and_never_replays_old():
     points=result["market_flow"]["decision_points"]
     assert [p["source_timestamp_ns"] for p in points]==[START+i*NS for i in range(4)]
     assert [p["observed_at_ns"] for p in points[:3]]==[now]*3
+
+
+def test_sampled_liquidity_refill_and_release_are_symmetric_and_do_not_override_gates():
+    from app.scanner.iv_skew_flip.futures_context import combined_directional_evidence
+    for sign in (1, -1):
+        for symbol, base in (("NIFTY", 25000), ("BANKNIFTY", 64600)):
+            engine = FuturesPositioningContext()
+            direction = "BULLISH" if sign > 0 else "BEARISH"
+            touch = base + sign
+            for i, (volume, depth) in enumerate(((100, 40), (110, 60), (150, 80), (210, 20))):
+                stamp = START + i * NS
+                context = engine.update(underlying=symbol, token="101", expiry="2026-12-29",
+                    quote={"underlying":symbol,"expiry":"2026-12-29","timestamp_ns":stamp,
+                           "price":touch,"volume":volume,"oi":None,"bid":base-1,"ask":base+1,
+                           "bid_qty":100 if sign>0 else depth,
+                           "ask_qty":depth if sign>0 else 100},
+                    spot=SimpleNamespace(price=base,timestamp_ns=stamp),now_ns=stamp)
+                if i >= 2:
+                    result = combined_directional_evidence(context,underlying=symbol,
+                        now_ns=stamp,spot_price=base,spot_stamp=stamp,early_only=True)
+                    liquidity = result["liquidity_by_direction"][direction]
+                    assert liquidity["authorization"] == "DIAGNOSTIC_ONLY"
+                    assert liquidity["refill_intervals"] == 2
+                    if i == 2:
+                        assert liquidity["latest_status"] == "REFILL_WITH_STALLED_TRADE"
+                        assert result["label"] == "MIXED"
+                        assert not result["checks_by_direction"][direction]["opposing_depth_depletion"]
+                    else:
+                        assert liquidity["latest_status"] == "SAME_LEVEL_DEPLETION_WITH_TRADE"
+                        assert liquidity["possible_absorption_release"]
+                        assert result["label"] == "EARLY_PRESSURE" and result["direction"] == direction
+
+
+def test_liquidity_diagnostics_do_not_compare_size_at_different_prices_or_infer_trade_without_volume():
+    from app.scanner.iv_skew_flip.futures_context import combined_directional_evidence
+    engine = FuturesPositioningContext()
+    flow_update(engine,0,price=25011,volume=100,aq=50)
+    flow_update(engine,1,price=25011,volume=100,aq=75)
+    context = flow_update(engine,2,price=25012,volume=150,ask=25012,aq=20)
+    evidence = combined_directional_evidence(context,underlying="NIFTY",
+        now_ns=START+2*NS,spot_price=25000,spot_stamp=START+2*NS,early_only=True)
+    liquidity = evidence["liquidity_by_direction"]["BULLISH"]
+    assert [row["status"] for row in liquidity["intervals"]] == [
+        "BOOK_ONLY_CHANGE","LEVEL_CHANGED_DEPTH_NOT_COMPARABLE"]
+    assert liquidity["intervals"][-1]["same_level_depth_change"] is None
+    assert not liquidity["possible_absorption_release"]
+    assert evidence["label"] == "MIXED"
