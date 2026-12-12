@@ -1153,6 +1153,22 @@ class IVSkewFlipRuntime:
             self._alert_wakeup.clear()
             return pending
 
+    @staticmethod
+    def _option_signal_inputs(feed, now_ns):
+        # Production adapters return coverage and quotes from a single
+        # validated state read. Injected/legacy adapters keep their API.
+        capture = getattr(feed, "signal_inputs", None)
+        if callable(capture):
+            return capture(now_ns=now_ns)
+        reader = getattr(feed, "snapshot", None)
+        if not callable(reader):
+            return None, ()
+        try:
+            coverage = reader(now_ns=now_ns)
+        except TypeError:
+            coverage = reader()
+        return coverage, tuple(feed.latest_quotes())
+
     def _run_expedited_alerts(self, pending):
         """Same runtime worker and admission guards; no universe or UI work."""
         if not pending or not self._refresh_serial_lock.acquire(blocking=False):
@@ -1186,8 +1202,9 @@ class IVSkewFlipRuntime:
                             or selection.get("selection_date") != now.astimezone(IST).date().isoformat()
                             or set(universe.tokens) != set(self._universe_tokens.get(stream_id, ()))):
                         continue
-                    coverage = feed.snapshot(now_ns=now_ns)
-                    quotes = tuple(feed.latest_quotes())
+                    coverage, quotes = self._option_signal_inputs(feed, now_ns)
+                    if not isinstance(coverage, dict):
+                        continue
                     self._evaluate_partial_native_alerts(
                         config=config, feed=feed, sampler=sampler, spot=spot,
                         coverage=coverage, quotes=quotes, expected=coverage.get("expected_contracts"),
@@ -1233,8 +1250,8 @@ class IVSkewFlipRuntime:
             try:
                 # Full-chain consumers still require complete coverage.
                 # Pair-local alerts can evaluate a verified partial roster below.
-                coverage_getter = getattr(feed, "snapshot", None)
-                if not callable(coverage_getter):
+                coverage, quotes = self._option_signal_inputs(feed, now_ns)
+                if coverage is None:
                     self.model_iv_lane.invalidate(stream_id, "WAITING_FOR_OPTION_COVERAGE")
                     self._early_move[stream_id] = {
                         "state": "WATCH", "direction": None, "signals_allowed": False,
@@ -1244,12 +1261,7 @@ class IVSkewFlipRuntime:
                     if callable(watch):
                         watch(config.symbol, "WAITING_FOR_OPTION_COVERAGE", now_ns)
                     continue
-                try:
-                    coverage = coverage_getter(now_ns=now_ns)
-                except TypeError:
-                    coverage = coverage_getter()
                 expected = coverage.get("expected_contracts") if isinstance(coverage, dict) else None
-                quotes = tuple(feed.latest_quotes())
                 available = coverage.get("available_contracts", len(quotes)) if isinstance(coverage, dict) else None
                 if (
                     isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0

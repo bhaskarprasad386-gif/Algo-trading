@@ -733,15 +733,15 @@ class IVSharedRunnerOptionFeedAdapter:
             return ()
         return tuple(result)
 
-    def latest_quotes(self) -> tuple[OptionQuote, ...]:
+    def _capture_latest_quotes(self):
         with self._lock:
             universe = self._universe
             started = self._started
             generation = self._attachment_generation
         if not started or universe is None:
-            return ()
+            return None, ()
         if not _shared_runner_ready(self.shared_runner, require_options=True):
-            return ()
+            return None, ()
         now = self.clock_ns()
         latest = self._latest_rows_by_token(universe)
         result = []
@@ -766,7 +766,7 @@ class IVSharedRunnerOptionFeedAdapter:
                     or not self._started
                     or self._universe is not universe
                 ):
-                    return ()
+                    return None, ()
                 if valid_oi and timestamp > self._oi_timestamp_by_token.get(token, 0):
                     self._oi_by_token[token] = incoming_oi
                     self._oi_timestamp_by_token[token] = timestamp
@@ -789,8 +789,32 @@ class IVSharedRunnerOptionFeedAdapter:
                 ask_qty=row.get("ask_qty"),
             ))
         if not self._attachment_is_current(universe, generation):
-            return ()
-        return tuple(result)
+            return None, ()
+        return universe, tuple(result)
+
+    def latest_quotes(self) -> tuple[OptionQuote, ...]:
+        _, quotes = self._capture_latest_quotes()
+        return quotes
+
+    def signal_inputs(self, *, now_ns: int | None = None):
+        """Read quote coverage and calculation inputs from one roster capture.
+
+        No UI rows, consumer diagnostics or second state lookup. Reuse the
+        same generation/identity/runner checks as latest_quotes(). Age only
+        describes the observation; it never removes a valid old quote.
+        """
+        universe, quotes = self._capture_latest_quotes()
+        if universe is None:
+            return {"status": "WAITING_FOR_SHARED_RUNNER",
+                    "expected_contracts": 0, "available_contracts": 0}, ()
+        now = self.clock_ns() if now_ns is None else now_ns
+        expected = len(universe.contracts)
+        fresh = sum(-1_000_000_000 <= now-q.timestamp_ns <= self.max_age_ns
+                    for q in quotes)
+        status = ("LIVE" if fresh == expected else "PARTIAL" if fresh
+                  else "LAST_KNOWN" if quotes else "WAITING_FOR_TICKS")
+        return {"status": status, "expected_contracts": expected,
+                "available_contracts": len(quotes)}, quotes
 
     def recover_durable_consumer(self) -> dict[str, Any]:
         """Explicitly restart a failed durable replay worker from its saved checkpoint."""
