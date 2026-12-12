@@ -698,3 +698,163 @@ def test_sample_receipt_verifies_exact_value_and_independent_clock(tmp_path):
                 replace(sample,token="wrong"),replace(sample,native_iv_capture_digest=None)):
         with pytest.raises(NativeIVCaptureError):
             verify_native_sample_receipt(bad,store)
+
+
+def test_native_iv_capture_timing_is_observational_and_tracks_completed_requests():
+    universe=make_universe()
+    clock=[1_000_000_000_000]
+    client=FakeGreeksClient(greek_rows(universe))
+    cache=AngelOneBrokerIVCache(client=client,clock_ns=lambda:clock[0])
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    clock[0]+=35_000_000_000
+    cache._fetch("NIFTY_WEEKLY",universe)
+    chain=cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert chain["capture_interval_ms"]==35000
+    assert chain["last_completed_at_ns"]==clock[0]
+    assert chain["last_request_duration_ms"]>=0
+    assert chain["capture_timestamp_provenance"]=="LOCAL_REST_RESPONSE_CAPTURE_NOT_EXCHANGE_TIME"
+    assert len(client.calls)==2
+    assert cache.enrich("NIFTY_WEEKLY",live_quotes(universe,clock[0]),clock[0]+180_000_000_000) is not None
+
+
+def test_native_iv_scheduler_reserves_actual_start_and_preserves_cadence(monkeypatch):
+    from dataclasses import replace
+    import app.scanner.iv_skew_flip.broker_iv as module
+
+    clock=[100.0]
+    monkeypatch.setattr(module,"monotonic",lambda:clock[0])
+    universe=make_universe()
+    other=replace(universe,underlying="BANKNIFTY",expiry_type="MONTHLY")
+    cache=AngelOneBrokerIVCache(client=FakeGreeksClient([]),interval_seconds=30)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache.set_universe("BANKNIFTY_MONTHLY",other)
+    first,_=cache._reserve_next_request()
+    assert first[0]=="BANKNIFTY_MONTHLY"
+    clock[0]=108.0  # first REST request took eight seconds
+    second,_=cache._reserve_next_request()
+    assert second[0]=="NIFTY_WEEKLY"
+    assert cache._last_fetch[("NIFTY",universe.expiry)]==108.0
+    clock[0]=129.5
+    assert cache._reserve_next_request()==(None,0.5)
+    clock[0]=130.0
+    third,_=cache._reserve_next_request()
+    assert third[0]=="BANKNIFTY_MONTHLY"
+    assert cache._reserve_next_request()==(None,8.0)
+    clock[0]=138.0
+    fourth,_=cache._reserve_next_request()
+    assert fourth[0]=="NIFTY_WEEKLY"
+
+
+def test_native_iv_scheduler_roster_wakeup_does_not_reset_same_expiry_budget(monkeypatch):
+    from dataclasses import replace
+    import app.scanner.iv_skew_flip.broker_iv as module
+
+    monkeypatch.setattr(module,"monotonic",lambda:100.0)
+    universe=make_universe()
+    cache=AngelOneBrokerIVCache(client=FakeGreeksClient([]))
+    assert cache._reserve_next_request()==(None,None)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    assert cache._scheduler_wakeup.is_set()
+    request,_=cache._reserve_next_request()
+    assert request[0]=="NIFTY_WEEKLY"
+    assert not cache._scheduler_wakeup.is_set()
+    cache.set_universe("NIFTY_WEEKLY",replace(universe,atm_strike=26100.0))
+    assert cache._scheduler_wakeup.is_set()
+    assert cache._reserve_next_request()==(None,30.0)
+    cache.stop()
+    assert cache._scheduler_wakeup.is_set()
+    assert cache._reserve_next_request()==(None,None)
+
+
+def test_native_iv_scheduler_reports_overdue_reservation_without_new_requests(monkeypatch):
+    import app.scanner.iv_skew_flip.broker_iv as module
+    clock = [100.0]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    universe = make_universe()
+    client = FakeGreeksClient(greek_rows(universe))
+    cache = AngelOneBrokerIVCache(client=client, interval_seconds=30)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    request, _ = cache._reserve_next_request()
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["scheduler_due_lateness_ms"] is None
+    cache._fetch(*request)
+    clock[0] = 137.25
+    request, _ = cache._reserve_next_request()
+    assert request is not None
+    cache._fetch(*request)
+    chain = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert chain["scheduler_due_lateness_ms"] == 7250
+    assert chain["scheduler_reservations"] == 2
+    assert cache._reserve_next_request() == (None, 30.0)
+    assert len(client.calls) == 2
+
+
+def test_preflight_atm_rotation_refunds_only_unused_request_reservation(monkeypatch):
+    from dataclasses import replace
+    import app.scanner.iv_skew_flip.broker_iv as module
+    clock = [100.0]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    old = make_universe()
+    rotated = replace(old, strikes=(26050.,), contracts=tuple(
+        c for c in old.contracts if c.strike==26050.))
+    client = FakeGreeksClient(greek_rows(old))
+    cache = AngelOneBrokerIVCache(client=client, interval_seconds=30)
+    cache.set_universe("NIFTY_WEEKLY", old)
+    first, _ = cache._reserve_next_request()
+    cache._fetch(*first)
+    key = ("NIFTY",old.expiry)
+    assert cache._last_fetch[key]==100.0 and len(client.calls)==1
+    clock[0]=130.0
+    unused,_=cache._reserve_next_request()
+    cache.set_universe("NIFTY_WEEKLY",rotated)
+    cache._fetch(*unused)
+    assert len(client.calls)==1 and cache._last_fetch[key]==100.0
+    # Retained exact-identity values remain available while the new request
+    # is due. No artificial new capture timestamp is assigned.
+    retained=cache.enrich("NIFTY_WEEKLY",live_quotes(rotated,cache.clock_ns()))
+    assert retained is not None and len(retained)==2
+    replacement,delay=cache._reserve_next_request()
+    assert delay==0.0 and replacement[1]==rotated
+    cache._fetch(*replacement)
+    assert len(client.calls)==2
+    assert cache._reserve_next_request()==(None,30.0)
+
+
+def test_inflight_atm_rotation_never_refunds_issued_request(monkeypatch):
+    from dataclasses import replace
+    import app.scanner.iv_skew_flip.broker_iv as module
+    monkeypatch.setattr(module,"monotonic",lambda:100.0)
+    old=make_universe()
+    rotated=replace(old,strikes=(26050.,),contracts=tuple(
+        c for c in old.contracts if c.strike==26050.))
+    calls=[]
+    class Client:
+        def option_greeks(self,underlying,expiry):
+            calls.append((underlying,expiry))
+            cache.set_universe("NIFTY_WEEKLY",rotated)
+            return {"status":True,"data":greek_rows(old)}
+    cache=AngelOneBrokerIVCache(client=Client(),interval_seconds=30)
+    cache.set_universe("NIFTY_WEEKLY",old)
+    request,_=cache._reserve_next_request()
+    cache._fetch(*request)
+    assert len(calls)==1 and not cache._cache
+    assert cache._reserve_next_request()==(None,30.0)
+    assert not cache._pending_reservations
+
+
+def test_preflight_expiry_rotation_does_not_resurrect_old_cadence(monkeypatch):
+    from dataclasses import replace
+    import app.scanner.iv_skew_flip.broker_iv as module
+    monkeypatch.setattr(module,"monotonic",lambda:100.0)
+    old=make_universe()
+    new=replace(old,expiry="2026-12-03",contracts=tuple(
+        replace(c,expiry="2026-12-03") for c in old.contracts))
+    client=FakeGreeksClient([])
+    cache=AngelOneBrokerIVCache(client=client)
+    cache.set_universe("NIFTY_WEEKLY",old)
+    request,_=cache._reserve_next_request()
+    cache.set_universe("NIFTY_WEEKLY",new)
+    cache._fetch(*request)
+    assert not client.calls and ("NIFTY",old.expiry) not in cache._last_fetch
+    new_request,_=cache._reserve_next_request()
+    assert new_request[1]==new

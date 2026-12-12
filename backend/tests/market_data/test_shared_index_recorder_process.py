@@ -763,3 +763,41 @@ def test_post_ack_status_cannot_block_confirmed_receipt_or_bypass_fence(tmp_path
         else:
             with pytest.raises(SpoolRecorderError):
                 proxy.close()
+
+
+def test_ipc_single_pass_claim_preserves_whole_groups_fifo_and_record_weighted_wait(tmp_path, monkeypatch):
+    import app.market_data.shared_index_recorder_process as module
+
+    proxy = _new(tmp_path)
+    groups = [tuple(_record(i) for i in range(50)),
+              tuple(_record(i) for i in range(50, 64)),
+              tuple(_record(i) for i in range(64, 66))]
+    clock = [100]
+    monkeypatch.setattr(module, "monotonic_ns", lambda: clock[0])
+    try:
+        with proxy._condition:
+            requests = [{"records": group, "enqueued_ns": stamp}
+                        for group, stamp in zip(groups, (70, 80, 90))]
+            proxy._pending.extend(requests)
+            proxy._pending_records = 66
+            batch, frame = proxy._claim_ipc_batch_locked()
+            assert batch == requests[:2]
+            assert frame == groups[0] + groups[1]
+            assert list(proxy._pending) == requests[2:]
+            assert proxy._pending_records == 2 and proxy._active_records == 64
+            assert proxy._metrics["ipc_queue_wait_count"] == 64
+            assert proxy._metrics["ipc_queue_wait_total_ns"] == 50*30 + 14*20
+            assert proxy._metrics["ipc_queue_wait_max_ns"] == 30
+            # Emulate terminal ACK before claiming the next FIFO prefix.
+            proxy._active = []
+            proxy._active_records = 0
+            clock[0] = 120
+            batch, frame = proxy._claim_ipc_batch_locked()
+            assert batch == requests[2:] and frame == groups[2]
+            assert proxy._pending_records == 0 and proxy._active_records == 2
+            assert proxy._metrics["ipc_queue_wait_count"] == 66
+            assert proxy._metrics["ipc_queue_wait_total_ns"] == 50*30 + 14*20 + 2*30
+            proxy._active = []
+            proxy._active_records = 0
+    finally:
+        proxy.close()

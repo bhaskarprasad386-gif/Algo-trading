@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from threading import Event, RLock, Thread
-from time import monotonic, time_ns
+from time import monotonic, monotonic_ns, time_ns
 from uuid import uuid4
 from typing import Any, Callable
 
@@ -49,11 +49,15 @@ class AngelOneBrokerIVCache:
         self.clock_ns = clock_ns
         self._lock = RLock()
         self._stop = Event()
+        self._scheduler_wakeup = Event()
         self._thread: Thread | None = None
         self._universes: dict[str, Any] = {}
         self._roster_generation: dict[str, int] = {}
         self._cache: dict[tuple[str, str, float, str, str], BrokerIVValue] = {}
         self._last_fetch: dict[tuple[str, str], float] = {}
+        # At most one not-yet-started reservation per stream. Only a
+        # preflight cancellation may refund it; an issued request never can.
+        self._pending_reservations: dict[str, tuple] = {}
         self._status: dict[str, dict[str, Any]] = {}
         # Optional historical evidence only; never required for live IV.
         self._capture_sink = capture_sink
@@ -160,25 +164,48 @@ class AngelOneBrokerIVCache:
             elif previous_universe != universe:
                 # The old in-flight request is fenced by the universe check.
                 self._status[key]["request_in_flight"] = False
+            # Roster changes recompute deadlines, never bypass an existing
+            # same-expiry request reservation.
+            self._scheduler_wakeup.set()
 
     def start(self) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._scheduler_wakeup.clear()
             self._thread = Thread(target=self._run, name="iv-angelone-greeks-rest", daemon=True)
             self._thread.start()
 
     def _fetch(self, stream_id: str, universe: Any, generation: int | None = None) -> None:
         key = (str(universe.underlying).upper(), str(universe.expiry))
         attempted_at = self.clock_ns()
+        request_started = monotonic_ns()
         with self._lock:
             current_generation = self._roster_generation.get(stream_id)
             if generation is None:
                 generation = current_generation
+            pending = self._pending_reservations.get(stream_id)
+            reserved = pending is not None and pending[:2] == (key, generation)
             if (self._stop.is_set() or self._universes.get(stream_id) != universe
                     or generation != current_generation):
+                if reserved:
+                    self._pending_reservations.pop(stream_id, None)
+                    _, _, reservation_time, prior_time = pending
+                    active = self._universes.get(stream_id)
+                    # Refund only the exact unused reservation, and only
+                    # for the still-selected index/expiry. Never resurrect
+                    # an expiry's removed budget or overwrite a newer one.
+                    if (not self._stop.is_set() and active is not None
+                            and (str(active.underlying).upper(), str(active.expiry)) == key
+                            and self._last_fetch.get(key) == reservation_time):
+                        if prior_time is None:
+                            self._last_fetch.pop(key, None)
+                        else:
+                            self._last_fetch[key] = prior_time
                 return
+            if reserved:
+                self._pending_reservations.pop(stream_id, None)
             previous_status = dict(self._status.get(stream_id, {}))
             self._status[stream_id] = {
                 **previous_status,
@@ -252,6 +279,13 @@ class AngelOneBrokerIVCache:
                     "captured_at_ns": captured if staged else None,
                     "last_success_at_ns": captured if staged else previous_status.get("last_success_at_ns"),
                     "last_attempt_at_ns": attempted_at,
+                    "last_completed_at_ns": captured,
+                    "last_request_duration_ms": round(max(0, monotonic_ns()-request_started)/1e6, 3),
+                    "scheduler_due_lateness_ms": previous_status.get("scheduler_due_lateness_ms"),
+                    "scheduler_reservations": previous_status.get("scheduler_reservations", 0),
+                    "capture_interval_ms": (round((captured-previous_status["last_success_at_ns"])/1e6, 3)
+                        if staged and type(previous_status.get("last_success_at_ns")) is int
+                        and captured >= previous_status["last_success_at_ns"] else None),
                     "request_in_flight": False,
                     "consecutive_failures": 0 if staged else int(previous_status.get("consecutive_failures", 0)) + 1,
                     "response_rows": len(rows),
@@ -289,6 +323,8 @@ class AngelOneBrokerIVCache:
                     "expected_contracts": len(universe.contracts),
                     "fresh_contracts": 0,
                     "error": type(exc).__name__,
+                    "last_completed_at_ns": self.clock_ns(),
+                    "last_request_duration_ms": round(max(0, monotonic_ns()-request_started)/1e6, 3),
                     "request_in_flight": False,
                     "consecutive_failures": int(previous_status.get("consecutive_failures", 0)) + 1,
                     **details,
@@ -317,27 +353,52 @@ class AngelOneBrokerIVCache:
                 if self._cache.get(key) is value:
                     self._cache[key] = replace(value, capture_digest=digest)
 
+    def _reserve_next_request(self):
+        """Select one due request using its actual monotonic start reservation.
+
+        One worker remains the sole REST owner. Oldest due work wins, even
+        when a previous index request consumed most of the cadence interval.
+        No fixed polling, parallel HTTP, or catch-up bursts per expiry.
+        """
+        with self._lock:
+            self._scheduler_wakeup.clear()
+            if self._stop.is_set():
+                return None, None
+            now = monotonic()
+            choices = []
+            for stream_id, universe in self._universes.items():
+                key = (str(universe.underlying).upper(), str(universe.expiry))
+                last = self._last_fetch.get(key)
+                due = float("-inf") if last is None else last + self.interval_seconds
+                choices.append((due, stream_id, universe, key))
+            if not choices:
+                return None, None
+            due, stream_id, universe, key = min(choices, key=lambda item: (item[0], item[1]))
+            if due > now:
+                return None, due-now
+            previous_reservation = self._last_fetch.get(key)
+            self._last_fetch[key] = now
+            status = self._status.setdefault(stream_id, {})
+            # The initial request has no prior cadence deadline. A finite
+            # deadline measures local scheduler lateness, not exchange IV age.
+            status["scheduler_due_lateness_ms"] = (
+                round(max(0.0, now-due)*1000, 3) if due != float("-inf") else None)
+            status["scheduler_reservations"] = status.get("scheduler_reservations", 0)+1
+            generation = self._roster_generation[stream_id]
+            self._pending_reservations[stream_id] = (key, generation, now, previous_reservation)
+            return (stream_id, universe, generation), 0.0
+
     def _run(self) -> None:
         while not self._stop.is_set():
-            with self._lock:
-                universes = tuple((key, universe, self._roster_generation[key])
-                                  for key, universe in self._universes.items())
-            now = monotonic()
-            for stream_id, universe, generation in universes:
-                if self._stop.is_set():
-                    break
-                key = (str(universe.underlying).upper(), str(universe.expiry))
-                with self._lock:
-                    if generation != self._roster_generation.get(stream_id):
-                        continue
-                    due = key not in self._last_fetch or now - self._last_fetch[key] >= self.interval_seconds
-                    if due:
-                        # Reserve before network I/O: one worker means one
-                        # in-flight request per key and no overlapping retries.
-                        self._last_fetch[key] = now
-                if due:
-                    self._fetch(stream_id, universe, generation)
-            self._stop.wait(1.0)
+            request, delay = self._reserve_next_request()
+            if self._stop.is_set():
+                break
+            if request is not None:
+                self._fetch(*request)
+            else:
+                # Clear occurs under the same lock as roster publication.
+                # A changed roster or stop therefore cannot lose a wakeup.
+                self._scheduler_wakeup.wait(delay)
 
     def enrich(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...] | None:
         from dataclasses import replace
@@ -444,6 +505,10 @@ class AngelOneBrokerIVCache:
             status["available_contracts"] = len(available_items)
             status["missing_contracts"] = max(0, expected - len(available_items))
             status["age_ms"] = age_ms
+            attempt = status.get("last_attempt_at_ns")
+            status["in_flight_age_ms"] = (round((now-attempt)/1e6, 3)
+                if status.get("request_in_flight") and type(attempt) is int and 0 < attempt <= now else None)
+            status["capture_timestamp_provenance"] = "LOCAL_REST_RESPONSE_CAPTURE_NOT_EXCHANGE_TIME"
             if previous_status == "ERROR":
                 status["status"] = "DEGRADED" if fresh_items else "ERROR"
             elif not available_items:
@@ -456,6 +521,7 @@ class AngelOneBrokerIVCache:
             "status": "RUNNING" if alive else "STOPPED",
             "source": "ANGEL_ONE_OPTION_GREEKS",
             "cadence_seconds": self.interval_seconds,
+            "scheduler_policy": "MONOTONIC_DEADLINE_OLDEST_DUE_SERIAL",
             "max_age_seconds": self.max_age_ns / 1_000_000_000,
             "fresh_cached_contracts": fresh,
             "chains": statuses,
@@ -465,6 +531,7 @@ class AngelOneBrokerIVCache:
 
     def stop(self, timeout_seconds: float = 3.0) -> None:
         self._stop.set()
+        self._scheduler_wakeup.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=max(0.0, timeout_seconds))
@@ -476,5 +543,6 @@ class AngelOneBrokerIVCache:
             self._universes.clear()
             self._roster_generation.clear()
             self._last_fetch.clear()
+            self._pending_reservations.clear()
             for status in self._status.values():
                 status["request_in_flight"] = False

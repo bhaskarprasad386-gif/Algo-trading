@@ -649,15 +649,26 @@ def test_batch_profiling_callbacks_run_after_process_lock_is_released(tmp_path):
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     coordinator = SQLiteArrivalSequenceCoordinator(path, profile_callback=profile)
-    result = coordinator.run_serialized_batch(
-        source="shared-index-runner",
-        timeframe="tick",
-        count=3,
-        operation=lambda sequences: sequences,
-    )
+    try:
+        result = coordinator.run_serialized_batch(
+            source="shared-index-runner",
+            timeframe="tick",
+            count=3,
+            operation=lambda sequences: sequences,
+        )
 
-    assert len(result) == 3
-    assert observed_phases == ["lock_wait", "sequence_ledger", "event_operation", "lock_hold"]
+        assert result == (1, 2, 3)
+        # The callback only appends after acquiring the separate advisory
+        # lock. Missing phases therefore still fail if *any* callback was
+        # swallowed by the observational profiler's exception boundary.
+        assert observed_phases == [
+            "lock_wait", "sequence_ledger", "event_operation", "lock_hold",
+            "sequence_ledger_mutex_wait", "sequence_ledger_begin",
+            "sequence_ledger_statement", "sequence_ledger_commit",
+        ]
+        assert coordinator.latest_reserved_sequence(source="shared-index-runner", timeframe="tick") == 3
+    finally:
+        coordinator.close()
 
 
 def test_live_journal_enforces_full_wal_durability_and_avoids_idle_legacy_writer(tmp_path):
@@ -1633,3 +1644,72 @@ def test_idempotent_checkpoint_retry_reads_other_connection_commit(tmp_path):
         second.close(timeout=5.0)
         first.close(timeout=5.0)
 
+
+
+def test_spooled_commit_reuses_exact_day_routing_and_preserves_delayed_shard_order(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    import app.market_data.shared_index_observation_journal as module
+
+    ist = ZoneInfo("Asia/Kolkata")
+    midnight = datetime(2026, 12, 12, tzinfo=ist)
+    newer = int(midnight.timestamp()) * 1_000_000_000
+    older = int((midnight - timedelta(seconds=1)).timestamp()) * 1_000_000_000
+    base = tmp_path / "route-reuse.sqlite3"
+    journal = SharedIndexObservationJournal(str(base), spool_path=str(base)+".spool",
+                                           external_replay_enabled=True)
+    real_date = module._record_date
+    dates = []
+    def traced_date(stamp):
+        dates.append(stamp)
+        return real_date(stamp)
+    monkeypatch.setattr(module, "_record_date", traced_date)
+    try:
+        journal._claim_write_mode("spooled")
+        stamps = [newer, older, newer, older]
+        received = time_ns()
+        requests = [{"record": _record(str(700+i), stamp),
+                     "received_at_ns": received+i, "receive_identity_ns": received+i}
+                    for i, stamp in enumerate(stamps)]
+        assert journal._commit_admission_batch(requests) == (True, True, True, True)
+        assert dates == [newer, older]
+        events = journal.replay_all_arrivals_page()["events"]
+        assert [event.timestamp_ns for event in events] == stamps
+        manifest = journal.try_external_replay_manifest()
+        assert manifest is not None
+        assert len(manifest["shards"]) == 2
+        assert manifest["committed_sequence"] == events[-1].sequence
+    finally:
+        journal.close()
+
+
+def test_shutdown_checkpoints_and_closes_only_opened_shards(tmp_path, monkeypatch):
+    from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
+    from app.backtesting.historical_catalog import HistoricalCatalog
+
+    base = tmp_path / "shutdown-owned.sqlite3"
+    catalog = DailyMarketDataShardCatalog(base, synchronous="FULL")
+    owned = tmp_path / "shutdown-owned_2026_12_11.sqlite3"
+    untouched = tmp_path / "shutdown-owned_2026_12_10.sqlite3"
+    handle = catalog._open(owned)
+    historical = HistoricalCatalog(str(untouched), synchronous="FULL")
+    historical.close()
+    before = untouched.stat().st_mtime_ns
+    def forbidden():
+        raise AssertionError("shutdown must not discover additional shards")
+    monkeypatch.setattr(catalog, "_catalogs_for_read", forbidden)
+    assert len(catalog.checkpoint(mode="PASSIVE", opened_only=True)) == 3
+    assert catalog._opened_catalogs() == (handle,)
+    catalog.close()
+    catalog.close()
+    assert not catalog._opened_catalogs()
+    assert untouched.stat().st_mtime_ns == before
+
+
+def test_journal_shutdown_does_not_discover_additional_shards(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(str(tmp_path/"shutdown-journal.sqlite3"))
+    def forbidden():
+        raise AssertionError("shutdown performed historical shard discovery")
+    monkeypatch.setattr(journal.repository.catalog, "_catalogs_for_read", forbidden)
+    journal.close()
+    journal.close()

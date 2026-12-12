@@ -2033,3 +2033,22 @@ def test_legacy_compaction_deferral_does_not_change_checkpoint_recovery(tmp_path
     finally:
         reopened.close()
 
+
+
+def test_default_append_collection_tuning_preserves_explicit_override_and_hard_group_bounds(tmp_path):
+    from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+    commit = lambda rows: tuple(True for _ in rows)
+    default = SharedIndexSpoolRecorder(str(tmp_path/"default.spool"),commit)
+    explicit = SharedIndexSpoolRecorder(str(tmp_path/"explicit.spool"),commit,
+                                       append_batch_wait_seconds=0.001)
+    try:
+        assert default.snapshot()["append_batch_wait_seconds"] == 0.002
+        assert explicit.snapshot()["append_batch_wait_seconds"] == 0.001
+        assert default.snapshot()["append_ready_group_size"] == 16
+        assert default._append_ready_target == explicit._append_ready_target == 16
+        assert default._append_ack_timeout_seconds == explicit._append_ack_timeout_seconds
+        with pytest.raises(ValueError,match="1..64"):
+            default.append_records((None,)*65)
+    finally:
+        default.close()
+        explicit.close()

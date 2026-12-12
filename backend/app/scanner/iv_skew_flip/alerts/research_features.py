@@ -29,6 +29,18 @@ def captured_futures_context(raw, *, underlying, now_ns, day):
         # Missing-context reason is evidence, not a reconstructed observation.
         if raw.get("positioning") is not None or raw.get("basis_change_points") is not None or raw.get("evidence") is not None:
             raise ValueError("captured futures evidence without source")
+        # The current quote can carry real volume/depth with missing OI.
+        # Preserve bounded raw flow for the same decision function used live.
+        # That function recomputes consensus and validates every source point.
+        if raw.get("status") == "FUTURES_OI_UNAVAILABLE" and "market_flow" in raw:
+            if (raw.get("underlying") != underlying or raw.get("session_date") != day
+                    or not isinstance(raw.get("future_token"), str) or not raw["future_token"]
+                    or not isinstance(raw.get("future_expiry"), str)
+                    or date.fromisoformat(raw["future_expiry"]).isoformat() != raw["future_expiry"]):
+                raise ValueError("captured futures identity mismatch")
+            return {k:raw[k] for k in ("mode","signals_allowed","status","positioning",
+                    "basis_change_points","underlying","session_date","future_token",
+                    "future_expiry","market_flow")}
         return {"mode":"SHADOW_ONLY","signals_allowed":False,"status":str(raw.get("status"))[:100],
                 "positioning":None,"basis_change_points":None}
     if (raw.get("underlying")!=underlying or raw.get("session_date")!=day

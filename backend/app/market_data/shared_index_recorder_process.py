@@ -312,6 +312,37 @@ class SharedIndexRecorderProcess:
             raise SpoolRecorderError(str(payload))
         return response, payload, sent - started, received - sent, cpu_sent - cpu_started, cpu_received - cpu_sent
 
+    def _claim_ipc_batch_locked(self):
+        """Claim a FIFO prefix of whole submission groups under the ACK lock.
+
+        Build the outgoing frame in the same pass as the dequeue. Keep queue
+        age measured at claim start, and do not allocate a second per-group
+        timing list or walk the claimed groups again to flatten records.
+        """
+        claimed_ns = monotonic_ns()
+        batch = []
+        records = []
+        count = weighted_wait = max_wait = 0
+        while self._pending:
+            item = self._pending[0]
+            size = len(item["records"])
+            if count + size > MAX_BATCH:
+                break
+            batch.append(self._pending.popleft())
+            records.extend(item["records"])
+            count += size
+            wait = max(0, claimed_ns - item["enqueued_ns"])
+            weighted_wait += wait * size
+            max_wait = max(max_wait, wait)
+        if not batch:
+            raise RuntimeError("recorder cannot claim pending submission group")
+        self._active = batch
+        self._pending_records -= count
+        self._active_records = count
+        self._observe_ipc_locked("queue_wait", weighted_wait,
+                                 count=count, maximum_ns=max_wait)
+        return batch, tuple(records)
+
     def _run_ipc(self) -> None:
         try:
             kind, sample = _receive(self._pipe)
@@ -324,7 +355,12 @@ class SharedIndexRecorderProcess:
             while True:
                 with self._condition:
                     if not self._pending and not self._closing and not self._failed:
-                        self._condition.wait(min(STATUS_INTERVAL, self._ack_timeout / 4))
+                        # Ignore spurious notifications without extending the
+                        # original bounded heartbeat deadline.
+                        self._condition.wait_for(
+                            lambda: bool(self._pending) or self._closing or self._failed is not None,
+                            timeout=min(STATUS_INTERVAL, self._ack_timeout / 4),
+                        )
                     if self._failed:
                         return
                     if self._pending:
@@ -346,23 +382,8 @@ class SharedIndexRecorderProcess:
                             return
                         # Never split a submitted group across IPC/fsync ACKs.
                         # A group counts by records, not request objects.
-                        self._active = []
-                        count = 0
-                        while self._pending:
-                            size = len(self._pending[0]["records"])
-                            if count + size > MAX_BATCH:
-                                break
-                            self._active.append(self._pending.popleft())
-                            count += size
-                        self._pending_records -= count
-                        self._active_records = count
-                        batch = self._active
-                        claimed_ns = monotonic_ns()
-                        waits = [(claimed_ns - item["enqueued_ns"], len(item["records"])) for item in batch]
-                        self._observe_ipc_locked("queue_wait", sum(wait * n for wait, n in waits),
-                                                 count=count, maximum_ns=max(wait for wait, _ in waits))
+                        batch, data = self._claim_ipc_batch_locked()
                         command = "append"
-                        data = tuple(record for item in batch for record in item["records"])
                     else:
                         command = "close" if self._closing else "status"
                         data = None

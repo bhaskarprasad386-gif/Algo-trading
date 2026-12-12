@@ -10,7 +10,39 @@ from .data_adapter import contract_identity, option_observation
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
-from ..futures_context import directional_alignment, unavailable_context
+from .strike_participation import adjacent_strike_evidence, strike_migration_evidence
+from ..iv_provenance import valid_native_iv
+from ..futures_context import (directional_alignment, unavailable_context,
+                               combined_alert_decision, combined_directional_evidence)
+
+
+def _unambiguous_current_samples(samples, underlying, expiry):
+    """Do not let an ambiguous token or strike-side silently overwrite a leg.
+
+    Isolate the affected strike, not the whole active chain. Incomplete but
+    unambiguous legs remain observable for history and independent strategies.
+    """
+    rows = [row for row in samples if row.underlying.upper() == underlying and row.expiry == expiry]
+    token_counts = Counter(str(row.token) for row in rows)
+    leg_counts = Counter((row.strike,row.option_type) for row in rows)
+    ambiguous = {row.strike for row in rows
+                 if token_counts[str(row.token)] > 1 or leg_counts[(row.strike,row.option_type)] > 1}
+    return {str(row.token):row for row in rows if row.strike not in ambiguous}, sorted(ambiguous)
+
+
+def _native_pair_coverage(by_strike, live_rows, now_ns):
+    """Coverage only, never an extra eligibility or capture-age gate."""
+    counts = Counter(complete_native_pairs=0, incomplete_native_pairs=0, missing_quote_leg_pairs=0)
+    for pair in by_strike.values():
+        if not {"CE","PE"} <= pair.keys():
+            counts["missing_quote_leg_pairs"] += 1
+            continue
+        legs = (live_rows[pair["CE"]],live_rows[pair["PE"]])
+        complete = all(row.iv_input == "BROKER_NATIVE"
+                       and valid_native_iv(row.iv,row.iv_source,row.iv_timestamp_ns,now_ns)
+                       for row in legs)
+        counts["complete_native_pairs" if complete else "incomplete_native_pairs"] += 1
+    return dict(counts)
 
 
 def _publication_candidates(candidates, *, now, now_ns, spot_price):
@@ -173,10 +205,10 @@ class IVEarlyEntryAlertEngine:
             return self.watch(underlying, "NO_LIVE_OPTION_SAMPLES", now_ns)
         # Retired same-expiry strikes must not win the OI-wall selection.
         # Keep their history for replay, but evaluate only current identities.
-        current = {str(row.token): row for row in samples
-                   if row.underlying.upper() == underlying and row.expiry == expiry}
+        current, ambiguous_strikes = _unambiguous_current_samples(samples, underlying, expiry)
         if not current:
-            return self.watch(underlying, "NO_CURRENT_EXPIRY_OPTION_SAMPLES", now_ns)
+            return self.watch(underlying, "AMBIGUOUS_OPTION_PAIRS" if ambiguous_strikes
+                              else "NO_CURRENT_EXPIRY_OPTION_SAMPLES", now_ns)
         identities = {token: contract_identity(row) for token, row in current.items()}
         restored = self._sampler_history_identities.setdefault(underlying, {})
         if self._sampler_history_owners.get(underlying) is not sampler:
@@ -196,7 +228,12 @@ class IVEarlyEntryAlertEngine:
             )
             restored.update({token: identities[token] for token in new_tokens})
             self._sampler_history_loaded.add(underlying)
-        aggregator.ingest(tuple(current.values()), spot, now_ns=now_ns)
+        # One immutable normalization per active token, shared by history
+        # ingestion, both directional evaluations and OI-wall entry checks.
+        # Never cache a decision across cycles: spot/futures/session inputs
+        # can change even when the option source timestamp is unchanged.
+        live_rows = {token: option_observation(row) for token, row in current.items()}
+        aggregator.ingest_observations(live_rows.values(), spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
         window = session_window(now)
         structure = market_structure(bars, window=window, now_ns=now_ns,
@@ -225,6 +262,12 @@ class IVEarlyEntryAlertEngine:
             if row.option_type in {"CE", "PE"} and row.strike in even_strikes([row.strike], strike_step):
                 by_strike.setdefault(float(row.strike), {})[row.option_type] = token
 
+        pair_coverage = _native_pair_coverage(by_strike, live_rows, now_ns)
+        # Compute once per index evaluation, not once per strike or direction.
+        futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
+        early_futures = combined_directional_evidence(
+            futures_shadow, underlying=underlying, now_ns=now_ns,
+            spot_price=live_spot_price, spot_stamp=live_spot_stamp, early_only=True)
         candidates: list[Any] = []
         reasons: list[str] = []
         reason_counts = {"IV_VOLUME_MOMENTUM": Counter(), "OI_WALL_REJECTION": Counter()}
@@ -237,10 +280,10 @@ class IVEarlyEntryAlertEngine:
             pair_count += 1
             ce = token_rows.get(pair["CE"], ())
             pe = token_rows.get(pair["PE"], ())
+            live_ce = live_rows[pair["CE"]]
+            live_pe = live_rows[pair["PE"]]
             for direction, target_type in (("BULLISH", "CE"), ("BEARISH", "PE")):
-                live_ce = option_observation(current[pair["CE"]])
-                live_pe = option_observation(current[pair["PE"]])
-                live_target = option_observation(current[pair[target_type]])
+                live_target = live_rows[pair[target_type]]
                 strategy_inputs = dict(
                     now_ns=now_ns, expiry=expiry, bars=bars, ce=ce, pe=pe,
                     target=token_rows.get(pair[target_type], ()), direction=direction,
@@ -248,6 +291,7 @@ class IVEarlyEntryAlertEngine:
                     spot_sync_tolerance_points=spot_sync_tolerance_points,
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
                     current_spot=live_spot_price, current_spot_timestamp_ns=live_spot_stamp,
+                    early_futures=early_futures,
                 )
                 result = evaluate_strategy_a(**strategy_inputs)
                 # Re-evaluate only where the range gate differs. Shadow outputs
@@ -264,7 +308,19 @@ class IVEarlyEntryAlertEngine:
                 if result.pressure_warning is not None:
                     pressure_warnings.append(result.pressure_warning)
                 if result.candidate is not None:
-                    candidates.append(result.candidate)
+                    candidate = result.candidate
+                    if candidate.metadata.get("joint_early_pressure"):
+                        breadth = adjacent_strike_evidence(candidate, strike_step=strike_step,
+                            by_strike=by_strike, live_rows=live_rows, token_rows=token_rows,
+                            now_ns=now_ns)
+                        migration = strike_migration_evidence(candidate, strike_step=strike_step,
+                            by_strike=by_strike, live_rows=live_rows, token_rows=token_rows,
+                            now_ns=now_ns, session_start_ns=window[1] if window else None,
+                            reference_spot=live_spot_price)
+                        candidate = replace(candidate, metadata={**candidate.metadata,
+                            "adjacent_strike_participation": breadth,
+                            "strike_pressure_migration": migration})
+                    candidates.append(candidate)
                 elif result.reasons:
                     reasons.extend(result.reasons)
                     reason_counts["IV_VOLUME_MOMENTUM"].update(result.reasons)
@@ -301,7 +357,7 @@ class IVEarlyEntryAlertEngine:
             for wall_rows in histories:
                 wall_strike = wall_rows[-1].strike
                 entry_token = by_strike.get(float(wall_strike), {}).get(entry_type)
-                entry_quote = option_observation(current[entry_token]) if entry_token else None
+                entry_quote = live_rows.get(entry_token) if entry_token else None
                 if entry_quote is None:
                     reason = "WAITING_FOR_FRESH_ENTRY_LEG_QUOTE"
                     reasons.append(reason)
@@ -333,9 +389,24 @@ class IVEarlyEntryAlertEngine:
         # replay can compare outcomes without recomputing from later candles.
         directional = {direction: directional_context(structure, direction)
                        for direction in ("BULLISH", "BEARISH")}
-        futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
-        futures_directional = {direction: directional_alignment(futures_shadow, direction)
-                               for direction in ("BULLISH","BEARISH")}
+        futures_directional = {
+            direction: {**directional_alignment(futures_shadow, direction),
+                        "combined_decision": combined_alert_decision(
+                            futures_shadow, underlying=underlying, now_ns=now_ns,
+                            spot_price=live_spot_price, spot_stamp=live_spot_stamp,
+                            direction=direction)}
+            for direction in ("BULLISH", "BEARISH")}
+        # A genuine simultaneous native CE/PE conflict remains a conflict.
+        # Futures cannot choose a winner or independently authorize an alert.
+        # Block a single-direction candidate only on strong opposing consensus,
+        # before any cooldown, episode claim or Telegram outbox mutation.
+        directions = {candidate.direction for candidate in candidates}
+        if len(directions) == 1:
+            direction = next(iter(directions))
+            if futures_directional[direction]["combined_decision"]["blocks_alert"]:
+                publication_block = "FUTURES_DIRECTION_CONFLICT"
+                reasons.append(publication_block)
+                candidates = []
         candidates = [replace(candidate, metadata={**candidate.metadata,
                        "futures_positioning_shadow": futures_shadow,
                        "futures_directional_alignment": futures_directional[candidate.direction],
@@ -422,10 +493,13 @@ class IVEarlyEntryAlertEngine:
                 "market_structure": structure,
                 "futures_positioning_shadow": futures_shadow,
                 "futures_directional_alignment": futures_directional,
+                "futures_early_pressure": early_futures,
                 "directional_context": directional,
                 "spot_sync_tolerance_points": spot_sync_tolerance_points,
                 "wall_tolerance_points": wall_tolerance_points,
                 "active_option_samples": len(current), "matched_pairs": pair_count,
+                "native_pair_coverage": {**pair_coverage, "ambiguous_strikes": ambiguous_strikes,
+                                         "authorization": "DIAGNOSTIC_ONLY"},
                 "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
                 "wall_evaluations": wall_evaluations,
                 "qualified_candidates": qualified_count, "publication_candidates": len(candidates),

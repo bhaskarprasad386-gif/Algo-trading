@@ -246,3 +246,255 @@ def test_shadow_offer_failure_does_not_change_durable_replay_alerts(monkeypatch)
     assert len(calls)==1
     assert report["events"]==baseline["events"]
     assert report["private_outbox_rows"]==baseline["private_outbox_rows"]==1
+
+
+@pytest.mark.parametrize("missing_oi", [False, True])
+def test_real_iv_publication_uses_combined_futures_before_outbox(missing_oi):
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from types import SimpleNamespace
+    for sign in (-1,1):
+        rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+        end=rows[15]["now_ns"]
+        engine=FuturesPositioningContext()
+        for i, volume in enumerate((100,110,140,180)):
+            stamp=end-(3-i)*NS
+            price=25910+sign*7*i
+            context=engine.update(underlying="NIFTY",token="101",expiry="2026-12-29",
+                quote={"underlying":"NIFTY","expiry":"2026-12-29","timestamp_ns":stamp,
+                       "price":price,"oi":None if missing_oi else 1000-i*10,"volume":volume,
+                       "bid":price-1,"ask":price+1,
+                       "bid_qty":75 if sign>0 else 25,"ask_qty":25 if sign>0 else 75},
+                spot=SimpleNamespace(price=25900.,timestamp_ns=stamp),now_ns=stamp)
+        rows[15]["futures_context"]=context
+        report=replay_frames(rows,research_candidates=True)
+        if sign<0:
+            assert report["private_outbox_rows"]==0
+            assert not report["events"]
+            assert report["qualified_setup_research"]["decisions"]=={"PUBLICATION_BLOCKED":1}
+            row=report["qualified_setup_research"]["rows"][0]
+            assert row["decision_reason"]=="FUTURES_DIRECTION_CONFLICT"
+            # A blocked valid native candidate still needs outcome measurement
+            # to assess the false-veto rate; it is not an off-market setup.
+            assert row["outcomes"]["5"]["signed_move_bps"] > 0
+        else:
+            assert report["private_outbox_rows"]==1 and len(report["events"])==1
+        assert report["telegram_sent"]==0
+
+
+@pytest.mark.parametrize("symbol,base,expiry", [
+    ("NIFTY",25900.0,"2026-12-15"),
+    ("BANKNIFTY",64600.0,"2026-12-29"),
+])
+@pytest.mark.parametrize("side", ["CE","PE"])
+@pytest.mark.parametrize("missing_oi", [False,True])
+@pytest.mark.parametrize("depletion", [False,True])
+def test_joint_early_pressure_replay_without_price_breakout(symbol,base,expiry,side,missing_oi,depletion):
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from types import SimpleNamespace
+    rows=list(frames(symbol,base,expiry))
+    last=rows[15]
+    for row in last["live_samples"]:
+        wanted=row["option_type"]==side
+        row.update(iv=10.5 if wanted else 10.0,
+                   bid=104 if wanted else 99, ask=105 if wanted else 100,
+                   ltp=105 if wanted else 100,
+                   volume=350 if wanted else 250,
+                   oi=None if missing_oi else 1000,
+                   oi_timestamp_ns=None if missing_oi else rows[14]["now_ns"])
+    end=last["now_ns"]
+    engine=FuturesPositioningContext()
+    sign=1 if side=="CE" else -1
+    for i, volume in enumerate((100,110,150)):
+        stamp=end-(2-i)*NS
+        price=base+10+(sign if i==2 else 0)
+        bq=75 if sign>0 else (25 if i==2 and depletion else 75)
+        aq=75 if sign<0 else (25 if i==2 and depletion else 75)
+        context=engine.update(underlying=symbol,token="101",expiry="2026-12-29",
+            quote={"underlying":symbol,"expiry":"2026-12-29","timestamp_ns":stamp,
+                   "price":price,"oi":None if missing_oi else 1000,"volume":volume,
+                   "bid":base+9,"ask":base+11,"bid_qty":bq,"ask_qty":aq},
+            spot=SimpleNamespace(price=base,timestamp_ns=stamp),now_ns=stamp)
+    last["futures_context"]=context
+    report=replay_frames(rows)
+    assert report["private_outbox_rows"] == int(depletion)
+    assert report["telegram_sent"]==0
+
+
+@pytest.mark.parametrize("symbol,base,expiry", [
+    ("NIFTY",25900.0,"2026-12-15"),
+    ("BANKNIFTY",64600.0,"2026-12-29"),
+])
+@pytest.mark.parametrize("side", ["CE","PE"])
+@pytest.mark.parametrize("joint", [False,True])
+@pytest.mark.parametrize("touch_conflict", [None, "FUTURES", "OPTION", "OPPOSITE", "OPPOSITE_BOOK_ONLY"])
+def test_short_joint_path_admits_before_fifteen_spot_bars(symbol,base,expiry,side,joint,touch_conflict):
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from types import SimpleNamespace
+    rows=list(frames(symbol,base,expiry))[:3]
+    last=rows[-1]
+    for row in last["live_samples"]:
+        wanted=row["option_type"]==side
+        row.update(iv=10.5 if wanted else 10.0,
+                   bid=104 if wanted else 99, ask=105 if wanted else 100,
+                   ltp=105 if wanted else 100, volume=220 if wanted else 120,
+                   oi=None, oi_timestamp_ns=None)
+        if wanted and touch_conflict == "OPTION":
+            row.update(bid=105, ask=106)  # LTP at new bid, despite crossing prior ask
+        if not wanted and touch_conflict in {"OPPOSITE", "OPPOSITE_BOOK_ONLY"}:
+            row.update(bid=106, ask=107, ltp=107,
+                       volume=220 if touch_conflict=="OPPOSITE" else 120)
+    end=last["now_ns"]
+    if joint:
+        engine=FuturesPositioningContext()
+        sign=1 if side=="CE" else -1
+        for i, volume in enumerate((100,110,150)):
+            stamp=end-(2-i)*NS
+            price = base+10+(sign if i==2 else 0)
+            bid, ask = base+9, base+11
+            if i==2 and touch_conflict=="FUTURES":
+                bid, ask = (price, price+2) if sign>0 else (price-2, price)
+            context=engine.update(underlying=symbol,token="101",expiry="2026-12-29",
+                quote={"underlying":symbol,"expiry":"2026-12-29","timestamp_ns":stamp,
+                       "price":price,"oi":None,"volume":volume,
+                       "bid":bid,"ask":ask,
+                       "bid_qty":25 if sign<0 and i==2 else 75,
+                       "ask_qty":25 if sign>0 and i==2 else 75},
+                spot=SimpleNamespace(price=base,timestamp_ns=stamp),now_ns=stamp)
+        last["futures_context"]=context
+        from app.scanner.iv_skew_flip.futures_context import combined_directional_evidence
+        evidence = combined_directional_evidence(context, underlying=symbol, now_ns=end,
+            spot_price=base, spot_stamp=end, early_only=True)
+        direction = "BULLISH" if sign>0 else "BEARISH"
+        assert evidence["checks_by_direction"][direction]["trade_at_previous_touch"]
+        assert evidence["checks_by_direction"][direction]["trade_not_at_opposite_current_touch"] == (touch_conflict!="FUTURES")
+    report=replay_frames(rows,research_candidates=True)
+    qualifies = joint and touch_conflict in {None, "OPPOSITE_BOOK_ONLY"}
+    assert report["private_outbox_rows"]==int(qualifies)
+    assert report["telegram_sent"]==0
+    if joint and touch_conflict=="OPPOSITE":
+        assert report["indices"][symbol]["reasons"]["IV_VOLUME_MOMENTUM:JOINT_OPPOSITE_OPTION_PARTICIPATION"]>=1
+    if qualifies:
+        expected="BULLISH" if side=="CE" else "BEARISH"
+        assert report["indices"][symbol]["accepted"]["IV_VOLUME_MOMENTUM:"+expected]==1
+
+
+def test_elapsed_replay_uses_real_seconds_and_censors_missing_endpoints():
+    rows = list(frames("NIFTY",25900.0,"2026-12-15"))
+    decision = rows[15]["now_ns"]
+    for seconds, move in ((9,-4),(11,6),(29,9),(34,15),(60,20)):
+        stamp = decision+seconds*NS
+        rows.append({"underlying":"NIFTY","expiry":"2026-12-15","now_ns":stamp,
+                     "status":"DEGRADED","spot":{"price":25900.+move,"timestamp_ns":stamp},
+                     "live_samples":[]})
+    report = replay_frames(rows)
+    audit = report["elapsed_outcome_audit"]
+    assert audit["horizons_seconds"] == (10,30,60)
+    event = audit["events"][0]
+    assert event["decision_ns"] == decision
+    assert event["reference_spot"] == 25900.
+    assert event["outcomes"]["10"]["elapsed_seconds"] == 11
+    assert event["outcomes"]["10"]["observed_mae_points"] == 4
+    assert event["outcomes"]["10"]["directional_move_points"] == 6
+    assert event["outcomes"]["30"] == {"status":"CENSORED","reason":"ENDPOINT_GAP"}
+    assert event["outcomes"]["60"]["directional_move_points"] == 20
+    assert audit["indices"]["NIFTY"]["30"]["censored"] == 1
+    assert not audit["live_accuracy_certified"] and not audit["path_complete"]
+    assert report["private_outbox_rows"] == 1 and report["telegram_sent"] == 0
+
+
+def test_elapsed_audit_excludes_pre_decision_source_and_mirrors_bearish():
+    from app.scanner.iv_skew_flip.alerts.replay import _elapsed_outcome_report
+    decision = START+100*NS
+    ref = {"underlying":"BANKNIFTY","direction":"BEARISH","decision_ns":decision,
+           "reference_spot":64600., "reference_source_ns":decision-NS}
+    tape = [(decision-NS,64700.),(decision,64600.),(decision+NS,64605.),
+            (decision+10*NS,64590.)]
+    audit = _elapsed_outcome_report([ref],{"BANKNIFTY":tape,"NIFTY":[]})
+    outcome = audit["events"][0]["outcomes"]["10"]
+    assert outcome["observed_updates"] == 2
+    assert outcome["observed_mae_points"] == 5
+    assert outcome["observed_mfe_points"] == 10
+    assert outcome["directional_move_points"] == 10
+    assert audit["events"][0]["outcomes"]["60"]["reason"] == "NO_OBSERVED_ENDPOINT"
+
+
+def test_independent_observed_moves_classify_before_after_and_unmatched():
+    from app.scanner.iv_skew_flip.alerts.move_audit import observed_move_audit
+    tape = []
+    for anchor in (0, 65, 130):
+        tape.extend((START+(anchor+i)*NS, 25000.+(30 if i>=20 else 0))
+                    for i in range(0,61,5))
+    refs = [{"underlying":"NIFTY","direction":"BULLISH","decision_ns":START+10*NS,"event_id":1},
+            {"underlying":"NIFTY","direction":"BULLISH","decision_ns":START+90*NS,"event_id":2},
+            {"underlying":"NIFTY","direction":"BEARISH","decision_ns":START+140*NS,"event_id":3}]
+    result = observed_move_audit({"NIFTY":tape,"BANKNIFTY":[]},refs,barrier_bps=10)
+    counts = result["indices"]["NIFTY"]
+    assert counts["covered_windows"]==counts["observed_crossings"]==3
+    assert counts["before_crossing"]==counts["after_crossing"]==counts["no_matched_alert"]==1
+    assert [row["lead_seconds_to_observed_crossing"] for row in result["moves"]]==[10,-5,None]
+    assert not result["true_missed_move_rate_certified"]
+
+
+def test_observed_move_audit_censors_gaps_and_preserves_native_replay():
+    from app.scanner.iv_skew_flip.alerts.move_audit import observed_move_audit
+    sparse = [(START,64600.),(START+30*NS,64400.),(START+60*NS,64300.)]
+    result = observed_move_audit({"NIFTY":[],"BANKNIFTY":sparse},[],barrier_bps=10)
+    assert not result["moves"]
+    assert result["indices"]["BANKNIFTY"]["censored_reasons"]=={"OBSERVATION_GAP":1}
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    baseline=replay_frames(rows)
+    audited=replay_frames(rows,move_audit_bps=10)
+    assert audited["events"]==baseline["events"]
+    assert audited["private_outbox_rows"]==baseline["private_outbox_rows"]
+    assert "observed_move_audit" in audited and "observed_move_audit" not in baseline
+    with pytest.raises(ValueError,match="move audit barrier"):
+        replay_frames(rows,move_audit_bps=0)
+
+
+def test_observed_move_audit_counts_both_directions_and_exact_crossing():
+    from app.scanner.iv_skew_flip.alerts.move_audit import observed_move_audit
+    tape=[(START+i*NS, 64600.+(-100 if 10<=i<30 else 100 if i>=30 else 0))
+          for i in range(0,61,5)]
+    refs=[{"underlying":"BANKNIFTY","direction":"BEARISH","decision_ns":START+10*NS,"event_id":4}]
+    result=observed_move_audit({"NIFTY":[],"BANKNIFTY":tape},refs,barrier_bps=10)
+    assert [m["matching_status"] for m in result["moves"]]==["AT_CROSSING","NO_MATCHED_ALERT"]
+    assert result["indices"]["BANKNIFTY"]["observed_crossings"]==2
+
+
+def test_opposite_counterflow_requires_observed_interval_overlap_and_normalized_volume():
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts.conditions import _opposite_trade_evidence
+    raw=list(frames("NIFTY",25900.0,"2026-12-15"))[:3]
+    a,b,z=[OptionObservation(**r["live_samples"][1]) for r in raw]
+    p,q=[OptionObservation(**r["live_samples"][0]) for r in raw[1:3]]
+    q=replace(q,ltp=105.,bid=104.,ask=105.)
+    z=replace(z,ltp=107.,bid=106.,ask=107.,volume=220)
+    assert _opposite_trade_evidence(p,q,(a,b),z)["conflict"]
+    # Same raw increment over a much longer interval is not the same rate.
+    slow=replace(z,source_timestamp_ns=z.source_timestamp_ns+600*NS)
+    result=_opposite_trade_evidence(p,q,(a,b),slow)
+    assert not result["conflict"] and not result["checks"]["volume_rate_expansion"]
+    # Shift the entire opposing source interval earlier, preserving its rate.
+    old=[replace(r,source_timestamp_ns=r.source_timestamp_ns-180*NS) for r in (a,b,z)]
+    result=_opposite_trade_evidence(p,q,old[:2],old[2])
+    assert not result["conflict"] and not result["checks"]["overlapping_observed_changes"]
+
+
+@pytest.mark.parametrize("symbol,base,step,expiry", [
+    ("NIFTY",25900.,50.,"2026-12-15"),
+    ("BANKNIFTY",64600.,100.,"2026-12-29"),
+])
+def test_native_partial_iv_chain_keeps_valid_pair_alert(symbol,base,step,expiry):
+    rows=list(frames(symbol,base,expiry))
+    baseline=replay_frames(rows)
+    for frame in rows[:16]:
+        outer=[]
+        for leg in frame["live_samples"]:
+            outer.append({**leg,"token":leg["token"]+"-outer","strike":base+step,
+                          "iv":None,"iv_input":None,"iv_source":None,"iv_timestamp_ns":None})
+        frame["live_samples"].extend(outer)
+    report=replay_frames(rows)
+    assert report["private_outbox_rows"]==baseline["private_outbox_rows"]==1
+    assert report["events"]==baseline["events"]
+    assert report["indices"][symbol]["native_pair_coverage_frames"]["PARTIAL_NATIVE_PAIR_COVERAGE"]==16
+    assert report["telegram_sent"]==0

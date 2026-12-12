@@ -41,11 +41,13 @@ class SharedIndexSpoolRecorder:
     # never defer at the smaller of 64 MiB or half the configured cap.
     COMPACTION_PRESSURE_BYTES = 64 * 1024 * 1024
     RECEIVE_IDENTITY_BLOCK_SIZE = 2048
-    # Coalesce concurrent lane workers inside the existing 1ms budget.
-    # The deadline belongs to the oldest queued request, not to each
-    # successive writer iteration. Never increase the 64-record hard bound.
+    # Bounded group-commit tuning: one additional millisecond of default
+    # collection can amortize fsyncs at paced ingress. This is not an ACK
+    # deadline extension. The oldest request owns the fixed deadline, ready
+    # groups flush immediately, and the 64-record hard bound is unchanged.
+    # Exclusive IPC owners bypass this collector entirely.
     APPEND_READY_GROUP_SIZE = 16
-    DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.001
+    DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.002
     # Background SQLite/checkpoint coalescing; not the callback fsync window.
     DEFAULT_COMMIT_BATCH_SIZE = 128
     DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012

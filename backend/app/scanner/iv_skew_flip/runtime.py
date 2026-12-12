@@ -248,6 +248,13 @@ class IVSkewFlipRuntime:
         self._lifecycle_lock = RLock()
         self._refresh_serial_lock = RLock()
         self._stop = Event()
+        # Coalesced durable-outbox notification, never on the broker callback.
+        self._telegram_wakeup = Event()
+        self._alert_wakeup = Event()
+        self._pending_alert_samplers: dict[str, Any] = {}
+        self._last_native_inputs: dict[str, tuple] = {}
+        self._expedited_alert_cycles = 0
+        self._native_alert_timing: dict[str, dict[str, Any]] = {}
         self._thread: Thread | None = None
         self._telegram_thread: Thread | None = None
         self._rows_by_stream: dict[str, tuple[dict[str, Any], ...]] = {}
@@ -408,6 +415,12 @@ class IVSkewFlipRuntime:
             self._futures_context = FuturesPositioningContext()
             self._started = True
             self._stop.clear()
+            self._telegram_wakeup.clear()
+            self._alert_wakeup.clear()
+            self._pending_alert_samplers.clear()
+            self._last_native_inputs.clear()
+            self._expedited_alert_cycles = 0
+            self._native_alert_timing.clear()
             self._thread = Thread(
                 target=self._run,
                 name="iv-skew-flip-universe-refresh",
@@ -684,6 +697,8 @@ class IVSkewFlipRuntime:
                     history_session_factory=SessionLocal,
                     # Alert strategy retains the full 390-minute session window.
                     history_seconds=390 * 60,
+                    on_signal_change=(lambda owner, key=symbol: self._request_alert_wakeup(key, owner))
+                        if self.shared_runner is not None else None,
                     quote_enricher=(
                         (lambda quotes, sampled_at, key=symbol: self.broker_iv_cache.enrich_available(
                             key, quotes, now_ns=sampled_at,
@@ -987,7 +1002,8 @@ class IVSkewFlipRuntime:
         return output
 
     def _evaluate_partial_native_alerts(self, *, config, feed, sampler, spot,
-                                        coverage, quotes, expected, available, now_ns):
+                                        coverage, quotes, expected, available, now_ns,
+                                        allow_full=False):
         """Evaluate pair-local alerts on an exact roster with missing outer legs.
 
         Full-chain readiness, model IV and the broad detector retain their
@@ -996,7 +1012,8 @@ class IVSkewFlipRuntime:
         if (not isinstance(coverage, dict)
                 or coverage.get("status") not in {"LIVE", "PARTIAL", "LAST_KNOWN"}
                 or type(expected) is not int or type(available) is not int
-                or not 0 < available < expected or len(quotes) != available):
+                or not 0 < available <= expected or (available == expected and not allow_full)
+                or len(quotes) != available):
             return False
         universe_getter = getattr(feed, "resolved_universe", None)
         universe = universe_getter() if callable(universe_getter) else None
@@ -1045,8 +1062,8 @@ class IVSkewFlipRuntime:
                 return False
         except (AttributeError, TypeError, ValueError, KeyError):
             return False
-        self._early_entry_alerts.evaluate(
-            sampler=sampler, spot=spot, expiry=universe.expiry,
+        alert_evaluation = self._evaluate_native_alert(
+            expedited=allow_full, sampler=sampler, spot=spot, expiry=universe.expiry,
             sampler_snapshot={**snapshot, "live_samples": samples},
             now=self.clock_datetime(), now_ns=now_ns, underlying=config.symbol,
             strike_step=step, max_consolidation_points=55.0 * step / 50.0,
@@ -1054,7 +1071,186 @@ class IVSkewFlipRuntime:
             spot_sync_tolerance_points=5.0 * step / 50.0,
             futures_context=self._basis_analysis.get(config.symbol, {}).get("futures_positioning_shadow"),
         )
+        self._wake_telegram_for_accepted_alerts(alert_evaluation)
         return True
+
+    def _evaluate_native_alert(self, *, expedited=False, **kwargs):
+        # Only expedited duplicates are skipped. The ordinary refresh retains
+        # its session lifecycle, history, research and readiness obligations.
+        symbol = kwargs["underlying"]
+        snapshot = kwargs["sampler_snapshot"]
+        signature = None
+        if self.shared_runner is not None and self.research_capture is None:
+            try:
+                rows = frozenset(
+                    (contract_identity(x), x.source_timestamp_ns, x.spot_timestamp_ns,
+                     x.spot_price, x.iv_timestamp_ns, x.iv_source, x.iv_input, x.iv,
+                     x.oi_timestamp_ns, x.oi, x.volume, x.ltp, x.bid, x.ask)
+                    for x in snapshot.get("live_samples", ())
+                )
+                spot = kwargs["spot"]
+                signature = (kwargs["sampler"], kwargs["expiry"], snapshot.get("status"),
+                             kwargs["now_ns"]//60_000_000_000,
+                             spot.timestamp_ns, spot.price, rows, kwargs.get("futures_context"))
+            except (AttributeError, TypeError, ValueError):
+                pass
+        if expedited and signature is not None and self._last_native_inputs.get(symbol) == signature:
+            return {}
+        started_ns = monotonic_ns()
+        result = self._early_entry_alerts.evaluate(**kwargs)
+        duration_ms = round(max(0, monotonic_ns()-started_ns)/1e6, 3)
+        # Separate source timestamps and local processing duration. Age is
+        # diagnostic only and never changes admission or publication.
+        now_ns = kwargs["now_ns"]
+        def age_ms(stamp):
+            return round((now_ns-stamp)/1e6, 3) if type(stamp) is int and 0 < stamp <= now_ns else None
+        rows = tuple(snapshot.get("live_samples", ()))
+        iv_ages = [age for x in rows
+                   if getattr(x, "iv_source", None) == "ANGEL_ONE"
+                   and getattr(x, "iv", None) is not None
+                   and (age := age_ms(getattr(x, "iv_timestamp_ns", None))) is not None]
+        quote_ages = [age for x in rows
+                      if (age := age_ms(getattr(x, "source_timestamp_ns", None))) is not None]
+        # Only paired source/sample/evaluation clocks can separate stages.
+        # Missing or regressed timestamps remain unknown, not zero latency.
+        def interval_ms(start, end):
+            return round((end-start)/1e6, 3) if (
+                type(start) is int and type(end) is int and 0 < start <= end <= now_ns) else None
+        stages = {"native_iv_capture_to_sample": [], "option_source_to_sample": [],
+                  "sample_to_evaluation": []}
+        for row in rows:
+            sampled = getattr(row, "sampled_at_ns", None)
+            native_capture = (getattr(row, "iv_timestamp_ns", None)
+                if getattr(row, "iv_source", None) == "ANGEL_ONE"
+                and getattr(row, "iv", None) is not None else None)
+            for name, begin, end in (
+                ("native_iv_capture_to_sample", native_capture, sampled),
+                ("option_source_to_sample", getattr(row, "source_timestamp_ns", None), sampled),
+                ("sample_to_evaluation", sampled, now_ns),
+            ):
+                duration = interval_ms(begin, end)
+                if duration is not None:
+                    stages[name].append(duration)
+        stage_timing = {name: {"known": len(values), "unknown": len(rows)-len(values),
+                               "min_ms": min(values, default=None),
+                               "max_ms": max(values, default=None)}
+                        for name, values in stages.items()}
+        flow = (kwargs.get("futures_context") or {}).get("market_flow") or {}
+        previous = self._native_alert_timing.get(symbol, {})
+        accepted = sum(item.get("accepted") is True for item in result.get("accepted_alerts", ())
+                       if isinstance(item, dict)) if isinstance(result, dict) else 0
+        self._native_alert_timing[symbol] = {
+            "evaluated_at_ns": now_ns, "path": "EXPEDITED" if expedited else "REGULAR",
+            "last_evaluation_ms": duration_ms,
+            "max_evaluation_ms": max(previous.get("max_evaluation_ms", 0), duration_ms),
+            "evaluations": previous.get("evaluations", 0)+1,
+            "accepted_alerts": previous.get("accepted_alerts", 0)+accepted,
+            "last_accepted_evaluation_ns": now_ns if accepted else previous.get("last_accepted_evaluation_ns"),
+            "last_accepted_evaluation_ms": duration_ms if accepted else previous.get("last_accepted_evaluation_ms"),
+            "option_samples": len(rows), "native_iv_available": len(iv_ages),
+            "native_iv_missing": len(rows)-len(iv_ages),
+            "oldest_native_iv_capture_age_ms": max(iv_ages, default=None),
+            "newest_native_iv_capture_age_ms": min(iv_ages, default=None),
+            "oldest_option_quote_age_ms": max(quote_ages, default=None),
+            "futures_source_age_ms": age_ms(flow.get("source_timestamp_ns")),
+            "spot_source_age_ms": age_ms(getattr(kwargs["spot"], "timestamp_ns", None)),
+            "input_stage_timing": stage_timing,
+            "input_timing_provenance": "PAIRED_SOURCE_AND_LOCAL_SAMPLE_CLOCKS_NOT_EXCHANGE_IV_PUBLICATION",
+            "age_authorization": "DIAGNOSTIC_ONLY",
+        }
+        if signature is not None:
+            self._last_native_inputs[symbol] = signature
+        return result
+
+    def _request_alert_wakeup(self, stream_id, owner):
+        """A sampler may only notify for its current attachment; no I/O."""
+        with self._lock:
+            if (self._stop.is_set() or self._stopping or not self._started
+                    or self._samplers.get(stream_id) is not owner
+                    or stream_id not in dict(ACTIVE_CHAIN_CONFIGS)):
+                return
+            self._pending_alert_samplers[stream_id] = owner
+            self._alert_wakeup.set()
+
+    def _take_alert_wakeups(self):
+        with self._lock:
+            pending = self._pending_alert_samplers.copy()
+            self._pending_alert_samplers.clear()
+            self._alert_wakeup.clear()
+            return pending
+
+    @staticmethod
+    def _option_signal_inputs(feed, now_ns):
+        # Production adapters return coverage and quotes from a single
+        # validated state read. Injected/legacy adapters keep their API.
+        capture = getattr(feed, "signal_inputs", None)
+        if callable(capture):
+            return capture(now_ns=now_ns)
+        reader = getattr(feed, "snapshot", None)
+        if not callable(reader):
+            return None, ()
+        try:
+            coverage = reader(now_ns=now_ns)
+        except TypeError:
+            coverage = reader()
+        return coverage, tuple(feed.latest_quotes())
+
+    def _run_expedited_alerts(self, pending):
+        """Same runtime worker and admission guards; no universe or UI work."""
+        if not pending or not self._refresh_serial_lock.acquire(blocking=False):
+            return
+        try:
+            if self._stop.is_set() or self._stopping or not self._started:
+                return
+            now = self.clock_datetime()
+            now_ns = self.clock_ns()
+            window = session_window(now)
+            if window is None or not window[1] <= now_ns < window[2]:
+                return
+            if not _shared_runner_ready(self.shared_runner, require_options=True):
+                return
+            # Refresh futures on the same isolated IV worker before evaluating.
+            self._refresh_basis_analysis(now_ns)
+            for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+                sampler = pending.get(stream_id)
+                if (sampler is None or self._samplers.get(stream_id) is not sampler
+                        or self._blocked_streams.get(stream_id) or self._stop.is_set()):
+                    continue
+                feed = self._option_feeds.get(stream_id)
+                if feed is None:
+                    continue
+                try:
+                    spot = self.spot_feed.spot_snapshot(config.symbol)
+                    universe = feed.resolved_universe()
+                    selection = self._expiry_diagnostics.get(stream_id, {})
+                    if (spot is None or universe is None
+                            or selection.get("selected_expiry") != universe.expiry
+                            or selection.get("selection_date") != now.astimezone(IST).date().isoformat()
+                            or set(universe.tokens) != set(self._universe_tokens.get(stream_id, ()))):
+                        continue
+                    coverage, quotes = self._option_signal_inputs(feed, now_ns)
+                    if not isinstance(coverage, dict):
+                        continue
+                    self._evaluate_partial_native_alerts(
+                        config=config, feed=feed, sampler=sampler, spot=spot,
+                        coverage=coverage, quotes=quotes, expected=coverage.get("expected_contracts"),
+                        available=coverage.get("available_contracts", len(quotes)),
+                        now_ns=self.clock_ns(), allow_full=True)
+                except Exception:
+                    # The normal refresh remains the authority for health/recovery.
+                    continue
+            self._expedited_alert_cycles += 1
+        finally:
+            self._refresh_serial_lock.release()
+
+    def _wake_telegram_for_accepted_alerts(self, evaluation):
+        """Wake only after an accepted durable event, never on WATCH/rejections."""
+        if isinstance(evaluation, dict) and any(
+            isinstance(item, dict) and item.get("accepted") is True
+            and type(item.get("event_id")) is int and item["event_id"] > 0
+            for item in evaluation.get("accepted_alerts", ())
+        ):
+            self._telegram_wakeup.set()
 
     def _evaluate_early_move(self, now_ns: int) -> tuple[dict, dict]:
         """Run the short-window alert path and capture bounded readiness evidence."""
@@ -1080,8 +1276,8 @@ class IVSkewFlipRuntime:
             try:
                 # Full-chain consumers still require complete coverage.
                 # Pair-local alerts can evaluate a verified partial roster below.
-                coverage_getter = getattr(feed, "snapshot", None)
-                if not callable(coverage_getter):
+                coverage, quotes = self._option_signal_inputs(feed, now_ns)
+                if coverage is None:
                     self.model_iv_lane.invalidate(stream_id, "WAITING_FOR_OPTION_COVERAGE")
                     self._early_move[stream_id] = {
                         "state": "WATCH", "direction": None, "signals_allowed": False,
@@ -1091,12 +1287,7 @@ class IVSkewFlipRuntime:
                     if callable(watch):
                         watch(config.symbol, "WAITING_FOR_OPTION_COVERAGE", now_ns)
                     continue
-                try:
-                    coverage = coverage_getter(now_ns=now_ns)
-                except TypeError:
-                    coverage = coverage_getter()
                 expected = coverage.get("expected_contracts") if isinstance(coverage, dict) else None
-                quotes = tuple(feed.latest_quotes())
                 available = coverage.get("available_contracts", len(quotes)) if isinstance(coverage, dict) else None
                 if (
                     isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0
@@ -1140,7 +1331,7 @@ class IVSkewFlipRuntime:
                 # BANKNIFTY alert thresholds are strike-grid scaled and clearly
                 # labelled PILOT until independent forward-outcome validation.
                 alert_scale = strike_step / 50.0
-                alert_evaluation = self._early_entry_alerts.evaluate(
+                alert_evaluation = self._evaluate_native_alert(
                     sampler=sampler, spot=spot, expiry=expiry, sampler_snapshot=sampler_snapshot,
                     now=self.clock_datetime(), now_ns=now_ns,
                     underlying=config.symbol, strike_step=strike_step,
@@ -1149,6 +1340,7 @@ class IVSkewFlipRuntime:
                     spot_sync_tolerance_points=5.0 * alert_scale,
                     futures_context=self._basis_analysis.get(config.symbol, {}).get("futures_positioning_shadow"),
                 )
+                self._wake_telegram_for_accepted_alerts(alert_evaluation)
                 if window is not None:
                     try:
                         proof, reason = readiness_proof(
@@ -1215,9 +1407,36 @@ class IVSkewFlipRuntime:
         by_underlying: dict[str, list[dict[str, Any]]] = {"NIFTY": [], "BANKNIFTY": []}
         quotes = future_snapshot.get("quotes", {})
         contexts = {symbol: unavailable_context("FUTURE_UNAVAILABLE") for symbol in by_underlying}
+        history_reader = getattr(self.future_feed, "pressure_history", None)
+        try:
+            pressure_history = (history_reader(contracts=current_contracts, quotes=quotes, now_ns=now_ns)
+                if callable(history_reader) and future_snapshot.get("status") not in
+                    {"STOPPED", "WAITING_FOR_SHARED_RUNNER"} else {})
+        except Exception:
+            pressure_history = {}
+        pressure_inputs = {}
         for contract in current_contracts:
             quote = quotes.get(contract.token, {})
             spot = self.spot_feed.spot_snapshot(contract.underlying, now_ns=now_ns)
+            fields = ("price", "volume", "bid", "ask", "bid_qty", "ask_qty", "oi")
+            missing = [field for field in fields if quote.get(field) is None]
+            recovered = 0
+            if type(quote.get("timestamp_ns")) is int and spot is not None:
+                try:
+                    recovered = self._futures_context.advance_history(
+                        underlying=contract.underlying, token=contract.token,
+                        expiry=contract.expiry.isoformat(), observations=pressure_history.get(contract.token, ()),
+                        now_ns=now_ns, latest_stamp=quote["timestamp_ns"],
+                        latest_spot_stamp=spot.timestamp_ns)
+                except Exception:
+                    # Bounded recovery is optional; current quote remains authoritative.
+                    pass
+            pressure_inputs[contract.underlying] = {
+                "source_timestamp_ns": quote.get("timestamp_ns"),
+                "missing_fields": missing, "quote_status": quote.get("status"),
+                "recovered_source_buckets": recovered,
+                "oi_required": False, "source": "SHARED_RUNNER_ACCEPTED_TAPE_AND_LATEST",
+            }
             try:
                 contexts[contract.underlying] = self._futures_context.update(
                     underlying=contract.underlying, token=contract.token,
@@ -1257,6 +1476,9 @@ class IVSkewFlipRuntime:
                           "WAITING_FOR_TICKS",
                 "expiry_contracts": items,
                 "futures_positioning_shadow": contexts[symbol],
+                "futures_pressure_inputs": pressure_inputs.get(symbol, {
+                    "missing_fields": ["price", "volume", "bid", "ask", "bid_qty", "ask_qty", "oi"],
+                    "recovered_source_buckets": 0, "quote_status": "UNAVAILABLE", "oi_required": False}),
                 "signals_allowed": False,
                 "note": "Context only; never independently authorizes an IV signal or order.",
             }
@@ -1683,6 +1905,7 @@ class IVSkewFlipRuntime:
                     "status": str(result.get("status") or "UNKNOWN"),
                     "last_attempt_ns": now_ns,
                     "last_error": result.get("error"),
+                    "delivery_timing": result.get("delivery_timing"),
                 }
                 symbol = result.get("underlying")
                 if symbol in ("NIFTY", "BANKNIFTY"):
@@ -1812,9 +2035,16 @@ class IVSkewFlipRuntime:
                 "policy": "ONCE_PER_STREAM_PER_EXCHANGE_SESSION"}
 
     def _run_telegram_notifications(self) -> None:
-        """Deliver outbox messages independently so Telegram latency never blocks market data."""
+        """Wake an idle durable sender on new admission; retain paced dispatch.
+
+        Clear before querying, so a commit racing the empty query cannot lose
+        its wakeup. Periodic fallback recovers existing rows/retries and
+        commits from other processes. Successful/attempted dispatch remains
+        paced, including provider rate limiting and operational notice fairness.
+        """
         trade_streak = 0
         while not self._stop.is_set():
+            self._telegram_wakeup.clear()
             now_ns = self.clock_ns()
             if now_ns < self._telegram_pause_until_ns:
                 self._stop.wait(1.0)
@@ -1824,18 +2054,108 @@ class IVSkewFlipRuntime:
             # At most one actual dispatch per scheduler cycle.
             notice_turn = trade_streak >= 5
             notice_processed = notice_turn and self._process_session_notice(now_ns)
+            attempted = bool(notice_processed)
             if notice_processed:
                 trade_streak = 0
             elif not self._stop.is_set():
                 trade_processed = self._process_telegram_outbox(self.clock_ns())
+                attempted = bool(trade_processed)
                 trade_streak = min(5, trade_streak + 1) if trade_processed else 0
                 if not notice_turn and not trade_processed and not self._stop.is_set():
-                    self._process_session_notice(self.clock_ns())
-            self._stop.wait(1.0)
+                    attempted = bool(self._process_session_notice(self.clock_ns()))
+            if self._stop.is_set():
+                break
+            if attempted:
+                # A new alert cannot bypass post-dispatch spacing.
+                self._stop.wait(1.0)
+            else:
+                self._telegram_wakeup.wait(1.0)
+
+    def _future_probe_markers(self):
+        """Best-effort change hint from existing accepted futures references.
+
+        No lifecycle scan, payload decoding, history traversal, callback or
+        broker I/O. A busy state lock is a missed hint, never a lost quote.
+        Authoritative roster/expiry/session checks still run at evaluation.
+        """
+        reader = getattr(getattr(self.shared_runner, "state", None), "try_export_latest", None)
+        if not callable(reader):
+            return None
+        contracts = tuple(self._future_contracts)
+        expected = {f"NFO:NFO:{c.token}": c.underlying for c in contracts
+                    if c.underlying in ("NIFTY", "BANKNIFTY")}
+        if not expected:
+            return None
+        capture = reader(tuple(expected))
+        if capture is None:
+            return None
+        records, failed = capture
+        if failed:
+            return None
+        markers = {}
+        for record in records:
+            key = record.instrument.value
+            underlying = expected.get(key)
+            if (underlying is None or record.underlying != underlying
+                    or record.instrument_type.value != "future"
+                    or type(record.timestamp_ns) is not int or record.timestamp_ns <= 0
+                    or record.exchange_timestamp_ns != record.timestamp_ns):
+                continue
+            markers[underlying] = (key, record.expiry, record.timestamp_ns,
+                record.provider_session_id, record.provider_sequence_number,
+                record.ltp, record.volume, record.oi, record.bid, record.ask,
+                record.bid_qty, record.ask_qty)
+        return markers
+
+    def _queue_future_changes(self, baseline, latest):
+        if baseline is None or latest is None:
+            return False
+        changed = False
+        for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+            marker = latest.get(config.symbol)
+            previous = baseline.get(config.symbol)
+            # A roster replacement must pass regular universe maintenance.
+            # Equal exchange timestamps can still carry changed depth/volume.
+            if (marker is None or previous is None or marker[:2] != previous[:2]
+                    or marker[2] < previous[2] or marker == previous):
+                continue
+            sampler = self._samplers.get(stream_id)
+            if sampler is not None:
+                self._request_alert_wakeup(stream_id, sampler)
+                changed = True
+        return changed
+
+    def _wait_for_alert_trigger(self, deadline, baseline):
+        """Wait on sampler notifications or bounded read-only futures hints."""
+        window = session_window(self.clock_datetime())
+        now_ns = self.clock_ns()
+        probe = baseline is not None and window is not None and window[1] <= now_ns < window[2]
+        if not probe:
+            return self._alert_wakeup.wait(max(0., deadline-monotonic()))
+        while not self._stop.is_set():
+            remaining = deadline-monotonic()
+            if remaining <= 0:
+                return self._alert_wakeup.is_set()
+            if self._alert_wakeup.wait(min(.1, remaining)):
+                return True
+            # Never schedule new work inside the regular maintenance margin.
+            if deadline-monotonic() <= .1:
+                return self._alert_wakeup.is_set()
+            if self._queue_future_changes(baseline, self._future_probe_markers()):
+                return True
+        return False
 
     def _run(self) -> None:
         next_run = monotonic()
         while not self._stop.is_set():
+            baseline = None
+            if self.shared_runner is not None:
+                self._take_alert_wakeups()
+                try:
+                    baseline = self._future_probe_markers()
+                except Exception:
+                    # Optional hint cannot interfere with ordinary refresh.
+                    pass
             try:
                 self.refresh_once()
                 with self._lock:
@@ -1848,7 +2168,25 @@ class IVSkewFlipRuntime:
                     self._last_error["RUNTIME"] = f"{type(exc).__name__}: {exc}"
             next_run += self.refresh_seconds
             delay = max(0.0, next_run - monotonic())
-            if self._stop.wait(delay):
+            if self.shared_runner is not None and delay > 0:
+                try:
+                    triggered = self._wait_for_alert_trigger(next_run, baseline)
+                except Exception:
+                    triggered = self._alert_wakeup.wait(max(0., next_run-monotonic()))
+                if triggered:
+                    if self._stop.is_set():
+                        break
+                    # At most one extra alert-only cycle between full refreshes.
+                    # Avoid starting it when regular maintenance is already due.
+                    if next_run-monotonic() > 0.1:
+                        try:
+                            self._run_expedited_alerts(self._take_alert_wakeups())
+                        except Exception:
+                            pass
+                    delay = max(0.0, next_run-monotonic())
+                    if self._stop.wait(delay):
+                        break
+            elif self._stop.wait(delay):
                 break
             if delay == 0.0 and monotonic() - next_run > self.refresh_seconds:
                 next_run = monotonic()
@@ -2013,6 +2351,9 @@ class IVSkewFlipRuntime:
             "available_contracts", "missing_contracts", "age_ms", "last_attempt_at_ns",
             "last_success_at_ns", "request_in_flight", "consecutive_failures", "response_rows",
             "error_category", "broker_error_code", "error",
+            "last_completed_at_ns", "last_request_duration_ms", "capture_interval_ms",
+            "in_flight_age_ms", "capture_timestamp_provenance",
+            "scheduler_due_lateness_ms", "scheduler_reservations",
         )
         broker = {**broker, "chains": {
             key: {field: value[field] for field in safe_chain_keys if field in value}
@@ -2177,6 +2518,8 @@ class IVSkewFlipRuntime:
                                   "provider_pause_until_ns": self._telegram_pause_until_ns or None,
                                   "supported_underlyings": ["NIFTY", "BANKNIFTY"],
                                   "by_underlying": dict(self._telegram_delivery_by_underlying)},
+            "native_alert_timing": {symbol: dict(value) for symbol, value in self._native_alert_timing.items()},
+            "expedited_alert_cycles": self._expedited_alert_cycles,
             "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {
                 "status": "UNAVAILABLE", "source": "ANGEL_ONE_OPTION_GREEKS",
                 "rest_calls_from_websocket_callback": 0,
@@ -2258,6 +2601,8 @@ class IVSkewFlipRuntime:
 
     def _stop_locked(self) -> dict[str, Any]:
         self._stop.set()
+        self._telegram_wakeup.set()
+        self._alert_wakeup.set()
         thread = self._thread
         telegram_thread = self._telegram_thread
         if thread is not None and thread.is_alive():

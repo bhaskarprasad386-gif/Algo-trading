@@ -733,15 +733,15 @@ class IVSharedRunnerOptionFeedAdapter:
             return ()
         return tuple(result)
 
-    def latest_quotes(self) -> tuple[OptionQuote, ...]:
+    def _capture_latest_quotes(self):
         with self._lock:
             universe = self._universe
             started = self._started
             generation = self._attachment_generation
         if not started or universe is None:
-            return ()
+            return None, ()
         if not _shared_runner_ready(self.shared_runner, require_options=True):
-            return ()
+            return None, ()
         now = self.clock_ns()
         latest = self._latest_rows_by_token(universe)
         result = []
@@ -766,7 +766,7 @@ class IVSharedRunnerOptionFeedAdapter:
                     or not self._started
                     or self._universe is not universe
                 ):
-                    return ()
+                    return None, ()
                 if valid_oi and timestamp > self._oi_timestamp_by_token.get(token, 0):
                     self._oi_by_token[token] = incoming_oi
                     self._oi_timestamp_by_token[token] = timestamp
@@ -789,8 +789,32 @@ class IVSharedRunnerOptionFeedAdapter:
                 ask_qty=row.get("ask_qty"),
             ))
         if not self._attachment_is_current(universe, generation):
-            return ()
-        return tuple(result)
+            return None, ()
+        return universe, tuple(result)
+
+    def latest_quotes(self) -> tuple[OptionQuote, ...]:
+        _, quotes = self._capture_latest_quotes()
+        return quotes
+
+    def signal_inputs(self, *, now_ns: int | None = None):
+        """Read quote coverage and calculation inputs from one roster capture.
+
+        No UI rows, consumer diagnostics or second state lookup. Reuse the
+        same generation/identity/runner checks as latest_quotes(). Age only
+        describes the observation; it never removes a valid old quote.
+        """
+        universe, quotes = self._capture_latest_quotes()
+        if universe is None:
+            return {"status": "WAITING_FOR_SHARED_RUNNER",
+                    "expected_contracts": 0, "available_contracts": 0}, ()
+        now = self.clock_ns() if now_ns is None else now_ns
+        expected = len(universe.contracts)
+        fresh = sum(-1_000_000_000 <= now-q.timestamp_ns <= self.max_age_ns
+                    for q in quotes)
+        status = ("LIVE" if fresh == expected else "PARTIAL" if fresh
+                  else "LAST_KNOWN" if quotes else "WAITING_FOR_TICKS")
+        return {"status": status, "expected_contracts": expected,
+                "available_contracts": len(quotes)}, quotes
 
     def recover_durable_consumer(self) -> dict[str, Any]:
         """Explicitly restart a failed durable replay worker from its saved checkpoint."""
@@ -1141,6 +1165,68 @@ class IVSharedRunnerFutureFeedAdapter:
                 latest[token] = dict(row)
         return latest
 
+    def pressure_history(self, *, contracts, quotes, now_ns):
+        """Read bounded accepted tape without waiting on the live-state lock.
+
+        At most three prior distinct exchange timestamps per active future.
+        Historical spot is paired causally, never with a later spot tick.
+        The latest quote remains the normal snapshot authority. No broker I/O.
+        """
+        getter = getattr(getattr(self.shared_runner, "state", None), "strategy_tape_snapshot", None)
+        if not callable(getter) or not quotes:
+            return {}
+        try:
+            tape = getter(limit=16)
+        except Exception:
+            return {}
+        if not isinstance(tape, dict):
+            return {}
+        result = {}
+        for contract in contracts:
+            latest = quotes.get(contract.token, {})
+            end = latest.get("timestamp_ns")
+            if type(end) is not int or not 0 < end <= now_ns:
+                continue
+            spots = {}
+            for row in tape.get((contract.underlying, "index"), ()):
+                stamp = row.timestamp_ns
+                if (type(stamp) is int and 0 < stamp <= end
+                        and row.exchange_timestamp_ns == stamp
+                        and row.underlying == contract.underlying
+                        and row.instrument_type.value == "index"
+                        and row.instrument.exchange.upper() == "NSE"
+                        and row.instrument.segment.upper() == "NSE"
+                        and type(row.ltp) in (int, float) and isfinite(row.ltp) and row.ltp > 0):
+                    spots[stamp] = row.ltp
+            if not spots:
+                continue
+            ordered_spots = sorted(spots)
+            history = {}
+            for row in tape.get((contract.underlying, "future"), ()):
+                stamp = row.timestamp_ns
+                if (type(stamp) is not int or not 0 < stamp < end
+                        or row.exchange_timestamp_ns != stamp
+                        or row.underlying != contract.underlying
+                        or row.instrument_type.value != "future"
+                        or str(row.instrument.token) != contract.token
+                        or row.instrument.exchange.upper() != "NFO"
+                        or row.instrument.segment.upper() != "NFO"
+                        or self._expiry(row.expiry) != contract.expiry
+                        or type(row.ltp) not in (int, float) or not isfinite(row.ltp) or row.ltp <= 0):
+                    continue
+                # An exchange timestamp bucket uses its last accepted state.
+                # Equal timestamps never manufacture elapsed time or volume rate.
+                paired = next((ts for ts in reversed(ordered_spots) if ts <= stamp), None)
+                if paired is None:
+                    continue
+                quote = {"underlying": contract.underlying, "expiry": contract.expiry.isoformat(),
+                         "timestamp_ns": stamp, "price": row.ltp,
+                         "volume": row.volume, "oi": row.oi, "bid": row.bid, "ask": row.ask,
+                         "bid_qty": row.bid_qty, "ask_qty": row.ask_qty}
+                history[stamp] = (quote, SpotSnapshot(spots[paired], paired))
+            result[contract.token] = tuple(history[ts] for ts in sorted(history)[-3:])
+        return result
+
     def snapshot(self, now_ns: int | None = None) -> dict[str, Any]:
         now = self.clock_ns() if now_ns is None else now_ns
         with self._lock:
@@ -1167,6 +1253,9 @@ class IVSharedRunnerFutureFeedAdapter:
                 "price": float(row["ltp"]),
                 "oi": row.get("oi") if type(row.get("oi")) is int and row["oi"] > 0 else None,
                 "oi_timestamp_provenance": "QUOTE_SOURCE_ONLY",
+                "volume": row.get("volume") if type(row.get("volume")) is int and row["volume"] >= 0 else None,
+                "bid": row.get("bid"), "ask": row.get("ask"),
+                "bid_qty": row.get("bid_qty"), "ask_qty": row.get("ask_qty"),
                 "timestamp_ns": row["timestamp_ns"],
                 "age_ms": round(max(0, age_ns) / 1_000_000, 2),
                 "fresh": fresh,

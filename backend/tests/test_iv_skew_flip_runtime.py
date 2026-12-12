@@ -2118,3 +2118,68 @@ def test_banknifty_partial_outer_leg_does_not_block_pair_local_alerts(
         assert alerts.calls[0]["underlying"] == "BANKNIFTY"
         samples = alerts.calls[0]["sampler_snapshot"]["live_samples"]
         assert len(samples) == 21 and all(q.token != "64100-PE" for q in samples)
+
+
+def test_expedited_wakeup_coalesces_current_owners_and_rejects_retired_sampler():
+    runtime=IVSkewFlipRuntime(instrument_master=FakeMaster([]),spot_feed=FakeSpotFeed())
+    runtime._started=True
+    owner,retired,other=object(),object(),object()
+    runtime._samplers={"NIFTY_WEEKLY":owner,"BANKNIFTY_MONTHLY":other}
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",retired)
+    assert not runtime._alert_wakeup.is_set()
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    runtime._request_alert_wakeup("BANKNIFTY_MONTHLY",other)
+    assert runtime._alert_wakeup.is_set()
+    assert runtime._take_alert_wakeups()=={"NIFTY_WEEKLY":owner,"BANKNIFTY_MONTHLY":other}
+    assert not runtime._alert_wakeup.is_set()
+    runtime._stop.set()
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    assert not runtime._alert_wakeup.is_set()
+
+
+def test_future_trigger_uses_accepted_reference_changes_without_option_sampler_update():
+    from types import SimpleNamespace
+    from dataclasses import replace
+    from app.market_data.contracts import MarketDataRecord, InstrumentType, InstrumentKey
+    now = 1_800_000_000_000_000_000
+    nifty = MarketDataRecord(InstrumentKey("NFO","NFO","101"),"NIFTYFUT",
+        InstrumentType.FUTURE, now-90_000_000_000, exchange_timestamp_ns=now-90_000_000_000,
+        underlying="NIFTY",expiry="2026-12-29",ltp=25000.,volume=100,bid=24999.,ask=25000.,bid_qty=50.,ask_qty=30.)
+    bank = replace(nifty,instrument=InstrumentKey("NFO","NFO","102"),
+                   symbol="BANKNIFTYFUT",underlying="BANKNIFTY")
+    captured = [(nifty,bank),False]
+    class State:
+        def try_export_latest(self, keys):
+            assert set(keys)=={"NFO:NFO:101","NFO:NFO:102"}
+            return tuple(captured)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]),spot_feed=FakeSpotFeed())
+    runtime.shared_runner=SimpleNamespace(state=State())
+    runtime._started=True
+    runtime._future_contracts=(SimpleNamespace(token="101",underlying="NIFTY"),
+                               SimpleNamespace(token="102",underlying="BANKNIFTY"))
+    n,b=object(),object()
+    runtime._samplers={"NIFTY_WEEKLY":n,"BANKNIFTY_MONTHLY":b}
+    baseline=runtime._future_probe_markers()
+    assert not runtime._queue_future_changes(baseline,baseline)
+    # Same exchange timestamp: actual book/volume change is a new hint.
+    captured[0]=(replace(nifty,volume=110,ask_qty=20.),bank)
+    latest=runtime._future_probe_markers()
+    assert runtime._queue_future_changes(baseline,latest)
+    assert runtime._take_alert_wakeups()=={"NIFTY_WEEKLY":n}
+    captured[1]=True
+    assert runtime._future_probe_markers() is None
+    assert not runtime._queue_future_changes(latest,None)
+    runtime._stop.set()
+    runtime._queue_future_changes(baseline,latest)
+    assert runtime._take_alert_wakeups()=={}
+
+
+def test_future_trigger_does_not_replay_regressed_or_rotated_marker():
+    runtime=IVSkewFlipRuntime(instrument_master=FakeMaster([]),spot_feed=FakeSpotFeed())
+    runtime._started=True
+    runtime._samplers={"NIFTY_WEEKLY":object()}
+    baseline={"NIFTY":("NFO:NFO:101","2026-12-29",100,1)}
+    assert not runtime._queue_future_changes(baseline,{"NIFTY":("NFO:NFO:101","2026-12-29",99,2)})
+    assert not runtime._queue_future_changes(baseline,{"NIFTY":("NFO:NFO:102","2027-01-26",101,2)})
+    assert not runtime._alert_wakeup.is_set()

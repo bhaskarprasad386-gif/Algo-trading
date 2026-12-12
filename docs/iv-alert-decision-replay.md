@@ -665,3 +665,163 @@ remain necessary.
 Fixed missing spot identity in valid WARMING market structure before the
 first completed bar. This preserves outcome-reference evidence without
 inventing support/resistance or altering native decision policy.
+
+
+## Elapsed-time accepted-alert outcome audit
+
+The replay additionally emits `elapsed_outcome_audit` for 10, 30 and 60
+elapsed seconds from the actual evaluator decision time, using that frame's
+observed spot as reference (not a candidate's earlier source price or
+Telegram delivery time). Only strictly later distinct regular-session spot
+source observations enter the outcome. The endpoint is the first observed
+spot at or after the requested horizon, within a fixed two-second offline
+coverage allowance. Missing or wider endpoint gaps are censored, not losses
+or successes. Signed movement, observed MFE/MAE through the actual endpoint,
+endpoint delay and number of observed updates are reported separately from
+the existing update-count horizons. Sparse frames cannot prove the true
+intrahorizon extremes or real buying aggressor identity. This measures
+accepted replay alerts only, not all missed moves, false-alert rates,
+execution P&L, or production accuracy. No live freshness gate, signal
+threshold, runtime worker or broker request is changed.
+
+
+## Independent observed-move inventory (opt-in)
+
+Add `--move-audit-bps 10` to the existing replay command to inspect a
+research-only displacement barrier (10 bps is an example, not a calibrated
+default). Each index is evaluated in nonoverlapping 60-second windows
+anchored at the first observed spot. A window is censored if the supplied
+spot tape does not bracket its end or an observed interval exceeds five
+seconds. Within covered windows the first sampled crossing in each
+direction is identified independently of the scanner. The first accepted
+same-direction replay decision inside that window is matched as before,
+at, after the crossing, or no matched alert. Both directions can cross
+in a whipsaw window. Boundary selection is an explicit research choice;
+these are not all market moves, true move onset, aggressor identity,
+Telegram delivery timing or certified false-negative rates. No live
+calculation, score, freshness restriction or alert decision is changed.
+
+
+## Sampled liquidity refill diagnostics
+
+The early Futures evidence reports per-direction same-price displayed opposing
+depth changes across the existing three/four source observations. Increasing
+or unchanged opposing depth with traded cumulative-volume growth, a reached
+touch and stalled directional price is a possible refill/persistence pattern.
+A subsequent same-level depletion is a possible release, not proof of
+absorption, execution, or future direction. Changed touch prices are not
+compared as same-level depth; book-only changes without volume are separate.
+No new gate, score, history window, broker request or alert authority is
+introduced. Existing joint-entry depletion and other conditions remain
+mandatory, and native fallback is unchanged.
+
+
+## Joint-entry opposite-option counterflow guard
+
+A qualifying joint early IV/Futures momentum candidate now inspects the
+opposite same-strike option's actual sampled premium and source-interval
+volume rate. A conflict needs overlapping observed change intervals,
+at least 2.5x the opposite leg's own prior rate, rising LTP at/through the
+previous ask and above current bid, supportive quotes, existing 2x spread
+quality and relative premium progress at least as strong as the target.
+This provisional conservative guard applies only to otherwise qualified
+joint candidates; explicit conflict is WATCH, including the short joint
+lane. Missing/ambiguous opposite participation is not a veto. Standalone
+native IV and OI-wall rules are unchanged. Interval overlap is evidence
+attribution, not a maximum tick age or arrival-time limit. Sampled trade
+direction is inference, not execution-side proof; forward replay is
+required to establish effects on false alerts and missed moves.
+
+
+## Adjacent-strike trade corroboration
+
+Already-qualified joint momentum candidates carry diagnostic evidence for
+one exchange strike on either side of their qualified strike. Each active
+neighbor leg is evaluated against its own two prior observations: identity,
+source ordering, native IV provenance, source-interval volume expansion,
+traded premium progression, quote support and spread quality. Aligned and
+opposing participation are reported separately, not scored. Missing or
+nonoverlapping evidence does not delay or veto an otherwise qualified
+entry. This uses only existing in-memory observations, not a new feed,
+history lookup, or independent trade authorization. It does not establish
+institutional flow, strike migration across time, or calibrated accuracy.
+
+
+## Adjacent strike participation migration
+
+Qualified joint entries now carry a separate migration diagnostic using four
+distinct existing source observations (three prior and current) per active
+same-side leg. Both adjacent legs must have same-session and same-expiry
+identity-valid histories, and both comparison intervals must overlap.
+A sampled shift is reported when one previously confirmed leg loses actual
+volume/premium confirmation and the other gains it. Missing history, retired
+legs and quote spread deterioration alone cannot establish a transfer.
+Moneyness uses the same evaluation spot reference for both absolute strikes;
+ATM rotation alone does not establish migration. No persisted tracker,
+additional history query, live gate, score or new broker request. These
+observations do not prove a trader transferred positions, or measure all
+pre-entry/reversal transitions; only qualified joint candidates are enriched.
+
+
+## Pre-move directional pressure transition
+
+The validated four-source Futures window now reports the preceding
+three-source pressure direction against the current three-source direction.
+The preceding calculation uses its own last spot, not a later observation.
+This is a reconstructed evidence transition, not proof that the previous
+live evaluator actually ran or that a reversal will follow. Three source
+points remain sufficient for joint entry; the transition is diagnostic only.
+The existing 4 bps no-chase cap now also applies to the latest interval:
+a large latest directional move must not pass merely because an earlier
+opposite move cancels it in the net displacement. This is a provisional
+joint-early-lane guard, not a minimum price move or tick freshness gate.
+Standalone native fallback and strong-opposition consensus remain unchanged.
+No new feed, worker, data fetch, score or persisted state.
+
+
+## Native IV and evaluator input latency attribution
+
+Native IV chain diagnostics now report the last monotonic scheduler
+reservation lateness relative to the previous request's cadence deadline.
+The initial reservation has no finite deadline. This is a local scheduling
+measurement, not exchange publication latency; request duration and capture
+interval remain separate. The reservation count is scoped to the current
+status/roster generation and may reset on roster replacement.
+
+The native evaluator reports paired capture-to-sample, option-source-to-sample
+and sample-to-evaluation intervals with known/unknown counts and extrema.
+Only ordered source/local sample/evaluation clocks enter a measurement.
+A missing or future timestamp is unknown, never fabricated as zero delay.
+These are observed input intervals, not necessarily causal queue durations;
+the native IV clock is a local REST capture clock. Existing evaluation and
+Telegram attempt metrics remain separate. No change to REST cadence, signal
+conditions, tick acceptance, order authorization or transport ownership.
+
+
+## ATM rotation preflight reservation recovery
+
+A roster generation can change after the serial native-IV worker reserves a
+cadence slot but before it starts its REST request. If preflight rejects that
+exact unused reservation, restore the previous deadline for the still-active
+index/expiry (or remove the initial reservation). This does not refund issued
+requests, overwrite a later reservation, or resurrect an expired roster's
+cadence. Existing strict generation fencing of in-flight responses and
+exact-identity retained IV values remain unchanged. The next due request
+uses the current roster through the normal serial scheduler; no parallel
+request or forced retry is added. A genuinely delayed in-flight response
+still consumes its original cadence slot. No age-based eligibility change.
+
+
+## Pair-local native IV continuity
+
+Native IV pair coverage is reported separately from quote coverage: complete
+native pairs, incomplete native pairs, and strikes missing a quote leg.
+Replay counts frames with partial native coverage separately from frames
+with no complete pair. The actual existing pair-local evaluator remains
+responsible for all entry conditions; a missing IV on another strike is
+not a chain-wide gate. A duplicate token or strike/side in a live sample
+is ambiguous: isolate its affected strike(s) rather than silently choosing
+one leg by dictionary insertion order. Other unambiguous strikes remain
+eligible. Full-chain model/readiness and the runtime's partial-quote ATM
+requirement are unchanged. Missing IV is not filled from display samples,
+and no new age-based rejection, request or worker is added.
