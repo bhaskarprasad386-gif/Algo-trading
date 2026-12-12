@@ -24,7 +24,11 @@ def test_feature_subprocess_exact_parity_and_reuse():
         expected=evaluate_market_features(f,latest_available=True,futures_pressure=pressure,use_futures_intelligence=True)
         assert worker.evaluate(f,pressure=pressure,futures_intelligence=True)==expected
         assert worker.snapshot()["starts"]==1
-        assert worker.snapshot()["completed"]==2
+        stats=worker.snapshot()
+        assert stats["completed"]==2
+        assert sum(stats["completed_rpc_latency_histogram_ms"]["counts"])==2
+        assert stats["request_bytes"]>0 and stats["child_scoring_cpu_ms"]>=0
+        assert stats["timeout_failures"]==0
     finally:worker.close()
     assert not worker.snapshot()["running"]
 

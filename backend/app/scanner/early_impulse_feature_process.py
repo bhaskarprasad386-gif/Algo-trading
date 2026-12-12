@@ -4,17 +4,18 @@ The caller retains canonical history, all identity/owner fences, lifecycle
 and final admission. No child owns a broker socket or sends alerts. A
 request timeout is a computation fault, never a market-data age cutoff.
 """
-from dataclasses import asdict
+from .common_futures_projection import pressure_projection
 import json
 import os
 import socket
 import struct
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, process_time_ns
 
 MAX_MESSAGE = 128 * 1024
 HEADER = struct.Struct("!I")
+LATENCY_BOUNDS_MS = (0.25,0.5,1,2,5,10,20,50,100,250,500,1000,2000)
 
 
 def _remaining(deadline):
@@ -50,6 +51,7 @@ def _write(sock, value, deadline=None):
         raise ValueError("feature IPC size")
     sock.settimeout(_remaining(deadline))
     sock.sendall(HEADER.pack(len(data))+data)
+    return len(data)+HEADER.size
 
 
 def _evaluate(request):
@@ -79,8 +81,10 @@ def _child(fd):
             try:request=_read(sock)
             except EOFError:return
             try:
+                started_cpu=process_time_ns()
                 result=_evaluate(request)
-                _write(sock,{"id":request["id"],"result":result})
+                _write(sock,{"id":request["id"],"result":result,
+                             "child_cpu_ns":process_time_ns()-started_cpu})
             except Exception:
                 # No raw market payload or environment in fault response.
                 _write(sock,{"id":request.get("id"),"error":"FEATURE_EVALUATION_FAILED"})
@@ -99,6 +103,10 @@ class FeatureProcess:
         self._retry_after=0.
         self.requests=self.completed=self.failures=self.suppressed=self.starts=0
         self.last_ms=self.max_ms=None
+        self.child_cpu_ns=0
+        self.request_bytes=0
+        self.latency_counts=[0]*(len(LATENCY_BOUNDS_MS)+1)
+        self.timeout_failures=0
         self.last_error=None
 
     def _start(self):
@@ -150,8 +158,8 @@ class FeatureProcess:
             cold=self._process is None
             if cold:self._start()
             deadline=started+(self.startup_timeout if cold else self.timeout)
-            _write(self._socket,{"id":self.requests,"features":features,
-                   "pressure":asdict(pressure) if pressure is not None else None,
+            self.request_bytes+=_write(self._socket,{"id":self.requests,"features":features,
+                   "pressure":pressure_projection(pressure) if pressure is not None else None,
                    "futures_intelligence":bool(futures_intelligence)},deadline)
             reply=_read(self._socket,deadline)
             if (not isinstance(reply,dict) or reply.get("id")!=self.requests
@@ -160,11 +168,19 @@ class FeatureProcess:
             result=reply["result"]
             if type(result.get("eligible")) is not bool or result.get("direction") not in ("BUY","SELL","NEUTRAL"):
                 raise ValueError("invalid feature result")
+            child_cpu=reply.get("child_cpu_ns")
+            if type(child_cpu) is not int or child_cpu<0:
+                raise ValueError("invalid child CPU telemetry")
+            self.child_cpu_ns+=child_cpu
             self.completed+=1
+            elapsed=(monotonic()-started)*1000
+            bucket=next((i for i,bound in enumerate(LATENCY_BOUNDS_MS) if elapsed<=bound),len(LATENCY_BOUNDS_MS))
+            self.latency_counts[bucket]+=1
             self.last_error=None
             return result
-        except (OSError,EOFError,ValueError,TypeError,RuntimeError,OverflowError,RecursionError):
+        except (OSError,EOFError,ValueError,TypeError,RuntimeError,OverflowError,RecursionError) as exc:
             self.failures+=1
+            if isinstance(exc,TimeoutError):self.timeout_failures+=1
             self.last_error="FEATURE_PROCESS_UNAVAILABLE"
             self.close()
             self._retry_after=monotonic()+self.retry_interval
@@ -179,7 +195,11 @@ class FeatureProcess:
                 "retry_suppressed":self.suppressed,"starts":self.starts,
                 "last_ms":self.last_ms,"max_ms":self.max_ms,"last_error":self.last_error,
                 "memory_address_space_limit_bytes":256*1024*1024,
-                "scope":"PURE_FEATURE_SCORING_ONLY"}
+                "scope":"PURE_FEATURE_SCORING_ONLY",
+                "child_scoring_cpu_ms":round(self.child_cpu_ns/1e6,3),
+                "request_bytes":self.request_bytes,"timeout_failures":self.timeout_failures,
+                "completed_rpc_latency_histogram_ms":{"upper_bounds":list(LATENCY_BOUNDS_MS),
+                    "counts":list(self.latency_counts),"last_bucket":"above_maximum"}}
 
 
 if __name__=="__main__":

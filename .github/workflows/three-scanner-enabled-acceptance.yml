@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           mkdir -p benchmark-results
           git rev-parse HEAD > benchmark-results/identity.txt
-          python benchmarks/common_futures_concurrent.py --cycles 12 --burst 32 | tee benchmark-results/three-scanner-enabled.json
+          python benchmarks/common_futures_concurrent.py --cycles 12 --burst 32 --compare-feature-process | tee benchmark-results/three-scanner-enabled.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

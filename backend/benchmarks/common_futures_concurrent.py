@@ -6,6 +6,7 @@ Impulse uses actual runner, not its production hub/owner registration.
 VPT-X and positioning use actual scanner step, not service file publication.
 """
 import argparse
+from hashlib import sha256
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
@@ -89,7 +90,7 @@ def mailbox_workload(name,cycles,burst):
             "notification_ring":len(output["notification_stream"]["events"])}
 
 
-def impulse_workload(cycles,burst):
+def impulse_workload(cycles,burst,*,feature_isolation=False):
     from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
     from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner, MAX_HISTORY
     clocks=[NS,BASE]
@@ -100,65 +101,80 @@ def impulse_workload(cycles,burst):
     for s in SYMBOLS:
         other=SYMBOLS[1-SYMBOLS.index(s)]
         r=EarlyImpulseLiveRunner(elapsed_time_windows=True,latest_available=True,
-            impulse_lifecycle=True,futures_intelligence=True,
+            impulse_lifecycle=True,futures_intelligence=True,feature_isolation=feature_isolation,
             monotonic_clock=lambda:clocks[0],wall_clock=lambda:clocks[1])
         r.configure_roles({ids[s,"index"].value:"spot",ids[s,"future"].value:"future",
                            ids[other,"index"].value:"cross"})
         r.set_option_underlying(s)
         r.on_session("LIVE",1,True,True);r.set_consumer_generation(1);r.enable()
         runners[s]=r
-    evaluated={s:0 for s in SYMBOLS}
-    generation=1
-    count=48+cycles*burst
-    for n in range(count):
-        if n==48+(cycles//2)*burst:
-            generation=2
-            for r in runners.values():r.set_consumer_generation(generation)
-        for s in SYMBOLS:
-            for k in KINDS:
-                x=row(s,k,n,"g"+str(generation))
-                clocks[0]+=1_000_000
-                clocks[1]=x["timestamp_ns"]
-                rec=MarketDataRecord(ids[s,k],s+"-"+k,
-                    InstrumentType.FUTURE if k=="future" else InstrumentType.INDEX,
-                    x["canonical_ns"],exchange_timestamp_ns=x["timestamp_ns"],
-                    received_at_monotonic_ns=clocks[0],received_at_wall_ns=clocks[1],
-                    provider_session_id=x["session"],provider_sequence_number=n+1,
-                    underlying=s,expiry=x["expiry"],ltp=x["price"],volume=x["volume"],
-                    oi=x["oi"],bid=x["bid"],ask=x["ask"],bid_qty=x["bid_qty"],ask_qty=x["ask_qty"])
-                for u,r in runners.items():
-                    if k=="future" and u!=s:continue
-                    result=r.on_tick(rec,1,True,clocks[0],generation,publish=False)
-                    if result is not None:
-                        assert "futures_pressure_decision" in result
-                        evaluated[u]+=1
-                        if not r.commit_candidate(result):r.commit_warning(result)
-    for s,r in runners.items():
-        snap=r.snapshot()
-        assert snap["futures_intelligence_enabled"] is True
-        assert snap["order_routing_enabled"] is False
-        assert evaluated[s]>0
-        assert snap["consumer_generation"]==2
-        assert all(n<=MAX_HISTORY for n in snap["history_sizes"].values())
-        assert snap["futures_basis_computations"]>0
-    return {"evaluations":evaluated,"generation":generation,"history_bounded":True}
+    try:
+        evaluated={s:0 for s in SYMBOLS}
+        digests={s:sha256() for s in SYMBOLS}
+        generation=1
+        count=48+cycles*burst
+        for n in range(count):
+            if n==48+(cycles//2)*burst:
+                generation=2
+                for r in runners.values():r.set_consumer_generation(generation)
+            for s in SYMBOLS:
+                for k in KINDS:
+                    x=row(s,k,n,"g"+str(generation))
+                    clocks[0]+=1_000_000
+                    clocks[1]=x["timestamp_ns"]
+                    rec=MarketDataRecord(ids[s,k],s+"-"+k,
+                        InstrumentType.FUTURE if k=="future" else InstrumentType.INDEX,
+                        x["canonical_ns"],exchange_timestamp_ns=x["timestamp_ns"],
+                        received_at_monotonic_ns=clocks[0],received_at_wall_ns=clocks[1],
+                        provider_session_id=x["session"],provider_sequence_number=n+1,
+                        underlying=s,expiry=x["expiry"],ltp=x["price"],volume=x["volume"],
+                        oi=x["oi"],bid=x["bid"],ask=x["ask"],bid_qty=x["bid_qty"],ask_qty=x["ask_qty"])
+                    for u,r in runners.items():
+                        if k=="future" and u!=s:continue
+                        result=r.on_tick(rec,1,True,clocks[0],generation,publish=False)
+                        if result is not None:
+                            assert "futures_pressure_decision" in result
+                            evaluated[u]+=1
+                            entry=r.commit_candidate(result)
+                            warning=not entry and r.commit_warning(result)
+                            decision={k:result.get(k) for k in ("score","direction","grade","eligible","entry","invalidation","target_1","publication_ready","futures_pressure_decision")}
+                            digests[u].update(json.dumps([n,s,k,decision,entry,warning],sort_keys=True,allow_nan=False).encode())
+        ipc={}
+        for s,r in runners.items():
+            snap=r.snapshot()
+            assert snap["futures_intelligence_enabled"] is True
+            assert snap["order_routing_enabled"] is False
+            assert evaluated[s]>0
+            assert snap["consumer_generation"]==2
+            assert all(n<=MAX_HISTORY for n in snap["history_sizes"].values())
+            assert snap["futures_basis_computations"]>0
+            if feature_isolation:
+                stats=snap["feature_process"]
+                assert stats["enabled"] and stats["completed"]==evaluated[s] and stats["failures"]==0,stats
+                assert sum(stats["completed_rpc_latency_histogram_ms"]["counts"])==evaluated[s]
+                ipc[s]=stats
+        return {"evaluations":evaluated,"generation":generation,"history_bounded":True,
+                "decision_digest":{s:h.hexdigest() for s,h in digests.items()},"feature_isolation":feature_isolation,"ipc":ipc}
+
+    finally:
+        for r in runners.values():r.close_feature_worker()
 
 
-def workload(name,cycles,burst):
+def workload(name,cycles,burst,feature_isolation=False):
     start,cpu=perf_counter(),process_time()
-    result=impulse_workload(cycles,burst) if name=="impulse" else mailbox_workload(name,cycles,burst)
+    result=impulse_workload(cycles,burst,feature_isolation=feature_isolation) if name=="impulse" else mailbox_workload(name,cycles,burst)
     return {"scanner":name,**result,"wall_ms":round((perf_counter()-start)*1000,3),
             "cpu_ms":round((process_time()-cpu)*1000,3),
             "peak_rss_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}
 
 
-def run(cycles=8,burst=16):
+def run(cycles=8,burst=16,*,feature_isolation=False):
     if not 4<=cycles<=64 or not 4<=burst<=64:raise ValueError("bounded workload")
     start=perf_counter()
     with ProcessPoolExecutor(max_workers=3,mp_context=get_context("spawn")) as pool:
-        futures=[pool.submit(workload,name,cycles,burst) for name in ("impulse","vptx","positioning")]
+        futures=[pool.submit(workload,name,cycles,burst,feature_isolation) for name in ("impulse","vptx","positioning")]
         results=[f.result(timeout=180) for f in futures]
-    return {"synthetic":True,"concurrent_processes":3,"cycles":cycles,"burst":burst,
+    return {"synthetic":True,"concurrent_workload_processes":3,"feature_isolation":feature_isolation,"cycles":cycles,"burst":burst,
             "wall_ms":round((perf_counter()-start)*1000,3),"results":results,
             "production_certified":False,"live_feed_tested":False,"systemd_limits_tested":False,
             "orders_enabled":False,"external_notifications_sent":False}
@@ -168,5 +184,14 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cycles",type=int,default=8)
     parser.add_argument("--burst",type=int,default=16)
+    parser.add_argument("--compare-feature-process",action="store_true")
     args=parser.parse_args()
-    print(json.dumps(run(args.cycles,args.burst),indent=2,allow_nan=False))
+    baseline=run(args.cycles,args.burst)
+    report=baseline
+    if args.compare_feature_process:
+        enabled=run(args.cycles,args.burst,feature_isolation=True)
+        old,new=baseline["results"][0],enabled["results"][0]
+        assert old["evaluations"]==new["evaluations"] and old["decision_digest"]==new["decision_digest"],"IPC decision parity failed"
+        report={"comparison":"LOCAL_VS_FEATURE_SUBPROCESS","decision_parity":True,
+                "baseline":baseline,"enabled":enabled,"production_certified":False}
+    print(json.dumps(report,indent=2,allow_nan=False))
