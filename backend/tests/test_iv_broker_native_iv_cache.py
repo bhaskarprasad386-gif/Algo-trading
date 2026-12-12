@@ -765,3 +765,25 @@ def test_native_iv_scheduler_roster_wakeup_does_not_reset_same_expiry_budget(mon
     cache.stop()
     assert cache._scheduler_wakeup.is_set()
     assert cache._reserve_next_request()==(None,None)
+
+
+def test_native_iv_scheduler_reports_overdue_reservation_without_new_requests(monkeypatch):
+    import app.scanner.iv_skew_flip.broker_iv as module
+    clock = [100.0]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    universe = make_universe()
+    client = FakeGreeksClient(greek_rows(universe))
+    cache = AngelOneBrokerIVCache(client=client, interval_seconds=30)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    request, _ = cache._reserve_next_request()
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["scheduler_due_lateness_ms"] is None
+    cache._fetch(*request)
+    clock[0] = 137.25
+    request, _ = cache._reserve_next_request()
+    assert request is not None
+    cache._fetch(*request)
+    chain = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert chain["scheduler_due_lateness_ms"] == 7250
+    assert chain["scheduler_reservations"] == 2
+    assert cache._reserve_next_request() == (None, 30.0)
+    assert len(client.calls) == 2

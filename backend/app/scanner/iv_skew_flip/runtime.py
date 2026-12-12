@@ -1111,6 +1111,30 @@ class IVSkewFlipRuntime:
                    and (age := age_ms(getattr(x, "iv_timestamp_ns", None))) is not None]
         quote_ages = [age for x in rows
                       if (age := age_ms(getattr(x, "source_timestamp_ns", None))) is not None]
+        # Only paired source/sample/evaluation clocks can separate stages.
+        # Missing or regressed timestamps remain unknown, not zero latency.
+        def interval_ms(start, end):
+            return round((end-start)/1e6, 3) if (
+                type(start) is int and type(end) is int and 0 < start <= end <= now_ns) else None
+        stages = {"native_iv_capture_to_sample": [], "option_source_to_sample": [],
+                  "sample_to_evaluation": []}
+        for row in rows:
+            sampled = getattr(row, "sampled_at_ns", None)
+            native_capture = (getattr(row, "iv_timestamp_ns", None)
+                if getattr(row, "iv_source", None) == "ANGEL_ONE"
+                and getattr(row, "iv", None) is not None else None)
+            for name, begin, end in (
+                ("native_iv_capture_to_sample", native_capture, sampled),
+                ("option_source_to_sample", getattr(row, "source_timestamp_ns", None), sampled),
+                ("sample_to_evaluation", sampled, now_ns),
+            ):
+                duration = interval_ms(begin, end)
+                if duration is not None:
+                    stages[name].append(duration)
+        stage_timing = {name: {"known": len(values), "unknown": len(rows)-len(values),
+                               "min_ms": min(values, default=None),
+                               "max_ms": max(values, default=None)}
+                        for name, values in stages.items()}
         flow = (kwargs.get("futures_context") or {}).get("market_flow") or {}
         previous = self._native_alert_timing.get(symbol, {})
         accepted = sum(item.get("accepted") is True for item in result.get("accepted_alerts", ())
@@ -1130,6 +1154,8 @@ class IVSkewFlipRuntime:
             "oldest_option_quote_age_ms": max(quote_ages, default=None),
             "futures_source_age_ms": age_ms(flow.get("source_timestamp_ns")),
             "spot_source_age_ms": age_ms(getattr(kwargs["spot"], "timestamp_ns", None)),
+            "input_stage_timing": stage_timing,
+            "input_timing_provenance": "PAIRED_SOURCE_AND_LOCAL_SAMPLE_CLOCKS_NOT_EXCHANGE_IV_PUBLICATION",
             "age_authorization": "DIAGNOSTIC_ONLY",
         }
         if signature is not None:
@@ -2327,6 +2353,7 @@ class IVSkewFlipRuntime:
             "error_category", "broker_error_code", "error",
             "last_completed_at_ns", "last_request_duration_ms", "capture_interval_ms",
             "in_flight_age_ms", "capture_timestamp_provenance",
+            "scheduler_due_lateness_ms", "scheduler_reservations",
         )
         broker = {**broker, "chains": {
             key: {field: value[field] for field in safe_chain_keys if field in value}

@@ -777,3 +777,22 @@ opposite move cancels it in the net displacement. This is a provisional
 joint-early-lane guard, not a minimum price move or tick freshness gate.
 Standalone native fallback and strong-opposition consensus remain unchanged.
 No new feed, worker, data fetch, score or persisted state.
+
+
+## Native IV and evaluator input latency attribution
+
+Native IV chain diagnostics now report the last monotonic scheduler
+reservation lateness relative to the previous request's cadence deadline.
+The initial reservation has no finite deadline. This is a local scheduling
+measurement, not exchange publication latency; request duration and capture
+interval remain separate. The reservation count is scoped to the current
+status/roster generation and may reset on roster replacement.
+
+The native evaluator reports paired capture-to-sample, option-source-to-sample
+and sample-to-evaluation intervals with known/unknown counts and extrema.
+Only ordered source/local sample/evaluation clocks enter a measurement.
+A missing or future timestamp is unknown, never fabricated as zero delay.
+These are observed input intervals, not necessarily causal queue durations;
+the native IV clock is a local REST capture clock. Existing evaluation and
+Telegram attempt metrics remain separate. No change to REST cadence, signal
+conditions, tick acceptance, order authorization or transport ownership.

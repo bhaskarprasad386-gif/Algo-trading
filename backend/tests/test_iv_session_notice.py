@@ -354,3 +354,27 @@ def test_native_alert_latency_diagnostics_do_not_gate_old_observations():
     assert timing["oldest_native_iv_capture_age_ms"]==90000
     assert timing["futures_source_age_ms"]==3000
     assert timing["accepted_alerts"]==1 and timing["age_authorization"]=="DIAGNOSTIC_ONLY"
+
+
+def test_native_alert_stage_timing_is_paired_and_preserves_unknown_clocks():
+    rt = IVSkewFlipRuntime(instrument_master=None,clock_ns=lambda:NS,clock_datetime=lambda:NOW)
+    rows = [
+        SimpleNamespace(iv_source="ANGEL_ONE",iv=12.0,
+                        iv_timestamp_ns=NS-90_000_000_000,
+                        source_timestamp_ns=NS-2_000_000_000,
+                        sampled_at_ns=NS-1_000_000_000),
+        SimpleNamespace(iv_source="ANGEL_ONE",iv=13.0,
+                        iv_timestamp_ns=NS-100_000_000,
+                        source_timestamp_ns=NS-200_000_000,
+                        sampled_at_ns=NS-300_000_000),
+        SimpleNamespace(iv_source=None,iv=None,iv_timestamp_ns=None,
+                        source_timestamp_ns=NS-100_000_000),
+    ]
+    rt._early_entry_alerts=SimpleNamespace(evaluate=lambda **kw:{"accepted_alerts":[{"accepted":True,"event_id":7}]})
+    result=rt._evaluate_native_alert(underlying="NIFTY",sampler_snapshot={"live_samples":rows},
+        now_ns=NS,spot=SpotSnapshot(25000,NS-1_000_000_000))
+    assert result["accepted_alerts"][0]["event_id"]==7
+    timing=rt._native_alert_timing["NIFTY"]["input_stage_timing"]
+    assert timing["native_iv_capture_to_sample"]=={"known":1,"unknown":2,"min_ms":89000,"max_ms":89000}
+    assert timing["option_source_to_sample"]=={"known":1,"unknown":2,"min_ms":1000,"max_ms":1000}
+    assert timing["sample_to_evaluation"]=={"known":2,"unknown":1,"min_ms":300,"max_ms":1000}

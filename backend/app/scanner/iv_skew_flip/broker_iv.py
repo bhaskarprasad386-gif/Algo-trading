@@ -260,6 +260,8 @@ class AngelOneBrokerIVCache:
                     "last_attempt_at_ns": attempted_at,
                     "last_completed_at_ns": captured,
                     "last_request_duration_ms": round(max(0, monotonic_ns()-request_started)/1e6, 3),
+                    "scheduler_due_lateness_ms": previous_status.get("scheduler_due_lateness_ms"),
+                    "scheduler_reservations": previous_status.get("scheduler_reservations", 0),
                     "capture_interval_ms": (round((captured-previous_status["last_success_at_ns"])/1e6, 3)
                         if staged and type(previous_status.get("last_success_at_ns")) is int
                         and captured >= previous_status["last_success_at_ns"] else None),
@@ -354,6 +356,12 @@ class AngelOneBrokerIVCache:
             if due > now:
                 return None, due-now
             self._last_fetch[key] = now
+            status = self._status.setdefault(stream_id, {})
+            # The initial request has no prior cadence deadline. A finite
+            # deadline measures local scheduler lateness, not exchange IV age.
+            status["scheduler_due_lateness_ms"] = (
+                round(max(0.0, now-due)*1000, 3) if due != float("-inf") else None)
+            status["scheduler_reservations"] = status.get("scheduler_reservations", 0)+1
             generation = self._roster_generation[stream_id]
             return (stream_id, universe, generation), 0.0
 
