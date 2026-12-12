@@ -95,6 +95,7 @@ class EarlyImpulseHubAdapter:
         self._on_signal = on_signal
         self._session_open = session_open
         self._alert_callback_errors = 0
+        self._early_warnings = environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
         self.signal_runner = EarlyImpulseLiveRunner(
             elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle,
             futures_intelligence=environ.get("EARLY_IMPULSE_FUTURES_INTELLIGENCE") == "1",
@@ -364,7 +365,7 @@ class EarlyImpulseHubAdapter:
                 row = option_row(record, previous, epoch=plan.epoch, generation=self._generation)
                 if self.signal_runner.on_option_quote(row, plan.epoch):
                     result = self.signal_runner.evaluate_latest_option(plan.epoch, received, publish=False)
-            if result is not None and result.get("eligible") and result.get("publication_ready", True):
+            if result is not None and result.get("eligible") and (result.get("publication_ready", True) or self._early_warnings):
                 # Feature evaluation is complete before acquiring the owner
                 # epoch lock. Only exact current universe and final local
                 # store admission are serialized with owner rotation/OFF.
@@ -376,10 +377,14 @@ class EarlyImpulseHubAdapter:
                     except (RuntimeError, ValueError):
                         current = False
                     if current:
-                        if self.signal_runner.commit_candidate(result):
+                        entry = self.signal_runner.commit_candidate(result) if result.get("publication_ready", True) else False
+                        warning = (not entry and self._early_warnings and self.signal_runner.commit_warning(result))
+                        if entry or warning:
                             admitted = {key: result.get(key) for key in (
                                 "underlying", "direction", "score", "grade", "entry", "invalidation", "target_1", "timestamp"
                             )}
+                            if warning:
+                                admitted["stage"] = "PRE_IMPULSE_WARNING"
                     else:
                         self._fence_locked("EARLY_IMPULSE_CANDIDATE_RETIRED")
             self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns() - started)

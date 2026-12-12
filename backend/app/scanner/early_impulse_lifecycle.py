@@ -36,6 +36,7 @@ class ImpulseLifecycle:
         self.exhaustion_serial = None
         self.suppression_reasons = Counter()
         self.closed_history = deque(maxlen=16)
+        self.warning_episode = None
 
     def reset_session(self):
         self.__init__()
@@ -94,6 +95,10 @@ class ImpulseLifecycle:
             return
         self.price = price
         self.serial += 1
+        if self.warning_episode is not None:
+            lo, hi = self.warning_episode["bounds"]
+            if price <= lo or price >= hi:
+                self.warning_episode = None
         if self.active is not None:
             a = self.active
             sign = 1 if a["direction"] == "BUY" else -1
@@ -190,6 +195,26 @@ class ImpulseLifecycle:
             self.suppressed += 1
             self.suppression_reasons[self.reason] += 1
         return self.ready
+
+    def admit_warning(self, result):
+        """One non-entry warning per observed structural corridor.
+
+        Caller must hold the existing owner and local admission fences. A
+        reconnect or duplicate evaluation does not rearm a warning.
+        """
+        if (self.active is not None or self.ready or self.candidate is None
+                or self.reason != "AWAITING_DIRECTION_CONFIRMATION"
+                or not result.get("eligible") or self.warning_episode is not None
+                or result.get("direction") != self.candidate["direction"]):
+            return False
+        entry, stop, target = (result.get(k) for k in ("entry", "invalidation", "target_1"))
+        if not all(type(v) in (int,float) and isfinite(v) and v > 0 for v in (entry,stop,target)):
+            return False
+        side = 1 if result["direction"] == "BUY" else -1
+        if not side*(entry-stop) > 0 or not side*(target-entry) > 0:
+            return False
+        self.warning_episode = {"bounds": tuple(sorted((stop,target)))}
+        return True
 
     def admitted_signal(self, result):
         # Called only after the existing owner fence and signal store admit.

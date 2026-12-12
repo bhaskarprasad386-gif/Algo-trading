@@ -998,6 +998,12 @@ class EarlyImpulseLiveRunner:
             self.commit_candidate(result)
         return result
 
+    def commit_warning(self, result: dict) -> bool:
+        with self._lock:
+            return bool(self._enabled and self._feed_ready and self._latest_available
+                        and self._impulse is not None and result is self._last_result
+                        and self._impulse.admit_warning(result))
+
     def commit_candidate(self, result: dict) -> bool:
         """Commit only the exact still-current evaluation; caller may add owner fencing."""
         with self._lock:
