@@ -21,8 +21,8 @@ HORIZONS = (16, 32, 64)
 
 class ObserverScanner(RetestMixin,LiveScanner):
     """Observe the actual notification transition before the bounded ring rotates."""
-    def __init__(self, enabled, *, research_policy=None):
-        super().__init__(advanced_entry=enabled)
+    def __init__(self, enabled, *, research_policy=None, futures_intelligence=False):
+        super().__init__(advanced_entry=enabled, futures_intelligence=futures_intelligence)
         self.retest_enabled = research_policy in (RETEST_POLICY,COMBINED_POLICY)
         self.spot_led = research_policy in (SPOT_POLICY,COMBINED_POLICY)
         if research_policy == COMBINED_POLICY:
@@ -86,6 +86,7 @@ class ObserverScanner(RetestMixin,LiveScanner):
                 route = ("ADVANCED_DIRECT" if candidate["lifecycle_reason"] == "ADVANCED_DIRECT_ENTRY"
                          else "QUOTE_ANTICIPATION_RESEARCH" if candidate["lifecycle_reason"] == "QUOTE_ANTICIPATION_RESEARCH"
                          else "SPOT_LED_TRANSFER_RESEARCH" if candidate["lifecycle_reason"] == "SPOT_LED_TRANSFER_RESEARCH"
+                         else "COMMON_FUTURES_CONTROL_SHIFT" if candidate["lifecycle_reason"] == "COMMON_FUTURES_CONTROL_SHIFT"
                          else "BASELINE_ARMED")
                 frozen=((candidate.get("anchor") or {}).get("calibration") or {}).get("corridor_research")
                 if frozen and frozen["status"]=="EXTENDED_PREARM":
@@ -274,7 +275,7 @@ class OutcomeStudy:
         return {"cohorts":cohorts,"lead":lead,"quality":{s:dict(v) for s,v in self.quality.items()}}
 
 
-def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None):
+def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None, compare_futures_intelligence=False):
     if source_kind not in {"synthetic","captured_accepted_mailbox"}:
         raise ValueError("invalid corpus kind")
     path = Path(path)
@@ -286,8 +287,11 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
         from app.scanner.vptx_adaptive_research import POLICIES
         if research_policy not in (*POLICIES,SPOT_POLICY,RETEST_POLICY,COMBINED_POLICY):
             raise ValueError("unknown VPT-X research policy")
+    if compare_futures_intelligence and research_policy is not None:
+        raise ValueError("futures comparison must isolate one policy change")
     base = ObserverScanner(False)
-    enabled = ObserverScanner(research_policy is None, research_policy=research_policy)
+    enabled = ObserverScanner(research_policy is None and not compare_futures_intelligence,
+                              research_policy=research_policy, futures_intelligence=compare_futures_intelligence)
     differences = Counter({"same_observation": 0, "baseline_only": 0, "variant_only": 0})
     study = OutcomeStudy()
     unified = OutcomeStudy()
@@ -335,7 +339,7 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
                         source_days[s].add(str(source_day(stamp)))
                     counts["baseline_entries"] += len(entries)
                     counts["enabled_entries"] += len(b[3])
-                    if research_policy is not None and not event_uncertain:
+                    if (research_policy is not None or compare_futures_intelligence) and not event_uncertain:
                         left_keys = Counter((e["pattern"], e["direction"]) for e in entries)
                         right_keys = Counter((e["pattern"], e["direction"]) for e in b[3])
                         differences["same_observation"] += sum((left_keys & right_keys).values())
@@ -403,6 +407,15 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
             result["combined_frozen_scale_agreement_required"]=True
         result["entry_comparison_on_verified_frames"] = dict(differences)
         result["advanced_entry_enabled"] = False
+    if compare_futures_intelligence:
+        # All cohorts use the historical internal policy labels. Expose their
+        # exact meaning without changing accounting or claiming direct-entry lead.
+        result["policy_labels"] = {"BASELINE_OFF":"FUTURES_INTELLIGENCE_OFF",
+                                   "ADVANCED_ON":"FUTURES_INTELLIGENCE_ON"}
+        result["entry_comparison_on_verified_frames"] = dict(differences)
+        result["comparison"] = "FUTURES_INTELLIGENCE_OFF_VS_ON"
+        result["advanced_entry_enabled"] = False
+        result.pop("lead",None)
     blockers=["INDEPENDENT_PROVENANCE_NOT_VERIFIED","NO_PREDECLARED_MARKET_ACCEPTANCE_THRESHOLDS"]
     if source_kind=="synthetic":
         blockers.append("SYNTHETIC_CORPUS")
@@ -420,7 +433,7 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
         "corpus_kind_is_self_declared":True,"automatic_promotion":False}
     return {**result, "frames":frames,"sha256":digest.hexdigest(),"source_kind":source_kind,
             **dict(counts),"horizons":list(HORIZONS),"target_definition":"1R from observed entry using frozen invalidation",
-            "lead_definition": (None if research_policy is not None else "one-to-one later same-pattern/direction baseline association within 64 forward observations before invalidation; not proof of same reversal"),
+            "lead_definition": (None if research_policy is not None or compare_futures_intelligence else "one-to-one later same-pattern/direction baseline association within 64 forward observations before invalidation; not proof of same reversal"),
             "baseline_definition":"consolidated corrected default (adverse excursion + bounded spread)",
             "daily_context_replayed":False,"checkpoint_replayed":False,"production_accuracy_certified":False,
             "correlated_outcomes_not_independent":True,"provenance_independently_verified":False,

@@ -24,6 +24,8 @@ from app.scanner.vptx_daily_context import DailyContextReader
 from app.scanner.vptx_daily_rejection import DailyRejection
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 from app.scanner.vptx_live_advanced import AdvancedEntry, source_day
+from app.scanner.vptx_futures_intelligence import ReversalPressure, apply_reversal_pressure
+from app.scanner.common_futures_projection import pressure_projection
 from app.scanner import vptx_candle_checkpoint as candle_checkpoint
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
@@ -201,8 +203,10 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False):
+    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False, futures_intelligence=False):
         self.advanced_entry=advanced_entry
+        self.futures_intelligence = futures_intelligence
+        self.futures_pressure = {}
         self.advanced_context={}
         self.advanced_daily={}
         self.advanced_checkpoint_seeds={}
@@ -242,6 +246,7 @@ class LiveScanner:
         self.last_step_idle = False
 
     def reset(self, symbol, reason="SYMBOL_RESET"):
+        self.futures_pressure.pop(symbol, None)
         if self.advanced_entry:
             self.advanced_reset_reason[symbol] = reason
         self.advanced_reconnect_seeds.pop(symbol,None)
@@ -301,6 +306,9 @@ class LiveScanner:
         if (candidate["control_shift"] and
                 current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
             return "BASELINE_ARMED"
+        if (self.futures_intelligence and candidate.get("common_control_shift") is True
+                and current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
+            return "COMMON_FUTURES_CONTROL_SHIFT"
         return None
 
     def _lifecycle(self, symbol, candidate, now_ms, stamp, *, event_key=None, transition=True, entry_evidence=True, notify=True):
@@ -619,6 +627,7 @@ class LiveScanner:
             # Reset only the affected setup, not observations or calculations.
             # A clock gap alone never resets any setup.
             self.states.pop(symbol, None)
+            self.futures_pressure.pop(symbol, None)
             self.advanced_context.pop(symbol,None)
             self.advanced_daily.pop(symbol,None)
             self.advanced_reset_reason[symbol] = "ACCEPTED_FUTURES_GAP"
@@ -767,6 +776,14 @@ class LiveScanner:
         candidates = []
         features = {}
         advanced = None
+        pressure = None
+        if self.futures_intelligence and transition:
+            lane = self.futures_pressure.get(symbol)
+            if lane is None:
+                lane = self.futures_pressure[symbol] = ReversalPressure()
+            # Bootstrap seeds only the latest point. A historical revision never
+            # advances the live pressure lane or generates an alternate entry.
+            pressure = lane.observe(symbol, self.epoch[symbol][0], last, spot[-1] if spot else None)
         if self.advanced_entry and transition:
             advanced = self.advanced_context.get(symbol)
             if advanced is None:
@@ -792,10 +809,13 @@ class LiveScanner:
                            "NON_FORWARD_OBSERVATION" if not transition else "QUOTE_EVIDENCE_UNAVAILABLE")
                 for c in raw_candidates:
                     c["advanced_entry_blocker"] = blocker
+            projection = pressure_projection(pressure) if pressure is not None else None
             for c in raw_candidates:
+                pressure_ok = (apply_reversal_pressure(c, pressure, projection=projection)
+                               if self.futures_intelligence and notify and transition else True)
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
                                   event_key=event_key, transition=transition,
-                                  entry_evidence=evidence, notify=False))
+                                  entry_evidence=evidence and pressure_ok, notify=False))
             if notify and transition:
                 # Cross-market evidence is captured only at actual new entry,
                 # never retroactively from subsequent spot arrivals.
@@ -958,6 +978,7 @@ class LiveScanner:
                                         "events": list(self.notification_events)},
                 "scanner_only": True, "order_routing_enabled": False,
                 "advanced_entry_enabled": self.advanced_entry,
+                "futures_intelligence_enabled": self.futures_intelligence,
                 "owns_broker_websocket": False, "subscription_enabled": False}
 
 
@@ -978,8 +999,8 @@ def notify_systemd(message: str):
 
 class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
-    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None):
-        self.scanner = LiveScanner(advanced_entry=advanced_entry)
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False):
+        self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence)
         self.checkpoint_path = checkpoint_path if advanced_entry else None
         self.checkpoint_next = 0.0
         self.checkpoint_saved = None
@@ -1109,6 +1130,7 @@ def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
     runtime = WorkerRuntime(feed_path, result_path,
                             daily_context=DailyContextReader() if (os.environ.get("VPTX_DAILY_CONTEXT") == "1" or os.environ.get("INDEX_DAILY_CONTEXT") == "1") else None,
                             advanced_entry=os.environ.get("VPTX_ADVANCED_ENTRY") == "1",
+                            futures_intelligence=os.environ.get("VPTX_FUTURES_INTELLIGENCE") == "1",
                             checkpoint_path=candle_checkpoint.PATH)
     while True:
         started = time.monotonic()

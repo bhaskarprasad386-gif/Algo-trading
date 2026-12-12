@@ -112,8 +112,8 @@ def message(e):
 
 
 class PositioningOutbox(Outbox):
-    def __init__(self, path):
-        super().__init__(path)
+    def __init__(self, path, *, allow_warnings=False):
+        super().__init__(path, allow_warnings=allow_warnings)
         # Legacy pending rows contain rendered text, not validated evidence.
         # Cancel once on upgrade; never resend an ambiguous in-flight alert.
         with self.db:
@@ -156,26 +156,41 @@ class PositioningOutbox(Outbox):
             cursor=int(self._get("ordinal")) if same else 0
             if same and latest<=cursor:
                 return
-            if not same:self._increment("stream_restarts")
+            if not same:
+                self._increment("stream_restarts")
+                n=self.db.execute("UPDATE alerts SET status='CANCELLED' WHERE status='PENDING' AND id LIKE 'warning:%'").rowcount
+                self._increment("cancelled_prearm",n)
+            if self.allow_warnings:
+                for e in events:
+                    if e["state"]=="PRE_IMPULSE" and any(x["ordinal"]>e["ordinal"] and x["setup_id"]==e["setup_id"] and x["state"]!="PRE_IMPULSE" for x in events):
+                        self._cancel_warning("warning:"+e["event_id"])
             first=latest-len(events)+1
             self._increment("missed",max(0,first-cursor-1))
             pending=self.db.execute("SELECT COUNT(*) FROM alerts WHERE status IN ('PENDING','IN_FLIGHT')").fetchone()[0]
             for e in events:
                 if e["ordinal"]<=cursor:
                     continue
-                ident=e["event_id"]
+                warning = e["state"] == "PRE_IMPULSE"
+                ident=("warning:" if warning else "")+e["event_id"]
                 if self.db.execute("SELECT 1 FROM alerts WHERE id=?",(ident,)).fetchone():
                     continue
                 if not configured:
                     self._increment("disabled");continue
-                # Only OI-classified entry signals reach Telegram.
-                if e["state"]!="TRIGGERED" or e["positioning"] not in REGIMES:
-                    self._increment("unconfirmed_suppressed");continue
-                if confirmation(e.get("oi_confirmation"),e["positioning"],e["arm_source_ns"],e["source_ns"]) is None:
-                    self._increment("oi_evidence_rejected");continue
+                if warning:
+                    side = 1 if e["direction"] == "BULLISH" else -1
+                    if (not self.allow_warnings or not same or side*(e["price"]-e["invalidation_level"]) <= 0 or
+                        any(x["ordinal"]>e["ordinal"] and x["setup_id"]==e["setup_id"] and x["state"]!="PRE_IMPULSE" for x in events)):
+                        self._increment("unconfirmed_suppressed");continue
+                else:
+                    if e["state"]!="TRIGGERED" or e["positioning"] not in REGIMES:
+                        self._increment("unconfirmed_suppressed");continue
+                    if confirmation(e.get("oi_confirmation"),e["positioning"],e["arm_source_ns"],e["source_ns"]) is None:
+                        self._increment("oi_evidence_rejected");continue
                 if pending>=MAX_PENDING:
                     self._increment("overflow");continue
                 self.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,'PENDING')",(ident,message(e)))
+                self._record_timing(ident,e["source_ns"]//1_000_000)
+                if warning:self._increment("warnings_queued")
                 pending+=1
             self._put("stream",stream_id);self._put("ordinal",latest);self._put("generation",generation)
             self._prune()
@@ -185,7 +200,7 @@ def run():
     config=Path(os.environ.get("CREDENTIALS_DIRECTORY","/nonexistent"))/"telegram.json"
     enabled,token,chat=read_configuration(config)
     configured=bool(enabled and token and chat)
-    outbox=PositioningOutbox(DB_PATH)
+    outbox=PositioningOutbox(DB_PATH, allow_warnings=os.environ.get("POSITIONING_EARLY_WARNINGS")=="1")
     outbox.bind_configuration(configured,token,chat)
     item=task=None
     last_error=-60.

@@ -56,27 +56,33 @@ def valid_event(event, ordinal):
                     for k in ("reference_price", "micro_pivot", "entry_limit", "invalidation_price")))
 
 
-def alert_message(events):
+def alert_message(events, *, allow_warning=False):
     lead = events[0]
     def stamp(key):
         return datetime.fromtimestamp(lead[key]/1000, IST).strftime("%d-%b %H:%M:%S IST")
-    if any(e["status"] != "TRIGGERED" for e in events):
-        raise ValueError("VPT-X delivery is early-entry only")
-    stage = "EARLY ENTRY"
+    stages = {e["status"] for e in events}
+    warning = stages == {"ARMED"} and allow_warning
+    if not warning and stages != {"TRIGGERED"}:
+        if not allow_warning:
+            raise ValueError("VPT-X delivery is early-entry only")
+        raise ValueError("Invalid VPT-X delivery stage")
+    stage = "PRE-ARM WARNING (UNCONFIRMED)" if warning else "EARLY ENTRY"
     patterns = sorted({e["pattern"].replace("_", " ") for e in events})
     reversal = "BULLISH REVERSAL" if lead["direction"] == "BUY" else "BEARISH REVERSAL"
     colour = "🟢" if lead["direction"] == "BUY" else "🔴"
     lines = [f"{colour} <b>VPT-X REVERSAL SCANNER | {lead['underlying']}</b>",
              f"<b>{reversal} | {lead['direction']}</b>",
              "<b>" + " + ".join(patterns) + "</b>",
-             "<b>EARLY ENTRY</b>",
+             f"<b>{stage}</b>",
              "Reversal direction: " + reversal,
-             "Reversal type (early entry): " + ", ".join(patterns),
+             "Reversal type: " + ", ".join(patterns) if warning else "Reversal type (early entry): " + ", ".join(patterns),
              f"Futures reference: {lead['reference_price']:.2f}",
              f"Source: {stamp('source_at_ms')}", f"Observed: {stamp('observed_at_ms')}"]
     for event in sorted(events, key=lambda e: e["pattern"]):
         lines.append(f"{event['pattern'].replace('_', ' ')}: pivot {event['micro_pivot']:.2f} | "
                      f"invalidation {event['invalidation_price']:.2f} | no-chase {event['entry_limit']:.2f}")
+    if warning:
+        lines.append("Potential reversal only; pivot/control transfer not confirmed. Not an entry.")
     lines.append("Scanner observation; may be delayed in delivery. No order placed.")
     return "\n".join(lines)
 
@@ -113,19 +119,20 @@ def health_ready(frame, now):
             and {row["underlying"] for row in frame["symbols"]}==SYMBOLS)
 
 
-def health_message(now):
+def health_message(now, *, allow_warnings=False):
     stamp=datetime.fromtimestamp(now, IST).strftime("%d-%b %H:%M:%S IST")
     return ("🟢 <b>VPT-X REVERSAL SCANNER</b>\n"
             "<b>I AM WORKING</b>\n\n"
             "Scanner: ACTIVE\nShared Runner heartbeat: OK\n"
-            "Universe: NIFTY, BANKNIFTY\nAlerts: EARLY ENTRY ONLY\n"
+            "Universe: NIFTY, BANKNIFTY\n" + ("Alerts: WARNING + EARLY ENTRY\n" if allow_warnings else "Alerts: EARLY ENTRY ONLY\n") +
             "Telegram sender: READY\n"
             f"Health checked: {stamp}\n"
             "Pre-market process health only; live ticks not verified. No order placed.")
 
 
 class Outbox:
-    def __init__(self, path):
+    def __init__(self, path, *, allow_warnings=False):
+        self.allow_warnings = allow_warnings
         self.db = sqlite3.connect(path, timeout=1)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -133,6 +140,8 @@ class Outbox:
           CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, message TEXT NOT NULL,
             status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS delivery_timing(id TEXT PRIMARY KEY,
+            source_ms INTEGER NOT NULL, enqueue_ms INTEGER NOT NULL, claim_ms INTEGER);
         """)
         # A crashed sender may have reached Telegram. Never retry blindly.
         with self.db:
@@ -144,6 +153,9 @@ class Outbox:
                 WHERE status='PENDING' AND substr(message,1,instr(message,char(10))-1)
                 LIKE 'VPT-X REVERSAL | % | PRE-ARM WARNING'""").rowcount
             self._increment("cancelled_prearm", n)
+            if not self.allow_warnings:
+                n = self.db.execute("UPDATE alerts SET status='CANCELLED' WHERE status='PENDING' AND id LIKE 'warning:%'").rowcount
+                self._increment("cancelled_prearm", n)
             self._prune()
 
     def close(self):
@@ -188,20 +200,37 @@ class Outbox:
                 # The previous worker's unpublished tail is unknowable. Count
                 # stream handovers separately, never claim lossless delivery.
                 self._increment("stream_restarts")
+                n = self.db.execute("UPDATE alerts SET status='CANCELLED' WHERE status='PENDING' AND id LIKE 'warning:%'").rowcount
+                self._increment("cancelled_prearm", n)
             cursor = int(self._get("ordinal")) if prior_stream == stream_id else 0
             if latest <= cursor and prior_stream == stream_id:
                 return
             first = latest-len(events)+1
             self._increment("missed", max(0, first-cursor-1))
             grouped = {}
+            if self.allow_warnings:
+                for e in events:
+                    if e["status"] == "ARMED" and any(x["ordinal"] > e["ordinal"] and x["status"] == "TRIGGERED" and
+                                x["underlying"] == e["underlying"] and x["direction"] == e["direction"] for x in events):
+                        self._cancel_warning("warning:"+e["group_id"])
             for e in events:
                 if e["ordinal"] > cursor:
                     # ARMED remains a valid internal stream event. Consume its
                     # ordinal but never allocate an outbox entry or network send.
-                    if e["status"] == "ARMED":
+                    warning = e["status"] == "ARMED"
+                    if warning and (not self.allow_warnings or prior_stream != stream_id or
+                            any(x["ordinal"] > e["ordinal"] and x["status"] == "TRIGGERED" and
+                                x["underlying"] == e["underlying"] and x["direction"] == e["direction"] for x in events)):
                         self._increment("suppressed_prearm")
                         continue
-                    grouped.setdefault(e["group_id"], []).append(e)
+                    if warning:
+                        side = 1 if e["direction"] == "BUY" else -1
+                        if not (side*(e["micro_pivot"]-e["reference_price"]) >= 0 and
+                                side*(e["reference_price"]-e["invalidation_price"]) > 0 and
+                                side*(e["entry_limit"]-e["micro_pivot"]) > 0):
+                            self._increment("suppressed_prearm")
+                            continue
+                    grouped.setdefault(("warning:" if warning else "") + e["group_id"], []).append(e)
             pending = self.db.execute("SELECT COUNT(*) FROM alerts WHERE status IN ('PENDING','IN_FLIGHT')").fetchone()[0]
             for group, members in grouped.items():
                 if self.db.execute("SELECT 1 FROM alerts WHERE id=?", (group,)).fetchone():
@@ -213,7 +242,10 @@ class Outbox:
                     self._increment("overflow")
                     continue
                 self.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,'PENDING')",
-                                (group, alert_message(members)))
+                                (group, alert_message(members, allow_warning=self.allow_warnings)))
+                self._record_timing(group, members[0]["source_at_ms"])
+                if group.startswith("warning:"):
+                    self._increment("warnings_queued")
                 pending += 1
             self._put("stream", stream_id)
             self._put("ordinal", latest)
@@ -235,14 +267,23 @@ class Outbox:
             if pending>=MAX_PENDING:
                 return
             self.db.execute("INSERT OR IGNORE INTO alerts(id,message,status) VALUES(?,?,'PENDING')",
-                            ("health:"+day,health_message(now)))
+                            ("health:"+day,health_message(now, allow_warnings=self.allow_warnings)))
             self._put("health_session",day)
             self._prune()
+
+    def _cancel_warning(self, ident):
+        n = self.db.execute("UPDATE alerts SET status='CANCELLED' WHERE status='PENDING' AND id=?", (ident,)).rowcount
+        self._increment("cancelled_prearm", n)
+
+    def _record_timing(self, ident, source_ms):
+        self.db.execute("INSERT OR IGNORE INTO delivery_timing(id,source_ms,enqueue_ms) VALUES(?,?,?)",
+                        (ident, source_ms, time.time_ns()//1_000_000))
 
     def _prune(self):
         self.db.execute("""DELETE FROM alerts WHERE rowid IN
             (SELECT rowid FROM alerts WHERE status NOT IN ('PENDING','IN_FLIGHT')
              ORDER BY rowid DESC LIMIT -1 OFFSET ?)""", (MAX_TERMINAL,))
+        self.db.execute("DELETE FROM delivery_timing WHERE id NOT IN (SELECT id FROM alerts)")
 
     def bind_configuration(self, configured, token, chat):
         identity = sha256(json.dumps([token, chat]).encode()).hexdigest() if configured else "DISABLED"
@@ -268,9 +309,10 @@ class Outbox:
             health_id="health:"+day if day and health_ready(frame,now) else ""
             item = self.db.execute("""SELECT id,message,attempts FROM alerts
                 WHERE status='PENDING' AND (id NOT LIKE 'health:%' OR id=?)
-                ORDER BY (id LIKE 'health:%'),rowid LIMIT 1""",(health_id,)).fetchone()
+                ORDER BY (id LIKE 'health:%'),(id LIKE 'warning:%'),rowid LIMIT 1""",(health_id,)).fetchone()
             if item:
                 self.db.execute("UPDATE alerts SET status='IN_FLIGHT',attempts=attempts+1 WHERE id=?", (item[0],))
+                self.db.execute("UPDATE delivery_timing SET claim_ms=? WHERE id=?", (int(now*1000), item[0]))
             return item
 
     def finish(self, item, outcome, now):
@@ -289,13 +331,28 @@ class Outbox:
             self.db.execute("UPDATE alerts SET status=? WHERE id=? AND status='IN_FLIGHT'", (status, ident))
             if status != "PENDING":
                 self._increment(status.lower())
+                timing = self.db.execute("SELECT source_ms,enqueue_ms,claim_ms FROM delivery_timing WHERE id=?", (ident,)).fetchone()
+                if status == "SENT" and timing is not None:
+                    source, queued, claimed = timing
+                    end = int(now*1000)
+                    for field, value in (("source_to_ack_ms",end-source),("outbox_wait_ms",claimed-queued if claimed is not None else -1),("attempt_to_ack_ms",end-claimed if claimed is not None else -1)):
+                        if value >= 0:
+                            self._put("last_"+field,value)
+                            self._put("max_"+field,max(int(self._get("max_"+field)),value))
+                    if ident.startswith("warning:"):
+                        self._increment("warnings_sent")
             self._prune()
 
     def status(self, enabled, configured, now_ms):
         pending = self.db.execute("SELECT COUNT(*) FROM alerts WHERE status IN ('PENDING','IN_FLIGHT')").fetchone()[0]
         return {"status": "READY" if configured else "WAITING_CONFIG" if enabled else "DISABLED",
                 "configured": configured, "published_at_ms": now_ms, "pending": pending,
-                "alert_policy": "EARLY_ENTRY_ONLY", "health_session": self._get("health_session", ""),
+                "alert_policy": "WARNING_AND_EARLY_ENTRY" if self.allow_warnings else "EARLY_ENTRY_ONLY",
+                "warnings_queued": int(self._get("warnings_queued")), "warnings_sent": int(self._get("warnings_sent")),
+                "delivery_latency_ms": {k: int(self._get(k)) if self._get(k,"") else None
+                    for field in ("source_to_ack_ms","outbox_wait_ms","attempt_to_ack_ms")
+                    for k in ("last_"+field,"max_"+field)},
+                "health_session": self._get("health_session", ""),
                 "stream_attached": bool(self._get("stream", "")), "last_ordinal": int(self._get("ordinal")),
                 **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm", "health_cancelled")}}
 
@@ -332,7 +389,7 @@ def run():
     config = Path(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent")) / "telegram.json"
     enabled, token, chat = read_configuration(config)
     configured = bool(enabled and token and chat)
-    outbox = Outbox(DB_PATH)
+    outbox = Outbox(DB_PATH, allow_warnings=os.environ.get("VPTX_EARLY_WARNINGS") == "1")
     outbox.bind_configuration(configured, token, chat)
     item = task = None
     last_error_log = -60.0

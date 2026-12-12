@@ -34,7 +34,8 @@ class _Outcome:
 def replay_early_impulse(
     rows: Iterable[HistoricalRecord], *, roles: dict[str, str], underlying: str,
     option_pair: dict | None = None, minimum_move_bps: float = 0.0,
-    dataset_kind: str, impulse_lifecycle: bool = True,
+    dataset_kind: str, impulse_lifecycle: bool = True, futures_intelligence: bool = False,
+    measure_warnings: bool = False,
 ) -> dict:
     """Score admitted scanner signals against first observed spot quote at/after horizon.
 
@@ -65,6 +66,7 @@ def replay_early_impulse(
     epoch = generation = 1
     runner = EarlyImpulseLiveRunner(
         elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle,
+        futures_intelligence=futures_intelligence,
         monotonic_clock=lambda: mono, wall_clock=lambda: wall,
     )
     runner.configure_roles(roles)
@@ -76,6 +78,7 @@ def replay_early_impulse(
     runner.set_consumer_generation(generation)
     runner.enable()
     counters = Counter()
+    warning = None
     stats = {h: Counter() for h in HORIZONS}
     pending: dict[int, deque[_Outcome]] = {h: deque() for h in HORIZONS}
     last_sequence, last_spot_receive = None, None
@@ -84,6 +87,10 @@ def replay_early_impulse(
     last_source = None
 
     def censor() -> None:
+        nonlocal warning
+        if warning is not None:
+            counters["warnings_censored"] += 1
+            warning = None
         for h, queue in pending.items():
             stats[h]["censored"] += len(queue)
             queue.clear()
@@ -212,6 +219,9 @@ def replay_early_impulse(
             # Outcome measurement uses arrival order, not exchange freshness.
             if last_spot_receive is None or receive > last_spot_receive:
                 last_spot_receive = receive
+                if warning is not None and not min(warning[2:]) < r.ltp < max(warning[2:]):
+                    counters["warnings_corridor_exited"] += 1
+                    warning = None
                 for h, queue in pending.items():
                     while queue and receive >= queue[0].start_ns + h * NS:
                         outcome = queue.popleft()
@@ -231,10 +241,22 @@ def replay_early_impulse(
                 counters["eligible_candidates"] += 1
                 if runner.commit_candidate(result):
                     counters["admitted_signals"] += 1
+                    if warning is not None:
+                        if warning[0] == result["direction"] and warning[1] < receive:
+                            counters["warnings_matched_entry"] += 1
+                            counters["warning_lead_receive_ns_sum"] += receive-warning[1]
+                        else:
+                            counters["warnings_censored"] += 1
+                        warning = None
                     if result.get("option_pair_evaluation_usable") is True:
                         counters["admitted_signals_with_usable_option_pair"] += 1
                     for h, queue in pending.items():
                         queue.append(_Outcome(h, result["received_at_ns"], result["entry"], result["direction"]))
+                elif measure_warnings and runner.commit_warning(result):
+                    if warning is not None:
+                        counters["warnings_censored"] += 1
+                    warning = (result["direction"], receive, result["invalidation"], result["target_1"])
+                    counters["warnings_admitted"] += 1
     censor()
     for name in ("evaluations", "eligible_candidates", "admitted_signals", "provider_session_changes",
                  "provider_session_rejections", "provider_session_history_exhausted"):
@@ -257,6 +279,12 @@ def replay_early_impulse(
         }
     return {
         "dataset_kind": dataset_kind, "live_accuracy_verified": False,
+        "futures_intelligence": futures_intelligence,
+        "warning_replay": {"enabled": measure_warnings,
+            "admitted": counters["warnings_admitted"], "matched_entry": counters["warnings_matched_entry"],
+            "corridor_exited": counters["warnings_corridor_exited"], "censored": counters["warnings_censored"],
+            "mean_matched_receive_lead_ms": counters["warning_lead_receive_ns_sum"]/1e6/counters["warnings_matched_entry"] if counters["warnings_matched_entry"] else None,
+            "definition": "same-direction later admitted entry before observed warning corridor exit; not delivery latency or independent move recall"},
         "age_policy": "INFORMATION_ONLY", "calculation_window_kind": "OBSERVATION_COUNT",
         "underlying": underlying, "fixed_option_pair": option_pair,
         "publication_policy": POLICY if impulse_lifecycle else "LEGACY_COOLDOWN",
@@ -283,23 +311,33 @@ def main() -> None:
     parser.add_argument("--option-pair", help="JSON exact pair identity, if recorded")
     parser.add_argument("--dataset-kind", choices=("synthetic", "recorded"), required=True)
     parser.add_argument("--minimum-move-bps", type=float, default=0.0)
+    parser.add_argument("--compare-futures-intelligence", action="store_true")
     args = parser.parse_args()
     if not 0 < args.start_sequence <= args.end_sequence:
         parser.error("invalid sequence range")
     path = Path(args.journal).resolve(strict=True)
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
         connection.execute("PRAGMA query_only=ON")
-        cursor = connection.execute(
-            "SELECT source,instrument,timeframe,timestamp_ns,payload_json,sequence FROM data_catalog "
-            "WHERE source=? AND timeframe=? AND sequence BETWEEN ? AND ? ORDER BY sequence",
-            ("shared-index-runner", "tick", args.start_sequence, args.end_sequence),
-        )
-        rows = (HistoricalRecord(r[0], r[1], r[2], r[3], json.loads(r[4]), r[5]) for r in cursor)
-        report = replay_early_impulse(
-            rows, roles=json.loads(args.roles), underlying=args.underlying,
-            option_pair=json.loads(args.option_pair) if args.option_pair else None,
-            dataset_kind=args.dataset_kind, minimum_move_bps=args.minimum_move_bps,
-        )
+        connection.execute("BEGIN")  # same read snapshot for both modes
+        def evaluate(enabled):
+            cursor = connection.execute(
+                "SELECT source,instrument,timeframe,timestamp_ns,payload_json,sequence FROM data_catalog "
+                "WHERE source=? AND timeframe=? AND sequence BETWEEN ? AND ? ORDER BY sequence",
+                ("shared-index-runner", "tick", args.start_sequence, args.end_sequence),
+            )
+            rows = (HistoricalRecord(r[0], r[1], r[2], r[3], json.loads(r[4]), r[5]) for r in cursor)
+            return replay_early_impulse(rows, roles=json.loads(args.roles), underlying=args.underlying,
+                option_pair=json.loads(args.option_pair) if args.option_pair else None,
+                dataset_kind=args.dataset_kind, minimum_move_bps=args.minimum_move_bps,
+                futures_intelligence=enabled, measure_warnings=args.compare_futures_intelligence)
+        baseline = evaluate(False)
+        report = baseline
+        if args.compare_futures_intelligence:
+            enabled = evaluate(True)
+            if baseline["counts"].get("records",0) != enabled["counts"].get("records",0):
+                raise ValueError("paired corpus accounting mismatch")
+            report = {"comparison":"FUTURES_INTELLIGENCE_OFF_VS_ON", "baseline":baseline, "enabled":enabled,
+                      "production_accuracy_certified":False, "external_notifications_sent":False}
         report["requested_sequence_range"] = [args.start_sequence, args.end_sequence]
     print(json.dumps(report, indent=2, allow_nan=False))
 

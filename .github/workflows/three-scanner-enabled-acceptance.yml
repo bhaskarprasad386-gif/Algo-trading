@@ -1,0 +1,41 @@
+name: Three Scanner Enabled Acceptance
+on:
+  pull_request:
+    paths:
+      - 'backend/app/scanner/**'
+      - 'backend/benchmarks/common_futures_concurrent.py'
+      - '.github/workflows/three-scanner-enabled-acceptance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Concurrent enabled calculation paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          git rev-parse HEAD > benchmark-results/identity.txt
+          python benchmarks/common_futures_concurrent.py --cycles 12 --burst 32 | tee benchmark-results/three-scanner-enabled.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: three-scanner-enabled-evidence
+          path: backend/benchmark-results/
+          if-no-files-found: error
+          retention-days: 7
