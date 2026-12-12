@@ -179,8 +179,15 @@ class Research:
         split=self.split(event["session_date"])
         symbol=event["underlying"]
         score=min(9,int(event["score"]//10))
-        return ((split,symbol,"ALL"),(split,symbol,"POSITIONING:"+(event["positioning"] or "OI_PENDING")),
+        groups=((split,symbol,"ALL"),(split,symbol,"POSITIONING:"+(event["positioning"] or "OI_PENDING")),
                 (split,symbol,"REGIME:"+regime),(split,symbol,f"SCORE:{score*10}-{(score+1)*10}"))
+        if "daily_geometry" in event:
+            from app.scanner.vptx_daily_research import GEOMETRY_LABELS, MONTH_LABELS
+            prior,month=event["daily_geometry"],event.get("month_geometry")
+            if prior not in GEOMETRY_LABELS or month not in MONTH_LABELS:
+                raise ValueError("unrecognized historical context cohort")
+            groups+=((split,symbol,"DAILY:"+prior),(split,symbol,"MONTH:"+month))
+        return groups
 
     def _trace(self,record):
         self.trace_count+=1

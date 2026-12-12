@@ -339,3 +339,61 @@ def test_missing_quote_fields_and_old_source_arrivals_not_rejected_by_wall_age(t
     assert result["input"]["rows"]==2
     assert sum(lane.get("consumed",0) for lane in result["lanes"])==2
     assert sum(lane.get("partial_price",0) for lane in result["lanes"])==0
+
+
+def daily_fixture():
+    return {"version":1,"source":"NSE_AUTHORIZED_EOD","for_session":DAY,
+            "previous_session":"2026-12-04",
+            "indices":{"NIFTY":{"open":25900,"high":26100,"low":25800,"close":26000},
+                       "BANKNIFTY":{"open":59900,"high":60100,"low":59800,"close":60000}},
+            "month_context":{"coverage":"OBSERVED_SESSIONS_ONLY","sessions":2,
+                "first_session":"2026-12-03","last_session":"2026-12-04",
+                "indices":{"NIFTY":{"high":26200,"low":25700,"mean_daily_range":300},
+                           "BANKNIFTY":{"high":60200,"low":59700,"mean_daily_range":300}}}}
+
+
+def test_daily_research_preserves_baseline_and_partitions_every_outcome(tmp_path):
+    paths,_=corpus(tmp_path)
+    baseline=run(paths)
+    traces=[]
+    studied=run(paths,daily_snapshot=daily_fixture(),trace=traces.append)
+    assert studied["events"]==baseline["events"]
+    assert studied["early_watches"]==baseline["early_watches"]
+    assert studied["entry_diagnostics"]==baseline["entry_diagnostics"]
+    outcomes=studied["trigger_outcomes"]
+    assert [x for x in outcomes if not x["group"].startswith(("DAILY:","MONTH:"))]==baseline["trigger_outcomes"]
+    for row in (x for x in outcomes if x["group"]=="ALL"):
+        for prefix in ("DAILY:","MONTH:"):
+            cohort=[x for x in outcomes if x["group"].startswith(prefix)
+                    and all(x[k]==row[k] for k in ("split","symbol","horizon_seconds"))]
+            for field in ("total","complete","censored","target_first","stop_first","neither"):
+                assert sum(x[field] for x in cohort)==row[field]
+    assert all("daily_geometry" in x and "month_geometry" in x
+               for x in traces if x["type"]=="SIGNAL")
+    assert studied["daily_context_study"]["independent_pre_session_availability_verified"] is False
+
+
+def test_daily_labels_use_earlier_spot_not_futures_or_future_spot():
+    r=Replay(Research(),warmup=12,daily_snapshot=daily_fixture())
+    spot=row(1,26050,kind="index")
+    r.consume("NIFTY","index",spot)
+    e=event("TRIGGERED",1,27000)
+    e["source_ns"]=key(spot)[0]+1
+    assert r.daily_labels(e)==("PRIOR_RANGE_DIRECTIONAL_HALF","INSIDE_OBSERVED_MONTH")
+    assert r.daily_labels({**e,"direction":"BEARISH"})==("PRIOR_RANGE_OPPOSITE_HALF","INSIDE_OBSERVED_MONTH")
+    assert r.daily_labels({**e,"source_ns":key(spot)[0]})==("UNKNOWN","UNKNOWN")
+    assert r.daily_labels({**e,"session_date":"2026-12-08"})==("UNKNOWN","UNKNOWN")
+    assert r.daily_labels({**e,"underlying":"BANKNIFTY"})==("UNKNOWN","UNKNOWN")
+
+
+def test_daily_snapshot_cli_bounds_and_hash(tmp_path):
+    paths,_=corpus(tmp_path)
+    snapshot=tmp_path/"daily.json"
+    snapshot.write_text(json.dumps(daily_fixture()))
+    out=tmp_path/"daily-report.json"
+    args=["--offline-copy",*[str(p) for p in paths],"--daily-context",str(snapshot),"--output",str(out)]
+    assert main(args)==0
+    result=json.loads(out.read_bytes())
+    assert result["daily_context_study"]["snapshot_sha256"]==sha256(snapshot.read_bytes()).hexdigest()
+    snapshot.write_bytes(b"x"*4097)
+    assert main(["--offline-copy",str(paths[0]),"--daily-context",str(snapshot)])==1
