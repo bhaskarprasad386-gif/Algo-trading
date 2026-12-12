@@ -55,6 +55,9 @@ class AngelOneBrokerIVCache:
         self._roster_generation: dict[str, int] = {}
         self._cache: dict[tuple[str, str, float, str, str], BrokerIVValue] = {}
         self._last_fetch: dict[tuple[str, str], float] = {}
+        # At most one not-yet-started reservation per stream. Only a
+        # preflight cancellation may refund it; an issued request never can.
+        self._pending_reservations: dict[str, tuple] = {}
         self._status: dict[str, dict[str, Any]] = {}
         # Optional historical evidence only; never required for live IV.
         self._capture_sink = capture_sink
@@ -182,9 +185,27 @@ class AngelOneBrokerIVCache:
             current_generation = self._roster_generation.get(stream_id)
             if generation is None:
                 generation = current_generation
+            pending = self._pending_reservations.get(stream_id)
+            reserved = pending is not None and pending[:2] == (key, generation)
             if (self._stop.is_set() or self._universes.get(stream_id) != universe
                     or generation != current_generation):
+                if reserved:
+                    self._pending_reservations.pop(stream_id, None)
+                    _, _, reservation_time, prior_time = pending
+                    active = self._universes.get(stream_id)
+                    # Refund only the exact unused reservation, and only
+                    # for the still-selected index/expiry. Never resurrect
+                    # an expiry's removed budget or overwrite a newer one.
+                    if (not self._stop.is_set() and active is not None
+                            and (str(active.underlying).upper(), str(active.expiry)) == key
+                            and self._last_fetch.get(key) == reservation_time):
+                        if prior_time is None:
+                            self._last_fetch.pop(key, None)
+                        else:
+                            self._last_fetch[key] = prior_time
                 return
+            if reserved:
+                self._pending_reservations.pop(stream_id, None)
             previous_status = dict(self._status.get(stream_id, {}))
             self._status[stream_id] = {
                 **previous_status,
@@ -355,6 +376,7 @@ class AngelOneBrokerIVCache:
             due, stream_id, universe, key = min(choices, key=lambda item: (item[0], item[1]))
             if due > now:
                 return None, due-now
+            previous_reservation = self._last_fetch.get(key)
             self._last_fetch[key] = now
             status = self._status.setdefault(stream_id, {})
             # The initial request has no prior cadence deadline. A finite
@@ -363,6 +385,7 @@ class AngelOneBrokerIVCache:
                 round(max(0.0, now-due)*1000, 3) if due != float("-inf") else None)
             status["scheduler_reservations"] = status.get("scheduler_reservations", 0)+1
             generation = self._roster_generation[stream_id]
+            self._pending_reservations[stream_id] = (key, generation, now, previous_reservation)
             return (stream_id, universe, generation), 0.0
 
     def _run(self) -> None:
@@ -520,5 +543,6 @@ class AngelOneBrokerIVCache:
             self._universes.clear()
             self._roster_generation.clear()
             self._last_fetch.clear()
+            self._pending_reservations.clear()
             for status in self._status.values():
                 status["request_in_flight"] = False

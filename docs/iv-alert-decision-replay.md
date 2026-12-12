@@ -796,3 +796,17 @@ These are observed input intervals, not necessarily causal queue durations;
 the native IV clock is a local REST capture clock. Existing evaluation and
 Telegram attempt metrics remain separate. No change to REST cadence, signal
 conditions, tick acceptance, order authorization or transport ownership.
+
+
+## ATM rotation preflight reservation recovery
+
+A roster generation can change after the serial native-IV worker reserves a
+cadence slot but before it starts its REST request. If preflight rejects that
+exact unused reservation, restore the previous deadline for the still-active
+index/expiry (or remove the initial reservation). This does not refund issued
+requests, overwrite a later reservation, or resurrect an expired roster's
+cadence. Existing strict generation fencing of in-flight responses and
+exact-identity retained IV values remain unchanged. The next due request
+uses the current roster through the normal serial scheduler; no parallel
+request or forced retry is added. A genuinely delayed in-flight response
+still consumes its original cadence slot. No age-based eligibility change.
