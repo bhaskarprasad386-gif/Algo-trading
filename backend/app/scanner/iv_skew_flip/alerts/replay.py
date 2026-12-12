@@ -228,7 +228,7 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
         engine = IVEarlyEntryAlertEngine(store, research_observer=research.observe if research else None)
         stats = {s: {"frames":0,"states":Counter(),"reasons":Counter(),
                      "store_rejections":Counter(),"accepted":Counter(),"warnings":Counter(),
-                     "distinct_outcome_spots":0} for s in POLICY}
+                     "distinct_outcome_spots":0,"native_pair_coverage_frames":Counter()} for s in POLICY}
         active = {s: [] for s in POLICY}
         samplers = {s: SimpleNamespace() for s in POLICY}
         last_frame = {s:0 for s in POLICY}
@@ -281,6 +281,13 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
             if result.get("reason"):
                 row_stats["reasons"]["ENGINE:"+result["reason"]] += 1
             diagnostics = result.get("evaluation_diagnostics",{})
+            pairs = diagnostics.get("native_pair_coverage")
+            if pairs is not None:
+                complete = pairs["complete_native_pairs"]
+                incomplete = pairs["incomplete_native_pairs"] + pairs["missing_quote_leg_pairs"]
+                label = ("PARTIAL_NATIVE_PAIR_COVERAGE" if complete and incomplete else
+                         "COMPLETE_OBSERVED_NATIVE_PAIRS" if complete else "NO_COMPLETE_NATIVE_PAIR")
+                row_stats["native_pair_coverage_frames"][label] += 1
             row_stats["store_rejections"].update(diagnostics.get("store_rejections",{}))
             warning = result.get("pressure_warning")
             if warning:

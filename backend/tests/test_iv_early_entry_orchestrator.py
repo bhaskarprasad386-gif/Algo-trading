@@ -524,3 +524,17 @@ def test_strike_migration_uses_actual_participation_changes_not_roster_or_atm():
             token=roster[old_strike][side]
             mismatched={**live,token:replace(live[token],expiry="2027-01-26")}
             assert not strike_migration_evidence(candidate,**{**kw,"live_rows":mismatched})["transitions"]
+
+
+def test_ambiguous_option_pair_isolated_without_discarding_other_strikes():
+    from types import SimpleNamespace
+    from app.scanner.iv_skew_flip.alerts.orchestrator import _unambiguous_current_samples
+    def leg(token,strike,side):
+        return SimpleNamespace(token=token,strike=strike,option_type=side,
+                               underlying="NIFTY",expiry="2026-12-15")
+    rows=[leg("a",25900,"CE"),leg("b",25900,"PE"),
+          leg("c",25950,"CE"),leg("d",25950,"CE"),leg("e",25950,"PE"),
+          leg("f",26000,"CE"),leg("f",26050,"PE")]
+    current,ambiguous=_unambiguous_current_samples(rows,"NIFTY","2026-12-15")
+    assert set(current)=={"a","b"}
+    assert ambiguous==[25950,26000,26050]

@@ -810,3 +810,18 @@ exact-identity retained IV values remain unchanged. The next due request
 uses the current roster through the normal serial scheduler; no parallel
 request or forced retry is added. A genuinely delayed in-flight response
 still consumes its original cadence slot. No age-based eligibility change.
+
+
+## Pair-local native IV continuity
+
+Native IV pair coverage is reported separately from quote coverage: complete
+native pairs, incomplete native pairs, and strikes missing a quote leg.
+Replay counts frames with partial native coverage separately from frames
+with no complete pair. The actual existing pair-local evaluator remains
+responsible for all entry conditions; a missing IV on another strike is
+not a chain-wide gate. A duplicate token or strike/side in a live sample
+is ambiguous: isolate its affected strike(s) rather than silently choosing
+one leg by dictionary insertion order. Other unambiguous strikes remain
+eligible. Full-chain model/readiness and the runtime's partial-quote ATM
+requirement are unchanged. Missing IV is not filled from display samples,
+and no new age-based rejection, request or worker is added.

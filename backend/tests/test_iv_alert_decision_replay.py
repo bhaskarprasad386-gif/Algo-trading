@@ -478,3 +478,23 @@ def test_opposite_counterflow_requires_observed_interval_overlap_and_normalized_
     old=[replace(r,source_timestamp_ns=r.source_timestamp_ns-180*NS) for r in (a,b,z)]
     result=_opposite_trade_evidence(p,q,old[:2],old[2])
     assert not result["conflict"] and not result["checks"]["overlapping_observed_changes"]
+
+
+@pytest.mark.parametrize("symbol,base,step,expiry", [
+    ("NIFTY",25900.,50.,"2026-12-15"),
+    ("BANKNIFTY",64600.,100.,"2026-12-29"),
+])
+def test_native_partial_iv_chain_keeps_valid_pair_alert(symbol,base,step,expiry):
+    rows=list(frames(symbol,base,expiry))
+    baseline=replay_frames(rows)
+    for frame in rows[:16]:
+        outer=[]
+        for leg in frame["live_samples"]:
+            outer.append({**leg,"token":leg["token"]+"-outer","strike":base+step,
+                          "iv":None,"iv_input":None,"iv_source":None,"iv_timestamp_ns":None})
+        frame["live_samples"].extend(outer)
+    report=replay_frames(rows)
+    assert report["private_outbox_rows"]==baseline["private_outbox_rows"]==1
+    assert report["events"]==baseline["events"]
+    assert report["indices"][symbol]["native_pair_coverage_frames"]["PARTIAL_NATIVE_PAIR_COVERAGE"]==16
+    assert report["telegram_sent"]==0

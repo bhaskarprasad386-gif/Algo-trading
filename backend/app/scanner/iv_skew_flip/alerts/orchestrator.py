@@ -11,8 +11,38 @@ from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_stra
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
 from .strike_participation import adjacent_strike_evidence, strike_migration_evidence
+from ..iv_provenance import valid_native_iv
 from ..futures_context import (directional_alignment, unavailable_context,
                                combined_alert_decision, combined_directional_evidence)
+
+
+def _unambiguous_current_samples(samples, underlying, expiry):
+    """Do not let an ambiguous token or strike-side silently overwrite a leg.
+
+    Isolate the affected strike, not the whole active chain. Incomplete but
+    unambiguous legs remain observable for history and independent strategies.
+    """
+    rows = [row for row in samples if row.underlying.upper() == underlying and row.expiry == expiry]
+    token_counts = Counter(str(row.token) for row in rows)
+    leg_counts = Counter((row.strike,row.option_type) for row in rows)
+    ambiguous = {row.strike for row in rows
+                 if token_counts[str(row.token)] > 1 or leg_counts[(row.strike,row.option_type)] > 1}
+    return {str(row.token):row for row in rows if row.strike not in ambiguous}, sorted(ambiguous)
+
+
+def _native_pair_coverage(by_strike, live_rows, now_ns):
+    """Coverage only, never an extra eligibility or capture-age gate."""
+    counts = Counter(complete_native_pairs=0, incomplete_native_pairs=0, missing_quote_leg_pairs=0)
+    for pair in by_strike.values():
+        if not {"CE","PE"} <= pair.keys():
+            counts["missing_quote_leg_pairs"] += 1
+            continue
+        legs = (live_rows[pair["CE"]],live_rows[pair["PE"]])
+        complete = all(row.iv_input == "BROKER_NATIVE"
+                       and valid_native_iv(row.iv,row.iv_source,row.iv_timestamp_ns,now_ns)
+                       for row in legs)
+        counts["complete_native_pairs" if complete else "incomplete_native_pairs"] += 1
+    return dict(counts)
 
 
 def _publication_candidates(candidates, *, now, now_ns, spot_price):
@@ -175,10 +205,10 @@ class IVEarlyEntryAlertEngine:
             return self.watch(underlying, "NO_LIVE_OPTION_SAMPLES", now_ns)
         # Retired same-expiry strikes must not win the OI-wall selection.
         # Keep their history for replay, but evaluate only current identities.
-        current = {str(row.token): row for row in samples
-                   if row.underlying.upper() == underlying and row.expiry == expiry}
+        current, ambiguous_strikes = _unambiguous_current_samples(samples, underlying, expiry)
         if not current:
-            return self.watch(underlying, "NO_CURRENT_EXPIRY_OPTION_SAMPLES", now_ns)
+            return self.watch(underlying, "AMBIGUOUS_OPTION_PAIRS" if ambiguous_strikes
+                              else "NO_CURRENT_EXPIRY_OPTION_SAMPLES", now_ns)
         identities = {token: contract_identity(row) for token, row in current.items()}
         restored = self._sampler_history_identities.setdefault(underlying, {})
         if self._sampler_history_owners.get(underlying) is not sampler:
@@ -232,6 +262,7 @@ class IVEarlyEntryAlertEngine:
             if row.option_type in {"CE", "PE"} and row.strike in even_strikes([row.strike], strike_step):
                 by_strike.setdefault(float(row.strike), {})[row.option_type] = token
 
+        pair_coverage = _native_pair_coverage(by_strike, live_rows, now_ns)
         # Compute once per index evaluation, not once per strike or direction.
         futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
         early_futures = combined_directional_evidence(
@@ -467,6 +498,8 @@ class IVEarlyEntryAlertEngine:
                 "spot_sync_tolerance_points": spot_sync_tolerance_points,
                 "wall_tolerance_points": wall_tolerance_points,
                 "active_option_samples": len(current), "matched_pairs": pair_count,
+                "native_pair_coverage": {**pair_coverage, "ambiguous_strikes": ambiguous_strikes,
+                                         "authorization": "DIAGNOSTIC_ONLY"},
                 "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
                 "wall_evaluations": wall_evaluations,
                 "qualified_candidates": qualified_count, "publication_candidates": len(candidates),
