@@ -1215,9 +1215,36 @@ class IVSkewFlipRuntime:
         by_underlying: dict[str, list[dict[str, Any]]] = {"NIFTY": [], "BANKNIFTY": []}
         quotes = future_snapshot.get("quotes", {})
         contexts = {symbol: unavailable_context("FUTURE_UNAVAILABLE") for symbol in by_underlying}
+        history_reader = getattr(self.future_feed, "pressure_history", None)
+        try:
+            pressure_history = (history_reader(contracts=current_contracts, quotes=quotes, now_ns=now_ns)
+                if callable(history_reader) and future_snapshot.get("status") not in
+                    {"STOPPED", "WAITING_FOR_SHARED_RUNNER"} else {})
+        except Exception:
+            pressure_history = {}
+        pressure_inputs = {}
         for contract in current_contracts:
             quote = quotes.get(contract.token, {})
             spot = self.spot_feed.spot_snapshot(contract.underlying, now_ns=now_ns)
+            fields = ("price", "volume", "bid", "ask", "bid_qty", "ask_qty", "oi")
+            missing = [field for field in fields if quote.get(field) is None]
+            recovered = 0
+            if type(quote.get("timestamp_ns")) is int and spot is not None:
+                try:
+                    recovered = self._futures_context.advance_history(
+                        underlying=contract.underlying, token=contract.token,
+                        expiry=contract.expiry.isoformat(), observations=pressure_history.get(contract.token, ()),
+                        now_ns=now_ns, latest_stamp=quote["timestamp_ns"],
+                        latest_spot_stamp=spot.timestamp_ns)
+                except Exception:
+                    # Bounded recovery is optional; current quote remains authoritative.
+                    pass
+            pressure_inputs[contract.underlying] = {
+                "source_timestamp_ns": quote.get("timestamp_ns"),
+                "missing_fields": missing, "quote_status": quote.get("status"),
+                "recovered_source_buckets": recovered,
+                "oi_required": False, "source": "SHARED_RUNNER_ACCEPTED_TAPE_AND_LATEST",
+            }
             try:
                 contexts[contract.underlying] = self._futures_context.update(
                     underlying=contract.underlying, token=contract.token,
@@ -1257,6 +1284,9 @@ class IVSkewFlipRuntime:
                           "WAITING_FOR_TICKS",
                 "expiry_contracts": items,
                 "futures_positioning_shadow": contexts[symbol],
+                "futures_pressure_inputs": pressure_inputs.get(symbol, {
+                    "missing_fields": ["price", "volume", "bid", "ask", "bid_qty", "ask_qty", "oi"],
+                    "recovered_source_buckets": 0, "quote_status": "UNAVAILABLE", "oi_required": False}),
                 "signals_allowed": False,
                 "note": "Context only; never independently authorizes an IV signal or order.",
             }

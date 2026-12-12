@@ -1141,6 +1141,68 @@ class IVSharedRunnerFutureFeedAdapter:
                 latest[token] = dict(row)
         return latest
 
+    def pressure_history(self, *, contracts, quotes, now_ns):
+        """Read bounded accepted tape without waiting on the live-state lock.
+
+        At most three prior distinct exchange timestamps per active future.
+        Historical spot is paired causally, never with a later spot tick.
+        The latest quote remains the normal snapshot authority. No broker I/O.
+        """
+        getter = getattr(getattr(self.shared_runner, "state", None), "strategy_tape_snapshot", None)
+        if not callable(getter) or not quotes:
+            return {}
+        try:
+            tape = getter(limit=16)
+        except Exception:
+            return {}
+        if not isinstance(tape, dict):
+            return {}
+        result = {}
+        for contract in contracts:
+            latest = quotes.get(contract.token, {})
+            end = latest.get("timestamp_ns")
+            if type(end) is not int or not 0 < end <= now_ns:
+                continue
+            spots = {}
+            for row in tape.get((contract.underlying, "index"), ()):
+                stamp = row.timestamp_ns
+                if (type(stamp) is int and 0 < stamp <= end
+                        and row.exchange_timestamp_ns == stamp
+                        and row.underlying == contract.underlying
+                        and row.instrument_type.value == "index"
+                        and row.instrument.exchange.upper() == "NSE"
+                        and row.instrument.segment.upper() == "NSE"
+                        and type(row.ltp) in (int, float) and isfinite(row.ltp) and row.ltp > 0):
+                    spots[stamp] = row.ltp
+            if not spots:
+                continue
+            ordered_spots = sorted(spots)
+            history = {}
+            for row in tape.get((contract.underlying, "future"), ()):
+                stamp = row.timestamp_ns
+                if (type(stamp) is not int or not 0 < stamp < end
+                        or row.exchange_timestamp_ns != stamp
+                        or row.underlying != contract.underlying
+                        or row.instrument_type.value != "future"
+                        or str(row.instrument.token) != contract.token
+                        or row.instrument.exchange.upper() != "NFO"
+                        or row.instrument.segment.upper() != "NFO"
+                        or self._expiry(row.expiry) != contract.expiry
+                        or type(row.ltp) not in (int, float) or not isfinite(row.ltp) or row.ltp <= 0):
+                    continue
+                # An exchange timestamp bucket uses its last accepted state.
+                # Equal timestamps never manufacture elapsed time or volume rate.
+                paired = next((ts for ts in reversed(ordered_spots) if ts <= stamp), None)
+                if paired is None:
+                    continue
+                quote = {"underlying": contract.underlying, "expiry": contract.expiry.isoformat(),
+                         "timestamp_ns": stamp, "price": row.ltp,
+                         "volume": row.volume, "oi": row.oi, "bid": row.bid, "ask": row.ask,
+                         "bid_qty": row.bid_qty, "ask_qty": row.ask_qty}
+                history[stamp] = (quote, SpotSnapshot(spots[paired], paired))
+            result[contract.token] = tuple(history[ts] for ts in sorted(history)[-3:])
+        return result
+
     def snapshot(self, now_ns: int | None = None) -> dict[str, Any]:
         now = self.clock_ns() if now_ns is None else now_ns
         with self._lock:

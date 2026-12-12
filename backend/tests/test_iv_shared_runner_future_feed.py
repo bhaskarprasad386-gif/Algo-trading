@@ -172,3 +172,34 @@ def test_future_adapter_preserves_volume_and_displayed_depth_without_new_subscri
     assert snapshot["quotes"]["202"]["volume"] is None
     assert snapshot["quotes"]["202"]["bid"] is None
     assert snapshot["owns_subscriptions"] is False
+
+
+def test_pressure_history_reads_bounded_shared_tape_with_causal_spot():
+    now = 1_800_000_000_000_000_000
+    runner = FakeSharedRunner([_row("NIFTY", "101", now)],
+                              [_descriptor("NIFTY", "101")])
+    def event(stamp, kind, token, price, volume=10):
+        venue = "NSE" if kind == "index" else "NFO"
+        return SimpleNamespace(timestamp_ns=stamp, exchange_timestamp_ns=stamp,
+            underlying="NIFTY", instrument_type=SimpleNamespace(value=kind),
+            instrument=SimpleNamespace(token=token, exchange=venue, segment=venue),
+            expiry="2026-12-31", ltp=price, volume=volume, oi=None,
+            bid=price-1, ask=price+1, bid_qty=75, ask_qty=25)
+    calls = []
+    runner.state.strategy_tape_snapshot = lambda **kw: calls.append(kw) or {
+        ("NIFTY","index"): [event(now-9,"index","999",25999),
+                             event(now-3,"index","999",26000),
+                             event(now-1,"index","999",26001)],
+        ("NIFTY","future"): [event(now-i,"future","101",26010,100-i) for i in (8,7,6,5,4,2,1)]
+                           + [event(now,"future","101",26010),
+                              event(now-1,"future","wrong",26020)],
+    }
+    adapter = IVSharedRunnerFutureFeedAdapter(shared_runner=runner, clock_ns=lambda: now)
+    adapter.start()
+    snapshot = adapter.snapshot()
+    rows = adapter.pressure_history(contracts=adapter.contracts(), quotes=snapshot["quotes"], now_ns=now)["101"]
+    assert calls == [{"limit":16}]
+    assert [q["timestamp_ns"] for q, _ in rows] == [now-4, now-2, now-1]
+    assert [spot.timestamp_ns for _, spot in rows] == [now-9, now-3, now-1]
+    runner.state.strategy_tape_snapshot = lambda **kw: None
+    assert adapter.pressure_history(contracts=adapter.contracts(), quotes=snapshot["quotes"], now_ns=now) == {}

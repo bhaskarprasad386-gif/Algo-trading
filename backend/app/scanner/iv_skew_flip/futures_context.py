@@ -122,6 +122,33 @@ class FuturesPositioningContext:
                                          "key": key, "result": result}
         return result
 
+    def advance_history(self, *, underlying, token, expiry, observations, now_ns,
+                        latest_stamp, latest_spot_stamp):
+        """Fill only unseen prior source buckets, preserving existing state.
+
+        Recovered observations were available at this evaluation, not at a
+        fabricated historical decision time. They cannot publish an alert.
+        """
+        identity = (str(token), expiry, _day(now_ns))
+        advanced = 0
+        for quote, spot in observations[-3:]:
+            stamp = quote.get("timestamp_ns")
+            spot_stamp = getattr(spot, "timestamp_ns", None)
+            prior = self._flow_states.get(underlying)
+            same = prior is not None and prior["identity"] == identity
+            prior_spot = prior["result"]["decision_points"][-1]["spot_timestamp_ns"] if same else None
+            if (type(stamp) is not int or not 0 < stamp < latest_stamp
+                    or type(spot_stamp) is not int or not 0 < spot_stamp <= stamp
+                    or type(latest_spot_stamp) is not int or spot_stamp > latest_spot_stamp
+                    or (same and stamp <= prior["stamp"])
+                    or (prior_spot is not None and spot_stamp < prior_spot)):
+                continue
+            result = self.update(underlying=underlying, token=token, expiry=expiry,
+                                 quote=quote, spot=spot, now_ns=now_ns)
+            if result.get("market_flow", {}).get("status") == "OBSERVED":
+                advanced += 1
+        return advanced
+
     def update(self, *, underlying, token, expiry, quote, spot, now_ns):
         if underlying not in {"NIFTY","BANKNIFTY"}:
             return unavailable_context("UNSUPPORTED_UNDERLYING")

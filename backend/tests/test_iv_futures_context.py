@@ -159,3 +159,25 @@ def test_combined_futures_noise_liquidity_and_mixed_fallback():
     result=combined_alert_decision(context, underlying="NIFTY", now_ns=START+3*NS,
                                   spot_price=base, spot_stamp=START+3*NS, direction="BEARISH")
     assert result["label"] == "UNAVAILABLE" and not result["blocks_alert"]
+
+
+def test_advance_history_seeds_three_distinct_buckets_and_never_replays_old():
+    from types import SimpleNamespace
+    engine = FuturesPositioningContext()
+    now = START+4*NS
+    observations = []
+    for i in range(3):
+        stamp=START+i*NS
+        quote={"underlying":"NIFTY","expiry":"2026-12-29","timestamp_ns":stamp,
+               "price":25010+i,"volume":100+i*10,"oi":None,
+               "bid":25009+i,"ask":25011+i,"bid_qty":75,"ask_qty":25}
+        observations.append((quote,SimpleNamespace(price=25000,timestamp_ns=stamp)))
+    args=dict(underlying="NIFTY",token="101",expiry="2026-12-29",
+              observations=observations,now_ns=now,latest_stamp=START+3*NS,
+              latest_spot_stamp=START+3*NS)
+    assert engine.advance_history(**args)==3
+    assert engine.advance_history(**args)==0
+    result=flow_update(engine,3,volume=150,price=25013,oi=None,lag=1)
+    points=result["market_flow"]["decision_points"]
+    assert [p["source_timestamp_ns"] for p in points]==[START+i*NS for i in range(4)]
+    assert [p["observed_at_ns"] for p in points[:3]]==[now]*3
