@@ -99,6 +99,7 @@ class EarlyImpulseHubAdapter:
         self.signal_runner = EarlyImpulseLiveRunner(
             elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle,
             futures_intelligence=environ.get("EARLY_IMPULSE_FUTURES_INTELLIGENCE") == "1",
+            feature_isolation=environ.get("EARLY_IMPULSE_FEATURE_PROCESS") == "1",
         )
         self._lock = RLock()
         self._lifecycle = RLock()
@@ -154,7 +155,10 @@ class EarlyImpulseHubAdapter:
                 self._owned = not retired
                 if not retired:
                     self._last_error = "EARLY_IMPULSE_CONSUMER_RETIREMENT_PENDING"
+            if retired:
+                self.signal_runner.close_feature_worker()
             return retired
+        self.signal_runner.close_feature_worker()
         return True
 
     def _apply_plan_locked(self, plan: _Plan) -> None:

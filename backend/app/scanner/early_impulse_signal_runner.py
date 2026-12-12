@@ -68,6 +68,7 @@ class EarlyImpulseLiveRunner:
                  latest_available: bool = False,
                  impulse_lifecycle: bool = False,
                  futures_intelligence: bool = False,
+                 feature_isolation: bool = False,
                  monotonic_clock: Callable[[], int] | None = None,
                  wall_clock: Callable[[], int] | None = None):
         if max_age_seconds <= 0 or max_skew_ms < 0:
@@ -80,6 +81,10 @@ class EarlyImpulseLiveRunner:
         self._pressure_identity = None
         self._pressure_latest = None
         self._basis_cache = BasisCache()
+        self._feature_worker = None
+        if feature_isolation and latest_available:
+            from app.scanner.early_impulse_feature_process import FeatureProcess
+            self._feature_worker = FeatureProcess()
         self._impulse = ImpulseLifecycle() if impulse_lifecycle else None
         # Use late-bound defaults so existing direct callers and test clock
         # patches keep their semantics; replay injects instance-local clocks.
@@ -380,6 +385,12 @@ class EarlyImpulseLiveRunner:
                 raise ValueError("configure spot, future and cross instruments first")
             self._enabled = True
         return self.snapshot()
+
+    def close_feature_worker(self) -> None:
+        # Only after the hub lane has retired; never under an owner guard.
+        with self._lock:
+            if self._feature_worker is not None:
+                self._feature_worker.close()
 
     def reset_impulse_session(self) -> None:
         with self._lock:
@@ -959,7 +970,17 @@ class EarlyImpulseLiveRunner:
                 features.update(impact_prices=[], volumes=[])
             features.update(impact_elapsed_seconds=impact_span,
                             entry_reference_high=max(prices), entry_reference_low=min(prices))
-        if self._futures_intelligence:
+        if self._feature_worker is not None:
+            result = self._feature_worker.evaluate(features, pressure=self._pressure_latest,
+                futures_intelligence=self._futures_intelligence)
+            if result is None:
+                # No stale result, local fallback, or fabricated signal. The
+                # accepted observation remains in history for later evaluation.
+                self._last_result = None
+                if self._impulse is not None:
+                    self._impulse.fence()
+                return None
+        elif self._futures_intelligence:
             result = evaluate_market_features(features, latest_available=True,
                                               futures_pressure=self._pressure_latest,
                                               use_futures_intelligence=True)
@@ -1153,6 +1174,7 @@ class EarlyImpulseLiveRunner:
                 "calculation_window_kind": "OBSERVATION_COUNT" if self._latest_available else "LEGACY",
                 "calculation_window_samples": MAX_HISTORY if self._latest_available else None,
                 "futures_intelligence_enabled": self._futures_intelligence,
+                "feature_process": self._feature_worker.snapshot() if self._feature_worker is not None else {"enabled":False},
                 "futures_pressure_status": (self._pressure_latest.status if self._pressure_latest is not None else "UNAVAILABLE"),
                 "futures_basis_computations": self._basis_cache.computations,
                 "available_quote_count": len(latest),
