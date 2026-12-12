@@ -32,6 +32,7 @@ def main(argv=None):
     parser.add_argument("--move-bps",type=float,default=5.)
     parser.add_argument("--cost-points",type=float,help="explicit round-trip model friction excluding observed spread")
     parser.add_argument("--holdout-from",help="ISO day separating development from chronological holdout")
+    parser.add_argument("--compare-futures-intelligence",action="store_true")
     args=parser.parse_args(argv)
     try:
         out=detached_output(args.output) if args.output else None
@@ -48,7 +49,8 @@ def main(argv=None):
                     stream.write(encoded)
                     digest.update(encoded)
             report=run(args.journals,max_rows=args.max_rows,warmup=args.warmup,move_bps=args.move_bps,
-                       cost=args.cost_points,holdout_from=args.holdout_from,trace=record)
+                       cost=args.cost_points,holdout_from=args.holdout_from,trace=record,
+                       compare_futures_intelligence=args.compare_futures_intelligence)
             if trace_out:
                 stream.flush()
                 os.fsync(stream.fileno())
