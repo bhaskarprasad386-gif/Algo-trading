@@ -573,8 +573,17 @@ class DailyMarketDataShardCatalog:
                     gaps.append(Gap(instrument, timeframe, previous + interval_ns, current - interval_ns))
         return tuple(gaps)
 
-    def checkpoint(self, *, mode: str = "PASSIVE") -> tuple[int, int, int]:
-        rows = [catalog.checkpoint(mode=mode) for catalog in self._catalogs_for_read()]
+    def _opened_catalogs(self) -> tuple[HistoricalCatalog, ...]:
+        """Snapshot owned handles without discovering or opening disk shards."""
+        with self._catalog_lock:
+            catalogs = (() if self._legacy is None else (self._legacy,)) + tuple(self._catalogs.values())
+            return tuple({id(catalog): catalog for catalog in catalogs}.values())
+
+    def checkpoint(self, *, mode: str = "PASSIVE", opened_only: bool = False) -> tuple[int, int, int]:
+        # Explicit maintenance retains all-shard discovery. Shutdown of a
+        # drained owner has no reason to open untouched historical files.
+        catalogs = self._opened_catalogs() if opened_only else self._catalogs_for_read()
+        rows = [catalog.checkpoint(mode=mode) for catalog in catalogs]
         return rows[-1] if rows else (0, 0, 0)
 
     def _guard_shared_replay_retention(self, candidate: Path | None = None) -> None:
@@ -687,13 +696,18 @@ class DailyMarketDataShardCatalog:
         return tuple(sorted(self.base_path.parent.glob(f"{self.base_path.stem}_????_??_??{self.base_path.suffix or SHARD_SUFFIX}")))
 
     def close(self) -> None:
-        seen: set[int] = set()
-        for catalog in self._catalogs_for_read():
-            marker = id(catalog)
-            if marker in seen:
-                continue
-            seen.add(marker)
-            catalog.close()
+        # The caller drains/serializes writers before close. Do not discover
+        # unopened shards, create schemas, or trigger their WAL maintenance.
         with self._catalog_lock:
-            self._catalogs.clear()
-            self._legacy = None
+            for catalog in self._opened_catalogs():
+                catalog.close()
+                # Retire each successfully closed handle, so a later failure
+                # does not leave a closed connection in the retry inventory.
+                if self._legacy is catalog:
+                    self._legacy = None
+                for path in tuple(self._catalogs):
+                    if self._catalogs[path] is catalog:
+                        del self._catalogs[path]
+            self._instrument_cache.clear()
+            self._instrument_shard_cache.clear()
+            self._receipt_floors.clear()

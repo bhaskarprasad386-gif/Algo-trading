@@ -86,9 +86,9 @@ class _SerializedJournalRepository:
         with self._lock:
             return self.repository.write_observations_if_identity_absent_batch(observations)
 
-    def checkpoint(self, *, mode: str = "PASSIVE"):
+    def checkpoint(self, *, mode: str = "PASSIVE", opened_only: bool = False):
         with self._lock:
-            return self.repository.checkpoint(mode=mode)
+            return self.repository.checkpoint(mode=mode, opened_only=opened_only)
 
     def stats(self):
         # Repository counters have their own short lock and perform no disk I/O.
@@ -1339,7 +1339,7 @@ class SharedIndexObservationJournal:
             remaining("arrival sequence ledger close")
             self._sequence_coordinator.close()
             remaining("journal checkpoint")
-            self._serialized_repository.checkpoint(mode="PASSIVE")
+            self._serialized_repository.checkpoint(mode="PASSIVE", opened_only=True)
             remaining("journal repository close")
             self._serialized_repository.close()
             with self._consumer_checkpoint_lock:
