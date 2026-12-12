@@ -864,11 +864,22 @@ async def page_updates(websocket: WebSocket) -> None:
             origin_port = "invalid"
         # Log only parsed origin components. Never include the raw Origin
         # header, which may contain paths, query strings, or user-supplied secrets.
+        requested = _normalize_origin(origin)
+        configured_raw = os.getenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "")
+        configured = sorted({
+            normalized
+            for value in configured_raw.split(",")
+            if (normalized := _normalize_origin(value.strip())) is not None
+        })
         _log.warning(
-            "Rejected scanner page WebSocket origin scheme=%r host=%r port=%r",
+            "Rejected scanner page WebSocket origin scheme=%r host=%r port=%r "
+            "normalized=%r configured_origins=%r policy_env_present=%r",
             origin_scheme,
             origin_host,
             origin_port,
+            requested,
+            configured,
+            bool(configured_raw.strip()),
         )
         await websocket.close(code=1008)
         return
