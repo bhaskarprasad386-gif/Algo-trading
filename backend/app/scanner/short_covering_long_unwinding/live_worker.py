@@ -22,6 +22,8 @@ from .entry_quality import enrich_traps, quality
 from .runtime_integrity import PositioningJournal, TransportFence
 from .notification_stream import NotificationStream, STRATEGY
 from .oi_confirmation import confirmation
+from app.scanner.common_futures_compact import CompactFuturesPressure
+from .futures_intelligence import apply_common_pressure, pressure_readiness, pressure_view
 from .live_engine import (SYMBOLS, REGIMES, DIRECTION, Lane, Setup, epoch, key,
                           features, directional_scores)
 
@@ -34,7 +36,10 @@ logger = logging.getLogger(__name__)
 
 
 class PositioningScanner:
-    def __init__(self):
+    def __init__(self, *, futures_intelligence=False):
+        self.futures_intelligence = futures_intelligence
+        self.pressure_lanes = {}
+        self.pressure_latest = {}
         self.options = OptionContext()
         self.notifications=NotificationStream()
         self.sessions = {s:SessionContext(s) for s in SYMBOLS}
@@ -59,6 +64,8 @@ class PositioningScanner:
         self.input_status = "TRACKING"
 
     def reset(self, generation):
+        self.pressure_lanes.clear()
+        self.pressure_latest.clear()
         self.generation = generation
         self.notifications=NotificationStream()
         self.options.reset(generation)
@@ -98,6 +105,21 @@ class PositioningScanner:
         return (result if result is not None else
                 {"status":"SESSION_CALCULATION_ERROR","faults":self.sessions[symbol].faults})
 
+    def _reset_pressure(self, symbol):
+        self.pressure_lanes.pop(symbol, None)
+        self.pressure_latest.pop(symbol, None)
+
+    def _advance_pressure(self, symbol, row):
+        if not self.futures_intelligence:
+            return
+        lane = self.pressure_lanes.get(symbol)
+        if lane is None:
+            lane = self.pressure_lanes[symbol] = CompactFuturesPressure()
+        # Positioning already owns a source-as-of basis calculation. Do not
+        # use its preloaded whole-frame spot tape for the new forward lane.
+        p = lane.observe(symbol, self.generation, row)
+        self.pressure_latest[symbol] = (key(row), p)
+
     def _lane(self, frame, events, symbol, kind, *, allow_alerts=False):
         lane_id = (symbol,kind)
         lane = self.lanes[lane_id]
@@ -105,6 +127,7 @@ class PositioningScanner:
         tape = frame["tapes"][symbol][kind]
         if not tape:
             if lane.epoch is not None:
+                self._reset_pressure(symbol)
                 lane.reset(None)
                 if session is not None:
                     self._session_call(symbol,"reset",None)
@@ -114,6 +137,7 @@ class PositioningScanner:
         target = epoch(tape[-1])
         new = events.get(lane_id)
         if lane.epoch != target or (lane_id in events and new is None):
+            self._reset_pressure(symbol)
             lane.reset(target)
             self.setups[symbol] = Setup()
             # Bootstrap both admitted rings, de-duplicate by canonical identity.
@@ -133,11 +157,15 @@ class PositioningScanner:
                 lane.add(row)
                 if session is not None:
                     self._session_call(symbol,"add",row)
+            if kind == "future" and lane.tape.rows:
+                # Seed latest observed baseline only; never replay a warning.
+                self._advance_pressure(symbol, lane.tape.rows[-1])
             return True, False
         if lane_id not in events:
             return False, False
         forward = False
         if session is not None and lane_id in self.recovery.gap_lanes:
+            self._reset_pressure(symbol)
             self._session_call(symbol,"mark_gap")
         for row in new or ():
             partial = lane.partial
@@ -148,12 +176,20 @@ class PositioningScanner:
             # Every new futures observation gets its own evaluation. The
             # spot tape was updated first; as-of matching avoids look-ahead.
             # Late/replayed observations revise evidence, not alert history.
+            if kind == "future" and lane.partial != partial:
+                self._reset_pressure(symbol)
             if kind == "future" and lane.partial == partial:
+                if advanced and lane_id not in self.recovery.gap_lanes:
+                    self._advance_pressure(symbol, row)
+                elif not advanced:
+                    # A source revision must not act on cached forward evidence.
+                    self.pressure_latest.pop(symbol, None)
                 self._result(symbol,advanced and allow_alerts and lane_id not in self.recovery.gap_lanes,
                              project=False)
         # A gap is accounted for separately. Seed the canonical current-state
         # tape too; never create a retroactive actionable alert across a gap.
         if lane_id in self.recovery.gap_lanes:
+            self._reset_pressure(symbol)
             existing = lane.tape.mapping
             for row in tape:
                 if key(row) not in existing:
@@ -176,6 +212,12 @@ class PositioningScanner:
                 m.pop(name,None)
         enrich_traps(future.tape.rows,m)
         scores = directional_scores(m)
+        pressure = None
+        if self.futures_intelligence:
+            cached = self.pressure_latest.get(symbol)
+            if cached is not None and cached[0] == key(future.tape.rows[-1]):
+                pressure = cached[1]
+            apply_common_pressure(scores, pressure, quote_quality=m["quote_quality"])
         oi = future.oi.evidence()
         setup = self.setups[symbol]
         stamp = key(future.tape.rows[-1])[0]
@@ -190,8 +232,9 @@ class PositioningScanner:
         apply_option_confirmation(scores,context)
         def readiness_for(side, *, include_direct=False):
             fixed=setup.state in {"PRE_IMPULSE","TRIGGERED","ACTIVE","ACCELERATION","EXHAUSTION"} and setup.direction==side
-            return quality(m,scores,side,pivot=setup.pivot if fixed else None,
-                           arm_unit=setup.arm_unit if fixed else None, include_direct=include_direct)
+            q = quality(m,scores,side,pivot=setup.pivot if fixed else None,
+                        arm_unit=setup.arm_unit if fixed else None, include_direct=include_direct)
+            return pressure_readiness(q, pressure, side) if self.futures_intelligence else q
         before=setup.sequence
         setup.step(m,scores,oi,stamp,actionable=actionable,readiness=readiness_for,
                    micro_readiness=lambda side:readiness_for(side,include_direct=True))
@@ -219,6 +262,8 @@ class PositioningScanner:
                 side*(m["price"]-setup.entry_limit)<=1e-8 and
                 side*(m["price"]-setup.invalidation)>0 and not setup.weak_observations)
             q["futures_oi_dynamics"]=oi["dynamics"]
+        if self.futures_intelligence:
+            m["common_futures_pressure"] = pressure_view(pressure, oi)
         cards = {}
         for label in REGIMES:
             # Four independent classification cards; OI is not imputed.
@@ -284,6 +329,7 @@ class PositioningScanner:
         failed=set()
         for symbol in SYMBOLS:
             if symbol in invalid:
+                self._reset_pressure(symbol)
                 self.results[symbol] = self.empty(symbol,"INVALID_SHARED_TAPE")
                 continue
             try:
@@ -299,6 +345,7 @@ class PositioningScanner:
                 # context on one unchanged-frame retry, with no retro-alert.
                 self.faults[symbol] += 1
                 self.recovery.calculation_failed(symbol,events)
+                self._reset_pressure(symbol)
                 self.results[symbol] = self.empty(symbol,"CALCULATION_ERROR")
                 self.lanes[(symbol,"index")].reset(None)
                 self.lanes[(symbol,"future")].reset(None)
@@ -318,6 +365,7 @@ class PositioningScanner:
                                 stats["status"]="REBOOTSTRAPPED_AFTER_CALCULATION_FAILURE"
             except Exception:
                 self.faults[symbol] += 1
+                self._reset_pressure(symbol)
                 self.results[symbol] = self.empty(symbol,"CALCULATION_ERROR")
                 self.setups[symbol] = Setup()
                 failed.add(symbol)
@@ -442,10 +490,10 @@ def notify(message):
 
 
 class Runtime:
-    def __init__(self,feed=FEED_PATH,result=RESULT_PATH,options=OPTION_PATH,*,daily_context=None):
+    def __init__(self,feed=FEED_PATH,result=RESULT_PATH,options=OPTION_PATH,*,daily_context=None,futures_intelligence=False):
         self.daily_context=daily_context
         self.reader = FeedSnapshotReader()
-        self.scanner = PositioningScanner()
+        self.scanner = PositioningScanner(futures_intelligence=futures_intelligence)
         self.feed,self.result = feed,result
         self.option_path=options
         self.option_raw=None
@@ -618,7 +666,8 @@ def run():
     if os.environ.get("INDEX_DAILY_CONTEXT")=="1":
         from app.scanner.vptx_daily_context import DailyContextReader
         daily_context=DailyContextReader()
-    runtime = Runtime(daily_context=daily_context)
+    runtime = Runtime(daily_context=daily_context,
+                      futures_intelligence=os.environ.get("POSITIONING_FUTURES_INTELLIGENCE") == "1")
     while True:
         start = time.monotonic()
         runtime.cycle()
