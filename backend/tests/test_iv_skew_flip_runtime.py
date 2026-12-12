@@ -2118,3 +2118,21 @@ def test_banknifty_partial_outer_leg_does_not_block_pair_local_alerts(
         assert alerts.calls[0]["underlying"] == "BANKNIFTY"
         samples = alerts.calls[0]["sampler_snapshot"]["live_samples"]
         assert len(samples) == 21 and all(q.token != "64100-PE" for q in samples)
+
+
+def test_expedited_wakeup_coalesces_current_owners_and_rejects_retired_sampler():
+    runtime=IVSkewFlipRuntime(instrument_master=FakeMaster([]),spot_feed=FakeSpotFeed())
+    runtime._started=True
+    owner,retired,other=object(),object(),object()
+    runtime._samplers={"NIFTY_WEEKLY":owner,"BANKNIFTY_MONTHLY":other}
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",retired)
+    assert not runtime._alert_wakeup.is_set()
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    runtime._request_alert_wakeup("BANKNIFTY_MONTHLY",other)
+    assert runtime._alert_wakeup.is_set()
+    assert runtime._take_alert_wakeups()=={"NIFTY_WEEKLY":owner,"BANKNIFTY_MONTHLY":other}
+    assert not runtime._alert_wakeup.is_set()
+    runtime._stop.set()
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    assert not runtime._alert_wakeup.is_set()

@@ -84,6 +84,7 @@ class IVOneSecondSampler:
         clock_datetime: Callable[[], datetime] | None = None,
         history_session_factory: Callable[[], Any] | None = None,
         quote_enricher: Callable[[tuple[OptionQuote, ...], int], tuple[OptionQuote, ...]] | None = None,
+        on_signal_change: Callable[[Any], None] | None = None,
     ) -> None:
         if interval_seconds != 1.0:
             raise ValueError("IV/OI sampling cadence is fixed at one second")
@@ -98,6 +99,8 @@ class IVOneSecondSampler:
         self.clock_datetime = clock_datetime or (lambda: datetime.now(IST))
         self.history_session_factory = history_session_factory
         self.quote_enricher = quote_enricher
+        self._on_signal_change = on_signal_change
+        self._last_notified_signal = None
         self._history_loaded = False
         self._sampler_generation = 1
         self._history_restore_rows = 0
@@ -1161,6 +1164,31 @@ class IVOneSecondSampler:
             "reason": error,
         }
 
+    def _notify_signal_change(self) -> None:
+        """Coalesce source changes; sampling clock alone is not new evidence."""
+        callback = self._on_signal_change
+        if callback is None or self._stop.is_set():
+            return
+        with self._lock:
+            if self._last_error or not self._latest:
+                self._last_notified_signal = None
+                return
+            signature = frozenset(
+                (x.token, x.underlying, x.expiry, x.strike, x.option_type,
+                 x.source_timestamp_ns, x.spot_timestamp_ns, x.spot_price,
+                 x.iv_timestamp_ns, x.iv_source, x.iv_input, x.iv,
+                 x.oi_timestamp_ns, x.oi, x.volume, x.ltp, x.bid, x.ask)
+                for x in self._latest.values()
+            )
+            if signature == self._last_notified_signal:
+                return
+            self._last_notified_signal = signature
+        try:
+            callback(self)
+        except Exception:
+            # Notification is optional. Sampling and periodic evaluation continue.
+            pass
+
     def start(self) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
@@ -1176,6 +1204,7 @@ class IVOneSecondSampler:
             try:
                 with self._sample_lock:
                     self._sample_once_serialized(build_snapshot=False)
+                self._notify_signal_change()
             except Exception as exc:  # keep sampler alive; surface error in health
                 with self._lock:
                     self._latest.clear()
