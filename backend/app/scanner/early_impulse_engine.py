@@ -182,7 +182,8 @@ def _evaluate_cross_instrument_engine(
     return valid, direction, confidence, conflict
 
 
-def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: bool = False) -> dict[str, Any]:
+def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: bool = False,
+                             futures_pressure=None, use_futures_intelligence: bool = False) -> dict[str, Any]:
     """Calculate the five signal engines from quote history and synchronized instruments.
 
     Expected fields:
@@ -487,6 +488,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: b
         "no_strong_opposite": not opposite,
     }
     result = evaluate_early_impulse(gates_input)
+    if latest_available and use_futures_intelligence:
+        from .early_impulse_futures_intelligence import apply_pressure_decision
+        result = apply_pressure_decision(result, futures_pressure)
     result.update({
         "features": {"price_move_pct": round(price_move * 100, 5),
             "execution_price_series_valid": execution_valid,

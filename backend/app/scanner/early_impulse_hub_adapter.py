@@ -7,6 +7,7 @@ the Shared Runner lock. Operator OFF and each admission floor fence old work.
 from __future__ import annotations
 
 from collections import Counter
+from os import environ
 from dataclasses import dataclass
 from threading import Event, RLock
 from time import monotonic_ns, time_ns
@@ -94,7 +95,10 @@ class EarlyImpulseHubAdapter:
         self._on_signal = on_signal
         self._session_open = session_open
         self._alert_callback_errors = 0
-        self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle)
+        self.signal_runner = EarlyImpulseLiveRunner(
+            elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle,
+            futures_intelligence=environ.get("EARLY_IMPULSE_FUTURES_INTELLIGENCE") == "1",
+        )
         self._lock = RLock()
         self._lifecycle = RLock()
         self._off = Event()

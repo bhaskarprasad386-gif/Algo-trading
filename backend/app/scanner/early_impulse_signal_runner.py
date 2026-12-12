@@ -15,6 +15,8 @@ from typing import Any, Callable
 
 from app.market_data.contracts import MarketDataRecord
 from app.scanner.early_impulse_engine import evaluate_market_features
+from app.scanner.early_impulse_futures_intelligence import causal_basis_series, futures_observation
+from app.scanner.common_futures_pressure import FuturesPressureLane
 from app.scanner.early_impulse_synchronized_snapshot import TimedQuote, build_synchronized_snapshot
 from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
 from app.scanner.early_impulse_lifecycle import ImpulseLifecycle
@@ -65,6 +67,7 @@ class EarlyImpulseLiveRunner:
                  elapsed_time_windows: bool = False,
                  latest_available: bool = False,
                  impulse_lifecycle: bool = False,
+                 futures_intelligence: bool = False,
                  monotonic_clock: Callable[[], int] | None = None,
                  wall_clock: Callable[[], int] | None = None):
         if max_age_seconds <= 0 or max_skew_ms < 0:
@@ -72,6 +75,10 @@ class EarlyImpulseLiveRunner:
         self.store = signal_store or EarlyImpulseSignalStore()
         self._elapsed_time_windows = elapsed_time_windows
         self._latest_available = latest_available
+        self._futures_intelligence = futures_intelligence and latest_available
+        self._pressure_lane = None
+        self._pressure_identity = None
+        self._pressure_latest = None
         self._impulse = ImpulseLifecycle() if impulse_lifecycle else None
         # Use late-bound defaults so existing direct callers and test clock
         # patches keep their semantics; replay injects instance-local clocks.
@@ -119,6 +126,7 @@ class EarlyImpulseLiveRunner:
             if self._impulse is not None:
                 self._impulse.bind(next(key for key, role in staged.items() if role == "spot"))
             self._history.clear()
+            self._pressure_lane = self._pressure_identity = self._pressure_latest = None
             self._aligned_history.clear()
             self._last_alignment_signature = None
             self._last_volume.clear()
@@ -352,6 +360,7 @@ class EarlyImpulseLiveRunner:
                 # A local consumer restart can occur without a Shared Runner
                 # epoch change. Retire every frame/quote from the old consumer.
                 self._history.clear()
+                self._pressure_lane = self._pressure_identity = self._pressure_latest = None
                 self._aligned_history.clear()
                 self._last_alignment_signature = None
                 self._last_volume.clear()
@@ -373,6 +382,7 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             if self._impulse is not None:
                 self._impulse.reset_session()
+            self._pressure_lane = self._pressure_identity = self._pressure_latest = None
 
     def disable(self) -> dict:
         with self._lock:
@@ -380,6 +390,7 @@ class EarlyImpulseLiveRunner:
             if self._impulse is not None:
                 self._impulse.fence()
             self._history.clear()
+            self._pressure_lane = self._pressure_identity = self._pressure_latest = None
             self._aligned_history.clear()
             self._last_alignment_signature = None
             self._last_volume.clear()
@@ -406,6 +417,7 @@ class EarlyImpulseLiveRunner:
                     self._impulse.fence()
                 self._last_eval_ns = 0
                 self._history.clear()
+                self._pressure_lane = self._pressure_identity = self._pressure_latest = None
                 self._aligned_history.clear()
                 self._last_alignment_signature = None
                 self._last_volume.clear()
@@ -721,6 +733,19 @@ class EarlyImpulseLiveRunner:
                 volume_segment=self._volume_segment.get(identity) if record.volume is not None else None,
                 exchange_timestamp_ns=exchange_ns,
             ))
+            if role == "future" and self._futures_intelligence:
+                spot_key = next(key for key, kind in self._roles.items() if kind == "spot")
+                spots = self._history.get(spot_key)
+                observation = futures_observation(record, received_ns, epoch,
+                                                  self._consumer_generation,
+                                                  spots[-1] if spots else None)
+                if observation is None:
+                    self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+                else:
+                    if observation.identity != self._pressure_identity:
+                        self._pressure_identity = observation.identity
+                        self._pressure_lane = FuturesPressureLane(observation.identity)
+                    self._pressure_latest = self._pressure_lane.observe(observation)
             if role == "spot" and self._impulse is not None:
                 self._impulse.observe_spot(float(price))
             self._evaluations += 1
@@ -860,6 +885,8 @@ class EarlyImpulseLiveRunner:
             last = spot_quotes[-1]
             if len(spot_quotes) < 2 or len(future_quotes) < 2:
                 basis_spot, basis_future = [], []
+            if self._futures_intelligence:
+                basis_future, basis_spot = causal_basis_series(future_quotes, spot_quotes)
         executable = future_quotes[-1]
         impact_prices, volumes = _aligned_impact_window(future_quotes)
         reference_high, reference_low = (
@@ -927,8 +954,13 @@ class EarlyImpulseLiveRunner:
                 features.update(impact_prices=[], volumes=[])
             features.update(impact_elapsed_seconds=impact_span,
                             entry_reference_high=max(prices), entry_reference_low=min(prices))
-        result = (evaluate_market_features(features, latest_available=True) if self._latest_available
-                  else evaluate_market_features(features))
+        if self._futures_intelligence:
+            result = evaluate_market_features(features, latest_available=True,
+                                              futures_pressure=self._pressure_latest,
+                                              use_futures_intelligence=True)
+        else:
+            result = (evaluate_market_features(features, latest_available=True) if self._latest_available
+                      else evaluate_market_features(features))
         if time_windows is not None:
             result["time_windows"] = time_windows
             result["primary_window_seconds"] = None if self._latest_available else HORIZONS[0]
