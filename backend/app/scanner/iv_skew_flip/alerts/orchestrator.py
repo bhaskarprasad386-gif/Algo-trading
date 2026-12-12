@@ -197,7 +197,12 @@ class IVEarlyEntryAlertEngine:
             )
             restored.update({token: identities[token] for token in new_tokens})
             self._sampler_history_loaded.add(underlying)
-        aggregator.ingest(tuple(current.values()), spot, now_ns=now_ns)
+        # One immutable normalization per active token, shared by history
+        # ingestion, both directional evaluations and OI-wall entry checks.
+        # Never cache a decision across cycles: spot/futures/session inputs
+        # can change even when the option source timestamp is unchanged.
+        live_rows = {token: option_observation(row) for token, row in current.items()}
+        aggregator.ingest_observations(live_rows.values(), spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
         window = session_window(now)
         structure = market_structure(bars, window=window, now_ns=now_ns,
@@ -243,10 +248,10 @@ class IVEarlyEntryAlertEngine:
             pair_count += 1
             ce = token_rows.get(pair["CE"], ())
             pe = token_rows.get(pair["PE"], ())
+            live_ce = live_rows[pair["CE"]]
+            live_pe = live_rows[pair["PE"]]
             for direction, target_type in (("BULLISH", "CE"), ("BEARISH", "PE")):
-                live_ce = option_observation(current[pair["CE"]])
-                live_pe = option_observation(current[pair["PE"]])
-                live_target = option_observation(current[pair[target_type]])
+                live_target = live_rows[pair[target_type]]
                 strategy_inputs = dict(
                     now_ns=now_ns, expiry=expiry, bars=bars, ce=ce, pe=pe,
                     target=token_rows.get(pair[target_type], ()), direction=direction,
@@ -308,7 +313,7 @@ class IVEarlyEntryAlertEngine:
             for wall_rows in histories:
                 wall_strike = wall_rows[-1].strike
                 entry_token = by_strike.get(float(wall_strike), {}).get(entry_type)
-                entry_quote = option_observation(current[entry_token]) if entry_token else None
+                entry_quote = live_rows.get(entry_token) if entry_token else None
                 if entry_quote is None:
                     reason = "WAITING_FOR_FRESH_ENTRY_LEG_QUOTE"
                     reasons.append(reason)
