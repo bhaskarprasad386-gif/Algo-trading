@@ -339,6 +339,7 @@ jobs:
               notices = obj(rt.get("session_live_notice"))
               chains = obj(model.get("chains"))
               records = obj(notices.get("by_stream"))
+              completions = obj(model.get("completion_evidence"))
               day = datetime.fromtimestamp(now_ns / 1e9, timezone(timedelta(hours=5, minutes=30))).date().isoformat()
               usable = http_status == "200" and payload.get("status") == "ok"
               market_open = flag(payload.get("market_open"))
@@ -353,6 +354,20 @@ jobs:
               for stream, expected in (("NIFTY_WEEKLY", 26), ("BANKNIFTY_MONTHLY", 22)):
                   chain = obj(chains.get(stream))
                   notice = obj(records.get(stream))
+                  completion = obj(completions.get(stream))
+                  last_full = obj(completion.get("last_full_result"))
+                  full_frame = clock(last_full.get("source_frame_ns"))
+                  full_spot = clock(last_full.get("spot_timestamp_ns"))
+                  full_count = integer(completion.get("full_completed"))
+                  completed_count = integer(completion.get("completed"))
+                  full_same_day = all(stamp is not None and datetime.fromtimestamp(
+                      stamp / 1e9, timezone(timedelta(hours=5, minutes=30))).date().isoformat() == day
+                      for stamp in (full_frame, full_spot))
+                  historical_full = (usable and market_open is True and model.get("configured") is True
+                      and model.get("completion_evidence_scope") == "PROCESS_LIFETIME_HISTORICAL_NOT_CURRENT_READINESS"
+                      and full_count is not None and completed_count is not None and 0 < full_count <= completed_count
+                      and last_full.get("valid_contracts") == expected and last_full.get("expected_contracts") == expected
+                      and full_same_day)
                   state = enum(chain.get("status"), {"WAITING", "CALCULATING", "LIVE", "PARTIAL",
                       "NO_VALID_MARKS", "UNAVAILABLE", "BACKOFF"})
                   captured = clock(chain.get("source_frame_ns"))
@@ -373,6 +388,10 @@ jobs:
                       "valid_contracts": count, "model_signal_ready": ready, "source_frame_ns": captured,
                       "spot_timestamp_ns": spot, "same_session_date": current_session,
                       "coverage_evidence": coverage, "notice_status": notice_state,
+                      "historical_full_coverage_evidence": "OBSERVED_THIS_SESSION_NOT_CURRENT_READINESS" if historical_full else "NOT_OBSERVED",
+                      "completed_jobs_process_lifetime": completed_count,
+                      "full_completed_jobs_process_lifetime": full_count,
+                      "last_full_source_frame_ns": full_frame, "last_full_spot_timestamp_ns": full_spot,
                       "notice_attempts": integer(notice.get("attempts")),
                       "notice_delivery_evidence": "SENT_RECORDED" if usable and notices.get("session_date") == day
                           and notice_state == "SENT" else "NOT_CONFIRMED"}
