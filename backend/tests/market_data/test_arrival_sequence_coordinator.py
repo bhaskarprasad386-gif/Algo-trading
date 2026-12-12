@@ -367,3 +367,47 @@ def test_allocator_overflow_rolls_back_without_running_event_operation(tmp_path,
         assert coordinator.latest_reserved_sequence(source="test", timeframe="tick") == maximum
     finally:
         coordinator.close()
+
+
+def test_batch_ledger_phase_diagnostics_preserve_full_sync_and_release_locks(tmp_path):
+    import fcntl
+    phases = {}
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path/"phase.sqlite3")
+    def profile(phase, milliseconds):
+        assert milliseconds >= 0
+        with coordinator.lock_path.open("a+b") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        assert coordinator._ledger_lock.acquire(blocking=False)
+        coordinator._ledger_lock.release()
+        phases[phase] = milliseconds
+    coordinator._profile_callback = profile
+    try:
+        assert coordinator._connection.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert coordinator.run_serialized_batch(source="test",timeframe="tick",count=3,
+            operation=lambda seq: seq) == (1,2,3)
+        assert {"sequence_ledger_mutex_wait","sequence_ledger_begin","sequence_ledger_statement",
+                "sequence_ledger_commit","sequence_ledger","event_operation","lock_hold"} <= phases.keys()
+        assert coordinator.latest_reserved_sequence(source="test",timeframe="tick") == 3
+    finally:
+        coordinator.close()
+
+
+def test_ensure_at_least_skips_unchanged_watermark_write(tmp_path):
+    path = tmp_path/"watermark.sqlite3"
+    coordinator = SQLiteArrivalSequenceCoordinator(path)
+    try:
+        coordinator.ensure_at_least(source="test",timeframe="tick",minimum=20)
+        before = coordinator._connection.total_changes
+        for minimum in (20,5,0):
+            coordinator.ensure_at_least(source="test",timeframe="tick",minimum=minimum)
+        assert coordinator._connection.total_changes == before
+        coordinator.ensure_at_least(source="test",timeframe="tick",minimum=21)
+        assert coordinator._connection.total_changes == before + 1
+    finally:
+        coordinator.close()
+    recovered = SQLiteArrivalSequenceCoordinator(path)
+    try:
+        assert recovered.reserve_range(source="test",timeframe="tick",count=2)==(22,23)
+    finally:
+        recovered.close()
