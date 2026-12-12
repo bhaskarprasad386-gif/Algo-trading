@@ -296,6 +296,58 @@ def _sampled_liquidity_evidence(points, sign):
             "provenance": "SAMPLED_DISPLAYED_DEPTH_AND_CUMULATIVE_VOLUME_NOT_EXECUTION_PROOF"}
 
 
+def _early_interval_evidence(points, current_spot):
+    """Evaluate a validated three-source window without future observations."""
+    a, b, z = points
+    baseline = (b["volume"]-a["volume"])*NS/(b["source_timestamp_ns"]-a["source_timestamp_ns"])
+    traded = z["volume"]-b["volume"]
+    rate = traded*NS/(z["source_timestamp_ns"]-b["source_timestamp_ns"])
+    ratio = rate/baseline if baseline > 0 else None
+    dp = z["price"]-b["price"]
+    net_bps = (z["price"]-a["price"])/a["price"]*10000
+    latest_move_bps = dp/b["price"]*10000
+    basis_delta = (z["price"]-z["spot_price"])-(b["price"]-b["spot_price"])
+    basis_known = z["spot_timestamp_ns"] > b["spot_timestamp_ns"]
+    spread_before, spread_now = b["ask"]-b["bid"], z["ask"]-z["bid"]
+    imbalance = (z["bid_qty"]-z["ask_qty"])/(z["bid_qty"]+z["ask_qty"])
+    side = None
+    side_checks = {}
+    for sign, direction in ((1, "BULLISH"), (-1, "BEARISH")):
+        touch = z["price"] >= b["ask"] if sign > 0 else z["price"] <= b["bid"]
+        current_touch_consistent = (z["price"] > z["bid"] if sign > 0
+                                    else z["price"] < z["ask"])
+        depletion = (z["ask_qty"] < b["ask_qty"] and z["bid_qty"] >= b["bid_qty"]
+                     if sign > 0 else
+                     z["bid_qty"] < b["bid_qty"] and z["ask_qty"] >= b["ask_qty"])
+        quote_support = (z["ask"] >= b["ask"] and z["bid"] >= b["bid"]
+                         if sign > 0 else
+                         z["bid"] <= b["bid"] and z["ask"] <= b["ask"])
+        checks = {
+            "traded_volume_expansion": traded > 0 and ratio is not None and ratio >= MIN_VOLUME_RATE_RATIO,
+            "trade_at_previous_touch": touch,
+            "trade_not_at_opposite_current_touch": current_touch_consistent,
+            "opposing_depth_depletion": depletion,
+            "supporting_quote": quote_support,
+            "book_imbalance": sign*imbalance >= MIN_BOOK_IMBALANCE,
+            "spread_quality": spread_before > 0 and 0 < spread_now <= MAX_SPREAD_MULTIPLE*spread_before,
+            "no_chase": abs(net_bps) <= MOVE_NOISE_BPS,
+            # Opposite prior movement can cancel a large latest move in the
+            # net displacement. Reuse the existing cap, not a minimum move.
+            "no_latest_interval_chase": abs(latest_move_bps) <= MOVE_NOISE_BPS,
+            "no_opposite_price": sign*dp >= 0,
+            "basis_not_opposed": not basis_known or sign*basis_delta >= 0,
+            "no_spot_reversal": sign*(current_spot-z["spot_price"])/z["spot_price"]*10000 >= -MOVE_NOISE_BPS,
+        }
+        side_checks[direction] = checks
+        if all(checks.values()):
+            side = direction
+    return {"direction": side, "checks_by_direction": side_checks,
+            "volume_increment": traded, "volume_rate_ratio": ratio,
+            "price_change_points": dp, "net_move_bps": net_bps,
+            "latest_interval_move_bps": latest_move_bps,
+            "basis_change_points": basis_delta if basis_known else None}
+
+
 def combined_directional_evidence(context, *, underlying, now_ns, spot_price, spot_stamp,
                                   early_only=False):
     """Recompute a bounded futures consensus from raw point-in-time evidence.
@@ -361,57 +413,31 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
                 or (spot_stamp == spot_stamps[-1] and current_spot != spots[-1])):
             return result
         if early_only:
-            # Distinct sampled quotes: baseline and current traded participation.
-            # No minimum price move; displayed depletion is not execution proof.
+            # Current and preceding windows share raw validated sources.
+            # Prior evidence is reconstructed at its own last observed spot;
+            # it is not proof that a previous live alert was evaluated.
             a, b, z = points[-3:]
-            baseline = (b["volume"]-a["volume"])*NS/(b["source_timestamp_ns"]-a["source_timestamp_ns"])
-            traded = z["volume"]-b["volume"]
-            rate = traded*NS/(z["source_timestamp_ns"]-b["source_timestamp_ns"])
-            ratio = rate/baseline if baseline > 0 else None
-            dp = z["price"]-b["price"]
-            net_bps = (z["price"]-a["price"])/a["price"]*10000
-            basis_delta = (z["price"]-z["spot_price"])-(b["price"]-b["spot_price"])
-            basis_known = z["spot_timestamp_ns"] > b["spot_timestamp_ns"]
-            side = None
-            side_checks = {}
-            liquidity = {}
-            for sign, direction in ((1, "BULLISH"), (-1, "BEARISH")):
-                touch = z["price"] >= b["ask"] if sign > 0 else z["price"] <= b["bid"]
-                # A repriced book can place the last trade at the opposite
-                # current touch even though it crossed the previous touch.
-                # That is ambiguous sampled trade direction, not reliable
-                # aggressive participation. Never infer spoofing or a fill.
-                current_touch_consistent = (z["price"] > z["bid"] if sign > 0
-                                            else z["price"] < z["ask"])
-                depletion = (z["ask_qty"] < b["ask_qty"] and z["bid_qty"] >= b["bid_qty"]
-                             if sign > 0 else
-                             z["bid_qty"] < b["bid_qty"] and z["ask_qty"] >= b["ask_qty"])
-                quote_support = (z["ask"] >= b["ask"] and z["bid"] >= b["bid"]
-                                 if sign > 0 else
-                                 z["bid"] <= b["bid"] and z["ask"] <= b["ask"])
-                checks = {
-                    "traded_volume_expansion": traded > 0 and ratio is not None and ratio >= MIN_VOLUME_RATE_RATIO,
-                    "trade_at_previous_touch": touch,
-                    "trade_not_at_opposite_current_touch": current_touch_consistent,
-                    "opposing_depth_depletion": depletion,
-                    "supporting_quote": quote_support,
-                    "book_imbalance": sign*books[-1] >= MIN_BOOK_IMBALANCE,
-                    "spread_quality": spreads[-2] > 0 and 0 < spreads[-1] <= MAX_SPREAD_MULTIPLE*spreads[-2],
-                    "no_chase": abs(net_bps) <= MOVE_NOISE_BPS,
-                    "no_opposite_price": sign*dp >= 0,
-                    "basis_not_opposed": not basis_known or sign*basis_delta >= 0,
-                    "no_spot_reversal": sign*(current_spot-z["spot_price"])/z["spot_price"]*10000 >= -MOVE_NOISE_BPS,
-                }
-                side_checks[direction] = checks
-                liquidity[direction] = _sampled_liquidity_evidence(points, sign)
-                if all(checks.values()):
-                    side = direction
+            current = _early_interval_evidence((a,b,z), current_spot)
+            side = current["direction"]
+            prior = _early_interval_evidence(points[:3], b["spot_price"]) if len(points) == 4 else None
+            previous_side = prior["direction"] if prior is not None else None
+            transition_status = ("PRIOR_WINDOW_UNAVAILABLE" if prior is None else
+                                 "OPPOSITE_TO_CURRENT" if side and previous_side and side != previous_side else
+                                 "CONTINUING_PRESSURE" if side and previous_side == side else
+                                 "MIXED_TO_DIRECTIONAL" if side else
+                                 "DIRECTIONAL_TO_MIXED" if previous_side else "MIXED")
+            transition = {"status": transition_status, "previous_direction": previous_side,
+                          "current_direction": side,
+                          "previous_source_timestamp_ns": b["source_timestamp_ns"] if prior is not None else None,
+                          "current_source_timestamp_ns": z["source_timestamp_ns"],
+                          "previous_checks_by_direction": prior["checks_by_direction"] if prior is not None else None,
+                          "authorization": "DIAGNOSTIC_ONLY",
+                          "provenance": "RECONSTRUCTED_BOUNDED_SAMPLED_PRESSURE_NOT_PRIOR_LIVE_DECISION"}
+            liquidity = {direction: _sampled_liquidity_evidence(points, sign)
+                         for sign, direction in ((1, "BULLISH"), (-1, "BEARISH"))}
             return {**result, "policy": "IV_FUTURES_EARLY_PRESSURE_V1",
-                    "label": "EARLY_PRESSURE" if side else "MIXED", "direction": side,
-                    "checks_by_direction": side_checks, "liquidity_by_direction": liquidity,
-                    "volume_increment": traded,
-                    "volume_rate_ratio": ratio, "price_change_points": dp,
-                    "net_move_bps": net_bps, "basis_change_points": basis_delta if basis_known else None,
+                    **current, "label": "EARLY_PRESSURE" if side else "MIXED",
+                    "liquidity_by_direction": liquidity, "pressure_transition": transition,
                     "oi_change": z["oi"]-b["oi"] if z["oi"] is not None and b["oi"] is not None else None,
                     "source_timestamp_ns": stamps[-1],
                     "touch_evidence": {"previous_bid": b["bid"], "previous_ask": b["ask"],

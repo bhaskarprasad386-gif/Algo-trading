@@ -228,3 +228,55 @@ def test_liquidity_diagnostics_do_not_compare_size_at_different_prices_or_infer_
     assert liquidity["intervals"][-1]["same_level_depth_change"] is None
     assert not liquidity["possible_absorption_release"]
     assert evidence["label"] == "MIXED"
+
+
+def test_early_pressure_transition_mirrors_both_indices_without_waiting_for_price_breakout():
+    from app.scanner.iv_skew_flip.futures_context import combined_directional_evidence
+    for symbol,base in (("NIFTY",25900),("BANKNIFTY",64600)):
+        for sign in (1,-1):
+            engine = FuturesPositioningContext()
+            for i,(volume,price) in enumerate(zip((100,110,130,170),
+                    (base,base,base-sign,base+sign))):
+                stamp=START+i*NS
+                bq,aq=(75,75) if i<2 else ((25,75) if sign>0 else (75,25)) if i==2 else ((75,25) if sign>0 else (25,75))
+                context=engine.update(underlying=symbol,token="101",expiry="2026-12-29",
+                    quote={"underlying":symbol,"expiry":"2026-12-29","timestamp_ns":stamp,
+                           "price":price,"volume":volume,"oi":None,"bid":base-1,"ask":base+1,
+                           "bid_qty":bq,"ask_qty":aq},
+                    spot=SimpleNamespace(price=base,timestamp_ns=stamp),now_ns=stamp)
+            result=combined_directional_evidence(context,underlying=symbol,now_ns=stamp,
+                spot_price=base,spot_stamp=stamp,early_only=True)
+            current="BULLISH" if sign>0 else "BEARISH"
+            previous="BEARISH" if sign>0 else "BULLISH"
+            assert result["label"]=="EARLY_PRESSURE" and result["direction"]==current
+            transition=result["pressure_transition"]
+            assert transition["status"]=="OPPOSITE_TO_CURRENT"
+            assert transition["previous_direction"]==previous
+            assert transition["current_direction"]==current
+            assert transition["authorization"]=="DIAGNOSTIC_ONLY"
+            assert transition["previous_source_timestamp_ns"]==START+2*NS
+
+
+def test_early_pressure_rejects_latest_interval_chase_hidden_by_net_reversal():
+    from app.scanner.iv_skew_flip.futures_context import combined_directional_evidence
+    for symbol,base in (("NIFTY",25900),("BANKNIFTY",64600)):
+        for sign in (1,-1):
+            engine=FuturesPositioningContext()
+            large=base*0.0008
+            for i,(volume,price) in enumerate(zip((100,110,150),
+                    (base,base-sign*large,base+sign))):
+                stamp=START+i*NS
+                bq,aq=(75,75) if i<2 else ((75,25) if sign>0 else (25,75))
+                context=engine.update(underlying=symbol,token="101",expiry="2026-12-29",
+                    quote={"underlying":symbol,"expiry":"2026-12-29","timestamp_ns":stamp,
+                           "price":price,"volume":volume,"oi":None,"bid":price-1,"ask":price+1,
+                           "bid_qty":bq,"ask_qty":aq},
+                    spot=SimpleNamespace(price=base,timestamp_ns=stamp),now_ns=stamp)
+            evidence=combined_directional_evidence(context,underlying=symbol,now_ns=stamp,
+                spot_price=base,spot_stamp=stamp,early_only=True)
+            direction="BULLISH" if sign>0 else "BEARISH"
+            checks=evidence["checks_by_direction"][direction]
+            assert checks["no_chase"] and not checks["no_latest_interval_chase"]
+            assert all(v for k,v in checks.items() if k!="no_latest_interval_chase")
+            assert evidence["label"]=="MIXED" and evidence["direction"] is None
+            assert evidence["pressure_transition"]["status"]=="PRIOR_WINDOW_UNAVAILABLE"

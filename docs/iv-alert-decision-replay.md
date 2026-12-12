@@ -761,3 +761,19 @@ ATM rotation alone does not establish migration. No persisted tracker,
 additional history query, live gate, score or new broker request. These
 observations do not prove a trader transferred positions, or measure all
 pre-entry/reversal transitions; only qualified joint candidates are enriched.
+
+
+## Pre-move directional pressure transition
+
+The validated four-source Futures window now reports the preceding
+three-source pressure direction against the current three-source direction.
+The preceding calculation uses its own last spot, not a later observation.
+This is a reconstructed evidence transition, not proof that the previous
+live evaluator actually ran or that a reversal will follow. Three source
+points remain sufficient for joint entry; the transition is diagnostic only.
+The existing 4 bps no-chase cap now also applies to the latest interval:
+a large latest directional move must not pass merely because an earlier
+opposite move cancels it in the net displacement. This is a provisional
+joint-early-lane guard, not a minimum price move or tick freshness gate.
+Standalone native fallback and strong-opposition consensus remain unchanged.
+No new feed, worker, data fetch, score or persisted state.
