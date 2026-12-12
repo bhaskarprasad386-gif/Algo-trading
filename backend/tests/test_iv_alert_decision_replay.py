@@ -357,3 +357,43 @@ def test_short_joint_path_admits_before_fifteen_spot_bars(symbol,base,expiry,sid
     if joint:
         expected="BULLISH" if side=="CE" else "BEARISH"
         assert report["indices"][symbol]["accepted"]["IV_VOLUME_MOMENTUM:"+expected]==1
+
+
+def test_elapsed_replay_uses_real_seconds_and_censors_missing_endpoints():
+    rows = list(frames("NIFTY",25900.0,"2026-12-15"))
+    decision = rows[15]["now_ns"]
+    for seconds, move in ((9,-4),(11,6),(29,9),(34,15),(60,20)):
+        stamp = decision+seconds*NS
+        rows.append({"underlying":"NIFTY","expiry":"2026-12-15","now_ns":stamp,
+                     "status":"DEGRADED","spot":{"price":25900.+move,"timestamp_ns":stamp},
+                     "live_samples":[]})
+    report = replay_frames(rows)
+    audit = report["elapsed_outcome_audit"]
+    assert audit["horizons_seconds"] == (10,30,60)
+    event = audit["events"][0]
+    assert event["decision_ns"] == decision
+    assert event["reference_spot"] == 25900.
+    assert event["outcomes"]["10"]["elapsed_seconds"] == 11
+    assert event["outcomes"]["10"]["observed_mae_points"] == 4
+    assert event["outcomes"]["10"]["directional_move_points"] == 6
+    assert event["outcomes"]["30"] == {"status":"CENSORED","reason":"ENDPOINT_GAP"}
+    assert event["outcomes"]["60"]["directional_move_points"] == 20
+    assert audit["indices"]["NIFTY"]["30"]["censored"] == 1
+    assert not audit["live_accuracy_certified"] and not audit["path_complete"]
+    assert report["private_outbox_rows"] == 1 and report["telegram_sent"] == 0
+
+
+def test_elapsed_audit_excludes_pre_decision_source_and_mirrors_bearish():
+    from app.scanner.iv_skew_flip.alerts.replay import _elapsed_outcome_report
+    decision = START+100*NS
+    ref = {"underlying":"BANKNIFTY","direction":"BEARISH","decision_ns":decision,
+           "reference_spot":64600., "reference_source_ns":decision-NS}
+    tape = [(decision-NS,64700.),(decision,64600.),(decision+NS,64605.),
+            (decision+10*NS,64590.)]
+    audit = _elapsed_outcome_report([ref],{"BANKNIFTY":tape,"NIFTY":[]})
+    outcome = audit["events"][0]["outcomes"]["10"]
+    assert outcome["observed_updates"] == 2
+    assert outcome["observed_mae_points"] == 5
+    assert outcome["observed_mfe_points"] == 10
+    assert outcome["directional_move_points"] == 10
+    assert audit["events"][0]["outcomes"]["60"]["reason"] == "NO_OBSERVED_ENDPOINT"

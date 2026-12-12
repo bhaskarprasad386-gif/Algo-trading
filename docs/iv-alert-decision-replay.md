@@ -665,3 +665,21 @@ remain necessary.
 Fixed missing spot identity in valid WARMING market structure before the
 first completed bar. This preserves outcome-reference evidence without
 inventing support/resistance or altering native decision policy.
+
+
+## Elapsed-time accepted-alert outcome audit
+
+The replay additionally emits `elapsed_outcome_audit` for 10, 30 and 60
+elapsed seconds from the actual evaluator decision time, using that frame's
+observed spot as reference (not a candidate's earlier source price or
+Telegram delivery time). Only strictly later distinct regular-session spot
+source observations enter the outcome. The endpoint is the first observed
+spot at or after the requested horizon, within a fixed two-second offline
+coverage allowance. Missing or wider endpoint gaps are censored, not losses
+or successes. Signed movement, observed MFE/MAE through the actual endpoint,
+endpoint delay and number of observed updates are reported separately from
+the existing update-count horizons. Sparse frames cannot prove the true
+intrahorizon extremes or real buying aggressor identity. This measures
+accepted replay alerts only, not all missed moves, false-alert rates,
+execution P&L, or production accuracy. No live freshness gate, signal
+threshold, runtime worker or broker request is changed.

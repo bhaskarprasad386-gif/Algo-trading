@@ -6,6 +6,7 @@ broker ticks. Exact runtime roster/sampler parity requires separate evidence.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from datetime import date, datetime
 import json
@@ -39,6 +40,9 @@ POLICY = {"NIFTY": (50.0, 55.0, 15.0, 5.0),
 MAX_FRAME_BYTES = 256 * 1024
 MAX_FRAMES = 50_000
 HORIZONS = (5, 15, 30)
+ELAPSED_HORIZONS_SECONDS = (10, 30, 60)
+# Offline coverage rule only, never an alert admission/age gate.
+ELAPSED_ENDPOINT_MAX_DELAY_NS = 2 * NS
 
 
 def _stamp(value, ceiling):
@@ -131,6 +135,72 @@ def _update_outcomes(active, spot):
             active.remove(event)
 
 
+def _elapsed_outcome_report(references, spot_tapes):
+    """Measure observed wall-clock outcomes from the actual evaluation instant.
+
+    An endpoint must be an observed later source tick at/after the horizon,
+    no more than two seconds beyond it. No interpolation or forward fill.
+    Excursions are observed samples through that endpoint, not tick-complete
+    extrema. An uncovered horizon remains censored, never a negative label.
+    """
+    indexed = {symbol: ([stamp for stamp, _ in tape], [price for _, price in tape])
+               for symbol, tape in spot_tapes.items()}
+    rows = []
+    summary = {symbol: {str(h): {"complete": 0, "censored": 0, "positive": 0,
+                                "negative": 0, "flat": 0}
+                        for h in ELAPSED_HORIZONS_SECONDS} for symbol in POLICY}
+    for ref in references:
+        symbol = ref["underlying"]
+        stamps, prices = indexed[symbol]
+        decision = ref["decision_ns"]
+        reference = ref["reference_spot"]
+        start = bisect_right(stamps, decision)
+        side = 1 if ref["direction"] == "BULLISH" else -1
+        outcomes = {}
+        for h in ELAPSED_HORIZONS_SECONDS:
+            target = decision + h * NS
+            end = bisect_left(stamps, target, lo=start)
+            counts = summary[symbol][str(h)]
+            reason = None
+            if reference is None:
+                reason = "REFERENCE_UNAVAILABLE"
+            elif end >= len(stamps):
+                reason = "NO_OBSERVED_ENDPOINT"
+            elif stamps[end] - target > ELAPSED_ENDPOINT_MAX_DELAY_NS:
+                reason = "ENDPOINT_GAP"
+            if reason:
+                outcomes[str(h)] = {"status": "CENSORED", "reason": reason}
+                counts["censored"] += 1
+                continue
+            move = side * (prices[end] - reference)
+            observed = prices[start:end+1]
+            low, high = min(observed), max(observed)
+            mfe = max(0., high-reference if side == 1 else reference-low)
+            mae = max(0., reference-low if side == 1 else high-reference)
+            outcomes[str(h)] = {
+                "status": "OBSERVED", "endpoint_source_ns": stamps[end],
+                "elapsed_seconds": (stamps[end]-decision)/NS,
+                "endpoint_delay_seconds": (stamps[end]-target)/NS,
+                "observed_updates": len(observed),
+                "directional_move_points": round(move, 6),
+                "directional_move_bps": round(move*10000/reference, 8),
+                "observed_mfe_points": round(mfe, 6), "observed_mae_points": round(mae, 6),
+            }
+            counts["complete"] += 1
+            counts["positive" if move > 0 else "negative" if move < 0 else "flat"] += 1
+        rows.append({**ref, "outcomes": outcomes})
+    return {
+        "contract": "iv-accepted-elapsed-outcomes-v1",
+        "population": "ACCEPTED_REPLAY_ALERTS_ONLY",
+        "reference": "EVALUATION_SPOT_NOT_CANDIDATE_OR_TELEGRAM_DELIVERY",
+        "horizons_seconds": ELAPSED_HORIZONS_SECONDS,
+        "endpoint_max_delay_seconds": ELAPSED_ENDPOINT_MAX_DELAY_NS / NS,
+        "coverage": "SUPPLIED_DISTINCT_SOURCE_SPOT_OBSERVATIONS_ONLY",
+        "path_complete": False, "missed_market_moves_measured": False,
+        "live_accuracy_certified": False, "indices": summary, "events": rows,
+    }
+
+
 def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, chart_history=None,
                   label_policy=None):
     """Run the real alert engine + real persistence in a private transient DB.
@@ -161,6 +231,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
         last_frame = {s:0 for s in POLICY}
         last_spot = {s:0 for s in POLICY}
         events, latencies = [], []
+        elapsed_references = []
+        spot_tapes = {s: [] for s in POLICY}
         session_day, last_now, count = None, 0, 0
         cpu_start = process_time_ns()
         for frame in frames:
@@ -189,6 +261,7 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
                 if research is not None:
                     research.advance(symbol, spot)
                 last_spot[symbol] = spot.timestamp_ns
+                spot_tapes[symbol].append((spot.timestamp_ns, spot.price))
                 row_stats["distinct_outcome_spots"] += 1
             strike_step,limit,wall,sync = POLICY[symbol]
             started = perf_counter_ns()
@@ -221,6 +294,17 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
                              mfe_points=0.0,mae_points=0.0,outcomes={})
                 events.append(event)
                 active[symbol].append(event)
+                # Use the actual evaluation instant, not the older source
+                # timestamp of a candidate or a hypothetical delivery time.
+                valid_reference = (spot is not None and window is not None
+                                   and window[1] <= spot.timestamp_ns <= now_ns < window[2])
+                elapsed_references.append({
+                    "event_id": saved["id"], "underlying": symbol,
+                    "strategy": saved["strategy"], "direction": saved["direction"],
+                    "decision_ns": now_ns,
+                    "reference_spot": spot.price if valid_reference else None,
+                    "reference_source_ns": spot.timestamp_ns if valid_reference else None,
+                })
                 accepted.remove(saved["id"])
             if accepted:
                 raise RuntimeError("accepted replay event missing from store snapshot")
@@ -258,6 +342,7 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
                 "performance":{"frames":count,"evaluation_wall_ms_p50":median(ordered),
                     "evaluation_wall_ms_p95":ordered[ceil(.95*len(ordered))-1],
                     "evaluation_wall_ms_max":ordered[-1],"replay_process_cpu_ms":cpu_ms}}
+        report["elapsed_outcome_audit"] = _elapsed_outcome_report(elapsed_references, spot_tapes)
         if research is not None:
             report["qualified_setup_research"] = research.report()
             if report["qualified_setup_research"]["decisions"].get("ACCEPTED",0) != len(events):
