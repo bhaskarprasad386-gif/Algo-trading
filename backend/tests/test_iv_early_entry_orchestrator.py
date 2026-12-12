@@ -432,3 +432,46 @@ def test_banknifty_qualified_wall_is_not_hidden_by_higher_oi_wall(monkeypatch):
     assert result["state"] == "EARLY_ENTRY"
     assert result["evaluation_diagnostics"]["wall_evaluations"]["BULLISH"] == 2
     assert result["reason_counts"]["OI_WALL_REJECTION"]["SPOT_NOT_AT_WALL"] == 1
+
+
+def test_adjacent_strike_participation_is_symmetric_and_missing_is_unknown():
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, AlertCandidate, AlertState
+    from app.scanner.iv_skew_flip.alerts.strike_participation import adjacent_strike_evidence
+    from zoneinfo import ZoneInfo
+    stamp = int(datetime(2026,12,11,12,0,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    for symbol,base,step,expiry in (("NIFTY",25900.,50.,"2026-12-15"),("BANKNIFTY",64600.,100.,"2026-12-29")):
+        for side in ("CE","PE"):
+            direction = "BULLISH" if side=="CE" else "BEARISH"
+            candidate = AlertCandidate("IV_VOLUME_MOMENTUM",symbol,expiry,base,direction,
+                side,AlertState.EARLY_ENTRY,stamp,base,105.,.5,4.,"joint")
+            roster, live, history = {}, {}, {}
+            for strike in (base,base+step):
+                roster[strike] = {}
+                for leg in ("CE","PE"):
+                    token = f"{strike}-{leg}"
+                    roster[strike][leg] = token
+                    observations = []
+                    for i in range(3):
+                        ts = stamp-(2-i)*10**9
+                        rising = i==2 and leg==side
+                        observations.append(OptionObservation(token,symbol,expiry,strike,leg,
+                            ts,ts,ts,base,10.5 if rising else 10.,"BROKER_NATIVE",
+                            104. if rising else 99.,105. if rising else 100.,
+                            105. if rising else 100.,None,None,
+                            150 if rising else 100+i*10,"ANGEL_ONE",ts))
+                    history[token] = tuple(observations[:2])
+                    live[token] = observations[-1]
+            evidence = adjacent_strike_evidence(candidate,strike_step=step,by_strike=roster,
+                         live_rows=live,token_rows=history,now_ns=stamp)
+            assert evidence["authorization"]=="DIAGNOSTIC_ONLY"
+            assert evidence["aligned_strikes"]==[base+step]
+            assert evidence["opposing_strikes"]==[]
+            assert evidence["neighbors"][0]["aligned"]["status"]=="UNAVAILABLE"
+            assert evidence["neighbors"][1]["aligned"]["volume_rate_ratio"]==4.0
+            # An earlier, nonoverlapping neighbor cannot corroborate the move.
+            from dataclasses import replace
+            token = roster[base+step][side]
+            live[token] = replace(live[token],source_timestamp_ns=stamp-10**9)
+            evidence = adjacent_strike_evidence(candidate,strike_step=step,by_strike=roster,
+                         live_rows=live,token_rows=history,now_ns=stamp)
+            assert evidence["aligned_strikes"]==[]

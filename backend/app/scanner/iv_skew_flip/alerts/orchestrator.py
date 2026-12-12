@@ -10,6 +10,7 @@ from .data_adapter import contract_identity, option_observation
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
+from .strike_participation import adjacent_strike_evidence
 from ..futures_context import (directional_alignment, unavailable_context,
                                combined_alert_decision, combined_directional_evidence)
 
@@ -276,7 +277,14 @@ class IVEarlyEntryAlertEngine:
                 if result.pressure_warning is not None:
                     pressure_warnings.append(result.pressure_warning)
                 if result.candidate is not None:
-                    candidates.append(result.candidate)
+                    candidate = result.candidate
+                    if candidate.metadata.get("joint_early_pressure"):
+                        breadth = adjacent_strike_evidence(candidate, strike_step=strike_step,
+                            by_strike=by_strike, live_rows=live_rows, token_rows=token_rows,
+                            now_ns=now_ns)
+                        candidate = replace(candidate, metadata={**candidate.metadata,
+                            "adjacent_strike_participation": breadth})
+                    candidates.append(candidate)
                 elif result.reasons:
                     reasons.extend(result.reasons)
                     reason_counts["IV_VOLUME_MOMENTUM"].update(result.reasons)

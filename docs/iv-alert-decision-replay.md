@@ -731,3 +731,17 @@ native IV and OI-wall rules are unchanged. Interval overlap is evidence
 attribution, not a maximum tick age or arrival-time limit. Sampled trade
 direction is inference, not execution-side proof; forward replay is
 required to establish effects on false alerts and missed moves.
+
+
+## Adjacent-strike trade corroboration
+
+Already-qualified joint momentum candidates carry diagnostic evidence for
+one exchange strike on either side of their qualified strike. Each active
+neighbor leg is evaluated against its own two prior observations: identity,
+source ordering, native IV provenance, source-interval volume expansion,
+traded premium progression, quote support and spread quality. Aligned and
+opposing participation are reported separately, not scored. Missing or
+nonoverlapping evidence does not delay or veto an otherwise qualified
+entry. This uses only existing in-memory observations, not a new feed,
+history lookup, or independent trade authorization. It does not establish
+institutional flow, strike migration across time, or calibrated accuracy.
