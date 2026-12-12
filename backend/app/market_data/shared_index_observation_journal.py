@@ -463,6 +463,25 @@ class SharedIndexObservationJournal:
                 request["received_at_ns"],
             ))
 
+        # Resolve the exact existing IST shard rule once per source timestamp
+        # outside the process-shared sequence lock. Reuse it for pre-write
+        # inventory checks and post-commit manifest publication. Never cache
+        # filesystem identities or proof floors across commits.
+        source_days = ()
+        shard_paths = {}
+        if self._external_replay_enabled and self._write_mode == "spooled":
+            day_by_stamp = {}
+            days = []
+            for record, *_ in prepared:
+                stamp = record.timestamp_ns
+                if stamp not in day_by_stamp:
+                    day_by_stamp[stamp] = _record_date(stamp)
+                day = day_by_stamp[stamp]
+                days.append(day)
+                if day not in shard_paths:
+                    shard_paths[day] = shard_path(self._journal_base, day)
+            source_days = tuple(days)
+
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
             nonlocal shard_write_seconds
             observations = []
@@ -488,7 +507,7 @@ class SharedIndexObservationJournal:
                 ))
             write_started = perf_counter()
             try:
-                self._register_external_shard_intents(prepared)
+                self._register_external_shard_intents(shard_paths)
                 results = self._serialized_repository.write_observations_if_identity_absent_batch(
                     observations
                 )
@@ -514,7 +533,7 @@ class SharedIndexObservationJournal:
                 default=0,
             )
             if committed:
-                self._record_external_commit(requests, prepared, results)
+                self._record_external_commit(requests, source_days, shard_paths, results)
                 self._notify_committed(committed)
             return results
         except Exception:
@@ -1039,7 +1058,7 @@ class SharedIndexObservationJournal:
             self._external_roster_valid = False
             self._external_manifest_failed = True
 
-    def _register_external_shard_intents(self, prepared) -> None:
+    def _register_external_shard_intents(self, shard_paths) -> None:
         if self._external_roster_storage_fault:
             raise ReplayRosterError("a runtime shard replacement requires owner restart")
         if not self._external_roster_valid or self._write_mode != "spooled":
@@ -1048,8 +1067,7 @@ class SharedIndexObservationJournal:
         # Known shards need only a stat per distinct day; new days get a single
         # FULL-sync inventory transaction before the first event transaction.
         additions = {}
-        for day in {_record_date(item[0].timestamp_ns) for item in prepared}:
-            shard = shard_path(self._journal_base, day)
+        for day, shard in shard_paths.items():
             known = self._external_roster.get(shard.name)
             if known is not None:
                 try:
@@ -1085,7 +1103,7 @@ class SharedIndexObservationJournal:
             with self._commit_notification_lock:
                 self._external_roster.update(additions)
 
-    def _record_external_commit(self, requests, prepared, results) -> None:
+    def _record_external_commit(self, requests, source_days, shard_paths, results) -> None:
         # Spool batches can span source dates (including delayed observations).
         # Publish only when all contiguous shard runs committed successfully.
         # A metadata error fences external replay, never durable admission.
@@ -1096,13 +1114,14 @@ class SharedIndexObservationJournal:
             # One batch usually contains many observations from the same
             # shard; formatting a Path for every tick wastes feeder CPU.
             maxima = {}
-            for request, item, inserted in zip(requests, prepared, results):
+            if len(source_days) != len(requests):
+                raise ValueError("missing batch shard routing")
+            for request, day, inserted in zip(requests, source_days, results):
                 if inserted:
-                    day = _record_date(item[0].timestamp_ns)
                     maxima[day] = max(maxima.get(day, 0), request["journal_sequence"])
             updates = {}
             for day, sequence in maxima.items():
-                shard = shard_path(self._journal_base, day)
+                shard = shard_paths[day]
                 info = shard.stat()
                 floor = self.repository.catalog.shared_replay_proof_floor(shard)
                 if floor is None or floor >= sequence:

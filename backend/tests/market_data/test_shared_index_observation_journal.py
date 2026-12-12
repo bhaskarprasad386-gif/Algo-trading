@@ -1633,3 +1633,40 @@ def test_idempotent_checkpoint_retry_reads_other_connection_commit(tmp_path):
         second.close(timeout=5.0)
         first.close(timeout=5.0)
 
+
+
+def test_spooled_commit_reuses_exact_day_routing_and_preserves_delayed_shard_order(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    import app.market_data.shared_index_observation_journal as module
+
+    ist = ZoneInfo("Asia/Kolkata")
+    midnight = datetime(2026, 12, 12, tzinfo=ist)
+    newer = int(midnight.timestamp()) * 1_000_000_000
+    older = int((midnight - timedelta(seconds=1)).timestamp()) * 1_000_000_000
+    base = tmp_path / "route-reuse.sqlite3"
+    journal = SharedIndexObservationJournal(str(base), spool_path=str(base)+".spool",
+                                           external_replay_enabled=True)
+    real_date = module._record_date
+    dates = []
+    def traced_date(stamp):
+        dates.append(stamp)
+        return real_date(stamp)
+    monkeypatch.setattr(module, "_record_date", traced_date)
+    try:
+        journal._claim_write_mode("spooled")
+        stamps = [newer, older, newer, older]
+        received = time_ns()
+        requests = [{"record": _record(str(700+i), stamp),
+                     "received_at_ns": received+i, "receive_identity_ns": received+i}
+                    for i, stamp in enumerate(stamps)]
+        assert journal._commit_admission_batch(requests) == (True, True, True, True)
+        assert dates == [newer, older]
+        events = journal.replay_all_arrivals_page()["events"]
+        assert [event.timestamp_ns for event in events] == stamps
+        manifest = journal.try_external_replay_manifest()
+        assert manifest is not None
+        assert len(manifest["shards"]) == 2
+        assert manifest["committed_sequence"] == events[-1].sequence
+    finally:
+        journal.close()
