@@ -1,9 +1,10 @@
 """Opt-in Early Impulse futures intelligence; no wall-clock freshness gates."""
-from dataclasses import asdict
+from .common_futures_projection import pressure_projection
 from datetime import datetime, timedelta, timezone
 
 from .common_futures_evidence import LaneIdentity, Observation
 from .common_futures_pressure import FuturesPressureLane, Pressure
+from .common_futures_compact import source_day
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -38,13 +39,40 @@ def causal_basis_series(futures, spots):
     return fp, sp
 
 
+class BasisCache:
+    """One exact result for append/evict-only, immutable local histories.
+
+    Caller holds the runner lock and clears on every history reset.
+    Returned lists cannot mutate the cached tuples.
+    """
+    __slots__ = ("key", "value", "computations")
+
+    def __init__(self):
+        self.computations = 0
+        self.clear()
+
+    def clear(self):
+        self.key = self.value = None
+
+    def evaluate(self, futures, spots):
+        if not futures or not spots:
+            self.clear()
+            return [], []
+        key = (len(futures), futures[0], futures[-1], len(spots), spots[0], spots[-1])
+        if self.key is None or key != self.key:
+            self.value = tuple(tuple(x) for x in causal_basis_series(futures,spots))
+            self.key = key
+            self.computations += 1
+        return list(self.value[0]), list(self.value[1])
+
+
 def futures_observation(record, received_ns, epoch, generation, spot):
     """Adapt an already owner-fenced record; receipt identity orders local input."""
     source = record.exchange_timestamp_ns
     if type(source) is not int or not 0 < source < 10**19:
         return None
     try:
-        day = datetime.fromtimestamp(source // 10**9, IST).date().isoformat()
+        day = source_day(source)
         identity = LaneIdentity(record.underlying, record.instrument.value,
                                 record.expiry, record.provider_session_id,
                                 f"{epoch}:{generation}", day)
@@ -89,4 +117,4 @@ def apply_pressure_decision(result, pressure):
             "futures_pressure_decision": {"status": relation, "baseline_score": baseline,
                                           "combined_score": score,
                                           "pressure_weight": .2 if relation == "ALIGNED" else 0.,
-                                          "evidence": asdict(pressure)}}
+                                          "evidence": pressure_projection(pressure)}}

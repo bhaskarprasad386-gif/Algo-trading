@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from app.market_data.contracts import MarketDataRecord
 from app.scanner.early_impulse_engine import evaluate_market_features
-from app.scanner.early_impulse_futures_intelligence import causal_basis_series, futures_observation
+from app.scanner.early_impulse_futures_intelligence import BasisCache, futures_observation
 from app.scanner.common_futures_pressure import FuturesPressureLane
 from app.scanner.early_impulse_synchronized_snapshot import TimedQuote, build_synchronized_snapshot
 from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
@@ -79,6 +79,7 @@ class EarlyImpulseLiveRunner:
         self._pressure_lane = None
         self._pressure_identity = None
         self._pressure_latest = None
+        self._basis_cache = BasisCache()
         self._impulse = ImpulseLifecycle() if impulse_lifecycle else None
         # Use late-bound defaults so existing direct callers and test clock
         # patches keep their semantics; replay injects instance-local clocks.
@@ -126,6 +127,7 @@ class EarlyImpulseLiveRunner:
             if self._impulse is not None:
                 self._impulse.bind(next(key for key, role in staged.items() if role == "spot"))
             self._history.clear()
+            self._basis_cache.clear()
             self._pressure_lane = self._pressure_identity = self._pressure_latest = None
             self._aligned_history.clear()
             self._last_alignment_signature = None
@@ -360,6 +362,7 @@ class EarlyImpulseLiveRunner:
                 # A local consumer restart can occur without a Shared Runner
                 # epoch change. Retire every frame/quote from the old consumer.
                 self._history.clear()
+                self._basis_cache.clear()
                 self._pressure_lane = self._pressure_identity = self._pressure_latest = None
                 self._aligned_history.clear()
                 self._last_alignment_signature = None
@@ -390,6 +393,7 @@ class EarlyImpulseLiveRunner:
             if self._impulse is not None:
                 self._impulse.fence()
             self._history.clear()
+            self._basis_cache.clear()
             self._pressure_lane = self._pressure_identity = self._pressure_latest = None
             self._aligned_history.clear()
             self._last_alignment_signature = None
@@ -417,6 +421,7 @@ class EarlyImpulseLiveRunner:
                     self._impulse.fence()
                 self._last_eval_ns = 0
                 self._history.clear()
+                self._basis_cache.clear()
                 self._pressure_lane = self._pressure_identity = self._pressure_latest = None
                 self._aligned_history.clear()
                 self._last_alignment_signature = None
@@ -886,7 +891,7 @@ class EarlyImpulseLiveRunner:
             if len(spot_quotes) < 2 or len(future_quotes) < 2:
                 basis_spot, basis_future = [], []
             if self._futures_intelligence:
-                basis_future, basis_spot = causal_basis_series(future_quotes, spot_quotes)
+                basis_future, basis_spot = self._basis_cache.evaluate(future_quotes, spot_quotes)
         executable = future_quotes[-1]
         impact_prices, volumes = _aligned_impact_window(future_quotes)
         reference_high, reference_low = (

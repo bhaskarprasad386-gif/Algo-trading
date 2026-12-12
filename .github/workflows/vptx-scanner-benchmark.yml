@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'backend/app/scanner/vptx_*.py'
+      - 'backend/app/scanner/common_futures_*.py'
       - 'backend/benchmarks/benchmark_vptx_incremental.py'
       - 'backend/benchmarks/benchmark_vptx_combined.py'
       - 'backend/tests/test_vptx*.py'
@@ -52,6 +53,10 @@ jobs:
         run: |
           set -euo pipefail
           python benchmarks/benchmark_vptx_incremental.py --rounds 3 --advanced-entry | tee benchmark-results/candidate-advanced-enabled.json
+      - name: Measure futures-intelligence enabled scanner and parity
+        run: |
+          set -euo pipefail
+          python benchmarks/benchmark_vptx_incremental.py --rounds 3 --advanced-entry --futures-intelligence | tee benchmark-results/candidate-futures-enabled.json
       - name: Measure detached combined research engine (when present)
         run: |
           set -euo pipefail

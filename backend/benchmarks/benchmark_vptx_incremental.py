@@ -40,7 +40,7 @@ def make_frames():
     return frame(0,179,180,179),frame(512,691,181,180)
 
 
-def benchmark(rounds, advanced_entry=False):
+def benchmark(rounds, advanced_entry=False, futures_intelligence=False):
     warm,burst=make_frames()
     times={"incremental":[],"eager_projection":[],"reference":[]}
     cpu={"incremental":[],"eager_projection":[],"reference":[]}
@@ -48,7 +48,7 @@ def benchmark(rounds, advanced_entry=False):
     for _ in range(rounds):
         outputs=[]
         for name in times:
-            scanner=LiveScanner(reference=name=="reference", eager_projection=name=="eager_projection", advanced_entry=advanced_entry)
+            scanner=LiveScanner(reference=name=="reference", eager_projection=name=="eager_projection", advanced_entry=advanced_entry, **({"futures_intelligence":True} if futures_intelligence else {}))
             scanner.step(warm,warm["published_at_ms"])
             before=sum(pair[0].classifications for pair in scanner.seen.values())
             start,begin=perf_counter(),process_time()
@@ -61,7 +61,7 @@ def benchmark(rounds, advanced_entry=False):
                     assert lane["delivered"]==512 and lane["missed"]==0
             outputs.append(semantic_result(out))
         assert outputs[0]==outputs[1]==outputs[2], "semantic divergence"
-    return {"synthetic":True,"advanced_entry":advanced_entry,"rounds":rounds,"burst_arrivals":2048,"semantic_parity":True,
+    return {"synthetic":True,"advanced_entry":advanced_entry,"futures_intelligence":futures_intelligence,"rounds":rounds,"burst_arrivals":2048,"semantic_parity":True,
             "missed_arrivals":0,"new_interval_classifications":edges,
             "median_wall_ms":{k:round(median(v),3) for k,v in times.items()},
             "median_cpu_ms":{k:round(median(v),3) for k,v in cpu.items()},
@@ -73,6 +73,7 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rounds",type=int,default=3)
     p.add_argument("--advanced-entry",action="store_true")
+    p.add_argument("--futures-intelligence",action="store_true")
     args=p.parse_args()
     if not 1<=args.rounds<=20: p.error("rounds must be 1–20")
-    print(json.dumps(benchmark(args.rounds,args.advanced_entry),indent=2))
+    print(json.dumps(benchmark(args.rounds,args.advanced_entry,args.futures_intelligence),indent=2))

@@ -1,11 +1,21 @@
 """Adapt compact canonical Shared Runner rows into one local pressure lane."""
 from datetime import datetime
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from .common_futures_evidence import LaneIdentity, Observation
 from .common_futures_pressure import FuturesPressureLane
 
 IST = ZoneInfo("Asia/Kolkata")
+
+
+@lru_cache(maxsize=8)
+def _source_day(day_number):
+    return datetime.fromtimestamp(day_number*86400-19800, IST).date().isoformat()
+
+
+def source_day(source_ns):
+    return _source_day((source_ns//10**9+19800)//86400)
 
 
 class CompactFuturesPressure:
@@ -22,9 +32,13 @@ class CompactFuturesPressure:
             self.lane = self.identity = None
             return None
         try:
-            day = datetime.fromtimestamp(source // 10**9, IST).date().isoformat()
-            identity = LaneIdentity(symbol, row.get("key"), row.get("expiry"),
-                                    row.get("session"), str(generation), day)
+            day = source_day(source)
+            old = self.identity
+            generation = str(generation)
+            contract, expiry, session = row.get("key"), row.get("expiry"), row.get("session")
+            identity = (old if old is not None and (old.underlying,old.contract,old.expiry,old.provider_session,old.generation,old.trading_session)
+                        == (symbol,contract,expiry,session,generation,day)
+                        else LaneIdentity(symbol,contract,expiry,session,generation,day))
         except (TypeError, ValueError, OverflowError, OSError):
             self.lane = self.identity = None
             return None
@@ -40,7 +54,7 @@ class CompactFuturesPressure:
                   type(spot.get("received_ns")) is int and
                   type(row.get("received_ns")) is int and
                   0 < spot["received_ns"] <= row["received_ns"] and
-                  datetime.fromtimestamp(ss // 10**9, IST).date().isoformat() == day)
+                  source_day(ss) == day)
         return self.lane.observe(Observation(
             identity, self.sequence, source, row.get("price"), row.get("volume"),
             row.get("oi"), row.get("bid"), row.get("ask"), row.get("bid_qty"),

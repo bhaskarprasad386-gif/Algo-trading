@@ -1,10 +1,10 @@
 """Opt-in VPT-X use of common futures pressure. No trade or broker I/O."""
-from dataclasses import asdict
+from .common_futures_projection import pressure_projection
 
 from .common_futures_pressure import Pressure
 from .common_futures_compact import CompactFuturesPressure as ReversalPressure
 
-def apply_reversal_pressure(candidate, pressure):
+def apply_reversal_pressure(candidate, pressure, *, projection=None):
     """Add narrow, explicit alternative evidence, not a global score boost.
 
     A new pre-arm still requires all original geometric/adverse/near/budget
@@ -41,7 +41,7 @@ def apply_reversal_pressure(candidate, pressure):
         "status": relation, "alternative_absorption": alternative_arm,
         "alternative_control_shift": alternative_shift,
         "oi_positioning": pressure.evidence.positioning,
-        "evidence": asdict(pressure),
+        "evidence": pressure_projection(pressure) if projection is None else projection,
     }
     if alternative_arm:
         candidate["setup_ready"] = True

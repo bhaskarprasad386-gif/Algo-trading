@@ -25,6 +25,7 @@ from app.scanner.vptx_daily_rejection import DailyRejection
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 from app.scanner.vptx_live_advanced import AdvancedEntry, source_day
 from app.scanner.vptx_futures_intelligence import ReversalPressure, apply_reversal_pressure
+from app.scanner.common_futures_projection import pressure_projection
 from app.scanner import vptx_candle_checkpoint as candle_checkpoint
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
@@ -777,7 +778,9 @@ class LiveScanner:
         advanced = None
         pressure = None
         if self.futures_intelligence and transition:
-            lane = self.futures_pressure.setdefault(symbol, ReversalPressure())
+            lane = self.futures_pressure.get(symbol)
+            if lane is None:
+                lane = self.futures_pressure[symbol] = ReversalPressure()
             # Bootstrap seeds only the latest point. A historical revision never
             # advances the live pressure lane or generates an alternate entry.
             pressure = lane.observe(symbol, self.epoch[symbol][0], last, spot[-1] if spot else None)
@@ -806,8 +809,9 @@ class LiveScanner:
                            "NON_FORWARD_OBSERVATION" if not transition else "QUOTE_EVIDENCE_UNAVAILABLE")
                 for c in raw_candidates:
                     c["advanced_entry_blocker"] = blocker
+            projection = pressure_projection(pressure) if pressure is not None else None
             for c in raw_candidates:
-                pressure_ok = (apply_reversal_pressure(c, pressure)
+                pressure_ok = (apply_reversal_pressure(c, pressure, projection=projection)
                                if self.futures_intelligence and notify and transition else True)
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
                                   event_key=event_key, transition=transition,
