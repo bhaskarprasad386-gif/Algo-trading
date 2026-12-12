@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import json
+from os import environ
 from pydantic import BaseModel
 import asyncio
 import queue
@@ -129,11 +130,18 @@ configure_shared_index_runner_health_snapshot(_shared_index_runner_health_snapsh
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
 provider_readiness_bridge = ProviderReadinessBridge()
-early_impulse_alerts = EarlyImpulseAlerts(
-    TelegramNotifier(TelegramConfig(
-        bot_token=settings.TELEGRAM_BOT_TOKEN, enabled=settings.TELEGRAM_ENABLED,
-    )), settings.TELEGRAM_CHAT_ID,
-)
+_impulse_notifier = TelegramNotifier(TelegramConfig(
+    bot_token=settings.TELEGRAM_BOT_TOKEN, enabled=settings.TELEGRAM_ENABLED,
+))
+if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
+    from app.scanner.early_impulse_durable_delivery import DurableImpulseDelivery
+    early_impulse_alerts = DurableImpulseDelivery(
+        _impulse_notifier, settings.TELEGRAM_CHAT_ID,
+        path=environ.get("EARLY_IMPULSE_OUTBOX_PATH", ""),
+        session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
+    )
+else:
+    early_impulse_alerts = EarlyImpulseAlerts(_impulse_notifier, settings.TELEGRAM_CHAT_ID)
 early_impulse_health = EarlyImpulseHealth(early_impulse_alerts.offer_health)
 early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
     shared_index_market_data_runner,

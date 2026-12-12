@@ -385,6 +385,11 @@ class EarlyImpulseHubAdapter:
                             )}
                             if warning:
                                 admitted["stage"] = "PRE_IMPULSE_WARNING"
+                            if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
+                                admitted["delivery_identity"] = (
+                                    plan.epoch, self._generation, result["received_at_ns"],
+                                    result["execution_instrument"], record.provider_session_id,
+                                )
                     else:
                         self._fence_locked("EARLY_IMPULSE_CANDIDATE_RETIRED")
             self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns() - started)
