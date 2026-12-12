@@ -292,3 +292,50 @@ def test_operational_notice_obeys_shared_provider_pause_even_directly():
     rt._telegram_pause_until_ns=NS+60_000_000_000
     assert rt._process_session_notice(NS) is False
     assert calls==[]
+
+
+def test_idle_sender_wakeup_is_only_for_durable_accepted_alert():
+    rt = IVSkewFlipRuntime(instrument_master=None, clock_ns=lambda:NS, clock_datetime=lambda:NOW)
+    for evaluation in (None, {}, {"accepted_alerts":[{"accepted":False,"event_id":1}]},
+                       {"accepted_alerts":[{"accepted":True}]}):
+        rt._wake_telegram_for_accepted_alerts(evaluation)
+        assert not rt._telegram_wakeup.is_set()
+    rt._wake_telegram_for_accepted_alerts({"accepted_alerts":[{"accepted":True,"event_id":17}]})
+    assert rt._telegram_wakeup.is_set()
+
+
+def test_commit_racing_empty_outbox_query_wakes_without_full_poll_delay(monkeypatch):
+    rt = IVSkewFlipRuntime(instrument_master=None, clock_ns=lambda:NS, clock_datetime=lambda:NOW)
+    attempts, idle_waits, paced = [], [], []
+    wake = Event()
+    def idle_wait(seconds):
+        idle_waits.append((seconds,wake.is_set()))
+        # Deterministic race: commit already occurred during the empty query.
+        assert wake.is_set()
+        return True
+    rt._telegram_wakeup = SimpleNamespace(clear=wake.clear,set=wake.set,wait=idle_wait)
+    rt._stop = SimpleNamespace(is_set=lambda:bool(paced),wait=lambda seconds:paced.append(seconds))
+    def process(now):
+        attempts.append(now)
+        if len(attempts)==1:
+            rt._wake_telegram_for_accepted_alerts({"accepted_alerts":[{"accepted":True,"event_id":18}]})
+            return False
+        return True
+    monkeypatch.setattr(rt,"_process_telegram_outbox",process)
+    monkeypatch.setattr(rt,"_process_session_notice",lambda now:False)
+    rt._run_telegram_notifications()
+    assert len(attempts)==2 and idle_waits==[(1.0,True)] and paced==[1.0]
+
+
+def test_wakeup_does_not_bypass_provider_pause(monkeypatch):
+    rt = IVSkewFlipRuntime(instrument_master=None, clock_ns=lambda:NS, clock_datetime=lambda:NOW)
+    rt._telegram_pause_until_ns=NS+60_000_000_000
+    rt._telegram_wakeup.set()
+    waits=[]
+    rt._stop=SimpleNamespace(is_set=lambda:bool(waits),wait=lambda seconds:waits.append(seconds))
+    def forbidden(now):
+        pytest.fail("provider pause bypassed")
+    monkeypatch.setattr(rt,"_process_telegram_outbox",forbidden)
+    monkeypatch.setattr(rt,"_process_session_notice",forbidden)
+    rt._run_telegram_notifications()
+    assert waits==[1.0]

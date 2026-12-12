@@ -248,6 +248,8 @@ class IVSkewFlipRuntime:
         self._lifecycle_lock = RLock()
         self._refresh_serial_lock = RLock()
         self._stop = Event()
+        # Coalesced durable-outbox notification, never on the broker callback.
+        self._telegram_wakeup = Event()
         self._thread: Thread | None = None
         self._telegram_thread: Thread | None = None
         self._rows_by_stream: dict[str, tuple[dict[str, Any], ...]] = {}
@@ -408,6 +410,7 @@ class IVSkewFlipRuntime:
             self._futures_context = FuturesPositioningContext()
             self._started = True
             self._stop.clear()
+            self._telegram_wakeup.clear()
             self._thread = Thread(
                 target=self._run,
                 name="iv-skew-flip-universe-refresh",
@@ -1045,7 +1048,7 @@ class IVSkewFlipRuntime:
                 return False
         except (AttributeError, TypeError, ValueError, KeyError):
             return False
-        self._early_entry_alerts.evaluate(
+        alert_evaluation = self._early_entry_alerts.evaluate(
             sampler=sampler, spot=spot, expiry=universe.expiry,
             sampler_snapshot={**snapshot, "live_samples": samples},
             now=self.clock_datetime(), now_ns=now_ns, underlying=config.symbol,
@@ -1054,7 +1057,17 @@ class IVSkewFlipRuntime:
             spot_sync_tolerance_points=5.0 * step / 50.0,
             futures_context=self._basis_analysis.get(config.symbol, {}).get("futures_positioning_shadow"),
         )
+        self._wake_telegram_for_accepted_alerts(alert_evaluation)
         return True
+
+    def _wake_telegram_for_accepted_alerts(self, evaluation):
+        """Wake only after an accepted durable event, never on WATCH/rejections."""
+        if isinstance(evaluation, dict) and any(
+            isinstance(item, dict) and item.get("accepted") is True
+            and type(item.get("event_id")) is int and item["event_id"] > 0
+            for item in evaluation.get("accepted_alerts", ())
+        ):
+            self._telegram_wakeup.set()
 
     def _evaluate_early_move(self, now_ns: int) -> tuple[dict, dict]:
         """Run the short-window alert path and capture bounded readiness evidence."""
@@ -1149,6 +1162,7 @@ class IVSkewFlipRuntime:
                     spot_sync_tolerance_points=5.0 * alert_scale,
                     futures_context=self._basis_analysis.get(config.symbol, {}).get("futures_positioning_shadow"),
                 )
+                self._wake_telegram_for_accepted_alerts(alert_evaluation)
                 if window is not None:
                     try:
                         proof, reason = readiness_proof(
@@ -1842,9 +1856,16 @@ class IVSkewFlipRuntime:
                 "policy": "ONCE_PER_STREAM_PER_EXCHANGE_SESSION"}
 
     def _run_telegram_notifications(self) -> None:
-        """Deliver outbox messages independently so Telegram latency never blocks market data."""
+        """Wake an idle durable sender on new admission; retain paced dispatch.
+
+        Clear before querying, so a commit racing the empty query cannot lose
+        its wakeup. Periodic fallback recovers existing rows/retries and
+        commits from other processes. Successful/attempted dispatch remains
+        paced, including provider rate limiting and operational notice fairness.
+        """
         trade_streak = 0
         while not self._stop.is_set():
+            self._telegram_wakeup.clear()
             now_ns = self.clock_ns()
             if now_ns < self._telegram_pause_until_ns:
                 self._stop.wait(1.0)
@@ -1854,14 +1875,22 @@ class IVSkewFlipRuntime:
             # At most one actual dispatch per scheduler cycle.
             notice_turn = trade_streak >= 5
             notice_processed = notice_turn and self._process_session_notice(now_ns)
+            attempted = bool(notice_processed)
             if notice_processed:
                 trade_streak = 0
             elif not self._stop.is_set():
                 trade_processed = self._process_telegram_outbox(self.clock_ns())
+                attempted = bool(trade_processed)
                 trade_streak = min(5, trade_streak + 1) if trade_processed else 0
                 if not notice_turn and not trade_processed and not self._stop.is_set():
-                    self._process_session_notice(self.clock_ns())
-            self._stop.wait(1.0)
+                    attempted = bool(self._process_session_notice(self.clock_ns()))
+            if self._stop.is_set():
+                break
+            if attempted:
+                # A new alert cannot bypass post-dispatch spacing.
+                self._stop.wait(1.0)
+            else:
+                self._telegram_wakeup.wait(1.0)
 
     def _run(self) -> None:
         next_run = monotonic()
@@ -2288,6 +2317,7 @@ class IVSkewFlipRuntime:
 
     def _stop_locked(self) -> dict[str, Any]:
         self._stop.set()
+        self._telegram_wakeup.set()
         thread = self._thread
         telegram_thread = self._telegram_thread
         if thread is not None and thread.is_alive():
