@@ -475,3 +475,52 @@ def test_adjacent_strike_participation_is_symmetric_and_missing_is_unknown():
             evidence = adjacent_strike_evidence(candidate,strike_step=step,by_strike=roster,
                          live_rows=live,token_rows=history,now_ns=stamp)
             assert evidence["aligned_strikes"]==[]
+
+
+def test_strike_migration_uses_actual_participation_changes_not_roster_or_atm():
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, AlertCandidate, AlertState
+    from app.scanner.iv_skew_flip.alerts.strike_participation import strike_migration_evidence
+    from zoneinfo import ZoneInfo
+    stamp = int(datetime(2026,12,11,12,0,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    ns = 10**9
+    for symbol,base,step,expiry in (("NIFTY",25900.,50.,"2026-12-15"),
+                                    ("BANKNIFTY",64600.,100.,"2026-12-29")):
+        for side in ("CE","PE"):
+            direction = "BULLISH" if side=="CE" else "BEARISH"
+            old_strike = base-step if side=="CE" else base+step
+            candidate = AlertCandidate("IV_VOLUME_MOMENTUM",symbol,expiry,base,direction,
+                side,AlertState.EARLY_ENTRY,stamp,base,105.,.5,4.,"joint")
+            roster,live,history = {},{},{}
+            for strike in (old_strike,base):
+                token = f"{strike}-{side}"
+                roster[strike] = {side:token}
+                rows=[]
+                volumes = (100,110,150,160) if strike==old_strike else (100,110,120,160)
+                for i,volume in enumerate(volumes):
+                    ts=stamp-(3-i)*ns
+                    premium = 105. if (i>=2 if strike==old_strike else i==3) else 100.
+                    rows.append(OptionObservation(token,symbol,expiry,strike,side,
+                        ts,ts,ts,base,10.5 if premium>100 else 10.,"BROKER_NATIVE",
+                        premium-1,premium,premium,None,None,volume,"ANGEL_ONE",ts))
+                history[token]=tuple(rows[:3])
+                live[token]=rows[-1]
+            kw=dict(strike_step=step,by_strike=roster,live_rows=live,token_rows=history,
+                    now_ns=stamp,session_start_ns=stamp-60*ns,reference_spot=base)
+            result=strike_migration_evidence(candidate,**kw)
+            assert result["status"]=="OBSERVED_PARTICIPATION_SHIFT"
+            shift=result["transitions"][0]
+            assert (shift["from_strike"],shift["to_strike"])==(old_strike,base)
+            assert (shift["from_moneyness_at_reference"],shift["to_moneyness_at_reference"])==("ITM","NEAR_ATM")
+            assert result["authorization"]=="DIAGNOSTIC_ONLY"
+            # Repeated evaluation clock or a changed spot reference does not
+            # invent a different absolute strike transfer.
+            changed=strike_migration_evidence(candidate,**{**kw,"reference_spot":base+step,"now_ns":stamp+ns})
+            assert [(x["from_strike"],x["to_strike"]) for x in changed["transitions"]]==[(old_strike,base)]
+            # Missing retired leg and cross-session history are unknown.
+            missing=strike_migration_evidence(candidate,**{**kw,"by_strike":{base:roster[base]}})
+            assert missing["status"]=="UNAVAILABLE" and not missing["transitions"]
+            assert strike_migration_evidence(candidate,**{**kw,"session_start_ns":stamp-2*ns})["status"]=="UNAVAILABLE"
+            token=roster[old_strike][side]
+            mismatched={**live,token:replace(live[token],expiry="2027-01-26")}
+            assert not strike_migration_evidence(candidate,**{**kw,"live_rows":mismatched})["transitions"]

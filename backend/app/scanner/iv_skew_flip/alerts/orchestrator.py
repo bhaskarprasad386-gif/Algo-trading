@@ -10,7 +10,7 @@ from .data_adapter import contract_identity, option_observation
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
-from .strike_participation import adjacent_strike_evidence
+from .strike_participation import adjacent_strike_evidence, strike_migration_evidence
 from ..futures_context import (directional_alignment, unavailable_context,
                                combined_alert_decision, combined_directional_evidence)
 
@@ -282,8 +282,13 @@ class IVEarlyEntryAlertEngine:
                         breadth = adjacent_strike_evidence(candidate, strike_step=strike_step,
                             by_strike=by_strike, live_rows=live_rows, token_rows=token_rows,
                             now_ns=now_ns)
+                        migration = strike_migration_evidence(candidate, strike_step=strike_step,
+                            by_strike=by_strike, live_rows=live_rows, token_rows=token_rows,
+                            now_ns=now_ns, session_start_ns=window[1] if window else None,
+                            reference_spot=live_spot_price)
                         candidate = replace(candidate, metadata={**candidate.metadata,
-                            "adjacent_strike_participation": breadth})
+                            "adjacent_strike_participation": breadth,
+                            "strike_pressure_migration": migration})
                     candidates.append(candidate)
                 elif result.reasons:
                     reasons.extend(result.reasons)

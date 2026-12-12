@@ -745,3 +745,19 @@ nonoverlapping evidence does not delay or veto an otherwise qualified
 entry. This uses only existing in-memory observations, not a new feed,
 history lookup, or independent trade authorization. It does not establish
 institutional flow, strike migration across time, or calibrated accuracy.
+
+
+## Adjacent strike participation migration
+
+Qualified joint entries now carry a separate migration diagnostic using four
+distinct existing source observations (three prior and current) per active
+same-side leg. Both adjacent legs must have same-session and same-expiry
+identity-valid histories, and both comparison intervals must overlap.
+A sampled shift is reported when one previously confirmed leg loses actual
+volume/premium confirmation and the other gains it. Missing history, retired
+legs and quote spread deterioration alone cannot establish a transfer.
+Moneyness uses the same evaluation spot reference for both absolute strikes;
+ATM rotation alone does not establish migration. No persisted tracker,
+additional history query, live gate, score or new broker request. These
+observations do not prove a trader transferred positions, or measure all
+pre-entry/reversal transitions; only qualified joint candidates are enriched.
