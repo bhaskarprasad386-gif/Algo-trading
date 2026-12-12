@@ -714,3 +714,20 @@ compared as same-level depth; book-only changes without volume are separate.
 No new gate, score, history window, broker request or alert authority is
 introduced. Existing joint-entry depletion and other conditions remain
 mandatory, and native fallback is unchanged.
+
+
+## Joint-entry opposite-option counterflow guard
+
+A qualifying joint early IV/Futures momentum candidate now inspects the
+opposite same-strike option's actual sampled premium and source-interval
+volume rate. A conflict needs overlapping observed change intervals,
+at least 2.5x the opposite leg's own prior rate, rising LTP at/through the
+previous ask and above current bid, supportive quotes, existing 2x spread
+quality and relative premium progress at least as strong as the target.
+This provisional conservative guard applies only to otherwise qualified
+joint candidates; explicit conflict is WATCH, including the short joint
+lane. Missing/ambiguous opposite participation is not a veto. Standalone
+native IV and OI-wall rules are unchanged. Interval overlap is evidence
+attribution, not a maximum tick age or arrival-time limit. Sampled trade
+direction is inference, not execution-side proof; forward replay is
+required to establish effects on false alerts and missed moves.

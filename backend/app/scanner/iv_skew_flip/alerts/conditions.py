@@ -118,6 +118,50 @@ def _established_breakout(bars: Sequence[SpotBar], direction: str,
             "breakout_bar_timestamps_ns": [b.timestamp_ns for b in bars[-2:]]}
 
 
+def _opposite_trade_evidence(target_previous, target_live, opposite_history, opposite_live):
+    """Bounded same-strike counterflow inference using actual source intervals.
+
+    No maximum age or pair-skew restriction. Overlap is needed only to call
+    two changes competing evidence, never to accept an otherwise valid tick.
+    Reuse the existing 2.5x participation and 2x spread-quality conventions.
+    """
+    a, b = opposite_history[-2:]
+    z = opposite_live
+    result = {"status": "UNAVAILABLE", "conflict": False,
+              "opposite_option_type": z.option_type,
+              "provenance": "SAMPLED_TRADE_INFERENCE_NOT_AGGRESSOR_PROOF"}
+    if (not all(type(row.volume) is int and row.volume >= 0 for row in (a,b,z))
+            or not all(_positive(row.ltp) for row in (b,z,target_previous,target_live))):
+        return result
+    baseline_volume = b.volume-a.volume
+    baseline_interval = b.source_timestamp_ns-a.source_timestamp_ns
+    current_volume = z.volume-b.volume
+    current_interval = z.source_timestamp_ns-b.source_timestamp_ns
+    if (baseline_volume <= 0 or baseline_interval <= 0
+            or current_interval <= 0 or current_volume < 0):
+        return result
+    overlap = (max(b.source_timestamp_ns,target_previous.source_timestamp_ns)
+               < min(z.source_timestamp_ns,target_live.source_timestamp_ns))
+    ratio = (current_volume*baseline_interval)/(baseline_volume*current_interval)
+    opposite_return = (z.ltp-b.ltp)/b.ltp
+    target_return = (target_live.ltp-target_previous.ltp)/target_previous.ltp
+    checks = {
+        "overlapping_observed_changes": overlap,
+        "volume_rate_expansion": ratio >= 2.5,
+        "rising_traded_premium": z.ltp > b.ltp and z.ltp >= b.ask and z.ltp > z.bid,
+        "supportive_quotes": z.ask > b.ask and z.bid >= b.bid,
+        "spread_quality": 0 < z.ask-z.bid <= 2*(b.ask-b.bid) and b.ask > b.bid,
+        "relative_premium_progress": opposite_return >= target_return > 0,
+    }
+    conflict = all(checks.values())
+    return {**result, "status": "OPPOSING_PARTICIPATION" if conflict else "NO_CONFIRMED_CONFLICT",
+            "conflict": conflict, "checks": checks,
+            "opposite_volume_increment": current_volume, "opposite_volume_rate_ratio": ratio,
+            "opposite_premium_return": opposite_return, "target_premium_return": target_return,
+            "opposite_source_interval_ns": [b.source_timestamp_ns,z.source_timestamp_ns],
+            "target_source_interval_ns": [target_previous.source_timestamp_ns,target_live.source_timestamp_ns]}
+
+
 def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], underlying: str = "NIFTY", max_consolidation_points: float = 55.0, spot_sync_tolerance_points: float = 5.0,
                          ce: Sequence[OptionObservation], pe: Sequence[OptionObservation],
                          target: Sequence[OptionObservation], direction: str,
@@ -151,7 +195,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
             live_ce=live_ce, live_pe=live_pe, live_target=live_target,
             current_spot=current_spot, current_spot_timestamp_ns=current_spot_timestamp_ns,
             early_futures=early_futures, _short_joint=True)
-        if short.candidate is not None:
+        if short.candidate is not None or short.reasons == ("JOINT_OPPOSITE_OPTION_PARTICIPATION",):
             return short
     min_bars = 2 if _short_joint else 15
     target_count = 2 if _short_joint else 4
@@ -298,6 +342,13 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         and tgt[-1].ask > tgt[-1].bid
         and live_target.ask-live_target.bid <= 2*(tgt[-1].ask-tgt[-1].bid)
     )
+    counterflow = None
+    if joint_early:
+        counterflow = _opposite_trade_evidence(tgt[-1], live_target, opposite[0], opposite[1])
+        if counterflow["conflict"]:
+            # Do not turn an explicitly conflicted joint candidate into a
+            # native fallback simply because OI happened to qualify as well.
+            return StrategyEvaluation(AlertState.WATCH, reasons=("JOINT_OPPOSITE_OPTION_PARTICIPATION",))
     if _short_joint and not joint_early:
         return StrategyEvaluation(AlertState.WATCH, reasons=("SHORT_JOINT_TRADE_EVIDENCE_MISSING",))
     if oi_pending and not joint_early:
@@ -360,6 +411,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
             },
             **({"short_joint_geometry": "OBSERVED_SPOT_BARS_V1"} if _short_joint else {}),
             **({"joint_early_pressure": early_futures,
+                "opposite_option_participation": counterflow,
                 "option_trade_evidence": {"previous_ltp": tgt[-1].ltp,
                     "live_ltp": live_target.ltp, "previous_ask": tgt[-1].ask,
                     "current_bid": live_target.bid, "current_ask": live_target.ask,

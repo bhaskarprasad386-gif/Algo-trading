@@ -326,7 +326,7 @@ def test_joint_early_pressure_replay_without_price_breakout(symbol,base,expiry,s
 ])
 @pytest.mark.parametrize("side", ["CE","PE"])
 @pytest.mark.parametrize("joint", [False,True])
-@pytest.mark.parametrize("touch_conflict", [None, "FUTURES", "OPTION"])
+@pytest.mark.parametrize("touch_conflict", [None, "FUTURES", "OPTION", "OPPOSITE", "OPPOSITE_BOOK_ONLY"])
 def test_short_joint_path_admits_before_fifteen_spot_bars(symbol,base,expiry,side,joint,touch_conflict):
     from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
     from types import SimpleNamespace
@@ -340,6 +340,9 @@ def test_short_joint_path_admits_before_fifteen_spot_bars(symbol,base,expiry,sid
                    oi=None, oi_timestamp_ns=None)
         if wanted and touch_conflict == "OPTION":
             row.update(bid=105, ask=106)  # LTP at new bid, despite crossing prior ask
+        if not wanted and touch_conflict in {"OPPOSITE", "OPPOSITE_BOOK_ONLY"}:
+            row.update(bid=106, ask=107, ltp=107,
+                       volume=220 if touch_conflict=="OPPOSITE" else 120)
     end=last["now_ns"]
     if joint:
         engine=FuturesPositioningContext()
@@ -365,9 +368,11 @@ def test_short_joint_path_admits_before_fifteen_spot_bars(symbol,base,expiry,sid
         assert evidence["checks_by_direction"][direction]["trade_at_previous_touch"]
         assert evidence["checks_by_direction"][direction]["trade_not_at_opposite_current_touch"] == (touch_conflict!="FUTURES")
     report=replay_frames(rows,research_candidates=True)
-    qualifies = joint and touch_conflict is None
+    qualifies = joint and touch_conflict in {None, "OPPOSITE_BOOK_ONLY"}
     assert report["private_outbox_rows"]==int(qualifies)
     assert report["telegram_sent"]==0
+    if joint and touch_conflict=="OPPOSITE":
+        assert report["indices"][symbol]["reasons"]["IV_VOLUME_MOMENTUM:JOINT_OPPOSITE_OPTION_PARTICIPATION"]>=1
     if qualifies:
         expected="BULLISH" if side=="CE" else "BEARISH"
         assert report["indices"][symbol]["accepted"]["IV_VOLUME_MOMENTUM:"+expected]==1
@@ -454,3 +459,22 @@ def test_observed_move_audit_counts_both_directions_and_exact_crossing():
     result=observed_move_audit({"NIFTY":[],"BANKNIFTY":tape},refs,barrier_bps=10)
     assert [m["matching_status"] for m in result["moves"]]==["AT_CROSSING","NO_MATCHED_ALERT"]
     assert result["indices"]["BANKNIFTY"]["observed_crossings"]==2
+
+
+def test_opposite_counterflow_requires_observed_interval_overlap_and_normalized_volume():
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts.conditions import _opposite_trade_evidence
+    raw=list(frames("NIFTY",25900.0,"2026-12-15"))[:3]
+    a,b,z=[OptionObservation(**r["live_samples"][1]) for r in raw]
+    p,q=[OptionObservation(**r["live_samples"][0]) for r in raw[1:3]]
+    q=replace(q,ltp=105.,bid=104.,ask=105.)
+    z=replace(z,ltp=107.,bid=106.,ask=107.,volume=220)
+    assert _opposite_trade_evidence(p,q,(a,b),z)["conflict"]
+    # Same raw increment over a much longer interval is not the same rate.
+    slow=replace(z,source_timestamp_ns=z.source_timestamp_ns+600*NS)
+    result=_opposite_trade_evidence(p,q,(a,b),slow)
+    assert not result["conflict"] and not result["checks"]["volume_rate_expansion"]
+    # Shift the entire opposing source interval earlier, preserving its rate.
+    old=[replace(r,source_timestamp_ns=r.source_timestamp_ns-180*NS) for r in (a,b,z)]
+    result=_opposite_trade_evidence(p,q,old[:2],old[2])
+    assert not result["conflict"] and not result["checks"]["overlapping_observed_changes"]
