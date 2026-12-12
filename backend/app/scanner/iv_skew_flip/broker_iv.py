@@ -49,6 +49,7 @@ class AngelOneBrokerIVCache:
         self.clock_ns = clock_ns
         self._lock = RLock()
         self._stop = Event()
+        self._scheduler_wakeup = Event()
         self._thread: Thread | None = None
         self._universes: dict[str, Any] = {}
         self._roster_generation: dict[str, int] = {}
@@ -160,12 +161,16 @@ class AngelOneBrokerIVCache:
             elif previous_universe != universe:
                 # The old in-flight request is fenced by the universe check.
                 self._status[key]["request_in_flight"] = False
+            # Roster changes recompute deadlines, never bypass an existing
+            # same-expiry request reservation.
+            self._scheduler_wakeup.set()
 
     def start(self) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._scheduler_wakeup.clear()
             self._thread = Thread(target=self._run, name="iv-angelone-greeks-rest", daemon=True)
             self._thread.start()
 
@@ -325,27 +330,44 @@ class AngelOneBrokerIVCache:
                 if self._cache.get(key) is value:
                     self._cache[key] = replace(value, capture_digest=digest)
 
+    def _reserve_next_request(self):
+        """Select one due request using its actual monotonic start reservation.
+
+        One worker remains the sole REST owner. Oldest due work wins, even
+        when a previous index request consumed most of the cadence interval.
+        No fixed polling, parallel HTTP, or catch-up bursts per expiry.
+        """
+        with self._lock:
+            self._scheduler_wakeup.clear()
+            if self._stop.is_set():
+                return None, None
+            now = monotonic()
+            choices = []
+            for stream_id, universe in self._universes.items():
+                key = (str(universe.underlying).upper(), str(universe.expiry))
+                last = self._last_fetch.get(key)
+                due = float("-inf") if last is None else last + self.interval_seconds
+                choices.append((due, stream_id, universe, key))
+            if not choices:
+                return None, None
+            due, stream_id, universe, key = min(choices, key=lambda item: (item[0], item[1]))
+            if due > now:
+                return None, due-now
+            self._last_fetch[key] = now
+            generation = self._roster_generation[stream_id]
+            return (stream_id, universe, generation), 0.0
+
     def _run(self) -> None:
         while not self._stop.is_set():
-            with self._lock:
-                universes = tuple((key, universe, self._roster_generation[key])
-                                  for key, universe in self._universes.items())
-            now = monotonic()
-            for stream_id, universe, generation in universes:
-                if self._stop.is_set():
-                    break
-                key = (str(universe.underlying).upper(), str(universe.expiry))
-                with self._lock:
-                    if generation != self._roster_generation.get(stream_id):
-                        continue
-                    due = key not in self._last_fetch or now - self._last_fetch[key] >= self.interval_seconds
-                    if due:
-                        # Reserve before network I/O: one worker means one
-                        # in-flight request per key and no overlapping retries.
-                        self._last_fetch[key] = now
-                if due:
-                    self._fetch(stream_id, universe, generation)
-            self._stop.wait(1.0)
+            request, delay = self._reserve_next_request()
+            if self._stop.is_set():
+                break
+            if request is not None:
+                self._fetch(*request)
+            else:
+                # Clear occurs under the same lock as roster publication.
+                # A changed roster or stop therefore cannot lose a wakeup.
+                self._scheduler_wakeup.wait(delay)
 
     def enrich(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...] | None:
         from dataclasses import replace
@@ -468,6 +490,7 @@ class AngelOneBrokerIVCache:
             "status": "RUNNING" if alive else "STOPPED",
             "source": "ANGEL_ONE_OPTION_GREEKS",
             "cadence_seconds": self.interval_seconds,
+            "scheduler_policy": "MONOTONIC_DEADLINE_OLDEST_DUE_SERIAL",
             "max_age_seconds": self.max_age_ns / 1_000_000_000,
             "fresh_cached_contracts": fresh,
             "chains": statuses,
@@ -477,6 +500,7 @@ class AngelOneBrokerIVCache:
 
     def stop(self, timeout_seconds: float = 3.0) -> None:
         self._stop.set()
+        self._scheduler_wakeup.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=max(0.0, timeout_seconds))

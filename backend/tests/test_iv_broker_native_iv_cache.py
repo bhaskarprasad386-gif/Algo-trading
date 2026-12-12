@@ -716,3 +716,52 @@ def test_native_iv_capture_timing_is_observational_and_tracks_completed_requests
     assert chain["capture_timestamp_provenance"]=="LOCAL_REST_RESPONSE_CAPTURE_NOT_EXCHANGE_TIME"
     assert len(client.calls)==2
     assert cache.enrich("NIFTY_WEEKLY",live_quotes(universe,clock[0]),clock[0]+180_000_000_000) is not None
+
+
+def test_native_iv_scheduler_reserves_actual_start_and_preserves_cadence(monkeypatch):
+    from dataclasses import replace
+    import app.scanner.iv_skew_flip.broker_iv as module
+
+    clock=[100.0]
+    monkeypatch.setattr(module,"monotonic",lambda:clock[0])
+    universe=make_universe()
+    other=replace(universe,underlying="BANKNIFTY",expiry_type="MONTHLY")
+    cache=AngelOneBrokerIVCache(client=FakeGreeksClient([]),interval_seconds=30)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache.set_universe("BANKNIFTY_MONTHLY",other)
+    first,_=cache._reserve_next_request()
+    assert first[0]=="BANKNIFTY_MONTHLY"
+    clock[0]=108.0  # first REST request took eight seconds
+    second,_=cache._reserve_next_request()
+    assert second[0]=="NIFTY_WEEKLY"
+    assert cache._last_fetch[("NIFTY",universe.expiry)]==108.0
+    clock[0]=129.5
+    assert cache._reserve_next_request()==(None,0.5)
+    clock[0]=130.0
+    third,_=cache._reserve_next_request()
+    assert third[0]=="BANKNIFTY_MONTHLY"
+    assert cache._reserve_next_request()==(None,8.0)
+    clock[0]=138.0
+    fourth,_=cache._reserve_next_request()
+    assert fourth[0]=="NIFTY_WEEKLY"
+
+
+def test_native_iv_scheduler_roster_wakeup_does_not_reset_same_expiry_budget(monkeypatch):
+    from dataclasses import replace
+    import app.scanner.iv_skew_flip.broker_iv as module
+
+    monkeypatch.setattr(module,"monotonic",lambda:100.0)
+    universe=make_universe()
+    cache=AngelOneBrokerIVCache(client=FakeGreeksClient([]))
+    assert cache._reserve_next_request()==(None,None)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    assert cache._scheduler_wakeup.is_set()
+    request,_=cache._reserve_next_request()
+    assert request[0]=="NIFTY_WEEKLY"
+    assert not cache._scheduler_wakeup.is_set()
+    cache.set_universe("NIFTY_WEEKLY",replace(universe,atm_strike=26100.0))
+    assert cache._scheduler_wakeup.is_set()
+    assert cache._reserve_next_request()==(None,30.0)
+    cache.stop()
+    assert cache._scheduler_wakeup.is_set()
+    assert cache._reserve_next_request()==(None,None)
