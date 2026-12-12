@@ -1,6 +1,7 @@
 """Read-only futures positioning/basis evidence for IV alerts.
 
-Two bounded index states; no feed ownership, storage, I/O or trading gate.
+Two bounded index states; no feed ownership, storage or I/O.
+Combined pressure can veto an otherwise qualified IV alert, never create one.
 Price/OI inference uses observed changed OI snapshots, not a fabricated
 exchange OI update time. Basis pairs can be asynchronous; skew is diagnostic.
 """
@@ -39,7 +40,7 @@ class FuturesPositioningContext:
         self._states = {}
         self._flow_states = {}
 
-    def _market_flow(self, underlying, identity, stamp, price, quote):
+    def _market_flow(self, underlying, identity, stamp, price, quote, spot, now_ns):
         """Constant-space sampled quote evidence; no execution-flow inference.
 
         Volume is cumulative session volume. Rate uses actual observed source
@@ -55,7 +56,9 @@ class FuturesPositioningContext:
         ask = _bounded_number(quote.get("ask"), positive=True)
         bq = _bounded_number(quote.get("bid_qty"))
         aq = _bounded_number(quote.get("ask_qty"))
-        key = (price, volume, bid, ask, bq, aq)
+        oi = quote.get("oi")
+        oi = oi if type(oi) is int and 0 < oi <= 10**15 else None
+        key = (price, volume, bid, ask, bq, aq, oi)
         if prior is not None and stamp <= prior["stamp"]:
             if stamp == prior["stamp"] and key == prior["key"]:
                 return prior["result"]
@@ -86,8 +89,21 @@ class FuturesPositioningContext:
                         rate_ratio = rate / previous_rate
                 else:
                     volume_status = "CUMULATIVE_RESET"
+        spot_stamp = getattr(spot, "timestamp_ns", None)
+        spot_price = _bounded_number(getattr(spot, "price", None), positive=True)
+        if (type(spot_stamp) is not int or not 0 < spot_stamp <= now_ns
+                or _day(spot_stamp) != identity[2] or spot_price is None):
+            spot_stamp = spot_price = None
+        observation = {"source_timestamp_ns": stamp, "observed_at_ns": now_ns,
+                       "price": price, "volume": volume, "oi": oi,
+                       "bid": bid, "ask": ask, "bid_qty": bq, "ask_qty": aq,
+                       "spot_timestamp_ns": spot_stamp, "spot_price": spot_price}
+        # Four actual distinct source observations; do not synthesize samples
+        # on repeated IV evaluation. No elapsed-time or quote-age threshold.
+        points = (*prior["result"]["decision_points"][-3:], observation) if prior else (observation,)
         result = {
             "status": "OBSERVED", "source_timestamp_ns": stamp,
+            "decision_points": points,
             "previous_source_timestamp_ns": prior["stamp"] if prior is not None else None,
             "source_interval_seconds": elapsed, "price_change_points": price_delta,
             "cumulative_volume": volume, "volume_status": volume_status,
@@ -123,10 +139,14 @@ class FuturesPositioningContext:
             self._states.pop(underlying,None)
         if prior is not None and stamp<prior["latest_stamp"]:
             return unavailable_context("FUTURE_SOURCE_ORDER_REGRESSION")
-        flow = self._market_flow(underlying, identity, stamp, price, quote)
+        if prior is not None and stamp == prior["latest_stamp"] and (price,oi)!=(prior["latest_price"],prior["latest_oi"]):
+            return unavailable_context("AMBIGUOUS_FUTURE_SOURCE_ID")
+        flow = self._market_flow(underlying, identity, stamp, price, quote, spot, now_ns)
         if type(oi) is not int or oi<=0:
             self._states.pop(underlying,None)
-            return {**unavailable_context("FUTURES_OI_UNAVAILABLE"), "market_flow": flow}
+            return {**unavailable_context("FUTURES_OI_UNAVAILABLE"), "market_flow": flow,
+                    "underlying": underlying, "future_token": str(token),
+                    "future_expiry": expiry, "session_date": identity[2]}
         spot_stamp=getattr(spot,"timestamp_ns",None)
         spot_price=getattr(spot,"price",None)
         pair_valid=(type(spot_stamp) is int and 0<spot_stamp<=now_ns
@@ -184,3 +204,128 @@ def directional_alignment(context,direction):
     return {"label":label,"positioning_direction":side,"basis_direction":basis_side,
             "evidence_status":context.get("status"),"authorization":"SHADOW_ONLY",
             "signals_allowed":False}
+
+
+# Provisional, explicit engineering policy, not calibrated accuracy claims.
+# Four bps is about 10 NIFTY points at 25,000, scaled for BANKNIFTY.
+COMBINED_POLICY = "IV_FUTURES_CONSENSUS_V1"
+MOVE_NOISE_BPS = 4.0
+MIN_VOLUME_RATE_RATIO = 1.2
+MIN_BOOK_IMBALANCE = 0.2
+MAX_SPREAD_MULTIPLE = 2.0
+
+
+def combined_directional_evidence(context, *, underlying, now_ns, spot_price, spot_stamp):
+    """Recompute a bounded futures consensus from raw point-in-time evidence.
+
+    Positive confirmation/veto requires directional price participation, book
+    persistence, reasonable spreads and aligned basis. Changed OI gives
+    positioning context; missing/unchanged OI never forces a wait.
+    Ambiguous/missing data and mixed evidence defer to native IV conditions.
+    This function cannot create an alert or resolve competing native signals.
+    """
+    result = {"policy": COMBINED_POLICY, "label": "UNAVAILABLE", "direction": None}
+    flow = context.get("market_flow") or {}
+    points = flow.get("decision_points")
+    try:
+        day = _day(now_ns)
+        if (context.get("underlying") != underlying or context.get("session_date") != day
+                or not isinstance(context.get("future_token"), str) or not context["future_token"]
+                or not isinstance(context.get("future_expiry"), str)
+                or datetime.strptime(context["future_expiry"], "%Y-%m-%d").date().isoformat() != context["future_expiry"]
+                or context["future_expiry"] < day or flow.get("status") != "OBSERVED"
+                or not isinstance(points, (tuple, list)) or len(points) != 4):
+            return result
+        stamps, seen, prices, volumes, spreads, books, spots, spot_stamps, ois = ([] for _ in range(9))
+        for p in points:
+            ts, observed = p["source_timestamp_ns"], p["observed_at_ns"]
+            ss, sp = p["spot_timestamp_ns"], p["spot_price"]
+            if (type(ts) is not int or type(observed) is not int or not 0 < ts <= observed <= now_ns
+                    or _day(ts) != day or _day(observed) != day
+                    or type(ss) is not int or not 0 < ss <= observed or _day(ss) != day):
+                return result
+            price, sp, bid, ask = (_bounded_number(v, positive=True) for v in
+                                  (p["price"], sp, p["bid"], p["ask"]))
+            bq, aq = (_bounded_number(p[k]) for k in ("bid_qty", "ask_qty"))
+            vol, oi = p["volume"], p.get("oi")
+            if (any(v is None for v in (price, sp, bid, ask, bq, aq))
+                    or ask < bid or bq + aq <= 0
+                    or type(vol) is not int or not 0 <= vol <= 10**15
+                    or (oi is not None and (type(oi) is not int or not 0 < oi <= 10**15))):
+                return result
+            stamps.append(ts); seen.append(observed); prices.append(price); volumes.append(vol)
+            spreads.append(ask-bid); books.append((bq-aq)/(bq+aq))
+            spots.append(sp); spot_stamps.append(ss); ois.append(oi)
+        if (any(b <= a for a,b in zip(stamps,stamps[1:]))
+                or any(b < a for a,b in zip(seen,seen[1:]))
+                or any(b < a for a,b in zip(spot_stamps,spot_stamps[1:]))
+                or any(a == b and x != y for a,b,x,y in zip(spot_stamps,spot_stamps[1:],spots,spots[1:]))
+                or any(b < a for a,b in zip(volumes,volumes[1:]))
+                or flow.get("source_timestamp_ns") != stamps[-1]):
+            return result
+        latest = context.get("latest")
+        if latest is not None and (latest.get("future_timestamp_ns") != stamps[-1]
+                or latest.get("future_price") != prices[-1] or latest.get("oi") != ois[-1]):
+            return result
+        # Require a causal current spot, not a maximum age or pair-skew gate.
+        current_spot = _bounded_number(spot_price, positive=True)
+        if (current_spot is None or type(spot_stamp) is not int
+                or not spot_stamps[-1] <= spot_stamp <= now_ns
+                or _day(spot_stamp) != day
+                or (spot_stamp == spot_stamps[-1] and current_spot != spots[-1])):
+            return result
+        baseline_rate = (volumes[1]-volumes[0])*NS/(stamps[1]-stamps[0])
+        recent_rate = (volumes[3]-volumes[1])*NS/(stamps[3]-stamps[1])
+        rate_ratio = recent_rate/baseline_rate if baseline_rate > 0 else None
+        dp = prices[3]-prices[1]
+        move_bps = dp/prices[1]*10000
+        sign = 1 if dp > 0 else -1 if dp < 0 else 0
+        side = "BULLISH" if sign > 0 else "BEARISH" if sign < 0 else None
+        basis_delta = ((prices[3]-spots[3])-(prices[1]-spots[1])
+                       if spot_stamps[3] > spot_stamps[1] else None)
+        # Most recent observed changed OI, not a reused old OI anchor.
+        oi_delta = None
+        positioning = None
+        oi_side = None
+        for i in (3, 2):
+            if ois[i] is not None and ois[i-1] is not None and ois[i] != ois[i-1]:
+                oi_delta = ois[i]-ois[i-1]
+                pdelta = prices[i]-prices[i-1]
+                if pdelta > 0:
+                    positioning = "LONG_BUILD_UP" if oi_delta > 0 else "SHORT_COVERING"
+                    oi_side = "BULLISH"
+                elif pdelta < 0:
+                    positioning = "SHORT_BUILD_UP" if oi_delta > 0 else "LONG_UNWINDING"
+                    oi_side = "BEARISH"
+                else:
+                    positioning = "PRICE_FLAT"
+                break
+        depth_aligned = sign != 0 and all(sign*b >= MIN_BOOK_IMBALANCE for b in books[-2:])
+        spread_ok = spreads[1] > 0 and max(spreads[-2:]) <= MAX_SPREAD_MULTIPLE*spreads[1]
+        spot_reversal = sign*(current_spot-spots[3])/spots[3]*10000 < -MOVE_NOISE_BPS
+        checks = {"material_price_move": abs(move_bps) > MOVE_NOISE_BPS,
+                  "price_persistence": sign != 0 and all(sign*(prices[i]-prices[i-1]) > 0 for i in (2,3)),
+                  "volume_expansion": rate_ratio is not None and rate_ratio >= MIN_VOLUME_RATE_RATIO,
+                  "depth_persistence": depth_aligned, "spread_quality": spread_ok,
+                  "basis_alignment": basis_delta is not None and sign*basis_delta > 0,
+                  "oi_compatible": oi_side is None or oi_side == side,
+                  "no_material_spot_reversal": not spot_reversal}
+        result.update({"label": "MIXED", "price_change_points": dp, "price_change_bps": move_bps,
+                       "volume_rate_ratio": rate_ratio, "volume_increment": volumes[3]-volumes[1],
+                       "book_imbalance": books[-1], "spread_points": spreads[-1],
+                       "spread_change_points": spreads[-1]-spreads[1],
+                       "basis_change_points": basis_delta, "oi_change": oi_delta,
+                       "positioning": positioning, "checks": checks,
+                       "source_timestamp_ns": stamps[-1]})
+        if all(checks.values()):
+            result.update(label="STRONG", direction=side)
+        return result
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+        return result
+
+
+def combined_alert_decision(context, *, underlying, now_ns, spot_price, spot_stamp, direction):
+    evidence = combined_directional_evidence(context, underlying=underlying, now_ns=now_ns,
+                                             spot_price=spot_price, spot_stamp=spot_stamp)
+    label = ("ALIGNED" if evidence["direction"] == direction else "OPPOSED") if evidence["label"] == "STRONG" else evidence["label"]
+    return {**evidence, "label": label, "blocks_alert": label == "OPPOSED"}

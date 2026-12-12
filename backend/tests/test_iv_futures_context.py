@@ -109,3 +109,53 @@ def test_flow_rollover_and_index_isolation():
     assert flow_update(engine, 1, volume=200, symbol="BANKNIFTY")["market_flow"]["volume_increment"] is None
     assert flow_update(engine, 2, volume=250, token="202")["market_flow"]["volume_increment"] is None
     assert flow_update(engine, 3, volume=270, token="202")["market_flow"]["volume_increment"] == 20
+
+
+def consensus(engine, *, sign=1, symbol="NIFTY", oi_missing=False, small=False,
+              wide=False, bad_volume=False, mixed_book=False):
+    base = 64600 if symbol == "BANKNIFTY" else 25900
+    move = 5 if small else (16 if symbol == "BANKNIFTY" else 7)
+    for i, volume in enumerate((100, 110, 140, 180)):
+        price = base+sign*move*i
+        stamp = START+i*NS
+        result = engine.update(underlying=symbol, token="101", expiry="2026-12-29",
+            quote={"underlying":symbol, "expiry":"2026-12-29", "timestamp_ns":stamp,
+                   "price":price, "volume":100 if bad_volume else volume,
+                   "oi":None if oi_missing else 1000-i*10,
+                   "bid":price-(10 if wide and i==3 else 1),
+                   "ask":price+(10 if wide and i==3 else 1),
+                   "bid_qty":75 if sign>0 and not mixed_book or sign<0 and mixed_book else 25,
+                   "ask_qty":25 if sign>0 and not mixed_book or sign<0 and mixed_book else 75},
+            spot=SimpleNamespace(price=base, timestamp_ns=stamp), now_ns=stamp)
+    return result, base
+
+
+def test_combined_futures_active_decision_both_indices_and_missing_oi():
+    from app.scanner.iv_skew_flip.futures_context import combined_alert_decision
+    for symbol in ("NIFTY", "BANKNIFTY"):
+        for sign in (-1, 1):
+            for missing in (False, True):
+                context, base = consensus(FuturesPositioningContext(), sign=sign,
+                                          symbol=symbol, oi_missing=missing)
+                args=dict(underlying=symbol, now_ns=START+100*NS,
+                          spot_price=base, spot_stamp=START+3*NS)
+                direction="BULLISH" if sign>0 else "BEARISH"
+                aligned=combined_alert_decision(context, direction=direction, **args)
+                opposed=combined_alert_decision(context, direction="BEARISH" if sign>0 else "BULLISH", **args)
+                assert aligned["label"]=="ALIGNED" and not aligned["blocks_alert"]
+                assert opposed["label"]=="OPPOSED" and opposed["blocks_alert"]
+                assert aligned["positioning"] == (None if missing else "SHORT_COVERING" if sign>0 else "LONG_UNWINDING")
+
+
+def test_combined_futures_noise_liquidity_and_mixed_fallback():
+    from app.scanner.iv_skew_flip.futures_context import combined_alert_decision
+    for variant in ({"small":True}, {"wide":True}, {"bad_volume":True}, {"mixed_book":True}):
+        context, base = consensus(FuturesPositioningContext(), **variant)
+        result=combined_alert_decision(context, underlying="NIFTY", now_ns=START+3*NS,
+                                      spot_price=base, spot_stamp=START+3*NS, direction="BEARISH")
+        assert not result["blocks_alert"] and result["label"] == "MIXED"
+    context, base = consensus(FuturesPositioningContext())
+    context["market_flow"]["decision_points"][-1]["observed_at_ns"]=START+10*NS
+    result=combined_alert_decision(context, underlying="NIFTY", now_ns=START+3*NS,
+                                  spot_price=base, spot_stamp=START+3*NS, direction="BEARISH")
+    assert result["label"] == "UNAVAILABLE" and not result["blocks_alert"]

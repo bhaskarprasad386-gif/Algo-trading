@@ -10,7 +10,7 @@ from .data_adapter import contract_identity, option_observation
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
-from ..futures_context import directional_alignment, unavailable_context
+from ..futures_context import directional_alignment, unavailable_context, combined_alert_decision
 
 
 def _publication_candidates(candidates, *, now, now_ns, spot_price):
@@ -334,8 +334,24 @@ class IVEarlyEntryAlertEngine:
         directional = {direction: directional_context(structure, direction)
                        for direction in ("BULLISH", "BEARISH")}
         futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
-        futures_directional = {direction: directional_alignment(futures_shadow, direction)
-                               for direction in ("BULLISH","BEARISH")}
+        futures_directional = {
+            direction: {**directional_alignment(futures_shadow, direction),
+                        "combined_decision": combined_alert_decision(
+                            futures_shadow, underlying=underlying, now_ns=now_ns,
+                            spot_price=live_spot_price, spot_stamp=live_spot_stamp,
+                            direction=direction)}
+            for direction in ("BULLISH", "BEARISH")}
+        # A genuine simultaneous native CE/PE conflict remains a conflict.
+        # Futures cannot choose a winner or independently authorize an alert.
+        # Block a single-direction candidate only on strong opposing consensus,
+        # before any cooldown, episode claim or Telegram outbox mutation.
+        directions = {candidate.direction for candidate in candidates}
+        if len(directions) == 1:
+            direction = next(iter(directions))
+            if futures_directional[direction]["combined_decision"]["blocks_alert"]:
+                publication_block = "FUTURES_DIRECTION_CONFLICT"
+                reasons.append(publication_block)
+                candidates = []
         candidates = [replace(candidate, metadata={**candidate.metadata,
                        "futures_positioning_shadow": futures_shadow,
                        "futures_directional_alignment": futures_directional[candidate.direction],

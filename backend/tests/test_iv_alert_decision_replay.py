@@ -246,3 +246,31 @@ def test_shadow_offer_failure_does_not_change_durable_replay_alerts(monkeypatch)
     assert len(calls)==1
     assert report["events"]==baseline["events"]
     assert report["private_outbox_rows"]==baseline["private_outbox_rows"]==1
+
+
+def test_real_iv_publication_uses_combined_futures_before_outbox():
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from types import SimpleNamespace
+    for sign in (-1,1):
+        rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+        end=rows[15]["now_ns"]
+        engine=FuturesPositioningContext()
+        for i, volume in enumerate((100,110,140,180)):
+            stamp=end-(3-i)*NS
+            price=25910+sign*7*i
+            context=engine.update(underlying="NIFTY",token="101",expiry="2026-12-29",
+                quote={"underlying":"NIFTY","expiry":"2026-12-29","timestamp_ns":stamp,
+                       "price":price,"oi":1000-i*10,"volume":volume,
+                       "bid":price-1,"ask":price+1,
+                       "bid_qty":75 if sign>0 else 25,"ask_qty":25 if sign>0 else 75},
+                spot=SimpleNamespace(price=25900.,timestamp_ns=stamp),now_ns=stamp)
+        rows[15]["futures_context"]=context
+        report=replay_frames(rows,research_candidates=True)
+        if sign<0:
+            assert report["private_outbox_rows"]==0
+            assert not report["events"]
+            assert report["qualified_setup_research"]["decisions"]=={"PUBLICATION_BLOCKED":1}
+            assert report["qualified_setup_research"]["rows"][0]["decision_reason"]=="FUTURES_DIRECTION_CONFLICT"
+        else:
+            assert report["private_outbox_rows"]==1 and len(report["events"])==1
+        assert report["telegram_sent"]==0
