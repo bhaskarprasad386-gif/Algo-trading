@@ -46,3 +46,66 @@ def test_rollover_regression_missing_oi_and_index_isolation():
     assert update(engine,7,25021,900,25005,token="202")["status"]=="WARMING"
     assert update(engine,8,25021,None,25005,token="202")["status"]=="FUTURES_OI_UNAVAILABLE"
     assert update(engine,9,25021,800,25005,token="202")["status"]=="WARMING"
+
+
+def flow_update(engine, offset, *, volume=100, price=25010, oi=1000,
+                bid=25009, ask=25011, bq=75, aq=25, token="101",
+                symbol="NIFTY", lag=0):
+    stamp = START + offset * NS
+    return engine.update(underlying=symbol, token=token, expiry="2026-12-29",
+        quote={"underlying":symbol, "expiry":"2026-12-29", "timestamp_ns":stamp,
+               "price":price, "oi":oi, "volume":volume, "bid":bid, "ask":ask,
+               "bid_qty":bq, "ask_qty":aq},
+        spot=SimpleNamespace(price=25000, timestamp_ns=stamp),
+        now_ns=stamp+lag*NS)
+
+
+def test_flow_advances_independently_of_oi_and_keeps_native_authority_off():
+    engine = FuturesPositioningContext()
+    first = flow_update(engine, 0)
+    assert first["market_flow"]["volume_increment"] is None
+    assert first["market_flow"]["book_imbalance"] == .5
+    assert first["market_flow"]["microprice"] == 25010.5
+    assert first["market_flow"]["spread_points"] == 2
+    second = flow_update(engine, 2, volume=140, price=25012)
+    assert second["status"] == "WARMING"
+    assert second["market_flow"]["volume_increment"] == 40
+    assert second["market_flow"]["volume_rate_per_second"] == 20
+    third = flow_update(engine, 6, volume=300, price=25015, lag=20)
+    assert third["market_flow"]["volume_rate_ratio_to_previous_interval"] == 2
+    assert third["market_flow"]["price_change_points"] == 3
+    assert third["signals_allowed"] is False
+    assert directional_alignment(third, "BULLISH")["label"] == "UNAVAILABLE"
+
+
+def test_flow_duplicate_conflicting_and_regressed_source_does_not_advance():
+    engine = FuturesPositioningContext()
+    flow_update(engine, 0)
+    second = flow_update(engine, 2, volume=140)
+    assert flow_update(engine, 2, volume=140)["market_flow"] == second["market_flow"]
+    assert flow_update(engine, 2, volume=150)["market_flow"]["status"] == "AMBIGUOUS_SOURCE_OBSERVATION"
+    assert flow_update(engine, 1)["status"] == "FUTURE_SOURCE_ORDER_REGRESSION"
+    assert flow_update(engine, 3, volume=160)["market_flow"]["volume_increment"] == 20
+
+
+def test_flow_volume_reset_missing_oi_and_invalid_depth_are_nonblocking():
+    engine = FuturesPositioningContext()
+    flow_update(engine, 0)
+    reset = flow_update(engine, 1, volume=10, oi=None, bid=25012, ask=25011)
+    assert reset["status"] == "FUTURES_OI_UNAVAILABLE"
+    assert reset["market_flow"]["volume_status"] == "CUMULATIVE_RESET"
+    assert reset["market_flow"]["volume_increment"] is None
+    assert reset["market_flow"]["spread_points"] is None
+    assert reset["market_flow"]["book_imbalance"] is None
+    missing = flow_update(engine, 2, volume=None, bq=float("nan"), aq=-1)
+    assert missing["market_flow"]["volume_status"] == "MISSING"
+    assert missing["market_flow"]["book_imbalance"] is None
+    assert flow_update(engine, 3, volume=200)["market_flow"]["volume_increment"] is None
+
+
+def test_flow_rollover_and_index_isolation():
+    engine = FuturesPositioningContext()
+    flow_update(engine, 0)
+    assert flow_update(engine, 1, volume=200, symbol="BANKNIFTY")["market_flow"]["volume_increment"] is None
+    assert flow_update(engine, 2, volume=250, token="202")["market_flow"]["volume_increment"] is None
+    assert flow_update(engine, 3, volume=270, token="202")["market_flow"]["volume_increment"] == 20

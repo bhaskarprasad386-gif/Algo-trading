@@ -152,3 +152,23 @@ def test_future_adapter_preserves_real_oi_without_inventing_oi_timestamp():
     assert quotes["101"]["oi_timestamp_provenance"]=="QUOTE_SOURCE_ONLY"
     assert "oi_timestamp_ns" not in quotes["101"]
     assert quotes["202"]["oi"] is None
+
+
+def test_future_adapter_preserves_volume_and_displayed_depth_without_new_subscription():
+    now = 1_800_000_000_000_000_000
+    rows = [{**_row("NIFTY", "101", now - 10_000_000_000),
+             "oi": 1000, "volume": 123456, "bid": 25999.95, "ask": 26000.05,
+             "bid_qty": 75.0, "ask_qty": 25.0},
+            {**_row("BANKNIFTY", "202", now), "volume": True}]
+    runner = FakeSharedRunner(rows, [_descriptor("NIFTY", "101"),
+                                     _descriptor("BANKNIFTY", "202")])
+    adapter = IVSharedRunnerFutureFeedAdapter(shared_runner=runner, clock_ns=lambda: now)
+    adapter.start()
+    snapshot = adapter.snapshot()
+    q = snapshot["quotes"]["101"]
+    assert q["volume"] == 123456 and q["bid"] == 25999.95 and q["ask"] == 26000.05
+    assert q["bid_qty"] == 75.0 and q["ask_qty"] == 25.0
+    assert q["status"] == "LAST_KNOWN"
+    assert snapshot["quotes"]["202"]["volume"] is None
+    assert snapshot["quotes"]["202"]["bid"] is None
+    assert snapshot["owns_subscriptions"] is False
