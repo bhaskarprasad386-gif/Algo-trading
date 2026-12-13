@@ -430,7 +430,29 @@ jobs:
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250
+        # Three independent attempts; every attempt must pass. Preserve failures
+        # for diagnosis rather than accepting a subsequent successful retry.
+        run: |
+          set -o pipefail
+          mkdir -p coarse-admission-evidence
+          failed=0
+          for attempt in 1 2 3; do
+            if python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250 2>&1 | tee "coarse-admission-evidence/attempt-$attempt.log"; then
+              echo "attempt $attempt: PASS"
+            else
+              echo "attempt $attempt: FAIL"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Upload coarse admission repeat evidence
+        if: ${{ !cancelled() && (steps.coarse_microbatch.outcome == 'success' || steps.coarse_microbatch.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coarse-admission-repeat-evidence-${{ github.sha }}
+          path: backend/coarse-admission-evidence/
+          if-no-files-found: error
+          retention-days: 14
       - name: Run sustained two-core mixed ingress with per-instrument durable microbatches
         id: sustained_microbatch
         if: ${{ !cancelled() && (steps.coarse_microbatch.outcome == 'success' || steps.coarse_microbatch.outcome == 'failure') }}

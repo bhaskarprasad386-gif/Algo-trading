@@ -206,7 +206,8 @@ class SharedIndexRecorderProcess:
             "ipc_ack_timeouts": 0,
             "ipc_submission_groups": 0, "ipc_max_submission_group": 0,
         }
-        for phase in ("queue_wait", "send", "receive", "receipt_resolution", "receipt_notification"):
+        for phase in ("queue_wait", "send", "receive", "receipt_resolution", "receipt_notification",
+                      "collection_wait", "post_ack_status_wait", "idle_status_exchange"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"ipc_{phase}_{measure}"] = 0
             if phase != "queue_wait":
@@ -370,11 +371,15 @@ class SharedIndexRecorderProcess:
                         # The child does not add a second collection window.
                         oldest = self._pending[0]
                         deadline = _ipc_collection_deadline(oldest)
-                        while self._pending_records < self._ready_group_target and not self._closing and not self._failed:
+                        if self._pending_records < self._ready_group_target and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
-                            if remaining <= 0:
-                                break
-                            self._condition.wait(remaining)
+                            if remaining > 0:
+                                collect_started, collect_cpu = monotonic_ns(), thread_time_ns()
+                                while remaining > 0 and self._pending_records < self._ready_group_target and not self._closing and not self._failed:
+                                    self._condition.wait(remaining)
+                                    remaining = deadline - monotonic()
+                                self._observe_ipc_locked("collection_wait", monotonic_ns() - collect_started,
+                                                         cpu_ns=thread_time_ns() - collect_cpu)
                         # A descheduled collector must not knowingly send work
                         # whose receipt expired during the collection window.
                         self._check_locked(check_process=False)
@@ -423,6 +428,8 @@ class SharedIndexRecorderProcess:
                             if result[1] is not None:
                                 self._apply_status_locked(result[1])
                         elif command == "status":
+                            self._observe_ipc_locked("idle_status_exchange", send_ns + receive_ns,
+                                                     cpu_ns=send_cpu + receive_cpu)
                             if kind != "status":
                                 raise RuntimeError("invalid recorder status response")
                             self._apply_status_locked(result)
@@ -448,7 +455,13 @@ class SharedIndexRecorderProcess:
                     # Receipts are terminal and lane notifications dispatched.
                     # No condition lock is held while waiting for diagnostics.
                     # Do not issue another command or revive a fenced manifest.
-                    kind, sample = _receive(self._pipe)
+                    status_started, status_cpu = monotonic_ns(), thread_time_ns()
+                    try:
+                        kind, sample = _receive(self._pipe)
+                    finally:
+                        elapsed, cpu_elapsed = monotonic_ns() - status_started, thread_time_ns() - status_cpu
+                        with self._condition:
+                            self._observe_ipc_locked("post_ack_status_wait", elapsed, cpu_ns=cpu_elapsed)
                     with self._condition:
                         self._check_locked(check_process=False)
                         if self._failed:

@@ -745,7 +745,11 @@ def test_post_ack_status_cannot_block_confirmed_receipt_or_bypass_fence(tmp_path
         temporary.replace(release)
         if valid_status:
             assert second.result(3) == (True, None)
-            assert proxy.recorder_snapshot()["ipc_acked"] == 2
+            state = proxy.recorder_snapshot()
+            assert state["ipc_acked"] == 2
+            assert state["ipc_post_ack_status_wait_count"] >= 1
+            assert state["ipc_post_ack_status_wait_total_ns"] > 0
+            assert state["ipc_post_ack_status_wait_cpu_total_ns"] >= 0
         else:
             with pytest.raises(SpoolRecorderError):
                 second.result(3)
@@ -753,6 +757,8 @@ def test_post_ack_status_cannot_block_confirmed_receipt_or_bypass_fence(tmp_path
             assert state["ipc_acked"] == 1
             assert state["ipc_cancelled_before_send"] == 1
             assert state["ipc_uncertain"] == 0
+            assert state["ipc_post_ack_status_wait_count"] == 1
+            assert state["ipc_post_ack_status_wait_total_ns"] > 0
     finally:
         if not release.exists():
             temporary = release.with_suffix(".tmp")
