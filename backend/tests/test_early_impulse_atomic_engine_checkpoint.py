@@ -230,3 +230,106 @@ def test_unselected_proof_page_reuses_worker_bytes_and_idle_never_commits(tmp_pa
         elif worker is not None:worker.close()
         pub.stop()
         journal.close()
+
+
+def test_compact_service_retirement_restore_and_ambiguous_disconnect(tmp_path):
+    """Real Unix socket + real journal; no systemd or live-authority claim."""
+    import os
+    import socket
+    from app.scanner.early_impulse_checkpoint_supervisor import CheckpointRecoverySupervisor
+    from app.scanner.early_impulse_history_service import HistoryServiceClient
+    from tests.test_early_impulse_history_service import listener
+
+    path,mailbox=tmp_path/"service-source.sqlite3",tmp_path/"feed.json"
+    private=tmp_path/"private"
+    private.mkdir()
+    journal=_journal(path)
+    journal.start()
+    pub=FeedProcessSnapshotPublisher(_DataOnlyProjection(),mailbox,journal=journal)
+    supervisors=[]
+    clients=[]
+    servers=[]
+    consumers=[]
+    try:
+        records=[_decode_record(e["record"]) for e in events()[:36]]
+        identities={r.instrument.value:record_identity(r) for r in records}
+        stamp=AdmissionRosterStamp.for_keys("a"*32,1,identities,descriptor_sha256="b"*64)
+        _ingest(journal,[stamp.tag(r) for r in records])
+        assert _wait(lambda:_manifest_sequence(journal)==36)
+        assert pub.publish_once()
+        reader=ExternalFeedReplayReader(path,mailbox)
+        day=datetime.fromtimestamp(BASE//10**9,timezone.utc).astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+        boundary=RecoveryBoundary(reader.proof_page(after_sequence=0,limit=1).stream_id,0,3,stamp,day)
+
+        def checkpoint():
+            return AtomicEngineCheckpoint(private,"service",boundary=boundary,setup=SETUP,identities=identities)
+
+        def open_supervisor(name):
+            directory=tmp_path/name
+            directory.mkdir()
+            sock_path,thread,errors=listener(directory)
+            servers.append((thread,errors))
+            def transport():
+                client=HistoryServiceClient(path=sock_path,expected_uid=os.getuid(),timeout=2.)
+                clients.append(client)
+                return client
+            def consumer(client):
+                result=AtomicEngineConsumer(reader,client,checkpoint(),boundary=boundary,
+                    setup=SETUP,identities=identities,page_size=8)
+                consumers.append(result)
+                return result
+            supervisor=CheckpointRecoverySupervisor(transport,consumer,
+                checkpoint_mode="ATOMIC_COMPACT_ENGINE",clock=lambda:100.)
+            supervisors.append(supervisor)
+            return supervisor
+
+        first=open_supervisor("first")
+        assert first.step()==0
+        assert first.snapshot()["status"]=="RUNNING"
+        assert pub.publish_once()
+        assert first.step()==3
+        assert first.step()==8
+        saved=consumers[-1].checkpoint.load_compact()
+        assert saved[1]==11 and saved[4]==export_checkpoint(clients[-1])
+        first.close()
+        assert first.snapshot()["prior_retirement_confirmed"]
+        assert clients[-1].retirement_confirmed
+        servers[-1][0].join(3)
+        assert not servers[-1][0].is_alive() and not servers[-1][1]
+
+        # Explicit new supervisor after confirmed graceful retirement.
+        second=open_supervisor("second")
+        assert pub.publish_once()
+        assert second.step()==0
+        assert second.snapshot()["status"]=="RUNNING"
+        assert second.snapshot()["last_acknowledged_cursor"]==11
+        assert export_checkpoint(clients[-1])==saved[4]
+        assert second.step()==8
+        saved=consumers[-1].checkpoint.load_compact()
+        assert saved[1]==19
+        # Actual connection interruption, not an injected supervisor exception.
+        # EOF alone is not a retirement ACK from the independent service.
+        clients[-1]._socket.shutdown(socket.SHUT_RDWR)
+        assert pub.publish_once()
+        assert second.step()==0
+        state=second.snapshot()
+        assert state["status"]=="FENCED"
+        assert state["reason"]=="RETIREMENT_UNCONFIRMED"
+        assert state["last_acknowledged_cursor"]==19
+        assert not state["prior_retirement_confirmed"]
+        assert not state["live_alert_authority"]
+        for _ in range(3):
+            assert second.step()==0
+        assert len(clients)==2 and second.snapshot()["attempts"]==1
+        with checkpoint() as cp:
+            assert cp.load_compact()==saved
+    finally:
+        for supervisor in supervisors:
+            supervisor.close()
+        for client in clients:
+            client.close()
+        for thread,errors in servers:
+            thread.join(3)
+        pub.stop()
+        journal.close()
+    assert all(not thread.is_alive() and not errors for thread,errors in servers)
