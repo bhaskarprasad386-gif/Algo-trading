@@ -69,6 +69,7 @@ class EarlyImpulseLiveRunner:
                  impulse_lifecycle: bool = False,
                  futures_intelligence: bool = False,
                  feature_isolation: bool = False,
+                 confirmation_only: bool = False,
                  monotonic_clock: Callable[[], int] | None = None,
                  wall_clock: Callable[[], int] | None = None):
         if max_age_seconds <= 0 or max_skew_ms < 0:
@@ -76,7 +77,11 @@ class EarlyImpulseLiveRunner:
         self.store = signal_store or EarlyImpulseSignalStore()
         self._elapsed_time_windows = elapsed_time_windows
         self._latest_available = latest_available
-        self._futures_intelligence = futures_intelligence and latest_available
+        if confirmation_only and not (latest_available and impulse_lifecycle):
+            raise ValueError("confirmation requires latest-available lifecycle")
+        self._confirmation_only = confirmation_only
+        self._confirmation_oi = None
+        self._futures_intelligence = (futures_intelligence or confirmation_only) and latest_available
         self._pressure_lane = None
         self._pressure_identity = None
         self._pressure_latest = None
@@ -85,7 +90,7 @@ class EarlyImpulseLiveRunner:
         if feature_isolation and latest_available:
             from app.scanner.early_impulse_feature_process import FeatureProcess
             self._feature_worker = FeatureProcess()
-        self._impulse = ImpulseLifecycle() if impulse_lifecycle else None
+        self._impulse = ImpulseLifecycle(confirmation_only=confirmation_only) if impulse_lifecycle else None
         # Use late-bound defaults so existing direct callers and test clock
         # patches keep their semantics; replay injects instance-local clocks.
         self._mono = monotonic_clock or (lambda: monotonic_ns())
@@ -134,6 +139,7 @@ class EarlyImpulseLiveRunner:
             self._history.clear()
             self._basis_cache.clear()
             self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+            self._confirmation_oi = None
             self._aligned_history.clear()
             self._last_alignment_signature = None
             self._last_volume.clear()
@@ -369,6 +375,7 @@ class EarlyImpulseLiveRunner:
                 self._history.clear()
                 self._basis_cache.clear()
                 self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+                self._confirmation_oi = None
                 self._aligned_history.clear()
                 self._last_alignment_signature = None
                 self._last_volume.clear()
@@ -397,6 +404,7 @@ class EarlyImpulseLiveRunner:
             if self._impulse is not None:
                 self._impulse.reset_session()
             self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+            self._confirmation_oi = None
 
     def disable(self) -> dict:
         with self._lock:
@@ -406,6 +414,7 @@ class EarlyImpulseLiveRunner:
             self._history.clear()
             self._basis_cache.clear()
             self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+            self._confirmation_oi = None
             self._aligned_history.clear()
             self._last_alignment_signature = None
             self._last_volume.clear()
@@ -434,6 +443,7 @@ class EarlyImpulseLiveRunner:
                 self._history.clear()
                 self._basis_cache.clear()
                 self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+                self._confirmation_oi = None
                 self._aligned_history.clear()
                 self._last_alignment_signature = None
                 self._last_volume.clear()
@@ -757,11 +767,20 @@ class EarlyImpulseLiveRunner:
                                                   spots[-1] if spots else None)
                 if observation is None:
                     self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+                    self._confirmation_oi = None
                 else:
                     if observation.identity != self._pressure_identity:
+                        self._confirmation_oi = None
                         self._pressure_identity = observation.identity
                         self._pressure_lane = FuturesPressureLane(observation.identity)
                     self._pressure_latest = self._pressure_lane.observe(observation)
+                    if self._confirmation_only:
+                        evidence = self._pressure_latest.evidence
+                        if record.oi is None or evidence.status != "OBSERVED" or evidence.volume_status == "CUMULATIVE_RESET":
+                            self._confirmation_oi = None
+                        elif evidence.oi_delta is not None:
+                            self._confirmation_oi = {"positioning": evidence.positioning,
+                                "price": evidence.price, "sequence": evidence.sequence}
             if role == "spot" and self._impulse is not None:
                 self._impulse.observe_spot(float(price))
             self._evaluations += 1
@@ -987,6 +1006,10 @@ class EarlyImpulseLiveRunner:
         else:
             result = (evaluate_market_features(features, latest_available=True) if self._latest_available
                       else evaluate_market_features(features))
+        if self._confirmation_only:
+            from .early_impulse_confirmation import apply_confirmation
+            result = apply_confirmation(result, features, self._pressure_latest,
+                                        self._option_underlying, self._confirmation_oi)
         if time_windows is not None:
             result["time_windows"] = time_windows
             result["primary_window_seconds"] = None if self._latest_available else HORIZONS[0]
@@ -1174,6 +1197,7 @@ class EarlyImpulseLiveRunner:
                 "calculation_window_kind": "OBSERVATION_COUNT" if self._latest_available else "LEGACY",
                 "calculation_window_samples": MAX_HISTORY if self._latest_available else None,
                 "futures_intelligence_enabled": self._futures_intelligence,
+                 "confirmation_only_enabled": self._confirmation_only,
                 "feature_process": self._feature_worker.snapshot() if self._feature_worker is not None else {"enabled":False},
                 "futures_pressure_status": (self._pressure_latest.status if self._pressure_latest is not None else "UNAVAILABLE"),
                 "futures_basis_computations": self._basis_cache.computations,

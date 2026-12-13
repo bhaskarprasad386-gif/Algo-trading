@@ -96,7 +96,11 @@ class EarlyImpulseSignalStore:
     def publish(self, signal: Mapping[str, Any], *, now: float | None = None) -> bool:
         key = self._key(signal)
         score = signal.get("score")
-        if isinstance(score, bool) or not isinstance(score, (int, float)) or not isfinite(score) or not 75 <= score <= 100:
+        if signal.get("decision_policy") is not None:
+            from .early_impulse_confirmation import is_confirmed
+            if not is_confirmed(signal):
+                raise ValueError("unconfirmed entry")
+        elif isinstance(score, bool) or not isinstance(score, (int, float)) or not isfinite(score) or not 75 <= score <= 100:
             raise ValueError("signal score must be numeric 75..100")
         timestamp = monotonic() if now is None else now
         if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not isfinite(timestamp):

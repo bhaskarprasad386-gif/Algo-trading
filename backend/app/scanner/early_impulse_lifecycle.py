@@ -16,7 +16,8 @@ POLICY = "OBSERVATION_IMPULSE_V2"
 class ImpulseLifecycle:
     """One state per underlying, retained across same-spot ATM/consumer rebinding."""
 
-    def __init__(self):
+    def __init__(self, confirmation_only=False):
+        self._confirmation_only = confirmation_only
         self.identity = None
         self.active = None
         self.terminal = None
@@ -39,7 +40,7 @@ class ImpulseLifecycle:
         self.warning_episode = None
 
     def reset_session(self):
-        self.__init__()
+        self.__init__(confirmation_only=self._confirmation_only)
 
     def bind(self, identity):
         if identity != self.identity:
@@ -116,7 +117,7 @@ class ImpulseLifecycle:
             sign = 1 if t["direction"] == "BUY" else -1
             if sign * (price-t["extreme"]) > 0:
                 t["extreme"] = price
-            if sign * (t["extreme"]-price) >= .25*t["risk"]:
+            if sign * (t["extreme"]-price) >= (1.0 if self._confirmation_only else .25)*t["risk"]:
                 t["rearmed"] = True
 
     def _observe_exhaustion(self, result):
@@ -137,6 +138,9 @@ class ImpulseLifecycle:
                     and sum(directions.get(k) == opposing for k in (
                         "absorption", "synthetic_spot", "failed_auction", "market_impact", "cross_instrument")) >= 3
                     and any(directions.get(k) == opposing for k in ("absorption", "failed_auction")))
+        if self._confirmation_only:
+            from .early_impulse_confirmation import is_confirmed
+            credible = result.get("direction") == opposing and is_confirmed(result)
         move = a["current_move_r"]
         # Require a real price deterioration as well as opposing structure.
         # A monotonic continuation or stationary quote cannot cause exhaustion.
@@ -171,6 +175,12 @@ class ImpulseLifecycle:
             rearmed = (t is None or (self.serial > t["serial"] and (
                 t["rearmed"] if t["kind"] == "TARGET_OBSERVED"
                 else sign*(self.price-t["exit_reference"]) >= .25*t["risk"])))
+            if self._confirmation_only and t is not None:
+                noise = result.get("noise_floor") or t["risk"]
+                if d != t["direction"]:
+                    rearmed = sign*(self.price-t["invalidation"]) >= noise
+                elif t["kind"] != "TARGET_OBSERVED":
+                    rearmed = sign*(self.price-t["exit_reference"]) >= max(noise,t["risk"])
             if not rearmed:
                 self.reason = "STRUCTURAL_REARM_REQUIRED"
                 self.candidate = None
@@ -182,7 +192,8 @@ class ImpulseLifecycle:
             else:
                 move = sign*(self.price-self.candidate["price"])
                 # Minimum 0.2 basis point directional movement, not a time gate.
-                threshold = max(.05, self.candidate["price"]*.00002)
+                threshold = (result["noise_floor"]*.5 if self._confirmation_only
+                             else max(.05, self.candidate["price"]*.00002))
                 if move < 0:
                     self.candidate = {"direction": d, "price": self.price, "serial": self.serial}
                     self.reason = "DIRECTION_CONFIRMATION_RESET"
@@ -202,7 +213,7 @@ class ImpulseLifecycle:
         Caller must hold the existing owner and local admission fences. A
         reconnect or duplicate evaluation does not rearm a warning.
         """
-        if (self.active is not None or self.ready or self.candidate is None
+        if (self._confirmation_only or self.active is not None or self.ready or self.candidate is None
                 or self.reason != "AWAITING_DIRECTION_CONFIRMATION"
                 or not result.get("eligible") or self.warning_episode is not None
                 or result.get("direction") != self.candidate["direction"]):

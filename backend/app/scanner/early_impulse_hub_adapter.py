@@ -95,7 +95,8 @@ class EarlyImpulseHubAdapter:
         self._on_signal = on_signal
         self._session_open = session_open
         self._alert_callback_errors = 0
-        self._early_warnings = environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
+        self._confirmation_only = environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1"
+        self._early_warnings = not self._confirmation_only and environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
         self._shadow_enabled = environ.get("EARLY_IMPULSE_HISTORY_SHADOW") == "1"
         self._shadow_service = environ.get("EARLY_IMPULSE_HISTORY_SERVICE") == "1"
         self._shadow = None
@@ -105,6 +106,7 @@ class EarlyImpulseHubAdapter:
             elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle,
             futures_intelligence=environ.get("EARLY_IMPULSE_FUTURES_INTELLIGENCE") == "1",
             feature_isolation=environ.get("EARLY_IMPULSE_FEATURE_PROCESS") == "1",
+            confirmation_only=self._confirmation_only,
         )
         self._lock = RLock()
         self._lifecycle = RLock()
@@ -432,6 +434,9 @@ class EarlyImpulseHubAdapter:
                             admitted = {key: result.get(key) for key in (
                                 "underlying", "direction", "score", "grade", "entry", "invalidation", "target_1", "timestamp"
                             )}
+                            if self._confirmation_only:
+                                for key in ("decision_policy", "confirmation_gates", "noise_floor"):
+                                    admitted[key] = result[key]
                             if warning:
                                 admitted["stage"] = "PRE_IMPULSE_WARNING"
                             if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
