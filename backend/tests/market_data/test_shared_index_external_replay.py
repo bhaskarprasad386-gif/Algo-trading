@@ -1337,3 +1337,75 @@ def test_strict_receipt_page_and_handover_accept_real_reservations_but_not_lost_
     finally:
         pub.stop()
         journal.close()
+
+
+def test_proof_checkpoint_supervisor_rebuilds_real_journal_across_reserved_gap(tmp_path):
+    from datetime import datetime,timezone
+    from zoneinfo import ZoneInfo
+    from app.market_data.shared_admission_roster import AdmissionRosterStamp
+    from app.market_data.shared_index_external_projection import ExternalProjectionCheckpoint
+    from app.scanner.early_impulse_durable_bootstrap import RecoveryBoundary,record_identity
+    from app.scanner.early_impulse_history_process import HistoryProcess,_decode_record
+    from app.scanner.early_impulse_reconstruction_checkpoint import ReconstructionCheckpointConsumer,PROOF_CONTRACT
+    from app.scanner.early_impulse_checkpoint_supervisor import CheckpointRecoverySupervisor
+    from tests.test_early_impulse_history_process import events,SETUP,BASE
+
+    path,mailbox=tmp_path/"proof-recovery.sqlite3",tmp_path/"feed.json"
+    private=tmp_path/"private"
+    private.mkdir()
+    journal=_journal(path)
+    journal.start()
+    pub=FeedProcessSnapshotPublisher(_DataOnlyProjection(),mailbox,journal=journal)
+    supervisor=None
+    workers=[]
+    clock=[0.]
+    try:
+        records=[_decode_record(e["record"]) for e in events()[:12]]
+        identities={r.instrument.value:record_identity(r) for r in records}
+        stamp=AdmissionRosterStamp.for_keys("a"*32,1,SETUP["roles"],descriptor_sha256="b"*64)
+        _ingest(journal,[stamp.tag(r) for r in records[:3]])
+        assert _wait(lambda:_manifest_sequence(journal)==3)
+        assert journal._sequence_coordinator.reserve_range(source="shared-index-runner",timeframe="tick",count=3)==(4,5,6)
+        _ingest(journal,[stamp.tag(r) for r in records[3:]])
+        assert _wait(lambda:_manifest_sequence(journal)==15)
+        assert pub.publish_once()
+        reader=ExternalFeedReplayReader(path,mailbox)
+        page=reader.proof_page(after_sequence=0,limit=1)
+        day=datetime.fromtimestamp(BASE//10**9,timezone.utc).astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+        boundary=RecoveryBoundary(page.stream_id,0,7,stamp,day)
+        def transport():
+            w=HistoryProcess(timeout=1.)
+            workers.append(w)
+            return w
+        def consumer(w):
+            cp=ExternalProjectionCheckpoint(private,"proof",reducer_contract=PROOF_CONTRACT)
+            return ReconstructionCheckpointConsumer(reader,w,cp,boundary=boundary,
+                setup=SETUP,identities=identities,page_size=8,require_receipt_proof=True)
+        supervisor=CheckpointRecoverySupervisor(transport,consumer,clock=lambda:clock[0])
+        assert supervisor.step()==0
+        # Numeric boundary 7 contains four actual rows, not seven.
+        assert supervisor.step()==4
+        assert supervisor.snapshot()["last_acknowledged_cursor"]==7
+        assert supervisor.snapshot()["source_observations"]==4
+        workers[0]._process.kill()
+        workers[0]._process.wait(timeout=2)
+        assert supervisor.step()==0
+        assert supervisor.snapshot()["status"]=="BACKOFF"
+        clock[0]=1.
+        assert pub.publish_once()
+        assert supervisor.step()==0
+        assert supervisor.snapshot()["last_acknowledged_cursor"]==7
+        assert supervisor.snapshot()["source_observations"]==4
+        assert supervisor.step()==8
+        assert supervisor.snapshot()["last_acknowledged_cursor"]==15
+        assert supervisor.snapshot()["source_observations"]==12
+        assert supervisor.step()==0
+        assert supervisor.snapshot()["status"]=="CAUGHT_UP"
+        assert supervisor.snapshot()["live_alert_authority"] is False
+        assert len(workers)==2
+    finally:
+        if supervisor is not None:supervisor.close()
+        pub.stop()
+        journal.close()
+    with ExternalProjectionCheckpoint(private,"proof",reducer_contract=PROOF_CONTRACT) as cp:
+        assert cp.load_projection()[1]==15

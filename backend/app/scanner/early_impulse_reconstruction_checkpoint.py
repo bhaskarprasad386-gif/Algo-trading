@@ -14,6 +14,7 @@ from .early_impulse_committed_consumer import CommittedHistoryConsumer
 from .early_impulse_durable_bootstrap import MAX_BOOTSTRAP_ROWS
 
 CONTRACT = "impulse-reconstruction-v1"
+PROOF_CONTRACT = "impulse-reconstruction-proof-v1"
 EMPTY_DIGEST = "0"*64
 
 
@@ -35,7 +36,7 @@ class ReconstructionCheckpointConsumer:
     transport and checkpoint only until passing them to this constructor.
     """
     def __init__(self, reader, transport, checkpoint, *, boundary, setup, identities,
-                 page_size=128, recovery_budget_seconds=20.):
+                 page_size=128, recovery_budget_seconds=20., require_receipt_proof=False):
         self.checkpoint=checkpoint
         self.transport=transport
         self.consumer=None
@@ -45,13 +46,17 @@ class ReconstructionCheckpointConsumer:
         self._recovered_cursor=0
         try:
             if (not isinstance(checkpoint,ExternalProjectionCheckpoint)
-                or checkpoint.reducer_contract!=CONTRACT
+                or type(require_receipt_proof) is not bool
+                or checkpoint.reducer_contract!=(PROOF_CONTRACT if require_receipt_proof else CONTRACT)
                 or boundary.after_sequence!=0
                 or not 0<recovery_budget_seconds<=60):
                 raise ValueError("bounded start-zero reconstruction checkpoint required")
             if hasattr(reader,"base") and checkpoint.directory==reader.base.parent:
                 raise ValueError("private checkpoint directory required")
-            self._plan=_fingerprint(dict(boundary=asdict(boundary),setup=setup,identities=identities))
+            plan=dict(boundary=asdict(boundary),setup=setup,identities=identities)
+            if require_receipt_proof:
+                plan["receipt_proof_required"]=True
+            self._plan=_fingerprint(plan)
             stream,cursor,shards,prior=checkpoint.load_projection()
             if cursor:
                 if (stream!=boundary.stream_id or cursor>MAX_BOOTSTRAP_ROWS
@@ -64,7 +69,7 @@ class ReconstructionCheckpointConsumer:
             self._recipe=None
             self.consumer=CommittedHistoryConsumer(reader,transport,boundary=boundary,
                 setup=setup,identities=identities,prior_shards=shards,page_size=page_size,
-                commit_hook=self._acknowledged)
+                commit_hook=self._acknowledged,require_receipt_proof=require_receipt_proof)
             if cursor:
                 deadline=monotonic()+recovery_budget_seconds
                 while self.consumer.snapshot()["cursor"]<cursor:

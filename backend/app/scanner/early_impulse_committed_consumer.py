@@ -4,10 +4,11 @@ Read one verified committed page, stage its exact prefix, process selected
 records on one sequenced worker and advance only after all receipts.
 No persisted cursor without persisted engine state. No alert authority.
 """
+from dataclasses import replace
 from datetime import datetime, timezone
 from time import monotonic
 
-from app.market_data.shared_index_external_replay import ExternalReplayUnavailable
+from app.market_data.shared_index_external_replay import ExternalReplayUnavailable, ReceiptVerifiedReplayPage
 from app.market_data.shared_index_projection_lineage import (
     SequencedProjectionObservation, projection_prefix,
 )
@@ -19,15 +20,17 @@ from .early_impulse_sequence_handover import SequenceHandoverGate, PrefixReceipt
 
 class CommittedHistoryConsumer:
     def __init__(self, reader, transport, *, boundary, setup, identities,
-                 prior_shards=(), page_size=128, budget_seconds=5., commit_hook=None):
+                 prior_shards=(), page_size=128, budget_seconds=5., commit_hook=None,
+                 require_receipt_proof=False):
         self.reader,self.transport=reader,transport
         self._closed=False
         self._fenced=False
         self._commit_hook=commit_hook
+        self._require_receipt_proof=require_receipt_proof
         try:
             if (not isinstance(boundary,RecoveryBoundary)
                 or type(page_size) is not int or not 1<=page_size<=256
-                or not 0<budget_seconds<=60):
+                or not 0<budget_seconds<=60 or type(require_receipt_proof) is not bool):
                 raise ValueError("bounded committed consumer required")
             keys=set(setup["roles"])
             pair=setup.get("selection")
@@ -45,7 +48,7 @@ class CommittedHistoryConsumer:
             self._mono,self._wall=setup["mono"],setup["wall"]
             self._sequence=0
             self._counts={key:0 for key in keys}
-            self._pages=self._decisions=0
+            self._pages=self._decisions=self._source_observations=0
             self.page_size,self.budget_seconds=page_size,budget_seconds
             if transport.request("setup",**setup)!={"configured":True}:
                 raise ExternalReplayUnavailable("worker setup mismatch")
@@ -62,16 +65,20 @@ class CommittedHistoryConsumer:
             before=self.gate.snapshot()
             cursor=before["cursor"]
             limit=self.page_size
-            if cursor<self.boundary.through_sequence:
-                limit=min(limit,self.boundary.through_sequence-cursor)
+            end=self.boundary.through_sequence if cursor<self.boundary.through_sequence else None
             if through_sequence is not None:
                 if type(through_sequence) is not int or through_sequence<cursor:
                     raise ValueError("invalid explicit continuation end")
                 if through_sequence==cursor:
                     return 0
-                limit=min(limit,through_sequence-cursor)
-            page=self.reader.page(after_sequence=cursor,limit=limit,
+                end=through_sequence if end is None else min(end,through_sequence)
+            if end is not None:
+                limit=min(limit,end-cursor)
+            read=self.reader.proof_page if self._require_receipt_proof else self.reader.page
+            page=read(after_sequence=cursor,limit=limit,
                 expected_stream=self.boundary.stream_id,prior_shards=self._shards)
+            if self._require_receipt_proof and type(page) is not ReceiptVerifiedReplayPage:
+                raise ExternalReplayUnavailable("receipt-verified page required")
             if (page.stream_id!=self.boundary.stream_id or page.after_sequence!=cursor
                 or type(page.committed_sequence) is not int
                 or page.committed_sequence<before["committed_sequence"]
@@ -82,11 +89,22 @@ class CommittedHistoryConsumer:
                     raise ExternalReplayUnavailable("unreadable committed suffix")
                 self._shards=page.shards
                 return 0
-            observations=tuple(SequencedProjectionObservation(o.sequence,o.record,o.preflight_roster)
-                               for o in page.observations)
-            prefix=projection_prefix({"stream_id":page.stream_id,"committed_sequence":page.committed_sequence},
-                cursor,page.next_sequence,observations)
-            selected=self.gate.stage(prefix)
+            if self._require_receipt_proof:
+                # A row-count limit is not a numeric cursor limit with holes.
+                # Only take an initial sub-prefix of the verified page. The
+                # same proof reader will re-read its remaining suffix later.
+                if end is not None and page.next_sequence>end:
+                    kept=tuple(o for o in page.observations if o.sequence<=end)
+                    if not kept or kept[-1].sequence!=end:
+                        raise ExternalReplayUnavailable("explicit boundary is not a committed observation")
+                    page=replace(page,observations=kept)
+                selected=self.gate.stage_verified_page(page)
+            else:
+                observations=tuple(SequencedProjectionObservation(o.sequence,o.record,o.preflight_roster)
+                                   for o in page.observations)
+                prefix=projection_prefix({"stream_id":page.stream_id,"committed_sequence":page.committed_sequence},
+                    cursor,page.next_sequence,observations)
+                selected=self.gate.stage(prefix)
             processed=[]
             batch=[]
             def flush():
@@ -144,7 +162,8 @@ class CommittedHistoryConsumer:
             self.gate.acknowledge(receipt)
             self._shards=page.shards
             self._pages+=1
-            return len(observations)
+            self._source_observations+=len(page.observations)
+            return len(page.observations)
         except Exception:
             self._fenced=True
             self.gate.abort()
@@ -154,6 +173,8 @@ class CommittedHistoryConsumer:
     def snapshot(self):
         return {**self.gate.snapshot(),"closed":self._closed,"pages":self._pages,
                 "worker_observations":self._sequence,"generation":self._generation,
+                "source_observations":self._source_observations,
+                "receipt_proof_required":self._require_receipt_proof,
                 "final_generation_counts":dict(self._counts),"historical_decisions":self._decisions,
                 "warmup_complete":not self._fenced and not self._closed
                     and self.gate.snapshot()["phase"]=="CONTINUATION" and all(self._counts.values())}

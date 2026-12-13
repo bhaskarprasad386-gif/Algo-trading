@@ -28,6 +28,8 @@ class CheckpointRecoverySupervisor:
         self._recoveries=0
         self._attempts=0
         self._cursor=0
+        self._source_observations=0
+        self._proof_mode=None
         self._stream=None
         self._retirement_confirmed=True
 
@@ -85,18 +87,33 @@ class CheckpointRecoverySupervisor:
                     or state.get("checkpoint_mode")!="ATOMIC_RECONSTRUCTION_RECIPE"
                     or type(state.get("cursor")) is not int
                     or state["cursor"]<self._cursor
+                    or type(state.get("source_observations")) is not int
+                    or state["source_observations"]<self._source_observations
+                    or state["source_observations"]>state["cursor"]
+                    or type(state.get("receipt_proof_required")) is not bool
+                    or (self._proof_mode is not None and state["receipt_proof_required"]!=self._proof_mode)
+                    or (state["cursor"]==self._cursor and state["source_observations"]!=self._source_observations)
                     or (self._stream is not None and self._stream!=state["stream_id"])
                     or (self._cursor and state.get("recovered_cursor")!=state["cursor"])):
                     raise RuntimeError("recovery continuation identity mismatch")
                 self._cursor=state["cursor"]
+                self._source_observations=state["source_observations"]
+                self._proof_mode=state["receipt_proof_required"]
                 self._stream=state["stream_id"]
                 self._state,self._reason="RUNNING",None
                 return 0
             count=self._consumer.consume_once()
             state=self._consumer.snapshot()
-            if type(count) is not int or count<0 or state["cursor"]!=self._cursor+count:
+            delta=state["cursor"]-self._cursor
+            if (type(count) is not int or count<0
+                or state.get("stream_id")!=self._stream
+                or state.get("receipt_proof_required") is not self._proof_mode
+                or state.get("source_observations")!=self._source_observations+count
+                or (delta!=count if not self._proof_mode else
+                    (delta<count or (count==0 and delta!=0)))):
                 raise RuntimeError("recovery cursor accounting mismatch")
             self._cursor=state["cursor"]
+            self._source_observations=state["source_observations"]
             self._state="RUNNING" if count else "CAUGHT_UP"
             return count
         except Exception as exc:
@@ -106,6 +123,8 @@ class CheckpointRecoverySupervisor:
     def snapshot(self):
         return {"status":self._state,"reason":self._reason,
                 "stream_id":self._stream,"last_acknowledged_cursor":self._cursor,
+                "source_observations":self._source_observations,
+                "receipt_proof_required":self._proof_mode,
                 "attempts":self._attempts,"recoveries":self._recoveries,
                 "max_recoveries":self._max_recoveries,
                 "retry_in_seconds":(max(0.,self._retry_at-self._clock())
