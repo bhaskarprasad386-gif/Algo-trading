@@ -46,6 +46,7 @@ class HistoryEngine:
         self.underlying = None
         self.selection = None
         self.option_records = 0
+        self.journal_sequence = None
 
     def setup(self, roles, underlying, epoch, generation, mono, wall, selection=None):
         from .early_impulse_signal_runner import EarlyImpulseLiveRunner
@@ -138,6 +139,23 @@ class HistoryEngine:
             self.sequence = n
         return results
 
+    def consume_sequenced(self, events):
+        """Echo durable identity only after the actual runner processed the batch."""
+        if not isinstance(events,list) or not 1 <= len(events) <= MAX_RECORDS:
+            raise ValueError("invalid sequenced batch")
+        if self.sequence and self.journal_sequence is None:
+            raise ValueError("cannot switch a nonsequenced history stream")
+        previous = self.journal_sequence or 0
+        for event in events:
+            journal = event.get("journal_sequence")
+            if type(journal) is not int or not previous < journal < 2**63:
+                raise ValueError("journal sequence regression")
+            previous = journal
+        rows = self.consume(events)
+        self.journal_sequence = previous
+        return [{**row, "journal_sequence": event["journal_sequence"]}
+                for row,event in zip(rows,events)]
+
     def snapshot(self):
         if self.runner is None:
             raise ValueError("unconfigured core lane")
@@ -157,7 +175,11 @@ class HistoryEngine:
         if command == "setup":
             return self.setup(**args)
         if command == "consume":
+            if self.journal_sequence is not None:
+                raise ValueError("cannot mix sequenced and ordinary history")
             return self.consume(**args)
+        if command == "consume_sequenced":
+            return self.consume_sequenced(**args)
         if command == "snapshot" and not args:
             return self.snapshot()
         raise ValueError("unknown detached command")
@@ -218,10 +240,11 @@ class HistoryProcess(FeatureProcess):
             if not isinstance(reply, dict) or reply.get("id") != self.requests or "result" not in reply:
                 raise RuntimeError("invalid or fenced history reply")
             result = reply["result"]
-            if command == "consume":
+            if command in ("consume","consume_sequenced"):
                 events = args["events"]
                 if not isinstance(result, list) or len(result) != len(events) or any(
                     not isinstance(row, dict) or row.get("sequence") != event["sequence"]
+                    or (command == "consume_sequenced" and row.get("journal_sequence") != event["journal_sequence"])
                     for row, event in zip(result, events)
                 ):
                     raise RuntimeError("incomplete history response")

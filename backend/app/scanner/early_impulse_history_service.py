@@ -81,7 +81,7 @@ class HistoryServiceClient:
     def request(self, command, **args):
         if self.fenced or self.closed:
             raise RuntimeError("history service fenced or closed")
-        if command not in ("setup","consume","snapshot"):
+        if command not in ("setup","consume","consume_sequenced","snapshot"):
             raise ValueError("unsupported history service command")
         self.requests+=1
         try:
@@ -99,10 +99,11 @@ class HistoryServiceClient:
             elif command=="setup":
                 raise ValueError("one engine per connection")
             result=self._exchange(command,args,deadline)
-            if command=="consume":
+            if command in ("consume","consume_sequenced"):
                 events=args["events"]
                 if (not isinstance(result,list) or len(result)!=len(events) or any(
                     not isinstance(row,dict) or row.get("sequence")!=event["sequence"]
+                    or (command=="consume_sequenced" and row.get("journal_sequence")!=event["journal_sequence"])
                     for row,event in zip(result,events))):
                     raise RuntimeError("incomplete service result")
             return result
