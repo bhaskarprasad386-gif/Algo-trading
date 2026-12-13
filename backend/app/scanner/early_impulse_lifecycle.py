@@ -183,9 +183,9 @@ class ImpulseLifecycle:
             if self._confirmation_only and t is not None:
                 noise = result.get("noise_floor") or t["risk"]
                 if d != t["direction"]:
-                    rearmed = sign*(self.price-t["invalidation"]) >= noise
+                    rearmed = self.serial > t["serial"] and sign*(self.price-t["invalidation"]) >= noise
                 elif t["kind"] != "TARGET_OBSERVED":
-                    rearmed = sign*(self.price-t["exit_reference"]) >= max(noise,t["risk"])
+                    rearmed = self.serial > t["serial"] and sign*(self.price-t["exit_reference"]) >= max(noise,t["risk"])
             if not rearmed:
                 self.reason = "STRUCTURAL_REARM_REQUIRED"
                 self.candidate = None
@@ -260,7 +260,7 @@ class ImpulseLifecycle:
         self.reason = "ACTIVE_IMPULSE"
 
     def snapshot(self):
-        return {"policy": POLICY, "status": self.reason,
+        return {"policy": "CONFIRMATION_ONLY_V1" if self._confirmation_only else POLICY, "status": self.reason,
                 "active": dict(self.active) if self.active else None,
                 "last_terminal": dict(self.terminal) if self.terminal else None,
                 "candidate_direction": self.candidate["direction"] if self.candidate else None,

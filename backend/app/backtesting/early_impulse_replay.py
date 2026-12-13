@@ -37,6 +37,7 @@ def replay_early_impulse(
     dataset_kind: str, impulse_lifecycle: bool = True, futures_intelligence: bool = False,
     measure_warnings: bool = False, confirmation_only: bool = False,
     structure_context: dict | None = None,
+    audit_move_points: float | None = None, audit_horizon_seconds: float = 180,
 ) -> dict:
     """Score admitted scanner signals against first observed spot quote at/after horizon.
 
@@ -83,6 +84,11 @@ def replay_early_impulse(
     runner.set_consumer_generation(generation)
     runner.enable()
     counters = Counter()
+    audit=None
+    if audit_move_points is not None:
+        from app.backtesting.early_impulse_quality import QualityAudit
+        audit=QualityAudit(audit_move_points,audit_horizon_seconds)
+    audit_source=None
     warning = None
     stats = {h: Counter() for h in HORIZONS}
     pending: dict[int, deque[_Outcome]] = {h: deque() for h in HORIZONS}
@@ -92,7 +98,10 @@ def replay_early_impulse(
     last_source = None
 
     def censor() -> None:
-        nonlocal warning
+        nonlocal warning, audit_source
+        if audit is not None:
+            audit.boundary()
+            audit_source=None
         if warning is not None:
             counters["warnings_censored"] += 1
             warning = None
@@ -224,6 +233,12 @@ def replay_early_impulse(
             # Outcome measurement uses arrival order, not exchange freshness.
             if last_spot_receive is None or receive > last_spot_receive:
                 last_spot_receive = receive
+                if audit is not None:
+                    if not valid_clock(exchange) or (audit_source is not None and exchange<audit_source):
+                        audit.boundary()
+                    else:
+                        audit.spot(receive,r.ltp)
+                        audit_source=exchange
                 if warning is not None and not min(warning[2:]) < r.ltp < max(warning[2:]):
                     counters["warnings_corridor_exited"] += 1
                     warning = None
@@ -242,10 +257,14 @@ def replay_early_impulse(
             result = runner.on_tick(r, epoch, True, receive, generation, publish=False)
         if result is not None:
             counters["evaluations"] += 1
+            if audit is not None:
+                audit.evaluate(result)
             if result.get("eligible"):
                 counters["eligible_candidates"] += 1
                 if runner.commit_candidate(result):
                     counters["admitted_signals"] += 1
+                    if audit is not None:
+                        audit.admit(result,result["received_at_ns"])
                     if warning is not None:
                         if warning[0] == result["direction"] and warning[1] < receive:
                             counters["warnings_matched_entry"] += 1
@@ -287,6 +306,7 @@ def replay_early_impulse(
         "futures_intelligence": futures_intelligence or confirmation_only,
         "confirmation_only": confirmation_only,
         "structure_context": structure_context if confirmation_only else None,
+        "quality_audit": audit.report() if audit is not None else None,
         "warning_replay": {"enabled": measure_warnings,
             "admitted": counters["warnings_admitted"], "matched_entry": counters["warnings_matched_entry"],
             "corridor_exited": counters["warnings_corridor_exited"], "censored": counters["warnings_censored"],
@@ -321,13 +341,15 @@ def main() -> None:
     parser.add_argument("--compare-futures-intelligence", action="store_true")
     parser.add_argument("--compare-confirmation-only", action="store_true")
     parser.add_argument("--structure-context", help="Pinned prior-session structure JSON; no live-file fallback")
+    parser.add_argument("--audit-move-points", type=float, help="Predeclared independent excursion size in index points")
+    parser.add_argument("--audit-horizon-seconds", type=float, default=180)
     args = parser.parse_args()
     if args.compare_confirmation_only and args.compare_futures_intelligence:
         parser.error("choose one comparison")
     structure_context=None
     if args.compare_confirmation_only:
-        if not args.structure_context:
-            parser.error("confirmation comparison requires --structure-context")
+        if not args.structure_context or args.audit_move_points is None:
+            parser.error("confirmation comparison requires --structure-context and --audit-move-points")
         from app.scanner.early_impulse_structure import validate_structure
         with Path(args.structure_context).open("rb") as stream:
             raw=stream.read(4097)
@@ -351,13 +373,16 @@ def main() -> None:
                 option_pair=json.loads(args.option_pair) if args.option_pair else None,
                 dataset_kind=args.dataset_kind, minimum_move_bps=args.minimum_move_bps,
                 futures_intelligence=enabled, measure_warnings=args.compare_futures_intelligence,
-                confirmation_only=confirmation, structure_context=structure_context if confirmation else None)
+                confirmation_only=confirmation, structure_context=structure_context if confirmation else None,
+                audit_move_points=args.audit_move_points,audit_horizon_seconds=args.audit_horizon_seconds)
         baseline = evaluate(False)
         report = baseline
         if args.compare_confirmation_only:
             candidate = evaluate(True, True)
             if baseline["counts"].get("records",0) != candidate["counts"].get("records",0):
                 raise ValueError("paired corpus accounting mismatch")
+            if baseline["quality_audit"]["counts"]["opportunities"] != candidate["quality_audit"]["counts"]["opportunities"]:
+                raise ValueError("paired independent opportunity accounting mismatch")
             report = {"comparison":"LEGACY_VS_CONFIRMATION_ONLY", "baseline":baseline, "candidate":candidate,
                       "production_accuracy_certified":False, "external_notifications_sent":False}
         if args.compare_futures_intelligence:

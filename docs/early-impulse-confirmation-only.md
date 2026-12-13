@@ -25,3 +25,14 @@ anchor without falling back to legacy score mode. Legacy checkpoints keep
 their original contract. Exact continuation tests are synthetic; real corpus
 and exact-head CI remain mandatory before enabling production.
 No real market accuracy or deployment claim from synthetic tests.
+
+## Independent quality audit
+Confirmation comparison requires an explicitly predeclared --audit-move-points
+and optional --audit-horizon-seconds (default 180), on the same copied journal
+for both paths. Reports first observed target/invalidation touch, unresolved and
+censored outcomes, independent fixed-anchor directional excursions, covered and
+missed moves, lead before threshold crossing, and individual/sole failed gates.
+A same-direction alert must occur before crossing and within the first half of
+the excursion; this is a proxy, not total market recall. No zero-signal success
+or live P&L claim. Raw observations stay in history; forward-only feature views
+exclude source regressions from directional confirmation, never by tick age.

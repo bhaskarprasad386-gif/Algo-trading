@@ -799,7 +799,17 @@ class EarlyImpulseLiveRunner:
                             self._confirmation_oi = {"positioning": evidence.positioning,
                                 "price": evidence.price, "sequence": evidence.sequence}
             if role == "spot" and self._impulse is not None:
-                self._impulse.observe_spot(float(price))
+                if self._confirmation_only:
+                    from .early_impulse_structure import session_matches,source_day
+                    session=source_day(self._wall())
+                    prior_sources=[q.exchange_timestamp_ns for q in list(self._history[identity])[:-1]
+                                   if session_matches(q.exchange_timestamp_ns,session)]
+                    if not session_matches(exchange_ns,session) or (prior_sources and exchange_ns<max(prior_sources)):
+                        self._impulse.fence()
+                    else:
+                        self._impulse.observe_spot(float(price))
+                else:
+                    self._impulse.observe_spot(float(price))
             self._evaluations += 1
             # Legacy compatibility only: a tick from another role can be older than the last evaluation even
             # when its own instrument stream is monotonic. Never rewind the global
@@ -1025,11 +1035,18 @@ class EarlyImpulseLiveRunner:
                       else evaluate_market_features(features))
         if self._confirmation_only:
             from .early_impulse_confirmation import apply_confirmation
-            from .early_impulse_structure import session_matches, source_day
+            from .early_impulse_structure import source_day
+            from .early_impulse_confirmation_observations import forward_quotes
+            from .early_impulse_futures_intelligence import causal_basis_series
             session=source_day(option_now_exchange_ns)
-            if not session_matches(last.exchange_timestamp_ns, session):
-                session=None
-            result = apply_confirmation(result, features, self._pressure_latest,
+            spot_forward=forward_quotes(spot_quotes,session)
+            future_forward=forward_quotes(future_quotes,session)
+            cross_forward=forward_quotes(self._history[cross_key],session)
+            fp,sp=causal_basis_series(future_forward,spot_forward)
+            confirmation_features={**features,"prices":[q.price for q in spot_forward],
+                "future_prices":fp,"spot_prices":sp,"cross_prices":[q.price for q in cross_forward],
+                "feed_ready":bool(spot_forward and future_forward and cross_forward)}
+            result = apply_confirmation(result, confirmation_features, self._pressure_latest,
                                         self._option_underlying, self._confirmation_oi,
                                         structure=self._confirmation_structure, session=session)
         if time_windows is not None:
