@@ -10,7 +10,7 @@ SocketMode=0600
 MaxConnections=2
 Backlog=2
 RemoveOnStop=yes
-Service=algo-impulse-history@.service
+# Accept=yes resolves the matching @.service template automatically.
 
 [Install]
 WantedBy=sockets.target
