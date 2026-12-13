@@ -10,12 +10,16 @@ BANKNIFTY monthly; stable roster, one provider transition per selected key.
 One 32769-position genuine reservation hole tests continuation beyond the
 previous reconstruction numeric cap without fabricating observations.
 
-PR run: 360 cycles = 3600 source observations, 1800 selected per lane.
+PR matrix: 360 and 1200 cycles = 3600 and 12000 source observations,
+1800 and 6000 selected per lane. Independent artifacts per matrix job.
 Manual workflow default 3600 cycles = 36000 source observations; configurable
 120..6000 cycles. Each index independently compares one-page checkpointing
 against four-page grouping with an actual worker kill at mid-run,
 confirmed retirement, compact restore and exact final worker-byte digest
-equality. Source admission is batched before replay; lanes run serially.
+equality. The serial baseline pre-ingests the tape. Separate concurrent
+scenarios exercise each failed lane with an independently progressing peer;
+growing-source scenarios append a committed suffix to detect worker death,
+then another burst during actual BACKOFF before the healthy peer commits.
 This is session-duration clock coverage and offline synthetic stress,
 NOT real-market-rate, concurrent live-feed, actual full-session tick
 capture or VPS certification. No new production runtime path.
@@ -25,11 +29,18 @@ process CPU, reaped child CPU, sampled parent RSS and child VmHWM, sampled
 SQLite/WAL lengths, final DB/WAL lengths, max worker blob size, logical
 blob bytes and export/commit counts. Child VmHWM is sampled before kill
 and retirement, not cgroup memory; file lengths are not physical I/O.
-Parent CPU includes any source threads in this process. No arbitrary
+Parent CPU includes any source threads in this process. No production
 latency thresholds or performance claims; workflow fails on source count,
 receipt, restore, idle-write, generation, retirement, digest or grouping
 regression, and has a bounded 30-minute CI job limit. Resource metrics
-are evidence for later VPS-specific acceptance thresholds. No live alerts,
+are evidence for later VPS-specific acceptance thresholds. Synthetic sampled
+resource guardrails: parent RSS 256 MiB, individual worker HWM 128 MiB,
+serialized worker blob 5 MiB, individual private DB and WAL 32 MiB each.
+These are CI regression ceilings, not production capacity guarantees.
+Growing-source reports include sampled pending observation counts (excluding
+reservation holes), final publication-to-durable-cursor drain duration and
+source admission/commit p95 and max. Parent RSS samples cover serial replay
+and growing-source publication, not continuous process-tree peak memory. No live alerts,
 broker, strategy formulas, deployment or activation.
 
 ## Failure localization (d8264cf)
