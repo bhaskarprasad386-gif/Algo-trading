@@ -10,7 +10,9 @@ import struct
 from time import monotonic
 
 from .early_impulse_feature_process import _read, _write, _remaining
-from .early_impulse_history_process import HistoryEngine
+from .early_impulse_history_process import (
+    HistoryEngine, HistoryTransportUnavailable, transport_interrupted,
+)
 
 SOCKET_PATH = "/run/algo-impulse-history.sock"
 PEER = struct.Struct("3i")
@@ -110,6 +112,9 @@ class HistoryServiceClient:
         except Exception as exc:
             self.fenced=True
             self._disconnect()
+            if transport_interrupted(exc):
+                raise HistoryTransportUnavailable(
+                    "history service fenced; transport interrupted") from exc
             raise RuntimeError("history service fenced; no fallback") from exc
 
     def _exchange(self,command,args,deadline):

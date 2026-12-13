@@ -13,6 +13,19 @@ from time import monotonic
 
 from .early_impulse_feature_process import FeatureProcess, _read, _write
 
+class HistoryTransportUnavailable(RuntimeError):
+    """Explicit transport interruption, not a runner/provenance rejection."""
+
+
+def transport_interrupted(exc):
+    # Do not retry application errors, invalid replies, permissions, bad
+    # configuration or arbitrary OSError values. EOF and these connection
+    # errors are still ambiguous until actual worker retirement is confirmed.
+    return isinstance(exc, (EOFError, TimeoutError, BrokenPipeError,
+                            ConnectionResetError, ConnectionAbortedError,
+                            ConnectionRefusedError))
+
+
 MAX_RECORDS = 16
 DECISION_KEYS = ("score", "direction", "grade", "eligible", "entry",
                  "invalidation", "target_1", "publication_ready",
@@ -255,6 +268,9 @@ class HistoryProcess(FeatureProcess):
             self.failures += 1
             self.last_error = "DETACHED_HISTORY_FENCED"
             self.close()
+            if transport_interrupted(exc):
+                raise HistoryTransportUnavailable(
+                    "detached history fenced; transport interrupted") from exc
             raise RuntimeError("detached history fenced; explicit bootstrap required") from exc
 
     def close(self):
