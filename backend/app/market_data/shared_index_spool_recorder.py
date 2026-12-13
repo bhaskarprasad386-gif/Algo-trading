@@ -188,6 +188,7 @@ class SharedIndexSpoolRecorder:
             "replay_read_total_ns": 0, "replay_read_max_ns": 0,
             "replay_read_cpu_total_ns": 0, "replay_read_cpu_max_ns": 0,
             "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
+            "commit_empty_tail_read_skips": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "sqlite_commit_cpu_total_ns": 0, "sqlite_commit_cpu_max_ns": 0,
             "checkpoint_sync_total_ns": 0, "checkpoint_sync_max_ns": 0,
@@ -327,7 +328,8 @@ class SharedIndexSpoolRecorder:
             volume=data.get("volume"), oi=data.get("oi"),
             open=data.get("open"), high=data.get("high"), low=data.get("low"),
             close=data.get("close"), underlying=data.get("underlying"),
-            expiry=data.get("expiry"), strike=data.get("strike"),
+            expiry=data.get("expiry"), expiry_type=data.get("expiry_type"),
+            strike=data.get("strike"),
             option_type=option, lot_size=data.get("lot_size"),
             tick_size=data.get("tick_size"),
             payload=data.get("payload") or {},
@@ -1011,14 +1013,22 @@ class SharedIndexSpoolRecorder:
                     # interrupts this bounded window; no callback waits for it.
                     self._stop.wait(self._batch_wait_seconds)
                     # Read just the new suffix; never decode existing frames twice.
-                    tail = self._read_batch(
-                        after_offset=frames[-1][1],
+                    end = frames[-1][1]
+                    # The frame boundary has already been verified by replay.
+                    # If the published durable extent is unchanged, avoid
+                    # another descriptor pin / boundary read / empty iterator.
+                    # A later append is drained on the next recorder pass;
+                    # its wakeup is not cleared by this shortcut.
+                    skip = self.spool.at_verified_durable_end(end)
+                    tail = [] if skip else self._read_batch(
+                        after_offset=end,
                         limit=self._batch_size - len(frames),
                     )
                     frames.extend(tail)
                     with self._lock:
                         self._metrics["commit_coalesced_batches"] += 1
                         self._metrics["commit_coalesced_frames"] += len(tail)
+                        self._metrics["commit_empty_tail_read_skips"] += int(skip)
                 requests = []
                 for _start, _end, payload in frames:
                     record = self._record(payload)

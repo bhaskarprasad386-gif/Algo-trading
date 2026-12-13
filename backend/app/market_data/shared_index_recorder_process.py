@@ -32,8 +32,27 @@ IPC_APPEND_COLLECTION_SECONDS = .002
 
 
 def _ipc_collection_deadline(oldest):
+    """Original absolute collection cap; not a receipt deadline extension."""
     return min(oldest["enqueued_ns"] / 1e9 + IPC_APPEND_COLLECTION_SECONDS,
                oldest["deadline"])
+
+
+def _ipc_dispatch_deadline(oldest):
+    # Optional collection stops earlier when the receipt budget is small.
+    return min(_ipc_collection_deadline(oldest),
+               oldest["deadline"] - IPC_APPEND_COLLECTION_SECONDS)
+
+
+def _ipc_collection_exit(pending_records, target, closing, now, oldest):
+    if closing:
+        return "closing"
+    if pending_records >= target:
+        return "ready"
+    if now >= oldest["deadline"] - IPC_APPEND_COLLECTION_SECONDS:
+        return "deadline_headroom"
+    if now >= oldest["enqueued_ns"] / 1e9 + IPC_APPEND_COLLECTION_SECONDS:
+        return "window_elapsed"
+    return None
 
 
 def _send(pipe, message) -> None:
@@ -205,8 +224,14 @@ class SharedIndexRecorderProcess:
             "ipc_batches": 0, "ipc_max_batch": 0, "ipc_queue_highwater": 0,
             "ipc_ack_timeouts": 0,
             "ipc_submission_groups": 0, "ipc_max_submission_group": 0,
+            "ipc_collection_exit_ready": 0, "ipc_collection_exit_closing": 0,
+            "ipc_collection_exit_deadline_headroom": 0,
+            "ipc_collection_exit_window_elapsed": 0,
+            "ipc_group_capacity_unused_records": 0,
+            "ipc_group_boundary_limited_batches": 0,
         }
-        for phase in ("queue_wait", "send", "receive", "receipt_resolution", "receipt_notification"):
+        for phase in ("queue_wait", "send", "receive", "receipt_resolution", "receipt_notification",
+                      "collection_wait", "post_ack_status_wait", "idle_status_exchange"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"ipc_{phase}_{measure}"] = 0
             if phase != "queue_wait":
@@ -336,6 +361,11 @@ class SharedIndexRecorderProcess:
             max_wait = max(max_wait, wait)
         if not batch:
             raise RuntimeError("recorder cannot claim pending submission group")
+        self._metrics["ipc_group_capacity_unused_records"] += MAX_BATCH - count
+        if self._pending and count < MAX_BATCH:
+            # A whole following group did not fit; do not fragment it to
+            # make utilization look better.
+            self._metrics["ipc_group_boundary_limited_batches"] += 1
         self._active = batch
         self._pending_records -= count
         self._active_records = count
@@ -364,17 +394,22 @@ class SharedIndexRecorderProcess:
                     if self._failed:
                         return
                     if self._pending:
-                        # Collect at most 2ms from the oldest enqueue, or its
-                        # ACK deadline if earlier. The ready threshold still
-                        # releases immediately; an aged backlog never re-waits.
+                        # Collect at most 2ms from the oldest enqueue, leaving
+                        # dispatch headroom before its existing ACK deadline.
+                        # The ready threshold releases immediately; an aged
+                        # backlog never re-waits.
                         # The child does not add a second collection window.
                         oldest = self._pending[0]
-                        deadline = _ipc_collection_deadline(oldest)
-                        while self._pending_records < self._ready_group_target and not self._closing and not self._failed:
+                        deadline = _ipc_dispatch_deadline(oldest)
+                        if self._pending_records < self._ready_group_target and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
-                            if remaining <= 0:
-                                break
-                            self._condition.wait(remaining)
+                            if remaining > 0:
+                                collect_started, collect_cpu = monotonic_ns(), thread_time_ns()
+                                while remaining > 0 and self._pending_records < self._ready_group_target and not self._closing and not self._failed:
+                                    self._condition.wait(remaining)
+                                    remaining = deadline - monotonic()
+                                self._observe_ipc_locked("collection_wait", monotonic_ns() - collect_started,
+                                                         cpu_ns=thread_time_ns() - collect_cpu)
                         # A descheduled collector must not knowingly send work
                         # whose receipt expired during the collection window.
                         self._check_locked(check_process=False)
@@ -382,6 +417,15 @@ class SharedIndexRecorderProcess:
                             return
                         # Never split a submitted group across IPC/fsync ACKs.
                         # A group counts by records, not request objects.
+                        exit_reason = _ipc_collection_exit(
+                            self._pending_records, self._ready_group_target,
+                            self._closing, monotonic(), oldest)
+                        # A successful collection ends on one of these bounded
+                        # predicates. Fail closed if a future scheduler change
+                        # accidentally bypasses them.
+                        if exit_reason is None:
+                            raise RuntimeError("recorder collector exited before readiness")
+                        self._metrics[f"ipc_collection_exit_{exit_reason}"] += 1
                         batch, data = self._claim_ipc_batch_locked()
                         command = "append"
                     else:
@@ -423,6 +467,8 @@ class SharedIndexRecorderProcess:
                             if result[1] is not None:
                                 self._apply_status_locked(result[1])
                         elif command == "status":
+                            self._observe_ipc_locked("idle_status_exchange", send_ns + receive_ns,
+                                                     cpu_ns=send_cpu + receive_cpu)
                             if kind != "status":
                                 raise RuntimeError("invalid recorder status response")
                             self._apply_status_locked(result)
@@ -448,7 +494,13 @@ class SharedIndexRecorderProcess:
                     # Receipts are terminal and lane notifications dispatched.
                     # No condition lock is held while waiting for diagnostics.
                     # Do not issue another command or revive a fenced manifest.
-                    kind, sample = _receive(self._pipe)
+                    status_started, status_cpu = monotonic_ns(), thread_time_ns()
+                    try:
+                        kind, sample = _receive(self._pipe)
+                    finally:
+                        elapsed, cpu_elapsed = monotonic_ns() - status_started, thread_time_ns() - status_cpu
+                        with self._condition:
+                            self._observe_ipc_locked("post_ack_status_wait", elapsed, cpu_ns=cpu_elapsed)
                     with self._condition:
                         self._check_locked(check_process=False)
                         if self._failed:
@@ -624,6 +676,9 @@ class SharedIndexRecorderProcess:
     def _recorder_snapshot_locked(self) -> dict:
         self._check_locked()
         process = self._process
+        now = monotonic()
+        now_ns = monotonic_ns()
+        oldest = self._active[0] if self._active else (self._pending[0] if self._pending else None)
         return {
             **self._snapshot.get("recorder", {}), **self._metrics,
             "enabled": not self._closed,
@@ -635,6 +690,11 @@ class SharedIndexRecorderProcess:
             "process_generation": self._generation,
             "ipc_pending": self._pending_records, "ipc_in_flight": self._active_records,
             "ipc_capacity": self._capacity,
+            "ipc_available_capacity": self._capacity - self._pending_records - self._active_records,
+            "ipc_oldest_outstanding_age_ms": (round(max(0, now_ns - oldest["enqueued_ns"]) / 1e6, 3)
+                                               if oldest is not None else None),
+            "ipc_oldest_ack_budget_remaining_ms": (round(max(0., oldest["deadline"] - now) * 1000, 3)
+                                                    if oldest is not None else None),
             "status_age_seconds": max(0., monotonic() - self._last_reply) if self._last_reply else None,
             "ipc_phase": self._ipc_phase,
             "last_fence_evidence": self._last_fence_evidence,

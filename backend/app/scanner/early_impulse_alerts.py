@@ -7,6 +7,7 @@ from math import isfinite
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Any
+from time import monotonic_ns
 
 
 def alert_text(signal: dict) -> str:
@@ -24,6 +25,14 @@ def alert_text(signal: dict) -> str:
             observed = stamp.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %H:%M:%S.%f")[:-3] + " IST"
     except (TypeError, ValueError):
         pass
+    warning = signal.get("stage") == "PRE_IMPULSE_WARNING"
+    if warning:
+        return (f"EARLY IMPULSE PRO | {signal['underlying']}\n"
+                f"PRE-IMPULSE WARNING (UNCONFIRMED) | {signal['direction']}\n"
+                f"Evidence score: {signal['score']:.1f}/100 (not probability)\n"
+                f"Reference: {signal['entry']:.2f} | Invalidation: {signal['invalidation']:.2f}\n"
+                f"Observed: {observed}\n"
+                "Awaiting directional confirmation. Not an entry. No order placed.")
     return (
         f"EARLY IMPULSE PRO | {signal['underlying']}\n"
         f"{signal['direction']} | Score {signal['score']:.1f} | Grade {signal.get('grade') or '-'}\n"
@@ -43,12 +52,17 @@ class EarlyImpulseAlerts:
         self.chat_id = chat_id
         self.queue = Queue(maxsize=capacity)
         self.health_queue = Queue(maxsize=8)
+        self.warning_queue = Queue(maxsize=16)
+        self._latency = {"last_queue_wait_ms":None,"max_queue_wait_ms":None,"last_attempt_ms":None,"max_attempt_ms":None}
         self._stop = Event()
         self._wake = Event()
         self._lock = Lock()
         self._thread = None
+        self._last_entry_offer = {}
         self._counts = dict(queued=0, sent=0, failed=0, overflow=0, disabled=0, invalid=0,
-                            health_queued=0, health_sent=0, health_failed=0, health_overflow=0)
+                            health_queued=0, health_sent=0, health_failed=0, health_overflow=0,
+                            warning_queued=0, warning_sent=0, warning_failed=0, warning_overflow=0,
+                            warning_superseded=0)
 
     def _increment(self, key):
         with self._lock:
@@ -66,16 +80,25 @@ class EarlyImpulseAlerts:
         self._thread.start()
 
     def offer(self, signal):
+        warning = isinstance(signal,dict) and signal.get("stage") == "PRE_IMPULSE_WARNING"
+        prefix = "warning_" if warning else ""
         try:
             if not self.configured or self._stop.is_set() or not self._thread or not self._thread.is_alive():
                 self._increment("disabled")
                 return
             message = alert_text(signal)
-            self.queue.put_nowait(message)
+            queued = monotonic_ns()
+            underlying = signal["underlying"]
+            if warning:
+                self.warning_queue.put_nowait((message,queued,underlying))
+            else:
+                self.queue.put_nowait((message,queued,underlying))
+                with self._lock:
+                    self._last_entry_offer[underlying] = queued
             self._wake.set()
-            self._increment("queued")
+            self._increment(prefix+"queued")
         except Full:
-            self._increment("overflow")
+            self._increment(prefix+"overflow")
         except (TypeError, ValueError):
             self._increment("invalid")
 
@@ -103,15 +126,31 @@ class EarlyImpulseAlerts:
             try:
                 message = queue.get_nowait()
             except Empty:
-                queue = self.health_queue
-                prefix = "health_"
+                queue = self.warning_queue
+                prefix = "warning_"
                 try:
                     message = queue.get_nowait()
                 except Empty:
-                    if not self._stop.is_set():
-                        self._wake.wait()
-                    continue
+                    queue = self.health_queue
+                    prefix = "health_"
+                    try:
+                        message = queue.get_nowait()
+                    except Empty:
+                        if not self._stop.is_set():
+                            self._wake.wait()
+                        continue
+            start = monotonic_ns()
+            queued = None
+            underlying = None
+            if isinstance(message, tuple):
+                message, queued, underlying = message
             try:
+                if prefix == "warning_" and queued is not None:
+                    with self._lock:
+                        superseded = self._last_entry_offer.get(underlying,0) >= queued
+                    if superseded:
+                        self._increment("warning_superseded")
+                        continue
                 if self._stop.is_set():
                     self._increment(prefix + "failed")
                     continue
@@ -120,6 +159,11 @@ class EarlyImpulseAlerts:
                 # Never log secrets or blindly retry an ambiguous POST.
                 self._increment(prefix + "failed")
             finally:
+                if queued is not None:
+                    with self._lock:
+                        for field,value in (("queue_wait_ms",(start-queued)/1e6),("attempt_ms",(monotonic_ns()-start)/1e6)):
+                            self._latency["last_"+field] = round(value,3)
+                            self._latency["max_"+field] = max(self._latency["max_"+field] or 0,round(value,3))
                 queue.task_done()
 
     def stop(self):
@@ -127,7 +171,7 @@ class EarlyImpulseAlerts:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=6)
-        for queue, prefix in ((self.queue, ""), (self.health_queue, "health_")):
+        for queue, prefix in ((self.queue, ""), (self.warning_queue, "warning_"), (self.health_queue, "health_")):
             while True:
                 try:
                     queue.get_nowait()
@@ -141,4 +185,6 @@ class EarlyImpulseAlerts:
             return {**self._counts, "configured": self.configured,
                     "running": bool(self._thread and self._thread.is_alive()),
                     "pending": self.queue.qsize(), "capacity": self.queue.maxsize,
-                    "health_pending": self.health_queue.qsize(), "health_capacity": self.health_queue.maxsize}
+                    "health_pending": self.health_queue.qsize(), "health_capacity": self.health_queue.maxsize,
+                    "warning_pending": self.warning_queue.qsize(), "warning_capacity": self.warning_queue.maxsize,
+                    "delivery_latency_ms": dict(self._latency)}

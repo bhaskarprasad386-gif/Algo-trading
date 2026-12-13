@@ -11,6 +11,7 @@ from .live_engine import SYMBOLS, Setup, epoch, key, valid_price
 from .live_worker import PositioningScanner
 from .replay_journal import detached_paths, file_identity, ordered_rows, MAX_ROWS
 from .research_metrics import Research, HORIZONS
+from .oi_confirmation import confirmation
 
 VERSION = "positioning-journal-research-v1"
 MAX_IDENTITIES = 512
@@ -18,10 +19,10 @@ MAX_SESSIONS = 64
 
 
 class Replay:
-    def __init__(self, research, *, warmup=48):
+    def __init__(self, research, *, warmup=48, futures_intelligence=False):
         if type(warmup) is not int or not 12 <= warmup <= 180:
             raise ValueError("warmup must be 12–180 futures observations")
-        self.scanner=PositioningScanner()
+        self.scanner=PositioningScanner(futures_intelligence=futures_intelligence)
         self.scanner.reset("offline:research")
         self.research=research
         self.warmup=warmup
@@ -57,6 +58,7 @@ class Replay:
                 if len(self.retired)>MAX_IDENTITIES:raise ValueError("too many provider epochs")
                 self.research.fence(symbol,"IDENTITY_CHANGE")
             lane.reset(identity)
+            self.scanner._reset_pressure(symbol)
             self.scanner.setups[symbol]=Setup()
             if kind=="future":
                 self.scanner._session_call(symbol,"reset",identity,True)
@@ -74,10 +76,15 @@ class Replay:
             c["partial_price"]+=1
             # Missing price cannot establish an outcome; no fabricated path.
             self.research.fence(symbol,"PARTIAL_PRICE")
+            self.scanner._reset_pressure(symbol)
             self.scanner.setups[symbol]=Setup()
             return
         if not advanced:c["late_or_duplicate"]+=1
         if kind!="future":return
+        if advanced:
+            self.scanner._advance_pressure(symbol,row)
+        else:
+            self.scanner.pressure_latest.pop(symbol,None)
         valid=valid_price(row)
         if advanced and valid:self.research.observe(symbol,row,day)
         spot=self.scanner.lanes[(symbol,"index")]
@@ -104,6 +111,11 @@ class Replay:
         if stream.ordinal>before:
             for e in stream.events:
                 if e["ordinal"]>before:
+                    if e["state"]=="TRIGGERED":
+                        self.stats["confirmed_entries"]+=1
+                        if confirmation(e.get("oi_confirmation"),e["positioning"],e["arm_source_ns"],e["source_ns"]) is None:
+                            raise ValueError("triggered replay event lacks valid OI proof")
+                        self.stats["oi_proof_valid"]+=1
                     self.research.event({**e,"journal_sequence":journal_sequence,"source_key":key(row),
                                          "provider_session":identity[1]},result["features"]["regime"])
         if self.scanner.sessions[symbol].faulted:
@@ -118,7 +130,8 @@ class Replay:
                 **self.research.finish()}
 
 
-def run(paths,*,max_rows=100_000,warmup=48,move_bps=5.,cost=None,holdout_from=None,trace=None):
+def run(paths,*,max_rows=100_000,warmup=48,move_bps=5.,cost=None,holdout_from=None,trace=None,
+        compare_futures_intelligence=False):
     if type(max_rows) is not int or not 1<=max_rows<=MAX_ROWS:
         raise ValueError("max_rows outside 1–1000000")
     if holdout_from is not None and date.fromisoformat(holdout_from).isoformat()!=holdout_from:
@@ -128,11 +141,30 @@ def run(paths,*,max_rows=100_000,warmup=48,move_bps=5.,cost=None,holdout_from=No
     counts={"rows":0,"outside_scope":0,"sequence_gaps":0,"truncated":False,
             "first_sequence":None,"last_sequence":None}
     sim=Replay(Research(cost=cost,move_bps=move_bps,holdout_from=holdout_from,trace=trace),warmup=warmup)
+    variant=Replay(Research(cost=cost,move_bps=move_bps,holdout_from=holdout_from,
+                           trace=(lambda event: trace({**event,"policy":"FUTURES_INTELLIGENCE_ON"})) if trace else None),
+                   warmup=warmup,futures_intelligence=True) if compare_futures_intelligence else None
+    if variant is not None and trace:
+        sim.research.trace=lambda event: trace({**event,"policy":"FUTURES_INTELLIGENCE_OFF"})
     for seq,symbol,kind,row in ordered_rows(paths,max_rows,counts):
         sim.consume(symbol,kind,row,journal_sequence=seq)
+        if variant is not None:
+            variant.consume(symbol,kind,row,journal_sequence=seq)
     if manifest!=[file_identity(p) for p in paths] or detached_paths(paths)!=paths:
         raise ValueError("detached input changed during replay")
     result=sim.report()
+    if variant is not None:
+        enabled=variant.report()
+        if result["lanes"]!=enabled["lanes"]:
+            # Compare input counts only; calculation/actionable diagnostics may differ.
+            fields=("symbol","kind","recorded","consumed","partial_price","late_or_duplicate","epochs","retired_identity")
+            def accounting(report):
+                return [tuple(x.get(k,0) for k in fields) for x in report["lanes"]]
+            if accounting(result)!=accounting(enabled):
+                raise ValueError("paired journal accounting mismatch")
+        result={**result,"futures_comparison":{"baseline_policy":"FUTURES_INTELLIGENCE_OFF",
+                "enabled_policy":"FUTURES_INTELLIGENCE_ON","enabled":enabled,
+                "paired_input":True,"production_accuracy_certified":False}}
     return {"version":VERSION,"source_kind":"DETACHED_SHARED_RUNNER_JOURNAL",
             "status":"RESEARCH_ONLY" if any(x.get("evaluated",0) for x in result["lanes"]) else "INSUFFICIENT_EVIDENCE",
             "live_engine_modified":False,"exact_live_reconstruction":False,

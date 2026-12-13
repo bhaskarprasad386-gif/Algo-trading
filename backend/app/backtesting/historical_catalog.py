@@ -397,19 +397,22 @@ class HistoricalCatalog:
                 self._hash(payload_json),
             ))
 
+        # Prepare immutable bind tuples before taking SQLite's write lock.
+        # Actual identity conflict resolution still happens inside the same
+        # transaction, with no pre-read or optimistic acceptance.
+        identity_rows = [
+            (record.source, record.instrument, record.timeframe,
+             record.timestamp_ns, receive_identity_ns,
+             provider_session_id, provider_sequence_number,
+             payload_hash, ingested_at_ns)
+            for record, receive_identity_ns, provider_session_id, provider_sequence_number,
+                ingested_at_ns, _payload_json, payload_hash in prepared
+        ]
         inserted: list[bool] = []
         event_rows = []
         watermark_maxima: dict[tuple[str, str, str], int] = {}
         try:
             self._db.execute("BEGIN IMMEDIATE")
-            identity_rows = [
-                (record.source, record.instrument, record.timeframe,
-                 record.timestamp_ns, receive_identity_ns,
-                 provider_session_id, provider_sequence_number,
-                 payload_hash, ingested_at_ns)
-                for record, receive_identity_ns, provider_session_id, provider_sequence_number,
-                    ingested_at_ns, _payload_json, payload_hash in prepared
-            ]
             accepted_identity = self._insert_callback_identity_rows(identity_rows)
             for (record, receive_identity_ns, provider_session_id, provider_sequence_number,
                  ingested_at_ns, payload_json, payload_hash), accepted in zip(prepared, accepted_identity):
@@ -440,16 +443,20 @@ class HistoricalCatalog:
                            VALUES """ + ",".join(["(?,?,?,?,?,?,?,?)"] * len(chunk)),
                         tuple(value for row in chunk for value in row),
                     )
-                self._db.executemany(
-                    """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
-                       VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
-                       DO UPDATE SET max_timestamp_ns=excluded.max_timestamp_ns
-                   WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
-                    (
-                        (*key, maximum_timestamp)
-                        for key, maximum_timestamp in watermark_maxima.items()
-                    ),
-                )
+                # At most 256 binds per SQL statement. The keys are already
+                # distinct and max-reduced, so this preserves the monotone
+                # watermark and row-level conflict semantics of executemany.
+                watermark_rows = [(*key, stamp) for key, stamp in watermark_maxima.items()]
+                for offset in range(0, len(watermark_rows), 64):
+                    chunk = watermark_rows[offset:offset + 64]
+                    self._db.execute(
+                        """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
+                           VALUES """ + ",".join(["(?,?,?,?)"] * len(chunk)) +
+                        """ ON CONFLICT(source,instrument,timeframe)
+                           DO UPDATE SET max_timestamp_ns=excluded.max_timestamp_ns
+                           WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
+                        tuple(value for row in chunk for value in row),
+                    )
             self._db.commit()
             return tuple(inserted)
         except Exception:

@@ -2052,3 +2052,60 @@ def test_default_append_collection_tuning_preserves_explicit_override_and_hard_g
     finally:
         default.close()
         explicit.close()
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_unchanged_durable_tail_skips_redundant_commit_read(tmp_path, monkeypatch, segmented):
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "empty-tail.spool"),
+        lambda rows: committed.extend(row["record"].symbol for row in rows) or tuple(True for _ in rows),
+        batch_size=8, batch_wait_seconds=.001, segmented_spool=segmented,
+    )
+    original = recorder._read_batch
+    suffix_reads = []
+    def tracked(**kwargs):
+        if kwargs.get("after_offset") is not None:
+            suffix_reads.append(kwargs["after_offset"])
+        return original(**kwargs)
+    monkeypatch.setattr(recorder, "_read_batch", tracked)
+    try:
+        recorder.append(_record(token="FIRST"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        assert recorder.snapshot()["commit_empty_tail_read_skips"] == 1
+        assert suffix_reads == []
+        recorder.append(_record(token="SECOND"))
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 2)
+        assert committed == ["FIRST", "SECOND"]
+        assert recorder.snapshot()["commit_empty_tail_read_skips"] == 2
+    finally:
+        recorder.close()
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_append_after_empty_tail_check_is_drained_next_pass(tmp_path, monkeypatch, segmented):
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "tail-race.spool"),
+        lambda rows: committed.extend(row["record"].symbol for row in rows) or tuple(True for _ in rows),
+        batch_size=8, batch_wait_seconds=.001, segmented_spool=segmented,
+    )
+    original = recorder.spool.at_verified_durable_end
+    inserted = False
+    def race(offset):
+        nonlocal inserted
+        same = original(offset)
+        if same and not inserted:
+            inserted = True
+            recorder.append(_record(token="AFTER-CHECK"))
+        return same
+    monkeypatch.setattr(recorder.spool, "at_verified_durable_end", race)
+    try:
+        recorder.append(_record(token="FIRST"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 2)
+        assert committed == ["FIRST", "AFTER-CHECK"]
+        assert recorder.snapshot()["commit_empty_tail_read_skips"] >= 1
+    finally:
+        recorder.close()
