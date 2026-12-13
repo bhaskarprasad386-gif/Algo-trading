@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           mkdir -p benchmark-results
           git rev-parse HEAD > benchmark-results/identity.txt
-          python benchmarks/early_impulse_compact_recovery.py --cycles "$BENCHMARK_CYCLES" | tee benchmark-results/impulse-compact-recovery.json
+          python benchmarks/early_impulse_compact_recovery.py --cycles "$BENCHMARK_CYCLES" 2> >(tee benchmark-results/impulse-compact-recovery.stderr.log >&2) | tee benchmark-results/impulse-compact-recovery.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

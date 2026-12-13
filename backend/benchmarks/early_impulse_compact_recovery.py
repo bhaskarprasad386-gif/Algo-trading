@@ -11,6 +11,8 @@ import math
 from pathlib import Path
 import os
 import resource
+import sys
+import traceback
 from tempfile import TemporaryDirectory
 from time import monotonic,process_time
 from zoneinfo import ZoneInfo
@@ -20,9 +22,9 @@ from app.market_data.shared_admission_roster import AdmissionRosterStamp
 from app.market_data.shared_index_external_replay import ExternalFeedReplayReader
 from app.scanner.early_impulse_atomic_engine_checkpoint import AtomicEngineCheckpoint,AtomicEngineConsumer
 from app.scanner.early_impulse_checkpoint_supervisor import CheckpointRecoverySupervisor
-from app.scanner.early_impulse_checkpoint_ipc import export_checkpoint
+from app.scanner.early_impulse_checkpoint_ipc import export_checkpoint,restore_checkpoint,CheckpointHistorySession
 from app.scanner.early_impulse_durable_bootstrap import RecoveryBoundary,record_identity,MAX_BOOTSTRAP_ROWS
-from app.scanner.early_impulse_history_process import HistoryProcess
+from app.scanner.early_impulse_history_process import HistoryProcess,HistoryTransportUnavailable
 from tests.market_data.test_shared_index_external_replay import (
     _journal,_DataOnlyProjection,FeedProcessSnapshotPublisher,_ingest,_wait,_manifest_sequence,
 )
@@ -124,6 +126,77 @@ def percentile(values,p):
     return round(ordered[max(0,math.ceil(p*len(ordered))-1)],3)
 
 
+class SyntheticDiagnosticSupervisor(CheckpointRecoverySupervisor):
+    """Only this synthetic harness prints underlying exception traces."""
+    def _failure(self,exc):
+        super()._failure(exc)
+        if not isinstance(exc,HistoryTransportUnavailable) or self.snapshot()["status"]!="BACKOFF":
+            print(json.dumps({"qualification_fault":type(exc).__name__,
+                "durable_cursor":self.snapshot()["last_acknowledged_cursor"],
+                "source_observations":self.snapshot()["source_observations"],
+                "status":self.snapshot()["status"]}),file=sys.stderr,flush=True)
+            traceback.print_exception(exc,file=sys.stderr)
+
+
+class LocalDiagnosticTransport:
+    """Same dispatcher and framing payloads, without subprocess error masking."""
+    def __init__(self):
+        self.session=CheckpointHistorySession()
+        self.closed=False
+
+    def request(self,command,**args):
+        if self.closed:
+            raise RuntimeError("diagnostic transport closed")
+        # Exercise the same JSON conversion as the actual IPC boundary.
+        args=json.loads(json.dumps(args,allow_nan=False))
+        result=self.session.command(command,args)
+        return json.loads(json.dumps(result,allow_nan=False))
+
+    def close(self):
+        self.closed=True
+
+    @property
+    def retirement_confirmed(self):
+        return self.closed
+
+
+def diagnose_prefix(reader,pub,directory,*,index,setup,identities,boundary,group,through):
+    """Bounded synthetic-only fault localization; never replaces failed CI."""
+    name=f"diagnose-{index.lower()}-g{group}"
+    limit=min(through+group*PAGE,4096)
+    transport=LocalDiagnosticTransport()
+    consumer=None
+    try:
+        cp=AtomicEngineCheckpoint(directory,name,boundary=boundary,setup=setup,identities=identities)
+        consumer=AtomicEngineConsumer(reader,transport,cp,boundary=boundary,setup=setup,
+            identities=identities,page_size=PAGE,max_group_pages=group,group_budget_seconds=20.)
+        while consumer.snapshot()["source_observations"]<limit:
+            require(pub.publish_once(),"diagnostic mailbox unavailable")
+            count=consumer.consume_once()
+            if not count:break
+            raw=export_checkpoint(transport)
+            # Validate a full checkpoint restore at each durable group, using
+            # a fresh dispatcher. This also locates latent restore-only bugs.
+            fresh=LocalDiagnosticTransport()
+            try:
+                fresh.request("setup",**setup)
+                restore_checkpoint(fresh,raw)
+                require(export_checkpoint(fresh)==raw,"diagnostic state roundtrip changed bytes")
+            finally:fresh.close()
+        print(json.dumps({"diagnostic":"bounded_prefix_completed","index":index,
+            "group_pages":group,"source_observations":consumer.snapshot()["source_observations"],
+            "cursor":consumer.snapshot()["cursor"],"target_source_observations":limit}),
+            file=sys.stderr,flush=True)
+    except Exception as exc:
+        print(json.dumps({"diagnostic":"bounded_prefix_fault","index":index,"group_pages":group,
+            "durable_cursor":consumer.snapshot()["cursor"] if consumer else None,
+            "exception_type":type(exc).__name__}),file=sys.stderr,flush=True)
+        traceback.print_exception(exc,file=sys.stderr)
+    finally:
+        if consumer is not None:consumer.close()
+        else:transport.close()
+
+
 def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group,inject_crash):
     name=f"{index.lower()}-g{group}"
     workers,consumers=[],[]
@@ -146,7 +219,7 @@ def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group
                                     group_budget_seconds=20.)
         consumers.append(result)
         return result
-    supervisor=CheckpointRecoverySupervisor(transport,consumer,clock=lambda:clock[0],
+    supervisor=SyntheticDiagnosticSupervisor(transport,consumer,clock=lambda:clock[0],
                                              checkpoint_mode="ATOMIC_COMPACT_ENGINE")
     started,cpu,children=monotonic(),process_time(),child_cpu()
     result=None
@@ -229,6 +302,16 @@ def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group
                     group_p99_ms=percentile(durations,.99),group_max_ms=percentile(durations,1.),
                     commit_p95_ms=percentile(commit_durations,.95),
                     commit_max_ms=percentile(commit_durations,1.),**maxima)
+    except Exception:
+        state=supervisor.snapshot()
+        print(json.dumps({"qualification":"FAILED","index":index,"group_pages":group,
+            "cursor":state["last_acknowledged_cursor"],"source_observations":state["source_observations"],
+            "status":state["status"],"reason":state["reason"],"injected_crash":crashed}),
+            file=sys.stderr,flush=True)
+        supervisor.close()
+        diagnose_prefix(reader,pub,directory,index=index,setup=setup,identities=identities,
+                        boundary=boundary,group=group,through=state["source_observations"])
+        raise
     finally:
         supervisor.close()
     require(supervisor.snapshot()["prior_retirement_confirmed"],"unconfirmed final retirement")

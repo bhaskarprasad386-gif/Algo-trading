@@ -31,3 +31,17 @@ receipt, restore, idle-write, generation, retirement, digest or grouping
 regression, and has a bounded 30-minute CI job limit. Resource metrics
 are evidence for later VPS-specific acceptance thresholds. No live alerts,
 broker, strategy formulas, deployment or activation.
+
+## Failure localization (d8264cf)
+Exact-head run 49094799297, job 151019240615 failed with generic
+NONRETRYABLE_RECOVERY_FAULT. No original exception or partial resource
+measurements were emitted, so root cause is unconfirmed. New synthetic-only
+supervisor instrumentation retains original traceback on unexpected faults,
+index, grouping and durable cursor, and archives stderr. On failure, replay
+up to 4096 source observations in a fresh private diagnostic checkpoint
+using the same dispatcher and JSON wire types, with full fresh restore and
+byte parity at each group. This exposes codec errors masked by subprocess
+fencing without changing production exception contracts. A successful
+local diagnostic does NOT waive the failed subprocess qualification. The
+original exception is re-raised. No thresholds reduced and concurrent
+benchmark deferred until failure diagnosis is available.
