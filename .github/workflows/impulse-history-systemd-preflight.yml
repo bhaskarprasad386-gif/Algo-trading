@@ -1,0 +1,97 @@
+name: Impulse History Systemd Preflight
+on:
+  pull_request:
+    paths:
+      - 'deploy/algo-impulse-history.socket'
+      - 'deploy/algo-impulse-history@.service'
+      - 'deploy/algo-impulsehistory.slice'
+      - '.github/workflows/impulse-history-systemd-preflight.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-unit-validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate repository-only isolation contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          from collections import defaultdict
+          def read_unit(name):
+              result = defaultdict(list)
+              section = None
+              for raw in (Path("deploy") / name).read_text().splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith(("#", ";")):
+                      continue
+                  if line.startswith("[") and line.endswith("]"):
+                      section = line[1:-1]
+                      continue
+                  key, sep, value = line.partition("=")
+                  if not sep or section is None:
+                      raise SystemExit(f"invalid unit syntax: {name}: {line}")
+                  result[(section, key)].append(value)
+              return result
+          def check(name, section, expected, forbidden=()):
+              unit = read_unit(name)
+              for key, value in expected.items():
+                  if unit.get((section,key)) != [value]:
+                      raise SystemExit(f"unexpected {name}: {key}")
+              for key in forbidden:
+                  if (section,key) in unit:
+                      raise SystemExit(f"forbidden {name}: {key}")
+              return unit
+          check("algo-impulse-history.socket","Socket",{
+              "ListenStream":"/run/algo-impulse-history.sock","Accept":"yes",
+              "SocketUser":"root","SocketGroup":"root","SocketMode":"0600",
+              "MaxConnections":"2","Backlog":"2","RemoveOnStop":"yes",
+          },("Service","ListenDatagram","ListenSequentialPacket","ListenNetlink"))
+          service = check("algo-impulse-history@.service","Service",{
+              "Type":"simple","DynamicUser":"yes",
+              "WorkingDirectory":"/opt/Algo-Trading/backend",
+              "ExecStart":"/opt/Algo-Trading/.venv/bin/python -m app.scanner.early_impulse_history_service",
+              "StandardInput":"socket","StandardOutput":"journal","StandardError":"journal",
+              "Slice":"algo-impulsehistory.slice","MemoryMax":"128M","TasksMax":"4",
+              "Nice":"10","TimeoutStopSec":"3","KillMode":"control-group","Restart":"no",
+              "PrivateNetwork":"yes","RestrictAddressFamilies":"AF_UNIX",
+              "NoNewPrivileges":"yes","PrivateTmp":"yes","PrivateDevices":"yes",
+              "ProtectSystem":"strict","ProtectHome":"yes","ProtectKernelTunables":"yes",
+              "ProtectKernelModules":"yes","ProtectControlGroups":"yes",
+              "RestrictSUIDSGID":"yes","RestrictNamespaces":"yes","LockPersonality":"yes",
+              "CapabilityBoundingSet":"","InaccessiblePaths":"-/opt/Algo-Trading/backend/.env",
+              "UMask":"0077",
+          },("EnvironmentFile","PassEnvironment","ExecStartPre","ExecStartPost",
+             "ExecStop","ExecStopPost","ExecCondition","ReadWritePaths","AmbientCapabilities"))
+          if service.get(("Service","Environment")) != [
+              "PYTHONUNBUFFERED=1","PYTHONDONTWRITEBYTECODE=1"]:
+              raise SystemExit("unexpected service environment")
+          check("algo-impulsehistory.slice","Slice",{
+              "CPUAccounting":"yes","CPUQuota":"25%","MemoryAccounting":"yes",
+              "MemoryMax":"256M","TasksAccounting":"yes","TasksMax":"8","IOWeight":"10",
+          })
+          print("STATIC_ISOLATION_CONTRACT=PASS")
+          PY
+      - name: Verify unit relationships without installing or starting services
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cp deploy/algo-impulse-history.socket deploy/algo-impulse-history@.service deploy/algo-impulsehistory.slice "$tmp/"
+          # The real production command and directory were checked above.
+          # Only disposable copies receive an existing harmless executable/path.
+          sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/true|;s|^WorkingDirectory=.*|WorkingDirectory=/tmp|' "$tmp/algo-impulse-history@.service"
+          systemd-analyze --version
+          systemd-analyze verify --man=no "$tmp/algo-impulse-history.socket" "$tmp/algo-impulse-history@.service" "$tmp/algo-impulsehistory.slice" >"$tmp/verify.log" 2>&1 || { cat "$tmp/verify.log"; exit 1; }
+          cat "$tmp/verify.log"
+          # systemd may emit configuration warnings while returning zero.
+          test ! -s "$tmp/verify.log"
+          echo OFFLINE_SYSTEMD_UNIT_VERIFY=PASS
+          echo LIVE_SYSTEMD_CGROUP_ENFORCEMENT=NOT_TESTED
