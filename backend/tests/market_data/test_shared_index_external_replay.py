@@ -1256,7 +1256,7 @@ def test_spawned_iv_decision_crash_before_and_after_commit_real_journal(tmp_path
 def test_impulse_bootstrap_reads_actual_committed_journal_without_writes(tmp_path):
     from app.market_data.shared_admission_roster import AdmissionRosterStamp
     from app.scanner.early_impulse_history_process import HistoryProcess, _decode_record
-    from app.scanner.early_impulse_recovery import RecoveryBoundary, bootstrap_shadow, record_identity
+    from app.scanner.early_impulse_durable_bootstrap import RecoveryBoundary, bootstrap_shadow, record_identity
     from tests.test_early_impulse_history_process import SETUP, events, BASE
     from datetime import datetime, timezone
     from zoneinfo import ZoneInfo

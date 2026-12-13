@@ -25,3 +25,11 @@ failure. Production requires an atomic live/replay boundary, owner epoch
 and session revalidation, bounded live catch-up, and alert admission
 fencing. Tests include deterministic worker rebuild, faults, and actual
 journal reader integration. No deployment or flag changes.
+
+## Namespace correction
+
+The original early_impulse_recovery module and its cancellation-safe
+supervisor tests are preserved verbatim. The new explicit bootstrap
+lives in early_impulse_durable_bootstrap.py. Head 73df89b accidentally
+overlaid those existing files and caused application import failures.
+Do not advance live cutover until exact-head CI verifies this repair.
