@@ -1,0 +1,49 @@
+name: Impulse Compact Recovery Benchmark
+on:
+  pull_request:
+    paths:
+      - 'backend/app/scanner/early_impulse_*.py'
+      - 'backend/app/scanner/common_futures_*'
+      - 'backend/app/market_data/shared_index_external_*'
+      - 'backend/benchmarks/early_impulse_compact_recovery.py'
+      - '.github/workflows/impulse-compact-recovery-benchmark.yml'
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: 'Synthetic session cycles (120..6000; 10 source rows each)'
+        type: number
+        default: 3600
+permissions:
+  contents: read
+jobs:
+  compact-session-span:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      PYTHONPATH: .
+      BENCHMARK_CYCLES: ${{ inputs.cycles || 360 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest
+      - name: Compact recovery session-span benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          git rev-parse HEAD > benchmark-results/identity.txt
+          python benchmarks/early_impulse_compact_recovery.py --cycles "$BENCHMARK_CYCLES" | tee benchmark-results/impulse-compact-recovery.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: impulse-compact-recovery-evidence
+          path: backend/benchmark-results/
+          if-no-files-found: error
+          retention-days: 7

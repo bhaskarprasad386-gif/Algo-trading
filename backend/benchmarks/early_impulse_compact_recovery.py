@@ -1,0 +1,309 @@
+"""Synthetic session-span compact recovery qualification, Linux only.
+
+Real source journal/spool, proof reader, private SQLite and exec workers.
+Not a broker replay or full market-rate certification. Run from backend.
+"""
+import argparse
+from datetime import datetime
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+import os
+import resource
+from tempfile import TemporaryDirectory
+from time import monotonic,process_time
+from zoneinfo import ZoneInfo
+
+from app.market_data.contracts import InstrumentKey,InstrumentType,MarketDataRecord,OptionType
+from app.market_data.shared_admission_roster import AdmissionRosterStamp
+from app.market_data.shared_index_external_replay import ExternalFeedReplayReader
+from app.scanner.early_impulse_atomic_engine_checkpoint import AtomicEngineCheckpoint,AtomicEngineConsumer
+from app.scanner.early_impulse_checkpoint_supervisor import CheckpointRecoverySupervisor
+from app.scanner.early_impulse_checkpoint_ipc import export_checkpoint
+from app.scanner.early_impulse_durable_bootstrap import RecoveryBoundary,record_identity,MAX_BOOTSTRAP_ROWS
+from app.scanner.early_impulse_history_process import HistoryProcess
+from tests.market_data.test_shared_index_external_replay import (
+    _journal,_DataOnlyProjection,FeedProcessSnapshotPublisher,_ingest,_wait,_manifest_sequence,
+)
+
+INDICES=("NIFTY","BANKNIFTY")
+DAY="2026-12-11"
+IST=ZoneInfo("Asia/Kolkata")
+BASE=int(datetime(2026,12,11,9,15,tzinfo=IST).timestamp())*10**9
+SPAN_NS=(375*60-1)*10**9
+GAP=MAX_BOOTSTRAP_ROWS+1
+PAGE=128
+INGEST_BATCH=100
+BASE_PRICE={"NIFTY":26000.,"BANKNIFTY":64600.}
+ROLES=("spot","future","ce","pe","other")
+
+
+def require(condition,message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def key(index,role):
+    exchange="NSE" if role=="spot" else "NFO"
+    return InstrumentKey(exchange,exchange,f"{index}-{role}")
+
+
+def selection(index):
+    return dict(underlying=index,strike=BASE_PRICE[index],
+        expiry="2026-12-15" if index=="NIFTY" else "2026-12-29",
+        expiry_type="WEEKLY" if index=="NIFTY" else "MONTHLY",
+        ce_key=key(index,"ce").value,pe_key=key(index,"pe").value)
+
+
+def records(cycles):
+    """Ten source observations per cycle, five selected by each index lane."""
+    for n in range(cycles):
+        elapsed=n*SPAN_NS//(cycles-1)
+        for i,index in enumerate(INDICES):
+            pair=selection(index)
+            for j,role in enumerate(ROLES):
+                mono=1+elapsed+(i*len(ROLES)+j+1)*1000000
+                wall=BASE+mono
+                price=BASE_PRICE[index]+math.sin(n/17)*8.+n*.015
+                if role=="future":
+                    price+=20.+math.sin(n/11)*.4
+                if role in ("ce","pe","other"):
+                    price=120.+(1 if role=="ce" else -1)*math.sin(n/17)*2.+n*.001
+                if role=="spot":
+                    kind=InstrumentType.INDEX
+                elif role=="future":
+                    kind=InstrumentType.FUTURE
+                else:
+                    kind=InstrumentType.OPTION
+                option=kind is InstrumentType.OPTION
+                yield MarketDataRecord(key(index,role),f"{index}-{role}",kind,wall,
+                    exchange_timestamp_ns=wall,received_at_monotonic_ns=mono,
+                    received_at_wall_ns=wall,provider_sequence_number=n+1,
+                    provider_session_id="session-a" if n<cycles//2 else "session-b",
+                    underlying=index,expiry=pair["expiry"] if option else "2026-12-29" if role=="future" else None,
+                    expiry_type=pair["expiry_type"] if option else None,
+                    strike=pair["strike"]+(100 if role=="other" else 0) if option else None,
+                    option_type=OptionType.PUT if role=="pe" else OptionType.CALL if option else None,
+                    ltp=price,volume=1000+n*10,oi=500+n//12,
+                    bid=price-.05,ask=price+.05,bid_qty=100+n%7,ask_qty=80+n%5)
+
+
+def plan(index,descriptors):
+    other=next(x for x in INDICES if x!=index)
+    roles={key(index,"spot").value:"spot",key(index,"future").value:"future",
+           key(other,"spot").value:"cross"}
+    pair=selection(index)
+    keys=(*roles,pair["ce_key"],pair["pe_key"])
+    setup=dict(roles=roles,underlying=index,epoch=1,generation=1,mono=1,wall=BASE,selection=pair)
+    return setup,{k:descriptors[k] for k in keys}
+
+
+def proc_memory(pid):
+    values={}
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith(("VmRSS:","VmHWM:")):
+            name,amount,_=line.split()
+            values[name[:-1]]=int(amount)
+    require(set(values)=={"VmRSS","VmHWM"},"Linux process memory unavailable")
+    return values
+
+
+def file_bytes(path):
+    return path.stat().st_size if path.exists() else 0
+
+
+def child_cpu():
+    usage=resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime+usage.ru_stime
+
+
+def percentile(values,p):
+    if not values:return None
+    ordered=sorted(values)
+    return round(ordered[max(0,math.ceil(p*len(ordered))-1)],3)
+
+
+def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group,inject_crash):
+    name=f"{index.lower()}-g{group}"
+    workers,consumers=[],[]
+    clock=[0.]
+    count=cycles*10
+    final_cursor=count+GAP
+    maxima=dict(parent_sampled_rss_kib=0,child_sampled_hwm_kib=0,db_sampled_bytes=0,
+                wal_sampled_bytes=0,worker_blob_bytes=0)
+    durations,commit_durations=[],[]
+    recovery_ms=None
+    crashed=False
+    def transport():
+        worker=HistoryProcess(timeout=2.)
+        workers.append(worker)
+        return worker
+    def consumer(worker):
+        cp=AtomicEngineCheckpoint(directory,name,boundary=boundary,setup=setup,identities=identities)
+        result=AtomicEngineConsumer(reader,worker,cp,boundary=boundary,setup=setup,
+                                    identities=identities,page_size=PAGE,max_group_pages=group,
+                                    group_budget_seconds=20.)
+        consumers.append(result)
+        return result
+    supervisor=CheckpointRecoverySupervisor(transport,consumer,clock=lambda:clock[0],
+                                             checkpoint_mode="ATOMIC_COMPACT_ENGINE")
+    started,cpu,children=monotonic(),process_time(),child_cpu()
+    result=None
+    def sample():
+        maxima["parent_sampled_rss_kib"]=max(maxima["parent_sampled_rss_kib"],proc_memory(os.getpid())["VmRSS"])
+        proc=workers[-1]._process
+        if proc is not None and proc.poll() is None:
+            maxima["child_sampled_hwm_kib"]=max(maxima["child_sampled_hwm_kib"],proc_memory(proc.pid)["VmHWM"])
+        for field,suffix in (("db_sampled_bytes",".sqlite3"),("wal_sampled_bytes",".sqlite3-wal")):
+            maxima[field]=max(maxima[field],file_bytes(directory/(name+suffix)))
+    try:
+        require(pub.publish_once(),"source mailbox publication failed")
+        supervisor.step()
+        require(supervisor.snapshot()["status"]=="RUNNING","compact setup failed")
+        # Bounded by the number of source rows, not numeric reservation holes.
+        for _ in range(count+16):
+            require(pub.publish_once(),"source mailbox publication failed")
+            prior=supervisor.snapshot()
+            if inject_crash and not crashed and count//2<=prior["source_observations"]<count:
+                sample()
+                proc=workers[-1]._process
+                proc.kill()
+                proc.wait(timeout=3)
+                require(supervisor.step()==0,"failed worker advanced cursor")
+                state=supervisor.snapshot()
+                require(state["status"]=="BACKOFF" and state["prior_retirement_confirmed"]
+                        and state["last_acknowledged_cursor"]==prior["last_acknowledged_cursor"],
+                        "worker crash did not preserve durable cursor")
+                clock[0]+=10.
+                restored=monotonic()
+                supervisor.step()
+                recovery_ms=(monotonic()-restored)*1000
+                state=supervisor.snapshot()
+                require(state["status"]=="RUNNING" and state["last_acknowledged_cursor"]==prior["last_acknowledged_cursor"],
+                        "compact restore did not recover exact cursor")
+                crashed=True
+                sample()
+            tick=monotonic()
+            advanced=supervisor.step()
+            elapsed=(monotonic()-tick)*1000
+            state=supervisor.snapshot()
+            require(state["status"] in ("RUNNING","CAUGHT_UP"),"compact supervisor fenced: "+str(state["reason"]))
+            sample()
+            if advanced:
+                durations.append(elapsed)
+                metrics=consumers[-1].snapshot()["checkpoint_metrics"]
+                commit_durations.append(metrics["last_commit_ms"])
+                # SQL length only; avoid reading/checksumming the blob for telemetry.
+                size=consumers[-1].checkpoint._connection().execute(
+                    "SELECT length(worker_blob) FROM compact_state WHERE singleton=1").fetchone()[0]
+                maxima["worker_blob_bytes"]=max(maxima["worker_blob_bytes"],size)
+            elif state["status"]=="CAUGHT_UP":
+                break
+        state=supervisor.snapshot()
+        require(state["status"]=="CAUGHT_UP" and state["source_observations"]==count
+                and state["last_acknowledged_cursor"]==final_cursor,"incomplete source replay")
+        require(crashed==inject_crash and len(workers)==1+int(inject_crash),"unexpected worker lifecycle")
+        require(state["live_alert_authority"] is False,"shadow must not publish")
+        snap=consumers[-1].snapshot()
+        require(snap["worker_observations"]==cycles*5,"selected observation mismatch")
+        require(snap["generation"]==6,"provider session transition accounting mismatch")
+        # At catch-up, all selected keys have seen the final generation.
+        require(snap["warmup_complete"],"selected lane did not warm up")
+        metrics=[c.snapshot()["checkpoint_metrics"] for c in consumers]
+        before=sum(m["commits"] for m in metrics)
+        for _ in range(3):
+            require(supervisor.step()==0 and supervisor.snapshot()["status"]=="CAUGHT_UP","idle replay changed")
+        require(sum(c.snapshot()["checkpoint_metrics"]["commits"] for c in consumers)==before,"idle checkpoint write")
+        raw=export_checkpoint(workers[-1])
+        saved=consumers[-1].checkpoint.load_compact()
+        require(saved[1]==final_cursor and saved[4]==raw,"worker/durable state mismatch")
+        sample()
+        result=dict(index=index,group_pages=group,source_observations=count,selected_observations=cycles*5,
+                    final_cursor=final_cursor,generation=snap["generation"],worker_starts=len(workers),
+                    recoveries=state["recoveries"],restore_ms=round(recovery_ms,3) if recovery_ms is not None else None,
+                    digest=sha256(raw).hexdigest(),
+                    commits=before,worker_exports=sum(m["worker_exports"] for m in metrics),
+                    logical_blob_bytes=sum(m["worker_blob_bytes_written"] for m in metrics),
+                    group_p50_ms=percentile(durations,.5),group_p95_ms=percentile(durations,.95),
+                    group_p99_ms=percentile(durations,.99),group_max_ms=percentile(durations,1.),
+                    commit_p95_ms=percentile(commit_durations,.95),
+                    commit_max_ms=percentile(commit_durations,1.),**maxima)
+    finally:
+        supervisor.close()
+    require(supervisor.snapshot()["prior_retirement_confirmed"],"unconfirmed final retirement")
+    result.update(wall_seconds=round(monotonic()-started,3),
+                  parent_process_cpu_seconds=round(process_time()-cpu,3),
+                  reaped_children_cpu_seconds=round(child_cpu()-children,3),
+                  final_db_bytes=file_bytes(directory/(name+".sqlite3")),
+                  final_wal_bytes=file_bytes(directory/(name+".sqlite3-wal")))
+    return result
+
+
+def benchmark(root,cycles):
+    path,mailbox=root/"source.sqlite3",root/"feed.json"
+    private=root/"private"
+    private.mkdir()
+    journal=_journal(path)
+    journal.start()
+    pub=FeedProcessSnapshotPublisher(_DataOnlyProjection(),mailbox,journal=journal)
+    try:
+        source=iter(records(cycles))
+        first=[next(source) for _ in range(10)]
+        descriptors={r.instrument.value:record_identity(r) for r in first}
+        stamp=AdmissionRosterStamp.for_keys("a"*32,1,descriptors,descriptor_sha256="b"*64)
+        _ingest(journal,[stamp.tag(r) for r in first])
+        require(_wait(lambda:_manifest_sequence(journal)==10),"first committed prefix unavailable")
+        reserved=journal._sequence_coordinator.reserve_range(source="shared-index-runner",timeframe="tick",count=GAP)
+        require(len(reserved)==GAP and reserved[0]==11 and reserved[-1]==10+GAP,"reservation gap mismatch")
+        del reserved
+        pending=[]
+        expected=10+GAP
+        for row in source:
+            pending.append(stamp.tag(row))
+            if len(pending)>=INGEST_BATCH:
+                _ingest(journal,pending)
+                expected+=len(pending)
+                pending.clear()
+                require(_wait(lambda:_manifest_sequence(journal)==expected),"source admission stalled")
+        if pending:
+            _ingest(journal,pending)
+            expected+=len(pending)
+            require(_wait(lambda:_manifest_sequence(journal)==expected),"source tail unavailable")
+        require(expected==cycles*10+GAP,"source count mismatch")
+        require(pub.publish_once(),"source mailbox unavailable")
+        reader=ExternalFeedReplayReader(path,mailbox)
+        stream=reader.proof_page(after_sequence=0,limit=1).stream_id
+        boundary=RecoveryBoundary(stream,0,10,stamp,DAY)
+        runs=[]
+        for index in INDICES:
+            setup,identities=plan(index,descriptors)
+            for group in (1,4):
+                runs.append(run_lane(reader,pub,private,index=index,setup=setup,identities=identities,
+                    boundary=boundary,cycles=cycles,group=group,inject_crash=group==4))
+            single,grouped=runs[-2:]
+            require(single["digest"]==grouped["digest"],"checkpoint continuation parity mismatch")
+            require(grouped["commits"]<single["commits"],"grouping did not reduce transaction count")
+        return dict(qualification="SYNTHETIC_SESSION_SPAN_ONLY",cycles=cycles,source_observations=cycles*10,
+                    selected_observations_per_index=cycles*5,simulated_span_seconds=SPAN_NS//10**9,
+                    reserved_sequence_gap=GAP,source_end_cursor=expected,serial_lanes=True,
+                    source_ingest_batched_before_replay=True,live_alert_authority=False,
+                    parity="PASS",runs=runs)
+    finally:
+        pub.stop()
+        journal.close()
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--cycles",type=int,default=360)
+    args=parser.parse_args()
+    if not 120<=args.cycles<=6000:
+        parser.error("cycles must be 120..6000")
+    with TemporaryDirectory(prefix="impulse-compact-benchmark-") as tmp:
+        result=benchmark(Path(tmp),args.cycles)
+    print(json.dumps(result,indent=2,sort_keys=True,allow_nan=False))
+
+
+if __name__=="__main__":
+    main()
