@@ -1251,3 +1251,38 @@ def test_spawned_iv_decision_crash_before_and_after_commit_real_journal(tmp_path
     finally:
         pub.stop()
         journal.close()
+
+
+def test_impulse_bootstrap_reads_actual_committed_journal_without_writes(tmp_path):
+    from app.market_data.shared_admission_roster import AdmissionRosterStamp
+    from app.scanner.early_impulse_history_process import HistoryProcess, _decode_record
+    from app.scanner.early_impulse_recovery import RecoveryBoundary, bootstrap_shadow, record_identity
+    from tests.test_early_impulse_history_process import SETUP, events, BASE
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    path=tmp_path/"impulse.sqlite3"
+    mailbox=tmp_path/"impulse-feed.json"
+    journal=_journal(path)
+    journal.start()
+    pub=FeedProcessSnapshotPublisher(_DataOnlyProjection(),mailbox,journal=journal)
+    worker=HistoryProcess(timeout=1.)
+    try:
+        records=[_decode_record(e["record"]) for e in events()[:36]]
+        stamp=AdmissionRosterStamp.for_keys("a"*32,1,SETUP["roles"],descriptor_sha256="b"*64)
+        _ingest(journal,[stamp.tag(r) for r in records])
+        assert _wait(lambda:_manifest_sequence(journal)>=len(records))
+        assert pub.publish_once()
+        reader=ExternalFeedReplayReader(path,mailbox)
+        page=reader.page(after_sequence=0,limit=1)
+        day=datetime.fromtimestamp(BASE//10**9,timezone.utc).astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+        boundary=RecoveryBoundary(page.stream_id,0,len(records),stamp,day)
+        result=bootstrap_shadow(reader,worker,boundary=boundary,setup=SETUP,
+            identities={r.instrument.value:record_identity(r) for r in records},prior_shards=page.shards)
+        assert result["selected_observations"]==len(records)
+        assert result["live_alert_authority"] is False
+        assert _manifest_sequence(journal)==len(records)
+    finally:
+        worker.close()
+        pub.stop()
+        journal.close()
