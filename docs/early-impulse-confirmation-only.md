@@ -12,7 +12,12 @@ or missing OI; it is not required to change on each tick.
 Proposed floors 10 NIFTY / 20 BANKNIFTY, median step multiplier, risk cap
 and 1.5R projected target require calibration. No age cutoff or new socket.
 Candidate lifecycle strengthens confirmation, rearm and opposite structure.
-Read-only replay supports --compare-confirmation-only; frontend displays gate states.
-Do not activate alongside legacy shadow/checkpoint path: parity and actual
-recorded replay and daily/weekly structure still require qualification.
+Read-only replay supports --compare-confirmation-only with an explicit pinned
+--structure-context JSON. Frontend displays evidence gates. Daily/weekly levels
+come from the existing local EOD prior-session cache and rolling archive once
+per session in the auto supervisor, never on a tick. Previous-week levels
+cover observed completed prior-calendar-week sessions, not a certified full
+calendar. Missing/wrong-session levels or insufficient projected target room
+block entry; no fabricated level or live fetch. Do not activate alongside
+legacy shadow/checkpoint path until parity and actual recorded replay qualify.
 No real market accuracy or deployment claim from synthetic tests.

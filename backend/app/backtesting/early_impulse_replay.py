@@ -36,6 +36,7 @@ def replay_early_impulse(
     option_pair: dict | None = None, minimum_move_bps: float = 0.0,
     dataset_kind: str, impulse_lifecycle: bool = True, futures_intelligence: bool = False,
     measure_warnings: bool = False, confirmation_only: bool = False,
+    structure_context: dict | None = None,
 ) -> dict:
     """Score admitted scanner signals against first observed spot quote at/after horizon.
 
@@ -69,6 +70,10 @@ def replay_early_impulse(
         futures_intelligence=futures_intelligence, confirmation_only=confirmation_only,
         monotonic_clock=lambda: mono, wall_clock=lambda: wall,
     )
+    if confirmation_only:
+        if structure_context is None:
+            raise ValueError("confirmation replay requires pinned prior-session structure")
+        runner.set_confirmation_structure(structure_context)
     runner.configure_roles(roles)
     runner.set_option_underlying(underlying)
     runner.set_option_pair_selection(option_pair)
@@ -281,6 +286,7 @@ def replay_early_impulse(
         "dataset_kind": dataset_kind, "live_accuracy_verified": False,
         "futures_intelligence": futures_intelligence or confirmation_only,
         "confirmation_only": confirmation_only,
+        "structure_context": structure_context if confirmation_only else None,
         "warning_replay": {"enabled": measure_warnings,
             "admitted": counters["warnings_admitted"], "matched_entry": counters["warnings_matched_entry"],
             "corridor_exited": counters["warnings_corridor_exited"], "censored": counters["warnings_censored"],
@@ -314,9 +320,20 @@ def main() -> None:
     parser.add_argument("--minimum-move-bps", type=float, default=0.0)
     parser.add_argument("--compare-futures-intelligence", action="store_true")
     parser.add_argument("--compare-confirmation-only", action="store_true")
+    parser.add_argument("--structure-context", help="Pinned prior-session structure JSON; no live-file fallback")
     args = parser.parse_args()
     if args.compare_confirmation_only and args.compare_futures_intelligence:
         parser.error("choose one comparison")
+    structure_context=None
+    if args.compare_confirmation_only:
+        if not args.structure_context:
+            parser.error("confirmation comparison requires --structure-context")
+        from app.scanner.early_impulse_structure import validate_structure
+        with Path(args.structure_context).open("rb") as stream:
+            raw=stream.read(4097)
+        if len(raw)>4096:
+            parser.error("oversized structure context")
+        structure_context=validate_structure(json.loads(raw))
     if not 0 < args.start_sequence <= args.end_sequence:
         parser.error("invalid sequence range")
     path = Path(args.journal).resolve(strict=True)
@@ -334,7 +351,7 @@ def main() -> None:
                 option_pair=json.loads(args.option_pair) if args.option_pair else None,
                 dataset_kind=args.dataset_kind, minimum_move_bps=args.minimum_move_bps,
                 futures_intelligence=enabled, measure_warnings=args.compare_futures_intelligence,
-                confirmation_only=confirmation)
+                confirmation_only=confirmation, structure_context=structure_context if confirmation else None)
         baseline = evaluate(False)
         report = baseline
         if args.compare_confirmation_only:

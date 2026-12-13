@@ -1,0 +1,154 @@
+"""Pinned, prior-session index levels. Read only from the existing local EOD archive.
+
+Only the supervisor loads files, once per session. Tick evaluation and detached
+replay receive a validated small snapshot; never download or read on a tick.
+Weekly ranges are observed prior-calendar-week sessions, not certified calendars.
+"""
+from datetime import datetime, timedelta, time
+from math import isfinite
+import json
+import os
+from pathlib import Path
+import stat
+
+from .vptx_daily_context import CACHE_PATH, IST, SYMBOLS, day, validate, load_cache
+from .common_futures_compact import source_day
+
+CONTRACT = "impulse-prior-structure-v1"
+MAX_ROLLING_BYTES = 32768
+FIELDS = ("previous_high", "previous_low", "weekly_high", "weekly_low")
+
+
+def prior_week(trading):
+    monday = trading - timedelta(days=trading.weekday())
+    return monday - timedelta(days=7), monday - timedelta(days=1)
+
+
+def validate_structure(raw):
+    if (type(raw) is not dict or set(raw) != {
+            "contract", "source", "for_session", "previous_session", "weekly_first_session",
+            "weekly_last_session", "weekly_observations", "indices"}
+            or raw["contract"] != CONTRACT or raw["source"] != "NSE_AUTHORIZED_EOD"):
+        raise ValueError("invalid prior structure contract")
+    trading, previous = day(raw["for_session"]), day(raw["previous_session"])
+    first, last = day(raw["weekly_first_session"]), day(raw["weekly_last_session"])
+    lo, hi = prior_week(trading)
+    count = raw["weekly_observations"]
+    if (not trading-timedelta(days=30) <= previous < trading
+            or not lo <= first <= last <= hi or last > previous
+            or type(count) is not int or not 1 <= count <= (last-first).days+1):
+        raise ValueError("invalid prior structure chronology")
+    indices = raw["indices"]
+    if type(indices) is not dict or set(indices) != set(SYMBOLS):
+        raise ValueError("missing index structure")
+    clean = {}
+    for symbol,row in indices.items():
+        if (type(row) is not dict or set(row) != set(FIELDS)
+                or any(type(v) not in (int,float) or not isfinite(v) or v <= 0
+                       for v in row.values())
+                or not row["previous_high"] > row["previous_low"]
+                or not row["weekly_high"] > row["weekly_low"]):
+            raise ValueError("invalid index structure geometry")
+        if lo <= previous <= hi and (last != previous or
+                row["weekly_low"] > row["previous_low"] or
+                row["weekly_high"] < row["previous_high"]):
+            raise ValueError("weekly structure conflicts with prior session")
+        clean[symbol] = dict(row)
+    return {**raw,"indices":clean}
+
+
+def build_structure(cache, rolling, trading):
+    daily = validate(cache,trading)
+    if (type(rolling) is not dict or rolling.get("version") != 1
+            or day(rolling["for_session"]) != trading
+            or type(rolling.get("source_id")) is not str
+            or len(rolling["source_id"]) != 64
+            or any(c not in "0123456789abcdef" for c in rolling["source_id"])):
+        raise ValueError("invalid rolling structure source")
+    rows = rolling["rows"]
+    if type(rows) is not dict or not 1 <= len(rows) <= 30:
+        raise ValueError("invalid rolling structure rows")
+    previous = daily["previous_session"]
+    if max(rows) != previous or rows[previous] != daily["indices"]:
+        raise ValueError("rolling/daily snapshot mismatch")
+    lo,hi = prior_week(trading)
+    weekly = []
+    for stamp in sorted(rows):
+        d = day(stamp)
+        if not trading-timedelta(days=30) <= d < trading:
+            raise ValueError("invalid rolling date")
+        validate({"version":1,"source":"NSE_AUTHORIZED_EOD","for_session":trading.isoformat(),
+                  "previous_session":stamp,"indices":rows[stamp]},trading)
+        if lo <= d <= hi:
+            weekly.append(stamp)
+    if not weekly:
+        raise ValueError("prior week not observed")
+    indices = {}
+    for symbol in SYMBOLS:
+        row = daily["indices"][symbol]
+        indices[symbol] = {"previous_high":row["high"],"previous_low":row["low"],
+            "weekly_high":max(rows[d][symbol]["high"] for d in weekly),
+            "weekly_low":min(rows[d][symbol]["low"] for d in weekly)}
+    return validate_structure({"contract":CONTRACT,"source":"NSE_AUTHORIZED_EOD",
+        "for_session":trading.isoformat(),"previous_session":previous,
+        "weekly_first_session":weekly[0],"weekly_last_session":weekly[-1],
+        "weekly_observations":len(weekly),"indices":indices})
+
+
+def load_structure(cache_path, trading):
+    """Bounded local regular-file reads; wrong-session/partial data is unavailable."""
+    try:
+        cache = load_cache(cache_path,trading)
+        if cache is None:
+            return None
+        path = Path(cache_path).parent/"common-index-history.json"
+        fd = os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            raw = stream.read(MAX_ROLLING_BYTES+1)
+        if len(raw)>MAX_ROLLING_BYTES:
+            return None
+        return build_structure(cache,json.loads(raw),trading)
+    except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError):
+        return None
+
+
+class ImpulseStructureReader:
+    def __init__(self,path=CACHE_PATH,*,loader=load_structure):
+        self.path,self.loader=path,loader
+        self.loaded_day=None
+        self.snapshot=None
+
+    def snapshot_for(self,wall_ns):
+        now=datetime.fromtimestamp(wall_ns/1e9,IST)
+        if now.date()!=self.loaded_day:
+            self.snapshot=None
+            if now.time()>=time(9,0):
+                self.loaded_day=now.date()
+                self.snapshot=self.loader(self.path,self.loaded_day)
+        return self.snapshot
+
+
+def session_matches(stamp, session):
+    """Trading-day provenance, not a quote-age or elapsed-time cutoff."""
+    return type(stamp) is int and 0 < stamp < 10**19 and source_day(stamp)==session
+
+
+def directional_room(structure,underlying,session,current,sign,target):
+    if (not structure or structure.get("for_session")!=session or
+            underlying not in structure.get("indices",{}) or sign not in (-1,1)):
+        return None
+    row=structure["indices"][underlying]
+    names=("previous_high","weekly_high") if sign>0 else ("previous_low","weekly_low")
+    ahead=[(sign*(row[name]-current),name,row[name]) for name in names
+           if sign*(row[name]-current)>=0]
+    nearest=min(ahead) if ahead else None
+    return {"session":session,"previous_session":structure["previous_session"],
+            "weekly_first_session":structure["weekly_first_session"],
+            "weekly_last_session":structure["weekly_last_session"],
+            "weekly_observations":structure["weekly_observations"],
+            "nearest_level":nearest[2] if nearest else None,
+            "level_kind":nearest[1] if nearest else None,
+            "room_points":nearest[0] if nearest else None,
+            "target_room_ok":nearest is None or nearest[0]>=sign*(target-current)}

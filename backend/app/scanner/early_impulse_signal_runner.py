@@ -81,6 +81,7 @@ class EarlyImpulseLiveRunner:
             raise ValueError("confirmation requires latest-available lifecycle")
         self._confirmation_only = confirmation_only
         self._confirmation_oi = None
+        self._confirmation_structure = None
         self._futures_intelligence = (futures_intelligence or confirmation_only) and latest_available
         self._pressure_lane = None
         self._pressure_identity = None
@@ -119,6 +120,18 @@ class EarlyImpulseLiveRunner:
         self._option_underlying: str | None = None
         self._option_pair_selection: dict[str, Any] | None = None
         self._enabled = False
+
+    def set_confirmation_structure(self, structure) -> None:
+        """Supervisor/replay supplies immutable prior-session levels, never disk on a tick."""
+        if not self._confirmation_only:
+            return
+        from .early_impulse_structure import validate_structure
+        clean=validate_structure(structure) if structure is not None else None
+        with self._lock:
+            if clean != self._confirmation_structure:
+                self._confirmation_structure=clean
+                self._last_result=None
+                self._impulse.fence()
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
         allowed = {"spot", "future", "cross"}
@@ -1008,8 +1021,13 @@ class EarlyImpulseLiveRunner:
                       else evaluate_market_features(features))
         if self._confirmation_only:
             from .early_impulse_confirmation import apply_confirmation
+            from .early_impulse_structure import session_matches, source_day
+            session=source_day(option_now_exchange_ns)
+            if not session_matches(last.exchange_timestamp_ns, session):
+                session=None
             result = apply_confirmation(result, features, self._pressure_latest,
-                                        self._option_underlying, self._confirmation_oi)
+                                        self._option_underlying, self._confirmation_oi,
+                                        structure=self._confirmation_structure, session=session)
         if time_windows is not None:
             result["time_windows"] = time_windows
             result["primary_window_seconds"] = None if self._latest_available else HORIZONS[0]

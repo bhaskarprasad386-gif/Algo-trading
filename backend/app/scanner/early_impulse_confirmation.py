@@ -2,11 +2,12 @@
 from math import isfinite
 from statistics import median
 from .common_futures_pressure import Pressure
+from .early_impulse_structure import directional_room, session_matches
 
 POLICY = "CONFIRMATION_ONLY_V1"
 FLOORS = {"NIFTY": 10., "BANKNIFTY": 20.}
 GATES = ("data", "pressure", "volume", "oi", "basis", "spread", "structure",
-         "risk", "options", "cross")
+         "risk", "options", "cross", "prior_structure", "target_room")
 
 def num(x):
     return type(x) in (int, float) and isfinite(x)
@@ -24,7 +25,7 @@ def is_confirmed(r):
     s = 1 if r["direction"] == "BUY" else -1
     return s*(r["entry"]-r["invalidation"]) >= r["noise_floor"] and s*(r["target_1"]-r["entry"]) > 0
 
-def apply_confirmation(result, f, p, underlying, oi=None):
+def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, session=None):
     """Direction and eligibility do not depend on legacy score, grade or votes."""
     g = dict.fromkeys(GATES, False)
     spot = series(f.get("prices"))[-24:]
@@ -68,9 +69,17 @@ def apply_confirmation(result, f, p, underlying, oi=None):
         option=result.get("features",{}).get("option_confirmation")
         g["options"]=option != ("SELL" if s>0 else "BUY")
         g["cross"]=len(cross)>=2 and s*(cross[-1]-cross[0])/cross[0]>=-noise/current
+    room = None
+    g["prior_structure"] = bool(structure and structure.get("for_session") == session
+        and underlying in structure.get("indices", {}) and e is not None
+        and session_matches(e.source_ns, session))
+    if g["prior_structure"] and g["risk"]:
+        room=directional_room(structure,underlying,session,current,s,target)
+        g["target_room"]=bool(room and room["target_room_ok"])
     eligible=all(g.values())
     return {**result,"decision_policy":POLICY,"direction":d,"confirmation_gates":g,
             "pressure_sequence": e.sequence if e is not None else None,
+            "prior_structure_evidence":room,
             "noise_floor":noise,"eligible":eligible,"grade":"CONFIRMED" if eligible else "WAIT",
             "rejection_reasons":[k.upper() for k,v in g.items() if not v],
             "entry":current if eligible else None,"invalidation":stop if eligible else None,

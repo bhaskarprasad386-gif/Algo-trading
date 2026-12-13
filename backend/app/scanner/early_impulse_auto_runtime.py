@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from threading import RLock
+from time import time_ns
 from typing import Any
 
 from app.scanner.early_impulse_hub_adapter import CONSUMER, EarlyImpulseHubAdapter, _make_plan
@@ -23,6 +24,10 @@ class EarlyImpulseAutoRuntime:
             )
             for index in INDICES
         }
+        self._structure_reader = None
+        if any(a._confirmation_only for a in self.adapters.values()):
+            from .early_impulse_structure import ImpulseStructureReader
+            self._structure_reader = ImpulseStructureReader()
         self._lock = RLock()
         self._desired = True
         self._configured = set()
@@ -49,8 +54,11 @@ class EarlyImpulseAutoRuntime:
                     except (RuntimeError, ValueError) as exc:
                         self._errors[index] = str(exc)
                 return
+            structure = self._structure_reader.snapshot_for(time_ns()) if self._structure_reader is not None else None
             for index, adapter in self.adapters.items():
                 try:
+                    if self._structure_reader is not None:
+                        adapter.signal_runner.set_confirmation_structure(structure)
                     if index not in self._configured:
                         other = "BANKNIFTY" if index == "NIFTY" else "NIFTY"
                         plan = _make_plan(self.owner.strategy_universe_snapshot(), {
