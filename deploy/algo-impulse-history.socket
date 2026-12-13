@@ -1,0 +1,16 @@
+[Unit]
+Description=Opt-in Early Impulse history shadow IPC socket
+
+[Socket]
+ListenStream=/run/algo-impulse-history.sock
+Accept=yes
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+MaxConnections=2
+Backlog=2
+RemoveOnStop=yes
+Service=algo-impulse-history@.service
+
+[Install]
+WantedBy=sockets.target

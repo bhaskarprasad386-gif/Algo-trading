@@ -97,6 +97,7 @@ class EarlyImpulseHubAdapter:
         self._alert_callback_errors = 0
         self._early_warnings = environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
         self._shadow_enabled = environ.get("EARLY_IMPULSE_HISTORY_SHADOW") == "1"
+        self._shadow_service = environ.get("EARLY_IMPULSE_HISTORY_SERVICE") == "1"
         self._shadow = None
         self._shadow_plan_generation = None
         self._shadow_start_failures = 0
@@ -183,9 +184,13 @@ class EarlyImpulseHubAdapter:
             return
         try:
             from .early_impulse_history_shadow import HistoryShadow
+            transport = {}
+            if self._shadow_service:
+                from .early_impulse_history_service import HistoryServiceClient
+                transport["transport_factory"] = HistoryServiceClient
             self._shadow = HistoryShadow(roles=self._roles, underlying=plan.underlying,
                 epoch=plan.epoch, generation=self._generation,
-                mono=self._floor_ns, wall=time_ns(), selection=plan.selection)
+                mono=self._floor_ns, wall=time_ns(), selection=plan.selection, **transport)
             self._shadow.start()
             self._shadow_plan_generation = self._generation
         except Exception:
@@ -498,6 +503,7 @@ class EarlyImpulseHubAdapter:
                 "alert_callback_errors": self._alert_callback_errors,
                 "history_shadow": {
                     "enabled": self._shadow_enabled,
+                    "transport": "SYSTEMD_SOCKET" if self._shadow_service else "LOCAL_SUBPROCESS",
                     "current_plan": current and self._shadow_plan_generation is not None,
                     "start_failures": self._shadow_start_failures,
                     "worker": self._shadow.snapshot() if self._shadow is not None else None,
