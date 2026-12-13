@@ -250,11 +250,13 @@ def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group
                 proc=workers[-1]._process
                 proc.kill()
                 proc.wait(timeout=3)
+                if streaming:
+                    coordination.after_kill(prior)
                 require(supervisor.step()==0,"failed worker advanced cursor")
                 state=supervisor.snapshot()
                 require(state["status"]=="BACKOFF" and state["prior_retirement_confirmed"]
                         and state["last_acknowledged_cursor"]==prior["last_acknowledged_cursor"],
-                        "worker crash did not preserve durable cursor")
+                        "worker crash did not preserve durable cursor: "+json.dumps(state,sort_keys=True))
                 if coordination is not None:
                     coordination.during_backoff(state)
                 clock[0]+=10.
@@ -424,15 +426,34 @@ class GrowingSourceIsolation(CrashIsolation):
         self.changed=Condition()
         self.published_cursor=initial_cursor
         self.first_tail=Event()
+        self.peer_at_boundary=Event()
+        self.worker_killed=Event()
+        self.backoff_tail=Event()
+        self.readers_done=Event()
+        self.backoff_published_observations=0
+        self.initial_cursor=initial_cursor
         self.admission_ms=[]
         self.publication_ms=[]
         self.batch_count=0
         self.peak_parent_rss_kib=0
 
     def before_step(self,index,prior):
-        super().before_step(index,prior)
         if index==self.peer and prior["source_observations"]>=self.half and not self.peer_advanced.is_set():
-            require(self.first_tail.wait(30.),"new source prefix not published during backoff")
+            require(prior["last_acknowledged_cursor"]==self.initial_cursor,
+                "peer passed crash boundary before release")
+            self.peer_at_boundary.set()
+            super().before_step(index,prior)
+            require(self.backoff_tail.wait(30.),"new source prefix not published during backoff")
+
+    def after_kill(self,prior):
+        # An empty source suffix does not perform an IPC request. Release
+        # one committed burst only after both lanes reach the exact boundary
+        # and the selected child is dead, so the next step exercises IPC.
+        require(prior["last_acknowledged_cursor"]==self.initial_cursor,
+            "failed lane passed crash boundary")
+        require(self.peer_at_boundary.wait(30.),"peer did not reach crash boundary")
+        self.worker_killed.set()
+        require(self.first_tail.wait(30.),"no committed suffix available to detect worker death")
 
     def publish_cursor(self,cursor):
         with self.changed:
@@ -455,9 +476,10 @@ class ReaderPublication:
 def growing_source_qualification(root,cycles,serial_runs):
     """Append real spool observations while detached recovery lanes are active.
 
-    A half-tape prefix makes the crash boundary deterministic. Publish new
-    source observations during BACKOFF and require a healthy durable commit
-    before the failed worker restarts. Finish the same tape and prove parity.
+    A half-tape prefix makes the crash boundary deterministic. Publish an
+    initial suffix to trigger IPC failure, then a second burst during actual
+    BACKOFF. Require a healthy durable commit before the failed worker
+    restarts. Finish the same tape and prove parity.
     This is synthetic burst ingestion, not a broker-rate or live-owner test.
     """
     expected={r["index"]:r["digest"] for r in serial_runs if r["group_pages"]==4}
@@ -499,8 +521,16 @@ def growing_source_qualification(root,cycles,serial_runs):
             reader_pub=ReaderPublication()
             started,cpu,children=monotonic(),process_time(),child_cpu()
 
+            def wait_with_heartbeat(event,message):
+                # Only the writer refreshes the stable committed manifest.
+                # Preserve the real heartbeat fence; no reader-side bypass.
+                deadline=monotonic()+30.
+                while not event.wait(.25):
+                    require(monotonic()<deadline,message)
+                    require(pub.publish_once(),"source heartbeat publication failed")
+
             def write_tail():
-                require(coordination.backoff.wait(30.),"writer did not observe recovery backoff")
+                wait_with_heartbeat(coordination.worker_killed,"writer did not observe worker death")
                 current=cursor
                 while True:
                     batch=list(islice(source,INGEST_BATCH))
@@ -519,10 +549,15 @@ def growing_source_qualification(root,cycles,serial_runs):
                     coordination.publish_cursor(current)
                     if coordination.batch_count==1:
                         coordination.first_tail.set()
-                        # Keep this source prefix stable until independent peer
-                        # progress is proven, then append the remaining bursts.
-                        require(coordination.peer_advanced.wait(30.),"first tail not consumed during backoff")
+                        wait_with_heartbeat(coordination.backoff,"failed worker did not enter backoff")
+                    elif coordination.batch_count==2:
+                        # The second commit occurs strictly after BACKOFF and
+                        # before the peer releases the recovery supervisor.
+                        coordination.backoff_published_observations=len(batch)
+                        coordination.backoff_tail.set()
+                        wait_with_heartbeat(coordination.peer_advanced,"peer did not commit during backoff")
                 require(current==cycles*10+GAP,"tail source count mismatch")
+                wait_with_heartbeat(coordination.readers_done,"readers did not finish final suffix")
                 return current
 
             def run(index):
@@ -535,13 +570,17 @@ def growing_source_qualification(root,cycles,serial_runs):
             with ThreadPoolExecutor(max_workers=3) as pool:
                 writer=pool.submit(write_tail)
                 tasks=[pool.submit(run,index) for index in INDICES]
-                results=[task.result() for task in tasks]
+                try:
+                    results=[task.result() for task in tasks]
+                finally:
+                    coordination.readers_done.set()
                 final_cursor=writer.result()
             evidence=coordination.evidence
             require(evidence is not None and evidence["failed_cursor"]==cursor
                 and evidence["healthy_cursor_before"]==cursor
                 and evidence["healthy_cursor_after"]>cursor,"missing growing-source isolation proof")
-            require(coordination.batch_count>=2,"insufficient growing-source bursts")
+            require(coordination.batch_count>=2 and coordination.backoff_published_observations>0,
+                "missing durable source publication during backoff")
             for result in results:
                 require(result["digest"]==expected[result["index"]],"growing-source state parity mismatch")
                 require(result["recoveries"]==int(result["index"]==failed),"growing-source recovery leak")
@@ -549,6 +588,7 @@ def growing_source_qualification(root,cycles,serial_runs):
             scenarios.append(dict(failed_index=failed,peer_progress=evidence,initial_cursor=cursor,
                 final_cursor=final_cursor,new_source_observations=cycles*10-half,
                 source_batches=coordination.batch_count,
+                source_observations_published_during_backoff=coordination.backoff_published_observations,
                 source_admission_commit_p95_ms=percentile(coordination.admission_ms,.95),
                 source_publish_p95_ms=percentile(coordination.publication_ms,.95),
                 parent_rss_at_source_publication_max_kib=coordination.peak_parent_rss_kib,
