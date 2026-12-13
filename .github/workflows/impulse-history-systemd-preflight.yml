@@ -5,6 +5,7 @@ on:
       - 'deploy/algo-impulse-history.socket'
       - 'deploy/algo-impulse-history@.service'
       - 'deploy/algo-impulsehistory.slice'
+      - 'backend/scripts/impulse_history_vps_preflight.py'
       - '.github/workflows/impulse-history-systemd-preflight.yml'
   workflow_dispatch:
 permissions:
@@ -17,6 +18,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Validate read-only preflight flag parser without inspecting host
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile backend/scripts/impulse_history_vps_preflight.py
+          PYTHONPATH=backend python3 - <<'PY'
+          from scripts.impulse_history_vps_preflight import flag_states, FLAGS
+          key = FLAGS[0].encode()
+          other = FLAGS[1].encode()
+          assert flag_states(b"UNRELATED=secret\0") == dict.fromkeys(FLAGS, "OFF")
+          assert flag_states(key+b"=1\0"+other+b"=0\0") == {FLAGS[0]:"ON", FLAGS[1]:"OFF"}
+          for raw in (key+b"=bad\0", key+b"=0\0"+key+b"=0\0"):
+              assert flag_states(raw)[FLAGS[0]] == "INVALID"
+          print("REDACTED_FLAG_PARSER=PASS")
+          PY
       - name: Validate repository-only isolation contract
         shell: bash
         run: |
