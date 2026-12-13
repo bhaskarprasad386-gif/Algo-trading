@@ -819,13 +819,14 @@ def test_ipc_single_pass_claim_preserves_whole_groups_fifo_and_record_weighted_w
 ])
 def test_ipc_collection_exit_preserves_fixed_ack_headroom(age_ms,budget_ms,pending,closing,expected):
     from app.market_data.shared_index_recorder_process import (
-        _ipc_collection_deadline, _ipc_collection_exit,
+        _ipc_collection_deadline, _ipc_dispatch_deadline, _ipc_collection_exit,
         IPC_APPEND_COLLECTION_SECONDS,
     )
     now = 100.
     oldest = {"enqueued_ns": int((now-age_ms/1000)*1e9), "deadline": now+budget_ms/1000}
     assert _ipc_collection_exit(pending,16,closing,now,oldest) == expected
-    deadline = _ipc_collection_deadline(oldest)
+    deadline = _ipc_dispatch_deadline(oldest)
+    assert deadline <= _ipc_collection_deadline(oldest)
     assert deadline <= oldest["deadline"] - IPC_APPEND_COLLECTION_SECONDS
     assert deadline <= oldest["enqueued_ns"]/1e9 + IPC_APPEND_COLLECTION_SECONDS
     if expected in ("window_elapsed","deadline_headroom"):

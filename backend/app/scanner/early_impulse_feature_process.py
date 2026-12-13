@@ -93,6 +93,8 @@ def _child(fd):
 class FeatureProcess:
     """Single caller, one in-flight request, no queued or stale responses."""
 
+    _module = "app.scanner.early_impulse_feature_process"
+
     def __init__(self, *, timeout=.25, startup_timeout=2., retry_interval=5.):
         if not 0<timeout<=2 or not timeout<=startup_timeout<=5 or not 0<retry_interval<=60:
             raise ValueError("invalid feature process limits")
@@ -118,7 +120,7 @@ class FeatureProcess:
                  ("PATH","PYTHONPATH","LANG","LC_ALL","LC_CTYPE","TZ")}
             env["PYTHONDONTWRITEBYTECODE"]="1"
             self._process=subprocess.Popen(
-                [sys.executable,"-m","app.scanner.early_impulse_feature_process",str(child.fileno())],
+                [sys.executable,"-m",self._module,str(child.fileno())],
                 pass_fds=(child.fileno(),),close_fds=True,env=env,
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             self._socket=parent

@@ -32,11 +32,14 @@ IPC_APPEND_COLLECTION_SECONDS = .002
 
 
 def _ipc_collection_deadline(oldest):
-    # Collection is optional; a durable write is not. Preserve at least one
-    # collection-window worth of the existing receipt budget for dispatch
-    # when possible. This is not a deadline extension or a guarantee that
-    # the filesystem can finish within this remaining time.
+    """Original absolute collection cap; not a receipt deadline extension."""
     return min(oldest["enqueued_ns"] / 1e9 + IPC_APPEND_COLLECTION_SECONDS,
+               oldest["deadline"])
+
+
+def _ipc_dispatch_deadline(oldest):
+    # Optional collection stops earlier when the receipt budget is small.
+    return min(_ipc_collection_deadline(oldest),
                oldest["deadline"] - IPC_APPEND_COLLECTION_SECONDS)
 
 
@@ -397,7 +400,7 @@ class SharedIndexRecorderProcess:
                         # backlog never re-waits.
                         # The child does not add a second collection window.
                         oldest = self._pending[0]
-                        deadline = _ipc_collection_deadline(oldest)
+                        deadline = _ipc_dispatch_deadline(oldest)
                         if self._pending_records < self._ready_group_target and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
                             if remaining > 0:
