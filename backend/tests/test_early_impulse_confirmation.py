@@ -76,3 +76,38 @@ def test_prior_structure_required_and_target_room():
     r=evaluate_confirmation(base,f,p,"NIFTY",oi,structure=nearby)
     assert r["confirmation_gates"]["prior_structure"] and not r["confirmation_gates"]["target_room"]
     assert r["prior_structure_evidence"]["room_points"]==3 and not r["eligible"]
+
+def test_banknifty_sell_requires_mirrored_futures_and_support_room():
+    spot=[64024,64022,64020,64018,64016,64012,64008,64004,64000]
+    f=dict(prices=spot,current_price=spot[-1],feed_ready=True,
+           future_prices=[64100,64089,64075],spot_prices=[64024,64012,64000],
+           cross_prices=[25900,25890])
+    e=Evidence("OBSERVED",10,SOURCE_NS,price=64075,price_delta=-2,
+               volume_status="OBSERVED",volume_delta=20,signed_touch_volume_proxy=-20,
+               normalized_ofi=-.3,book_imbalance=-.3,spread=.5,spread_bps=.1,basis=75)
+    p=Pressure(e,"PERSISTENT","BEARISH",2,volume_expansion=True)
+    oi=dict(positioning="SHORT_BUILD_UP",price=64080,sequence=8)
+    context=structure()
+    context["indices"]["BANKNIFTY"]=dict(previous_high=64500,previous_low=63800,
+                                         weekly_high=65000,weekly_low=63500)
+    result=evaluate_confirmation(dict(score=0,eligible=False,features={}),f,p,"BANKNIFTY",oi,structure=context)
+    assert result["eligible"] and result["direction"]=="SELL" and is_confirmed(result)
+    assert result["entry"]==64000 and result["invalidation"]==64024 and result["target_1"]==63964
+    assert "CONFIRMED SELL" in alert_text(dict(result,underlying="BANKNIFTY"))
+    context["indices"]["BANKNIFTY"]["previous_low"]=63995
+    blocked=evaluate_confirmation(dict(score=100,eligible=True,features={}),f,p,"BANKNIFTY",oi,structure=context)
+    assert not blocked["eligible"] and not blocked["confirmation_gates"]["target_room"]
+
+def test_micro_target_geometry_cannot_bypass_store_or_formatter():
+    import pytest
+    f,p,oi=sample()
+    valid=evaluate_confirmation(dict(score=100,features={}),f,p,"NIFTY",oi)
+    assert is_confirmed(valid)
+    for distance in (.95,1.4,2.2,4.0,5.05):
+        forged=dict(valid,underlying="NIFTY",invalidation=valid["entry"]-distance,
+                    target_1=valid["entry"]+distance)
+        assert not is_confirmed(forged)
+        with pytest.raises(ValueError):
+            EarlyImpulseSignalStore().publish(forged,now=1)
+        with pytest.raises(ValueError):
+            alert_text(forged)
