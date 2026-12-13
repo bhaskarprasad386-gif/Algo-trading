@@ -3,9 +3,10 @@
 Proof-only, single caller, detached shadow. Existing journal/other checkpoint
 formats are untouched. No publication authority or broker ownership.
 """
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
+from time import monotonic, thread_time_ns
 
 from app.market_data.shared_index_external_replay import (
     ExternalConsumerCheckpoint,ExternalReplayUnavailable,ReceiptVerifiedReplayPage,
@@ -20,6 +21,7 @@ from .early_impulse_sequence_handover import SequenceHandoverGate
 
 CONTRACT="impulse-atomic-engine-v1"
 MAX_SEQUENCE=2**63-1
+MAX_GROUP_PAGES=4
 
 
 def _nat(value):
@@ -33,7 +35,11 @@ def _canonical(value):
 def _digest(metadata,worker):
     # Length prefix prevents ambiguous concatenation.
     header=_canonical(metadata)
-    return sha256(len(header).to_bytes(8,"big")+header+worker).hexdigest()
+    digest=sha256()
+    digest.update(len(header).to_bytes(8,"big"))
+    digest.update(header)
+    digest.update(worker)
+    return digest.hexdigest()
 
 
 class AtomicEngineCheckpoint(ExternalConsumerCheckpoint):
@@ -138,37 +144,69 @@ class AtomicEngineCheckpoint(ExternalConsumerCheckpoint):
         self._validate_state(parent,worker,cursor,shards)
         return stream,cursor,shards,parent,worker
 
-    def commit_acknowledged(self,page,receipt,consumer,worker):
-        # Only the exact staged receipt from the single-caller consumer is
-        # allowed to persist. Called after all worker receipts, before gate ACK.
-        if (type(page) is not ReceiptVerifiedReplayPage
-            or page.stream_id!=self.boundary.stream_id
-            or consumer.gate._pending!=(receipt,page.committed_sequence)
-            or receipt.after_sequence!=page.after_sequence
-            or receipt.next_sequence!=page.next_sequence):
-            raise ExternalReplayUnavailable("compact checkpoint requires staged verified receipt")
-        _,old_cursor,_,prior,_=self.load_compact()
-        last=(receipt.processed_sequences[-1] if receipt.processed_sequences else
-              prior["last_journal_sequence"] if prior else None)
+    def commit_group(self,group,consumer,export_worker):
+        """Commit an already locally acknowledged group; no public ACK yet.
+
+        The trusted consumer captured every exact gate receipt before local
+        acknowledgement. This method is never an external proof decoder.
+        A failure retires the complete speculative group and its worker.
+        """
+        if not 1<=len(group)<=MAX_GROUP_PAGES:
+            raise ExternalReplayUnavailable("compact group size mismatch")
+        _,old_cursor,_,prior,previous_worker=self.load_compact()
+        origin=self.boundary.after_sequence if prior is None else old_cursor
+        expected=origin
+        rows=[]
+        selected=[]
+        for page,receipt in group:
+            if (type(page) is not ReceiptVerifiedReplayPage
+                or page.stream_id!=self.boundary.stream_id
+                or page.after_sequence!=expected
+                or receipt.stream_id!=page.stream_id
+                or receipt.after_sequence!=page.after_sequence
+                or receipt.next_sequence!=page.next_sequence
+                or not 1<=len(page.observations)<=256):
+                raise ExternalReplayUnavailable("compact group receipt mismatch")
+            exact=tuple(o.sequence for o in page.observations
+                        if o.record.instrument.value in self.keys)
+            if receipt.processed_sequences!=exact:
+                raise ExternalReplayUnavailable("compact group selected receipt mismatch")
+            selected.extend(exact)
+            rows.extend(page.observations)
+            expected=page.next_sequence
+        last_page=group[-1][0]
+        gate=consumer.gate.snapshot()
+        if (gate["pending"] or gate["phase"]=="FENCED" or gate["cursor"]!=expected
+            or gate["committed_sequence"]!=last_page.committed_sequence):
+            raise ExternalReplayUnavailable("compact group gate mismatch")
+        # Only concatenate already verified, locally acknowledged pages.
+        # No invented gap proof or filtered source rows.
+        aggregate=replace(last_page,after_sequence=origin,observations=tuple(rows))
+        last=(selected[-1] if selected else prior["last_journal_sequence"] if prior else None)
         parent=dict(plan=self.plan,generation=consumer._generation,mono=consumer._mono,
             wall=consumer._wall,worker_sequence=consumer._sequence,last_journal_sequence=last,
             counts=dict(consumer._counts),decisions=consumer._decisions,
-            source_observations=consumer._source_observations+len(page.observations),
-            pages=consumer._pages+1,committed_sequence=page.committed_sequence,
+            source_observations=consumer._source_observations,
+            pages=consumer._pages,committed_sequence=last_page.committed_sequence,
             provider=export_provider_state(consumer._fence))
-        if (consumer._sequence!=(prior["worker_sequence"] if prior else 0)+len(receipt.processed_sequences)
-            or consumer._source_observations!=(prior["source_observations"] if prior else 0)
-            or consumer._pages!=(prior["pages"] if prior else 0)):
-            raise ExternalReplayUnavailable("compact checkpoint predecessor mismatch")
-        self._validate_state(parent,worker,page.next_sequence,page.shards)
+        if (consumer._sequence!=(prior["worker_sequence"] if prior else 0)+len(selected)
+            or consumer._source_observations!=(prior["source_observations"] if prior else 0)+len(rows)
+            or consumer._pages!=(prior["pages"] if prior else 0)+len(group)):
+            raise ExternalReplayUnavailable("compact group predecessor mismatch")
+        # A group with no selected rows never mutates the worker. Reuse the
+        # verified predecessor blob instead of issuing another IPC export.
+        reused=not selected and previous_worker is not None
+        worker=previous_worker if reused else export_worker()
+        self._validate_state(parent,worker,aggregate.next_sequence,aggregate.shards)
         encoded=_encode_state(parent)
-        values=self._checkpoint_values(page)
+        values=self._checkpoint_values(aggregate)
         stream,seq,shards_json,updated=values
         digest=_digest([CONTRACT,stream,seq,updated,shards_json,encoded],worker)
         db=self._connection()
         with db:
             self._write_checkpoint(db,values)
             self._write_compact(db,(CONTRACT,stream,seq,updated,encoded,worker,digest))
+        return len(worker),reused
 
     @staticmethod
     def _write_compact(db,values):
@@ -181,12 +219,24 @@ class AtomicEngineCheckpoint(ExternalConsumerCheckpoint):
 class AtomicEngineConsumer:
     """Opt-in detached continuous consumer; restore exact compact state before reading suffix."""
 
-    def __init__(self,reader,transport,checkpoint,*,boundary,setup,identities,page_size=128):
+    def __init__(self,reader,transport,checkpoint,*,boundary,setup,identities,page_size=128,
+                 max_group_pages=1,group_budget_seconds=5.):
         self.transport,self.checkpoint=transport,checkpoint
         self.consumer=None
         self._closed=False
         self._recovered_cursor=0
+        self._group=None
+        self._durable_snapshot=None
+        self._commits=self._exports=self._reuses=self._worker_bytes=0
+        self._last_group_pages=self._last_group_ms=self._last_group_cpu_ms=None
+        self._last_commit_ms=self._max_commit_ms=None
         try:
+            if (type(max_group_pages) is not int or not 1<=max_group_pages<=MAX_GROUP_PAGES
+                or type(group_budget_seconds) not in (int,float)
+                or not 0<group_budget_seconds<=20):
+                raise ValueError("bounded compact group policy required")
+            self.max_group_pages=max_group_pages
+            self.group_budget_seconds=group_budget_seconds
             if (type(checkpoint) is not AtomicEngineCheckpoint or checkpoint.boundary!=boundary
                 or checkpoint.config!=_config(setup)
                 or checkpoint.plan!=sha256(_canonical(dict(contract=CONTRACT,boundary=asdict(boundary),
@@ -215,28 +265,70 @@ class AtomicEngineConsumer:
                 c._pages,c._decisions=parent["pages"],parent["decisions"]
                 c._source_observations=parent["source_observations"]
                 self._recovered_cursor=cursor
+            self._durable_snapshot=self.consumer.snapshot()
         except Exception:
             self.close()
             raise
 
     def _acknowledged(self,page,receipt,consumer):
-        raw=export_checkpoint(self.transport)
-        self.checkpoint.commit_acknowledged(page,receipt,consumer,raw)
+        if (self._group is None or len(self._group)>=self.max_group_pages
+            or type(page) is not ReceiptVerifiedReplayPage
+            or consumer.gate._pending!=(receipt,page.committed_sequence)):
+            raise ExternalReplayUnavailable("compact staged receipt unavailable")
+        self._group.append((page,receipt))
 
     def consume_once(self):
-        if self._closed:
-            raise ExternalReplayUnavailable("compact consumer closed")
+        if self._closed or self._group is not None:
+            raise ExternalReplayUnavailable("compact consumer closed or busy")
+        started,cpu=monotonic(),thread_time_ns()
+        self._group=[]
         try:
-            return self.consumer.consume_once()
+            total=0
+            for _ in range(self.max_group_pages):
+                count=self.consumer.consume_once()
+                total+=count
+                if not count or monotonic()-started>=self.group_budget_seconds:
+                    break
+            if self._group:
+                if total!=sum(len(page.observations) for page,_ in self._group):
+                    raise ExternalReplayUnavailable("compact group row accounting mismatch")
+                commit_started=monotonic()
+                size,reused=self.checkpoint.commit_group(self._group,self.consumer,
+                    lambda:export_checkpoint(self.transport))
+                self._last_commit_ms=round((monotonic()-commit_started)*1000,3)
+                self._max_commit_ms=max(self._last_commit_ms,self._max_commit_ms or 0.)
+                self._commits+=1
+                self._exports+=int(not reused)
+                self._reuses+=int(reused)
+                self._worker_bytes+=size
+            # Only now expose the cursor to the supervisor or external status.
+            self._durable_snapshot=self.consumer.snapshot()
+            self._last_group_pages=len(self._group)
+            return total
         except Exception:
             self.close()
             raise
+        finally:
+            self._group=None
+            self._last_group_ms=round((monotonic()-started)*1000,3)
+            self._last_group_cpu_ms=round((thread_time_ns()-cpu)/1e6,3)
 
     def snapshot(self):
-        return {**self.consumer.snapshot(),"checkpoint_mode":"ATOMIC_COMPACT_ENGINE",
+        state=dict(self._durable_snapshot)
+        if self._closed:
+            state["closed"]=True
+            state["warmup_complete"]=False
+        return {**state,"checkpoint_mode":"ATOMIC_COMPACT_ENGINE",
+                "checkpoint_plan":self.checkpoint.plan,
                 "recovered_cursor":self._recovered_cursor,"closed":self._closed,
                 "origin_sequence":self.checkpoint.boundary.after_sequence,
                 "durable_checkpoint":True,"serialized_engine_state":True,
+                "checkpoint_metrics":{"max_group_pages":self.max_group_pages,
+                    "commits":self._commits,"worker_exports":self._exports,
+                    "unchanged_worker_reuses":self._reuses,"worker_blob_bytes_written":self._worker_bytes,
+                    "last_group_pages":self._last_group_pages,"last_group_ms":self._last_group_ms,
+                    "last_parent_thread_cpu_ms":self._last_group_cpu_ms,
+                    "last_commit_ms":self._last_commit_ms,"max_commit_ms":self._max_commit_ms},
                 "live_alert_authority":False}
 
     def close(self):

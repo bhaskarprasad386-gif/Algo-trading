@@ -11,10 +11,14 @@ from .early_impulse_history_process import HistoryTransportUnavailable
 
 class CheckpointRecoverySupervisor:
     def __init__(self, transport_factory, consumer_factory, *, max_recoveries=2,
-                 backoff_seconds=1., clock=monotonic):
+                 backoff_seconds=1., clock=monotonic,
+                 checkpoint_mode="ATOMIC_RECONSTRUCTION_RECIPE"):
         if (type(max_recoveries) is not int or not 0<=max_recoveries<=3
-            or not 0<backoff_seconds<=5):
+            or not 0<backoff_seconds<=5
+            or checkpoint_mode not in ("ATOMIC_RECONSTRUCTION_RECIPE","ATOMIC_COMPACT_ENGINE")):
             raise ValueError("bounded recovery policy required")
+        self._checkpoint_mode=checkpoint_mode
+        self._checkpoint_plan=None
         self._transport_factory=transport_factory
         self._consumer_factory=consumer_factory
         self._clock=clock
@@ -85,8 +89,16 @@ class CheckpointRecoverySupervisor:
                 self._consumer=self._consumer_factory(self._transport)
                 state=self._consumer.snapshot()
                 origin=state.get("origin_sequence",0)
+                plan=state.get("checkpoint_plan")
                 if (state.get("live_alert_authority") is not False
-                    or state.get("checkpoint_mode")!="ATOMIC_RECONSTRUCTION_RECIPE"
+                    or state.get("checkpoint_mode")!=self._checkpoint_mode
+                    or (self._checkpoint_mode=="ATOMIC_COMPACT_ENGINE" and (
+                        state.get("serialized_engine_state") is not True
+                        or state.get("durable_checkpoint") is not True
+                        or state.get("receipt_proof_required") is not True
+                        or type(plan) is not str or len(plan)!=64
+                        or any(ch not in "0123456789abcdef" for ch in plan)
+                        or (self._checkpoint_plan is not None and plan!=self._checkpoint_plan)))
                     or type(state.get("cursor")) is not int
                     or type(origin) is not int or not 0<=origin<=state["cursor"]
                     or (self._origin is not None and origin!=self._origin)
@@ -101,6 +113,7 @@ class CheckpointRecoverySupervisor:
                     or (state["cursor"]>origin and state.get("recovered_cursor")!=state["cursor"])):
                     raise RuntimeError("recovery continuation identity mismatch")
                 self._cursor=state["cursor"]
+                self._checkpoint_plan=plan
                 self._origin=origin
                 self._source_observations=state["source_observations"]
                 self._proof_mode=state["receipt_proof_required"]
@@ -111,6 +124,9 @@ class CheckpointRecoverySupervisor:
             state=self._consumer.snapshot()
             delta=state["cursor"]-self._cursor
             if (type(count) is not int or count<0
+                or state.get("live_alert_authority") is not False
+                or state.get("checkpoint_mode")!=self._checkpoint_mode
+                or state.get("checkpoint_plan")!=self._checkpoint_plan
                 or state.get("stream_id")!=self._stream
                 or state.get("origin_sequence",0)!=self._origin
                 or state.get("receipt_proof_required") is not self._proof_mode
@@ -128,6 +144,7 @@ class CheckpointRecoverySupervisor:
 
     def snapshot(self):
         return {"status":self._state,"reason":self._reason,
+                "checkpoint_mode":self._checkpoint_mode,
                 "stream_id":self._stream,"last_acknowledged_cursor":self._cursor,
                 "source_observations":self._source_observations,
                 "origin_sequence":self._origin,
