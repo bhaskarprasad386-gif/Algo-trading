@@ -121,7 +121,8 @@ class HistoryServiceClient:
     def _exchange(self,command,args,deadline):
         _write(self._socket,{"id":self.requests,"command":command,"args":args},deadline)
         reply=_read(self._socket,deadline)
-        if not isinstance(reply,dict) or reply.get("id")!=self.requests or "result" not in reply:
+        if (type(reply) is not dict or set(reply)!={"id","result"}
+                or type(reply["id"]) is not int or reply["id"]!=self.requests):
             raise RuntimeError("history service response contract")
         return reply["result"]
 
@@ -132,7 +133,11 @@ class HistoryServiceClient:
         try:
             if self._socket is not None and not self.fenced:
                 self.requests+=1
-                self.retirement_confirmed=(self._exchange("retire",{},monotonic()+self.timeout)=={"retired":True})
+                receipt=self._exchange("retire",{},monotonic()+self.timeout)
+                # Python equality accepts 1 == True. Retirement is a safety
+                # authority boundary: require the exact boolean ACK schema.
+                self.retirement_confirmed=(type(receipt) is dict and set(receipt)=={"retired"}
+                    and receipt["retired"] is True)
         except Exception:
             self.retirement_confirmed=False
         finally:
