@@ -469,6 +469,11 @@ def test_receipts_accept_real_allocator_gaps_and_legacy_upgrade(tmp_path):
         assert publisher.publish_once()
         manifest = journal.try_external_replay_manifest()
         assert sorted(entry["proof_floor"] for entry in manifest["shards"]) == [0, 3]
+        reader=ExternalFeedReplayReader(path,mailbox)
+        with pytest.raises(ExternalReplayUnavailable,match="legacy receipt coverage"):
+            reader.proof_page(after_sequence=0)
+        certified=reader.proof_page(after_sequence=3)
+        assert [o.sequence for o in certified.observations]==[7,8,9]
         with ExternalConsumerCheckpoint(private, "upgrade") as cp:
             seen = []
             consumer = ExternalDurableConsumer(ExternalFeedReplayReader(path, mailbox), cp, page_size=2)
@@ -1284,5 +1289,51 @@ def test_impulse_bootstrap_reads_actual_committed_journal_without_writes(tmp_pat
         assert _manifest_sequence(journal)==len(records)
     finally:
         worker.close()
+        pub.stop()
+        journal.close()
+
+
+def test_strict_receipt_page_and_handover_accept_real_reservations_but_not_lost_rows(tmp_path):
+    from app.market_data.shared_admission_roster import AdmissionRosterStamp
+    from app.market_data.shared_index_external_replay import ReceiptVerifiedReplayPage
+    from app.scanner.early_impulse_sequence_handover import SequenceHandoverGate,PrefixReceipt
+    from app.scanner.early_impulse_durable_bootstrap import record_identity
+    from app.scanner.early_impulse_history_process import _decode_record
+    from tests.test_early_impulse_history_process import events,SETUP
+
+    path,mailbox=tmp_path/"gap.sqlite3",tmp_path/"feed.json"
+    journal=_journal(path)
+    journal.start()
+    pub=FeedProcessSnapshotPublisher(_DataOnlyProjection(),mailbox,journal=journal)
+    try:
+        records=[_decode_record(e["record"]) for e in events()[:6]]
+        identities={r.instrument.value:record_identity(r) for r in records}
+        stamp=AdmissionRosterStamp.for_keys("a"*32,1,SETUP["roles"],descriptor_sha256="b"*64)
+        _ingest(journal,[stamp.tag(r) for r in records[:3]])
+        assert _wait(lambda:_manifest_sequence(journal)==3)
+        assert journal._sequence_coordinator.reserve_range(source="shared-index-runner",timeframe="tick",count=3)==(4,5,6)
+        _ingest(journal,[stamp.tag(r) for r in records[3:]])
+        assert _wait(lambda:_manifest_sequence(journal)==9)
+        assert pub.publish_once()
+        reader=ExternalFeedReplayReader(path,mailbox)
+        first=reader.proof_page(after_sequence=0,limit=3)
+        assert type(first) is ReceiptVerifiedReplayPage
+        assert [o.sequence for o in first.observations]==[1,2,3]
+        gate=SequenceHandoverGate(stream_id=first.stream_id,after_sequence=0,replay_through=3,
+                                  roster=stamp,identities=identities)
+        assert [o.sequence for o in gate.stage_verified_page(first)]==[1,2,3]
+        gate.acknowledge(PrefixReceipt(first.stream_id,0,3,(1,2,3)))
+        second=reader.proof_page(after_sequence=3,expected_stream=first.stream_id,prior_shards=first.shards)
+        assert [o.sequence for o in gate.stage_verified_page(second)]==[7,8,9]
+        assert gate.snapshot()["cursor"]==3
+        gate.acknowledge(PrefixReceipt(first.stream_id,3,9,(7,8,9)))
+        assert gate.snapshot()["cursor"]==9
+        assert not gate.snapshot()["live_alert_authority"]
+        entry=journal.try_external_replay_manifest()["shards"][0]
+        with sqlite3.connect(tmp_path/entry["name"]) as db:
+            db.execute("DELETE FROM shared_replay_receipts WHERE sequence=8")
+        with pytest.raises(ExternalReplayUnavailable,match="broken replay receipt chain"):
+            reader.proof_page(after_sequence=3,expected_stream=first.stream_id,prior_shards=first.shards)
+    finally:
         pub.stop()
         journal.close()

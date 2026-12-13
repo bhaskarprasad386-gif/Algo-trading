@@ -93,6 +93,16 @@ class ExternalReplayPage:
         return self.observations[-1].sequence if self.observations else self.after_sequence
 
 
+@dataclass(frozen=True)
+class ReceiptVerifiedReplayPage(ExternalReplayPage):
+    """In-process reader result: complete receipt coverage for this suffix.
+
+    Not a signature or transferable proof. Only the trusted proof_page
+    producer establishes the coverage; do not deserialize a caller assertion
+    into this type. Coverage begins at after_sequence, not at stream origin.
+    """
+
+
 class ExternalFeedReplayReader:
     """Read from an owner-published committed prefix rather than reservation hints."""
 
@@ -118,7 +128,8 @@ class ExternalFeedReplayReader:
             raise ExternalReplayUnavailable("committed shard removed or replaced")
         return path
 
-    def _manifest(self, after: int, expected_stream: str | None, prior_shards, deadline: float):
+    def _manifest(self, after: int, expected_stream: str | None, prior_shards, deadline: float,
+                  *, require_receipt_proof=False):
         manifest = self._manifest_reader.read()
         if manifest is None:
             raise ExternalReplayUnavailable("owner has no safe committed replay prefix")
@@ -152,6 +163,17 @@ class ExternalFeedReplayReader:
             if any(known.get(name) != (dev, ino, floor)
                    for name, _, dev, ino, floor in shards):
                 raise ExternalReplayUnavailable("committed shard history changed: published shard does not match durable roster")
+        if require_receipt_proof:
+            # A generic replay page may include legacy rows, or omit newly
+            # registered intents not yet in the owner publication. For gap
+            # certification demand exact inventory equality; a transient
+            # intent/publication race is an unavailable proof, not a gap.
+            if (roster is None or manifest.roster_version != ROSTER_VERSION
+                    or set(known_paths) != {entry[0] for entry in shards}):
+                raise ExternalReplayUnavailable("complete receipt roster proof unavailable")
+            if any(type(floor) is not int or floor > after
+                   for _, _, _, _, floor in shards):
+                raise ExternalReplayUnavailable("legacy receipt coverage intersects requested suffix")
         current = {name: (sequence, dev, ino, floor) for name, sequence, dev, ino, floor in shards}
         for previous in prior_shards:
             name, sequence, dev, ino = previous[:4]
@@ -269,12 +291,28 @@ class ExternalFeedReplayReader:
 
     def page(self, *, after_sequence: int, limit: int = MAX_PAGE,
              expected_stream: str | None = None, prior_shards=()) -> ExternalReplayPage:
+        return self._page(after_sequence=after_sequence, limit=limit,
+                          expected_stream=expected_stream, prior_shards=prior_shards)
+
+    def proof_page(self, *, after_sequence: int, limit: int = MAX_PAGE,
+                   expected_stream: str | None = None, prior_shards=()) -> ReceiptVerifiedReplayPage:
+        """Require full suffix receipt coverage and a complete published roster."""
+        return self._page(after_sequence=after_sequence, limit=limit,
+                          expected_stream=expected_stream, prior_shards=prior_shards,
+                          require_receipt_proof=True)
+
+    def _page(self, *, after_sequence: int, limit: int, expected_stream, prior_shards,
+              require_receipt_proof=False) -> ExternalReplayPage:
         after = _sequence(after_sequence)
         if type(limit) is not int or not 1 <= limit <= MAX_PAGE:
             raise ValueError(f"page limit must be 1..{MAX_PAGE}")
         deadline = monotonic() + MAX_SQL_SECONDS
         try:
-            stream_id, maximum, shards, paths = self._manifest(after, expected_stream, prior_shards, deadline)
+            if require_receipt_proof:
+                stream_id, maximum, shards, paths = self._manifest(
+                    after, expected_stream, prior_shards, deadline, require_receipt_proof=True)
+            else:
+                stream_id, maximum, shards, paths = self._manifest(after, expected_stream, prior_shards, deadline)
             # Retain only K+1 keys across ALL shards/instruments. Extra row detects
             # a duplicate sequence at the page boundary before any ack can skip it.
             heap = []
@@ -282,7 +320,12 @@ class ExternalFeedReplayReader:
                 if through <= after:
                     continue
                 with _readonly(paths[name], deadline) as db:
-                    for seq, rowid, expected_hash in self._candidate_keys(db, after, through, floor, limit + 1, deadline):
+                    candidates = (self._proof_candidate_keys(db, after, through, floor, limit + 1)
+                                  if require_receipt_proof else
+                                  self._candidate_keys(db, after, through, floor, limit + 1, deadline))
+                    for seq, rowid, expected_hash in candidates:
+                        if require_receipt_proof and expected_hash is None:
+                            raise ExternalReplayUnavailable("receipt hash unavailable")
                         seq = _sequence(seq)
                         item = (-seq, name, rowid, expected_hash)
                         if len(heap) < limit + 1:
@@ -387,7 +430,8 @@ class ExternalFeedReplayReader:
                 self._shard_path(name, dev, ino)
             if monotonic() >= deadline:
                 raise ExternalReplayUnavailable("replay read deadline exceeded")
-            return ExternalReplayPage(stream_id, maximum, after, tuple(observations), shards)
+            page_type = ReceiptVerifiedReplayPage if require_receipt_proof else ExternalReplayPage
+            return page_type(stream_id, maximum, after, tuple(observations), shards)
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError, FeedSnapshotUnavailable, ReplayRosterError) as exc:
             raise ExternalReplayUnavailable(f"external replay failed: {type(exc).__name__}") from exc
 

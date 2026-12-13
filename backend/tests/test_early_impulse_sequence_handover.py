@@ -83,3 +83,15 @@ def test_partial_worker_result_fences_without_cursor_advancement(fault):
     assert gate.snapshot()["phase"]=="FENCED"
     with pytest.raises(ExternalReplayUnavailable):
         gate.stage(prefix(0,3,rows[:3]))
+
+
+def test_unverified_page_cannot_claim_reserved_gap():
+    from app.market_data.shared_index_external_replay import ExternalReplayPage,ExternalObservation
+    gate,rows=fixture()
+    plain=ExternalReplayPage(STREAM,6,0,tuple(ExternalObservation(r.sequence,r.record,r.preflight_roster)
+                                          for r in (rows[0],rows[2])),
+                            (("journal.sqlite3",6,1,2,0),))
+    with pytest.raises(ExternalReplayUnavailable,match="receipt-verified"):
+        gate.stage_verified_page(plain)
+    assert gate.snapshot()["cursor"]==0
+    assert gate.snapshot()["phase"]=="FENCED"
