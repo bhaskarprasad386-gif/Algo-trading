@@ -11,11 +11,13 @@ from .early_impulse_history_process import HistoryProcess, MAX_RECORDS
 
 class HistoryShadow:
     def __init__(self, *, roles, underlying, epoch, generation, mono, wall,
-                 capacity=256, transport_factory=HistoryProcess):
+                 capacity=256, transport_factory=HistoryProcess, selection=None):
         if type(capacity) is not int or not 1 <= capacity <= 1024:
             raise ValueError("bounded shadow capacity required")
         self._setup = dict(roles=dict(roles), underlying=underlying, epoch=epoch,
                            generation=generation, mono=mono, wall=wall)
+        if selection is not None:
+            self._setup["selection"] = dict(selection)
         self._factory = transport_factory
         self._capacity = capacity
         self._condition = Condition()
@@ -31,6 +33,7 @@ class HistoryShadow:
         self._dropped = self._overflow = self._retired_results = 0
         self._highwater = self._batches = self._current_decisions = 0
         self._shadow_entries = self._shadow_warnings = 0
+        self._option_admitted = self._option_processed = 0
 
     def start(self):
         with self._condition:
@@ -90,6 +93,7 @@ class HistoryShadow:
                 self._fence_locked("CAPACITY_EXHAUSTED")
                 return False
             self._admitted += 1
+            self._option_admitted += int(record.instrument_type.value == "option")
             self._clock = mono
             self._pending.append((self._admitted, generation, mono, wall, record))
             self._highwater = max(self._highwater, len(self._pending) + self._inflight)
@@ -128,6 +132,7 @@ class HistoryShadow:
                 with self._condition:
                     self._inflight = 0
                     self._processed += len(batch)
+                    self._option_processed += sum(rec.instrument_type.value == "option" for _,_,_,_,rec in batch)
                     self._batches += 1
                     for (_, gen, _, _, _), row in zip(batch, results):
                         if self._stop or gen != self._generation:
@@ -166,6 +171,7 @@ class HistoryShadow:
                 "admitted":self._admitted,"processed":self._processed,"dropped":self._dropped,
                 "overflow":self._overflow,"retired_results":self._retired_results,
                 "highwater":self._highwater,"batches":self._batches,
+                "option_admitted":self._option_admitted,"option_processed":self._option_processed,
                 "current_generation_decisions":self._current_decisions,
                 "shadow_entries":self._shadow_entries,"shadow_warnings":self._shadow_warnings,
                 "live_alert_authority":False,"owns_broker_websocket":False,"order_routing_enabled":False}

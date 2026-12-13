@@ -1192,6 +1192,7 @@ class EarlyImpulseLiveRunner:
                 "generated_signals": self._signals, "last_result": deepcopy(current_result),
                 "impulse_lifecycle": self._impulse.snapshot() if self._impulse is not None else None,
                 "option_quote_count": len(self._option_quotes),
+                "option_pair_selection": (dict(self._option_pair_selection) if self._option_pair_selection is not None else None),
                 "option_fresh_quote_count": sum(
                     0 <= now_ns - q["received_at_monotonic_ns"] <= self.max_age_ns
                     and type(q.get("exchange_timestamp_ns")) is int and q["exchange_timestamp_ns"] > 0

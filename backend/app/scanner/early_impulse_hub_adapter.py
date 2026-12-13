@@ -185,7 +185,7 @@ class EarlyImpulseHubAdapter:
             from .early_impulse_history_shadow import HistoryShadow
             self._shadow = HistoryShadow(roles=self._roles, underlying=plan.underlying,
                 epoch=plan.epoch, generation=self._generation,
-                mono=self._floor_ns, wall=time_ns())
+                mono=self._floor_ns, wall=time_ns(), selection=plan.selection)
             self._shadow.start()
             self._shadow_plan_generation = self._generation
         except Exception:
@@ -390,12 +390,13 @@ class EarlyImpulseHubAdapter:
                 if self._shadow_plan_generation is not None:
                     self._shadow.advance_generation(self._generation)
             result = None
+            if self._shadow_plan_generation is not None:
+                # The shadow applies its own per-leg receive-order checks.
+                # All selected records already passed owner/identity/session
+                # fences, including bad refreshes that retire an option pair.
+                self._shadow.offer(record, self._generation,
+                                   max(monotonic_ns(), received), time_ns())
             if key in self._roles:
-                if self._shadow_plan_generation is not None:
-                    # Only bounded enqueue here. Serialization, subprocess
-                    # startup, IPC and calculation belong to the shadow pump.
-                    self._shadow.offer(record, self._generation,
-                                       max(monotonic_ns(), received), time_ns())
                 result = self.signal_runner.on_tick(
                     record, plan.epoch, True, received, self._generation, publish=False,
                 )

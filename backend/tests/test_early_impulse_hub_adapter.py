@@ -129,6 +129,10 @@ class HubAdapterTests(TestCase):
         self.assertTrue(self.processed(3))
         self.assertTrue(wait_for(lambda: len(peers)==3))
         self.assertTrue(wait_for(lambda: self.adapter.snapshot()["history_shadow"]["worker"]["processed"]==3, timeout=5))
+        self.owner.publish(self.owner.ce)
+        self.owner.publish(self.owner.pe)
+        self.assertTrue(self.processed(5))
+        self.assertTrue(wait_for(lambda: self.adapter.snapshot()["history_shadow"]["worker"]["option_processed"]==2, timeout=5))
         shadow=self.adapter.snapshot()["history_shadow"]
         self.assertTrue(shadow["current_plan"])
         self.assertFalse(shadow["live_alert_authority"])

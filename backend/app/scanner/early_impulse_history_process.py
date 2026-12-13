@@ -2,7 +2,7 @@
 
 Not a live adapter. Owns no broker connection, alert authority, or order route.
 One bounded RPC at a time; no implicit restart of lost history. Only spot,
-future and cross-index roles are supported here. Parent supplies ordered
+future, cross-index and one exact selected CE/PE pair are supported here. Parent supplies ordered
 canonical records and replay clocks. Explicit generation transitions retire
 prior evidence using the actual runner's lifecycle.
 """
@@ -17,17 +17,20 @@ MAX_RECORDS = 16
 DECISION_KEYS = ("score", "direction", "grade", "eligible", "entry",
                  "invalidation", "target_1", "publication_ready",
                  "futures_pressure_decision", "received_at_ns",
-                 "feed_epoch", "consumer_generation")
+                 "feed_epoch", "consumer_generation", "option_pair_selection",
+                 "option_pair_evaluation_usable", "option_pair_frame_received_ns")
 
 
 def _decode_record(raw):
-    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
     raw = dict(raw)
     key = InstrumentKey(raw.pop("exchange"), raw.pop("segment"), raw.pop("token"))
     kind = InstrumentType(raw.pop("instrument_type"))
-    if kind not in (InstrumentType.INDEX, InstrumentType.FUTURE) or raw.pop("option_type", None) is not None:
-        raise ValueError("core history only")
-    return MarketDataRecord(instrument=key, instrument_type=kind, **raw)
+    side = raw.pop("option_type", None)
+    if kind not in (InstrumentType.INDEX, InstrumentType.FUTURE, InstrumentType.OPTION):
+        raise ValueError("unsupported history instrument")
+    return MarketDataRecord(instrument=key, instrument_type=kind,
+                            option_type=OptionType(side) if side is not None else None, **raw)
 
 
 class HistoryEngine:
@@ -41,8 +44,10 @@ class HistoryEngine:
         self.clocks = [0, 0]
         self.roles = {}
         self.underlying = None
+        self.selection = None
+        self.option_records = 0
 
-    def setup(self, roles, underlying, epoch, generation, mono, wall):
+    def setup(self, roles, underlying, epoch, generation, mono, wall, selection=None):
         from .early_impulse_signal_runner import EarlyImpulseLiveRunner
         if self.runner is not None or underlying not in ("NIFTY", "BANKNIFTY"):
             raise ValueError("one core lane per process")
@@ -57,6 +62,13 @@ class HistoryEngine:
             monotonic_clock=lambda: self.clocks[0], wall_clock=lambda: self.clocks[1])
         self.runner.configure_roles(self.roles)
         self.runner.set_option_underlying(underlying)
+        if selection is not None:
+            if not isinstance(selection, dict) or selection.get("underlying") != underlying:
+                raise ValueError("invalid detached option selection")
+            self.runner.set_option_pair_selection(selection)
+            self.selection = self.runner.snapshot()["option_pair_selection"]
+            if self.selection is None or any(self.selection[k] in self.roles for k in ("ce_key","pe_key")):
+                raise ValueError("invalid detached option identity")
         self.runner.on_session("LIVE", epoch, True, True)
         self.runner.set_consumer_generation(generation)
         self.runner.enable()
@@ -81,10 +93,19 @@ class HistoryEngine:
             record = _decode_record(event["record"])
             role = self.roles.get(record.instrument.value)
             expected = ("BANKNIFTY" if self.underlying == "NIFTY" else "NIFTY") if role == "cross" else self.underlying
-            if role not in ("spot", "future", "cross") or record.underlying != expected:
+            if role is None:
+                pair = self.selection
+                if pair is None or record.instrument.value not in (pair["ce_key"], pair["pe_key"]):
+                    raise ValueError("unexpected option instrument")
+                side = "CE" if record.instrument.value == pair["ce_key"] else "PE"
+                if (record.instrument_type.value != "option" or record.option_type is None
+                    or record.option_type.value != side or record.underlying != self.underlying
+                    or record.expiry != pair["expiry"] or record.expiry_type != pair["expiry_type"]
+                    or record.strike != pair["strike"]):
+                    raise ValueError("detached option identity mismatch")
+            elif (role not in ("spot", "future", "cross") or record.underlying != expected
+                  or record.instrument_type.value != ("future" if role == "future" else "index")):
                 raise ValueError("unexpected core instrument")
-            if record.instrument_type.value != ("future" if role == "future" else "index"):
-                raise ValueError("unexpected instrument type")
             received = record.received_at_monotonic_ns
             if type(received) is not int or not 0 < received <= clock:
                 raise ValueError("invalid receive clock")
@@ -96,8 +117,19 @@ class HistoryEngine:
             if gen != self.generation:
                 self.runner.set_consumer_generation(gen)
                 self.generation = gen
-            result = self.runner.on_tick(record, self.epoch, True,
-                    record.received_at_monotonic_ns, gen, publish=False)
+            if record.instrument.value in self.roles:
+                result = self.runner.on_tick(record, self.epoch, True,
+                        record.received_at_monotonic_ns, gen, publish=False)
+            else:
+                from .early_impulse_option_record import option_row
+                self.option_records += 1
+                previous = self.runner.accepted_option_quotes().get(record.instrument.value, {})
+                result = None
+                if record.received_at_monotonic_ns > previous.get("received_at_monotonic_ns", 0):
+                    row = option_row(record, previous, epoch=self.epoch, generation=gen)
+                    if self.runner.on_option_quote(row, self.epoch):
+                        result = self.runner.evaluate_latest_option(
+                            self.epoch, record.received_at_monotonic_ns, publish=False)
             entry = self.runner.commit_candidate(result) if result is not None else False
             warning = (not entry and self.runner.commit_warning(result)) if result is not None else False
             results.append({"sequence": n,
@@ -113,6 +145,11 @@ class HistoryEngine:
         return {"sequence": self.sequence, "generation": self.generation,
                 "history_sizes": snap["history_sizes"],
                 "basis_computations": snap["futures_basis_computations"],
+                "option_records": self.option_records,
+                "option_pair_ready": snap["option_pair_ready"],
+                "option_pair_frame_aligned": snap["option_pair_frame_aligned"],
+                "option_pair_evaluation_usable": snap["option_pair_evaluation_usable"],
+                "option_quotes": self.runner.accepted_option_quotes(),
                 "owns_broker_websocket": False, "order_routing_enabled": False,
                 "live_alert_authority": False}
 
