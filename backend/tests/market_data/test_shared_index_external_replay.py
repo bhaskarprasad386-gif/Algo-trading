@@ -66,6 +66,52 @@ def _manifest_sequence(journal):
     return manifest["committed_sequence"] if manifest is not None else 0
 
 
+def test_spooled_proof_replay_preserves_option_expiry_descriptor(tmp_path):
+    """Real spool -> SQLite -> verified replay must preserve selected identity."""
+    from app.market_data.contracts import OptionType
+    from app.market_data.shared_admission_roster import AdmissionRosterStamp
+    from app.scanner.early_impulse_durable_bootstrap import record_identity
+
+    path = tmp_path / "journal.sqlite3"
+    mailbox = tmp_path / "feed.json"
+    now = time_ns()
+    records = [
+        MarketDataRecord(
+            InstrumentKey("NFO", "NFO", str(99010 + i)),
+            f"{index}-{side.value}", InstrumentType.OPTION, now + i,
+            underlying=index, expiry=expiry, expiry_type=expiry_type,
+            strike=strike, option_type=side, ltp=100.,
+        )
+        for i, (index, expiry, expiry_type, strike, side) in enumerate((
+            ("NIFTY", "2026-12-15", "WEEKLY", 26000., OptionType.CALL),
+            ("BANKNIFTY", "2026-12-29", "MONTHLY", 64600., OptionType.PUT),
+            ("NIFTY", "2026-12-15", None, 26100., OptionType.PUT),
+        ))
+    ]
+    identities = {r.instrument.value: record_identity(r) for r in records}
+    stamp = AdmissionRosterStamp.for_keys(
+        "a" * 32, 1, identities, descriptor_sha256="b" * 64,
+    )
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        _ingest(journal, [stamp.tag(r) for r in records])
+        assert _wait(lambda: _manifest_sequence(journal) == len(records))
+        assert pub.publish_once()
+        reader = ExternalFeedReplayReader(path, mailbox)
+        for page in (reader.page(after_sequence=0), reader.proof_page(after_sequence=0)):
+            assert [o.sequence for o in page.observations] == [1, 2, 3]
+            assert [record_identity(o.record) for o in page.observations] == [
+                record_identity(r) for r in records
+            ]
+            assert all(o.preflight_roster == stamp for o in page.observations)
+            assert all(not o.record.payload for o in page.observations)
+    finally:
+        pub.stop()
+        journal.close()
+
+
 def test_committed_prefix_delayed_cross_day_and_restart(tmp_path):
     path = tmp_path / "journal.sqlite3"
     mailbox = tmp_path / "feed.json"
