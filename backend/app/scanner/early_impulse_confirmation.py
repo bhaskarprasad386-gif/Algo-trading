@@ -70,6 +70,7 @@ def apply_confirmation(result, f, p, underlying, oi=None):
         g["cross"]=len(cross)>=2 and s*(cross[-1]-cross[0])/cross[0]>=-noise/current
     eligible=all(g.values())
     return {**result,"decision_policy":POLICY,"direction":d,"confirmation_gates":g,
+            "pressure_sequence": e.sequence if e is not None else None,
             "noise_floor":noise,"eligible":eligible,"grade":"CONFIRMED" if eligible else "WAIT",
             "rejection_reasons":[k.upper() for k,v in g.items() if not v],
             "entry":current if eligible else None,"invalidation":stop if eligible else None,

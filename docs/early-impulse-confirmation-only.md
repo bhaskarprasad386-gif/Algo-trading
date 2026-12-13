@@ -12,6 +12,7 @@ or missing OI; it is not required to change on each tick.
 Proposed floors 10 NIFTY / 20 BANKNIFTY, median step multiplier, risk cap
 and 1.5R projected target require calibration. No age cutoff or new socket.
 Candidate lifecycle strengthens confirmation, rearm and opposite structure.
-Do not activate alongside legacy shadow/checkpoint path: parity and replay
-contracts, frontend migration and daily/weekly structure still need work.
+Read-only replay supports --compare-confirmation-only; frontend displays gate states.
+Do not activate alongside legacy shadow/checkpoint path: parity and actual
+recorded replay and daily/weekly structure still require qualification.
 No real market accuracy or deployment claim from synthetic tests.

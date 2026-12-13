@@ -24,7 +24,8 @@ type Status = {
   age_policy?: string | null;
   calculation_window_samples?: number | null;
   time_windows?: Record<string, { ready: boolean; coverage_seconds: number; samples: number; span_seconds?: number; spot_move_bps?: number; basis_change?: number }> | null;
-  current_evaluation?: { score: number; grade?: string; direction?: string; eligible: boolean; publication_ready?: boolean; rejection_reasons?: string[] } | null;
+  confirmation_only_enabled?: boolean;
+  current_evaluation?: { decision_policy?: string; confirmation_gates?: Record<string, boolean>; noise_floor?: number; score: number; grade?: string; direction?: string; eligible: boolean; publication_ready?: boolean; rejection_reasons?: string[] } | null;
   impulse_lifecycle?: { status?: string; active?: { direction: string; entry: number; invalidation: number; target_1: number } | null; suppressed_evaluations?: number; admitted?: number; target_observations?: number; invalidation_observations?: number; exhaustion_observations?: number; uncertain_terminal_observations?: number };
   order_routing_enabled?: boolean;
   iv_scanner_dependency?: boolean;
@@ -46,7 +47,7 @@ type Status = {
 type Signal = {
   underlying?: string; direction?: string; feed_epoch?: number; consumer_generation?: number;
   option_pair_selection?: OptionPairSelection | null; option_pair_evaluation_usable?: boolean;
-  option_pair_frame_received_ns?: string | number | null; score?: number; grade?: string;
+  option_pair_frame_received_ns?: string | number | null; score?: number; grade?: string; decision_policy?: string;
   timestamp?: string; entry?: number; invalidation?: number; target_1?: number;
   reason?: string; scanner_only?: boolean; primary_window_seconds?: number | null;
 };
@@ -188,6 +189,7 @@ export default function EarlyImpulsePage() {
   const optionPairReady = liveView && status?.option_pair_ready === true;
   const optionFrameAligned = liveView && status?.option_pair_frame_aligned === true;
   const evaluation = feedReady ? status?.current_evaluation : null;
+  const confirmationOnly = status?.confirmation_only_enabled === true;
   const optionFrameState = !status ? "WAITING" : optionPairReady && optionFrameAligned ? "ALIGNED" : optionPairReady ? "MISALIGNED" : "WAITING";
   const optionRejectionEntries = Object.entries(liveView ? status?.option_rejection_reasons ?? {} : {});
   const optionInvalidationEntries = Object.entries(liveView ? status?.option_invalidation_reasons ?? {} : {});
@@ -211,8 +213,8 @@ export default function EarlyImpulsePage() {
               className={`rounded-xl border p-3 text-left transition ${selected ? "border-emerald-500 theme-surface-2" : "theme-border theme-surface"}`}>
               <div className="text-sm font-bold theme-text">{index}</div>
               <div className="mt-1 text-xs theme-muted">{!liveView || !row ? "WAITING" : row.feed_connected ? "LIVE" : row.scanner_active ? "WAITING FOR DATA" : "NO LIVE TICKS"}</div>
-              <div className="mt-1 text-lg font-bold theme-text">{liveView ? row?.current_evaluation?.score ?? "—" : "—"}</div>
-              <div className="text-xs theme-muted">Score · {row?.signal_count ?? 0} retained signals</div>
+              <div className="mt-1 text-lg font-bold theme-text">{liveView ? row?.confirmation_only_enabled ? row.current_evaluation?.publication_ready ? "CONFIRMED" : "WAIT" : row?.current_evaluation?.score ?? "—" : "—"}</div>
+              <div className="text-xs theme-muted">{row?.confirmation_only_enabled ? "Confirmation" : "Score"} · {row?.signal_count ?? 0} retained signals</div>
             </button>;
           })}
         </div>
@@ -266,21 +268,21 @@ export default function EarlyImpulsePage() {
         </ul>
       </div>
       <div className="rounded-xl border theme-border theme-surface p-3 sm:p-4">
-        <div className="text-sm font-bold">Signal score</div>
-        <div className="mt-3 text-3xl font-extrabold">{evaluation?.score ?? "—"} / 100</div>
+        <div className="text-sm font-bold">{confirmationOnly ? "Final confirmation" : "Signal score"}</div>
+        <div className="mt-3 text-3xl font-extrabold">{confirmationOnly ? evaluation?.publication_ready ? "CONFIRMED" : "WAIT" : (evaluation?.score ?? "—") + " / 100"}</div>
         <div className="mt-1 text-xs theme-muted">{evaluation ? `${evaluation.direction} · ${evaluation.grade} · ${evaluation.eligible ? "ELIGIBLE" : "NOT ELIGIBLE"}` : "Waiting for sufficient actual broker observations"}</div>
-        <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-300/50 dark:bg-slate-700"><div className="h-full rounded-full bg-emerald-500" style={{ width: `${evaluation?.score ?? 0}%` }}/></div>
+        {!confirmationOnly && <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-300/50 dark:bg-slate-700"><div className="h-full rounded-full bg-emerald-500" style={{ width: `${evaluation?.score ?? 0}%` }}/></div>}
         {!!evaluation?.rejection_reasons?.length && <p className="mt-2 text-[10px] theme-muted">{evaluation.rejection_reasons.join(" · ")}</p>}
       </div>
     </section>
 
     <section className="rounded-2xl border theme-border theme-surface">
       <div className="border-b theme-border p-3 sm:p-4">
-        <h2 className="text-base font-bold">5 Signal Engines</h2>
-        <p className="mt-1 text-xs theme-muted">Separate modules, weighted score contract, no IV Scanner dependency.</p>
+        <h2 className="text-base font-bold">{confirmationOnly ? "Mandatory evidence gates" : "5 Signal Engines"}</h2>
+        <p className="mt-1 text-xs theme-muted">{confirmationOnly ? "All required evidence must agree; no weighted admission score." : "Separate modules, weighted score contract, no IV Scanner dependency."}</p>
       </div>
       <div className="divide-y theme-border">
-        {engineDetails.map((engine) => {
+        {confirmationOnly ? Object.entries(evaluation?.confirmation_gates ?? {}).map(([name, pass]) => <div key={name} className="flex justify-between p-3 text-sm"><span>{name.replace(/_/g, " ").toUpperCase()}</span><strong className={pass ? "text-emerald-600" : "theme-muted"}>{pass ? "CONFIRMED" : "WAIT"}</strong></div>) : engineDetails.map((engine) => {
           const current = engines.find((item) => item.id === engine.id);
           return <div key={engine.id} className="grid gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_100px] sm:items-center sm:p-4">
             <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className="text-sm font-bold theme-text">{engine.name}</span><span className="rounded-md theme-surface-2 px-2 py-0.5 text-[10px] theme-muted">{engine.role}</span></div><p className="mt-1 text-xs theme-muted">{engine.detail}</p></div>
@@ -299,7 +301,7 @@ export default function EarlyImpulsePage() {
           <Metric title="Cooldown" value={`${signalHistory?.cooldown_seconds ?? 30}s`} subtitle="Per exact option pair / direction"/>
           <Metric title="Routing" value={signalHistory?.order_routing_enabled === false ? "OFF" : "OFF"} subtitle="Scanner only"/>
         </div>
-        {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[1050px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Feed / Consumer</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Option evidence</th><th className="p-2">Original CE/PE pair</th><th className="p-2">Score</th><th className="p-2">Grade</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => {
+        {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[1050px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Feed / Consumer</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Option evidence</th><th className="p-2">Original CE/PE pair</th><th className="p-2">Decision</th><th className="p-2">Evidence</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => {
           const pair = signal.option_pair_selection;
           const currentContext = isCurrentSignalContext(signal);
           const usablePair = signal.option_pair_evaluation_usable === true && !!pair;
@@ -310,7 +312,7 @@ export default function EarlyImpulsePage() {
             <td className="p-2 font-bold">{signal.direction ?? "—"}</td>
             <td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${currentContext ? "text-emerald-700 dark:text-emerald-300" : usablePair ? "text-amber-700 dark:text-amber-300" : "theme-muted"}`}>{currentContext ? "SAME ACTIVE CONTRACT" : usablePair ? "HISTORICAL PAIR" : "NO CONFIRMATION"}</span>{usablePair && signal.option_pair_frame_received_ns != null && <div className="mt-1 theme-muted">Frame ns {signal.option_pair_frame_received_ns}</div>}</td>
             <td className="p-2"><div className="font-semibold">{pair ? `${pair.underlying ?? signal.underlying ?? "?"} ${pair.strike ?? "?"}` : "No pair captured"}</div>{pair && <><div>{pair.expiry ?? "—"} · {pair.expiry_type ?? "—"}</div><div className="theme-muted">CE {pair.ce_key ?? "—"} / PE {pair.pe_key ?? "—"}</div></>}</td>
-            <td className="p-2">{signal.score ?? "—"}</td><td className="p-2">{signal.grade ?? "—"}</td><td className="p-2">{signal.entry ?? "—"}</td><td className="p-2">{signal.invalidation ?? "—"}</td><td className="p-2">{signal.target_1 ?? "—"}</td>
+            <td className="p-2">{signal.decision_policy === "CONFIRMATION_ONLY_V1" ? "CONFIRMED" : signal.score ?? "—"}</td><td className="p-2">{signal.decision_policy === "CONFIRMATION_ONLY_V1" ? "GATES PASSED" : signal.grade ?? "—"}</td><td className="p-2">{signal.entry ?? "—"}</td><td className="p-2">{signal.invalidation ?? "—"}</td><td className="p-2">{signal.target_1 ?? "—"}</td>
           </tr>;
         })}</tbody></table></div> : <div className="p-8 text-center"><Activity size={28} className="mx-auto theme-muted"/><div className="mt-2 text-sm font-semibold theme-text">No live signals</div><p className="mt-1 text-xs theme-muted">Live feed/scanner is not active; history is empty by design. No demo signals.</p></div>}
       </div>

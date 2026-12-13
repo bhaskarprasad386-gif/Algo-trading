@@ -142,12 +142,22 @@ def page_errors(payload, now_ms: int, mode: str) -> list[str]:
     evaluation = status.get("current_evaluation")
     if evaluation is not None:
         e = _object(evaluation)
-        if (connected is not True or status.get("available_quote_count") != 3
-                or not _integer(e.get("score")) or e["score"] > 100
+        candidate = status.get("confirmation_only_enabled") is True
+        if candidate:
+            from .early_impulse_confirmation import GATES, POLICY
+            gates = e.get("confirmation_gates")
+            invalid_decision = (e.get("decision_policy") != POLICY or not isinstance(gates, dict)
+                or set(gates) != set(GATES) or any(type(v) is not bool for v in gates.values())
+                or e.get("eligible") is not all(gates.values())
+                or e.get("grade") != ("CONFIRMED" if e.get("eligible") else "WAIT"))
+        else:
+            invalid_decision = (not _integer(e.get("score")) or e["score"] > 100
                 or e.get("grade") not in ("A", "B", "WATCH", "REJECT")
-                or e.get("direction") not in ("BUY", "SELL", "NEUTRAL")
+                or (e.get("eligible") is True and e["score"] < 75))
+        if (connected is not True or status.get("available_quote_count") != 3
+                or invalid_decision or e.get("direction") not in ("BUY", "SELL", "NEUTRAL")
                 or type(e.get("eligible")) is not bool
-                or (e["eligible"] and (e["score"] < 75 or e["direction"] == "NEUTRAL"))):
+                or (e.get("eligible") is True and e["direction"] == "NEUTRAL")):
             out.append("PAGE_EVALUATION_WITHOUT_VALID_DATA")
     if mode == "closed" and (connected is not False or status.get("current_evaluation") is not None
                              or any(_object(w).get("ready") is True for w in windows.values())):

@@ -35,7 +35,7 @@ def replay_early_impulse(
     rows: Iterable[HistoricalRecord], *, roles: dict[str, str], underlying: str,
     option_pair: dict | None = None, minimum_move_bps: float = 0.0,
     dataset_kind: str, impulse_lifecycle: bool = True, futures_intelligence: bool = False,
-    measure_warnings: bool = False,
+    measure_warnings: bool = False, confirmation_only: bool = False,
 ) -> dict:
     """Score admitted scanner signals against first observed spot quote at/after horizon.
 
@@ -66,7 +66,7 @@ def replay_early_impulse(
     epoch = generation = 1
     runner = EarlyImpulseLiveRunner(
         elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle,
-        futures_intelligence=futures_intelligence,
+        futures_intelligence=futures_intelligence, confirmation_only=confirmation_only,
         monotonic_clock=lambda: mono, wall_clock=lambda: wall,
     )
     runner.configure_roles(roles)
@@ -279,7 +279,8 @@ def replay_early_impulse(
         }
     return {
         "dataset_kind": dataset_kind, "live_accuracy_verified": False,
-        "futures_intelligence": futures_intelligence,
+        "futures_intelligence": futures_intelligence or confirmation_only,
+        "confirmation_only": confirmation_only,
         "warning_replay": {"enabled": measure_warnings,
             "admitted": counters["warnings_admitted"], "matched_entry": counters["warnings_matched_entry"],
             "corridor_exited": counters["warnings_corridor_exited"], "censored": counters["warnings_censored"],
@@ -287,7 +288,7 @@ def replay_early_impulse(
             "definition": "same-direction later admitted entry before observed warning corridor exit; not delivery latency or independent move recall"},
         "age_policy": "INFORMATION_ONLY", "calculation_window_kind": "OBSERVATION_COUNT",
         "underlying": underlying, "fixed_option_pair": option_pair,
-        "publication_policy": POLICY if impulse_lifecycle else "LEGACY_COOLDOWN",
+        "publication_policy": "CONFIRMATION_ONLY_V1" if confirmation_only else POLICY if impulse_lifecycle else "LEGACY_COOLDOWN",
         "impulse_lifecycle": runner.snapshot().get("impulse_lifecycle"),
         "minimum_move_bps": minimum_move_bps, "counts": dict(counters),
         "horizons": report, "scanner_only": True, "order_routing_enabled": False,
@@ -312,14 +313,17 @@ def main() -> None:
     parser.add_argument("--dataset-kind", choices=("synthetic", "recorded"), required=True)
     parser.add_argument("--minimum-move-bps", type=float, default=0.0)
     parser.add_argument("--compare-futures-intelligence", action="store_true")
+    parser.add_argument("--compare-confirmation-only", action="store_true")
     args = parser.parse_args()
+    if args.compare_confirmation_only and args.compare_futures_intelligence:
+        parser.error("choose one comparison")
     if not 0 < args.start_sequence <= args.end_sequence:
         parser.error("invalid sequence range")
     path = Path(args.journal).resolve(strict=True)
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
         connection.execute("PRAGMA query_only=ON")
         connection.execute("BEGIN")  # same read snapshot for both modes
-        def evaluate(enabled):
+        def evaluate(enabled, confirmation=False):
             cursor = connection.execute(
                 "SELECT source,instrument,timeframe,timestamp_ns,payload_json,sequence FROM data_catalog "
                 "WHERE source=? AND timeframe=? AND sequence BETWEEN ? AND ? ORDER BY sequence",
@@ -329,9 +333,16 @@ def main() -> None:
             return replay_early_impulse(rows, roles=json.loads(args.roles), underlying=args.underlying,
                 option_pair=json.loads(args.option_pair) if args.option_pair else None,
                 dataset_kind=args.dataset_kind, minimum_move_bps=args.minimum_move_bps,
-                futures_intelligence=enabled, measure_warnings=args.compare_futures_intelligence)
+                futures_intelligence=enabled, measure_warnings=args.compare_futures_intelligence,
+                confirmation_only=confirmation)
         baseline = evaluate(False)
         report = baseline
+        if args.compare_confirmation_only:
+            candidate = evaluate(True, True)
+            if baseline["counts"].get("records",0) != candidate["counts"].get("records",0):
+                raise ValueError("paired corpus accounting mismatch")
+            report = {"comparison":"LEGACY_VS_CONFIRMATION_ONLY", "baseline":baseline, "candidate":candidate,
+                      "production_accuracy_certified":False, "external_notifications_sent":False}
         if args.compare_futures_intelligence:
             enabled = evaluate(True)
             if baseline["counts"].get("records",0) != enabled["counts"].get("records",0):

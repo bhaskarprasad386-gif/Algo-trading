@@ -33,3 +33,17 @@ def test_unconfirmed_evidence_rejected_even_at_score_100():
     assert not apply_confirmation(base,f,p,"NIFTY",dict(oi,positioning="SHORT_BUILD_UP"))["eligible"]
     assert not apply_confirmation(base,dict(f,prices=[25000+i*.1 for i in range(9)],current_price=25000.8),p,"NIFTY",oi)["eligible"]
     assert not apply_confirmation(dict(base,features={"option_confirmation":"SELL"}),f,p,"NIFTY",oi)["eligible"]
+
+def test_distinct_spot_and_future_confirmation():
+    from app.scanner.early_impulse_lifecycle import ImpulseLifecycle
+    f,p,oi=sample()
+    a=apply_confirmation(dict(score=0,features={}),f,p,"NIFTY",oi)
+    lifecycle=ImpulseLifecycle(confirmation_only=True)
+    lifecycle.observe_spot(a["entry"])
+    assert not lifecycle.evaluate(a)
+    price=a["entry"]+6
+    lifecycle.observe_spot(price)
+    b=dict(a,entry=price,target_1=price+18,invalidation=price-12)
+    assert not lifecycle.evaluate(b)
+    assert lifecycle.reason=="AWAITING_DISTINCT_FUTURES"
+    assert lifecycle.evaluate(dict(b,pressure_sequence=11))

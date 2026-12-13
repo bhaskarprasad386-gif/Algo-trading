@@ -186,6 +186,8 @@ class ImpulseLifecycle:
                 self.candidate = None
             elif self.candidate is None or self.candidate["direction"] != d:
                 self.candidate = {"direction": d, "price": self.price, "serial": self.serial}
+                if self._confirmation_only:
+                    self.candidate["pressure_sequence"] = result.get("pressure_sequence")
                 self.reason = "AWAITING_DIRECTION_CONFIRMATION"
             elif self.serial <= self.candidate["serial"]:
                 self.reason = "AWAITING_DISTINCT_SPOT"
@@ -196,7 +198,14 @@ class ImpulseLifecycle:
                              else max(.05, self.candidate["price"]*.00002))
                 if move < 0:
                     self.candidate = {"direction": d, "price": self.price, "serial": self.serial}
+                    if self._confirmation_only:
+                        self.candidate["pressure_sequence"] = result.get("pressure_sequence")
                     self.reason = "DIRECTION_CONFIRMATION_RESET"
+                elif (move >= threshold and self._confirmation_only
+                      and (type(result.get("pressure_sequence")) is not int
+                           or type(self.candidate.get("pressure_sequence")) is not int
+                           or result["pressure_sequence"] <= self.candidate["pressure_sequence"])):
+                    self.reason = "AWAITING_DISTINCT_FUTURES"
                 elif move >= threshold:
                     self.ready = True
                     self.reason = "ENTRY_READY"
