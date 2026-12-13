@@ -488,6 +488,19 @@ class SharedIndexDurableSpool:
             **self._metrics,
         }
 
+    def at_verified_durable_end(self, offset: int) -> bool:
+        """Hint for the recorder's already validated frame boundary only.
+
+        No public replay cursor validation is bypassed. A later append wakes
+        the recorder and remains available on the next normal replay page.
+        """
+        with self._read_lock:
+            if self._read_fd is None:
+                raise RuntimeError("durable spool is closed")
+            if self._read_fenced:
+                raise SpoolCorruptionError("durable spool read extent is fenced; reopen to recover")
+            return offset == self._durable_end
+
     def published_durable_bytes(self) -> int:
         """Read the published extent without joining append/fsync I/O.
 
