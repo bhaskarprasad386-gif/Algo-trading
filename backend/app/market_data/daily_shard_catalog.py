@@ -229,7 +229,8 @@ class DailyMarketDataShardCatalog:
                 known_catalogs = cached.get(record.instrument, ())
                 if not any(Path(catalog.path) == expected_path for catalog in known_catalogs):
                     self._instrument_shard_cache.pop(key, None)
-                    break
+                    # Continue: another source/timeframe in this batch may
+                    # independently need its presence map invalidated.
 
     @staticmethod
     def _group_by_day(records: Iterable[HistoricalRecord]) -> dict[date, list[HistoricalRecord]]:
@@ -298,14 +299,26 @@ class DailyMarketDataShardCatalog:
         results: list[bool] = []
         run: list[tuple[HistoricalRecord, int, str | None, int | None, int]] = []
         run_date = None
+        # Exact source timestamps can repeat across many instruments. Keep
+        # only per-call memoization; no cross-batch filesystem identity or
+        # rounding of source timestamps, and do not regroup noncontiguous runs.
+        dates = {}
+        paths = {}
+        def path_for(day):
+            if day not in paths:
+                paths[day] = shard_path(self.base_path, day)
+            return paths[day]
         for item in items:
             record = item[0]
             if not isinstance(record, HistoricalRecord):
                 raise TypeError("record must be a HistoricalRecord")
-            item_date = _record_date(record.timestamp_ns)
+            stamp = record.timestamp_ns
+            if stamp not in dates:
+                dates[stamp] = _record_date(stamp)
+            item_date = dates[stamp]
             if run and item_date != run_date:
                 results.extend(
-                    self._open(shard_path(self.base_path, run_date))
+                    self._open(path_for(run_date))
                     .ingest_observations_if_identity_absent_batch(run)
                 )
                 run = []
@@ -314,7 +327,7 @@ class DailyMarketDataShardCatalog:
             run.append(item)
         if run:
             results.extend(
-                self._open(shard_path(self.base_path, run_date))
+                self._open(path_for(run_date))
                 .ingest_observations_if_identity_absent_batch(run)
             )
         if any(results):
