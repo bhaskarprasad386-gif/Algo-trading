@@ -807,3 +807,46 @@ def test_ipc_single_pass_claim_preserves_whole_groups_fifo_and_record_weighted_w
             proxy._active_records = 0
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize("age_ms,budget_ms,pending,closing,expected", [
+    (0., 100., 1, False, None),
+    (0., 100., 16, False, "ready"),
+    (0., 100., 1, True, "closing"),
+    (2.5, 100., 1, False, "window_elapsed"),
+    (0.5, 1., 1, False, "deadline_headroom"),
+    (4., 0., 1, False, "deadline_headroom"),
+])
+def test_ipc_collection_exit_preserves_fixed_ack_headroom(age_ms,budget_ms,pending,closing,expected):
+    from app.market_data.shared_index_recorder_process import (
+        _ipc_collection_deadline, _ipc_collection_exit,
+        IPC_APPEND_COLLECTION_SECONDS,
+    )
+    now = 100.
+    oldest = {"enqueued_ns": int((now-age_ms/1000)*1e9), "deadline": now+budget_ms/1000}
+    assert _ipc_collection_exit(pending,16,closing,now,oldest) == expected
+    deadline = _ipc_collection_deadline(oldest)
+    assert deadline <= oldest["deadline"] - IPC_APPEND_COLLECTION_SECONDS
+    assert deadline <= oldest["enqueued_ns"]/1e9 + IPC_APPEND_COLLECTION_SECONDS
+    if expected in ("window_elapsed","deadline_headroom"):
+        assert deadline <= now
+
+
+def test_ipc_scheduler_accounting_and_capacity_after_real_drain(tmp_path):
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        receipts = [proxy.submit_batch_admission(tuple(_record(i) for i in range(start,start+8)))
+                    for start in (1,9,17,25)]
+        assert all(ticket.result(5)==(True,None) for ticket in receipts)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_acked"] == 32
+        assert snapshot["ipc_available_capacity"] == snapshot["ipc_capacity"]
+        assert snapshot["ipc_oldest_outstanding_age_ms"] is None
+        assert snapshot["ipc_oldest_ack_budget_remaining_ms"] is None
+        exits = sum(snapshot["ipc_collection_exit_"+reason] for reason in
+                    ("ready","closing","deadline_headroom","window_elapsed"))
+        assert exits == snapshot["ipc_batches"]
+        assert snapshot["ipc_group_capacity_unused_records"] == 64*exits - 32
+    finally:
+        proxy.close()
