@@ -18,6 +18,10 @@ come from the existing local EOD prior-session cache and rolling archive once
 per session in the auto supervisor, never on a tick. Previous-week levels
 cover observed completed prior-calendar-week sessions, not a certified full
 calendar. Missing/wrong-session levels or insufficient projected target room
-block entry; no fabricated level or live fetch. Do not activate alongside
-legacy shadow/checkpoint path until parity and actual recorded replay qualify.
+block entry; no fabricated level or live fetch. Detached history/shadow setup
+pins the same policy and EOD context. Version-separated lifecycle, store and
+engine checkpoint contracts preserve the candidate pressure sequence and OI
+anchor without falling back to legacy score mode. Legacy checkpoints keep
+their original contract. Exact continuation tests are synthetic; real corpus
+and exact-head CI remain mandatory before enabling production.
 No real market accuracy or deployment claim from synthetic tests.

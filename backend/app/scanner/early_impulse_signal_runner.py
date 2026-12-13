@@ -133,6 +133,10 @@ class EarlyImpulseLiveRunner:
                 self._last_result=None
                 self._impulse.fence()
 
+    def confirmation_structure_snapshot(self):
+        with self._lock:
+            return deepcopy(self._confirmation_structure)
+
     def configure_roles(self, roles: dict[str, str]) -> dict:
         allowed = {"spot", "future", "cross"}
         if not isinstance(roles, dict) or len(roles) > MAX_ROLE_COUNT:
@@ -1078,6 +1082,10 @@ class EarlyImpulseLiveRunner:
                     or not result.get("eligible")
                     or (self._impulse is not None and (not result.get("publication_ready") or not self._impulse.ready))):
                 return False
+            if self._confirmation_only:
+                from .early_impulse_confirmation import is_confirmed
+                if not is_confirmed(result):
+                    return False
             if self._elapsed_time_windows and not self._latest_available and (
                 not 0 <= self._mono() - result["frame_oldest_receive_ns"] <= self.max_age_ns
                 or not -NS <= self._wall() - result["frame_oldest_exchange_ns"] <= self.max_age_ns

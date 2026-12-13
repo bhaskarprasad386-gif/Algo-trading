@@ -61,19 +61,30 @@ class HistoryEngine:
         self.option_records = 0
         self.journal_sequence = None
 
-    def setup(self, roles, underlying, epoch, generation, mono, wall, selection=None):
+    def setup(self, roles, underlying, epoch, generation, mono, wall, selection=None,
+              confirmation_only=False, structure_context=None):
         from .early_impulse_signal_runner import EarlyImpulseLiveRunner
         if self.runner is not None or underlying not in ("NIFTY", "BANKNIFTY"):
             raise ValueError("one core lane per process")
         if type(epoch) is not int or epoch < 0 or any(type(n) is not int or n <= 0 for n in (generation, mono, wall)):
             raise ValueError("invalid detached identity")
+        if type(confirmation_only) is not bool or (not confirmation_only and structure_context is not None):
+            raise ValueError("invalid detached policy configuration")
+        if confirmation_only:
+            from .early_impulse_structure import validate_structure,session_matches
+            structure_context=validate_structure(structure_context)
+            if not session_matches(wall,structure_context["for_session"]):
+                raise ValueError("detached structure session mismatch")
         self.clocks[:] = [mono, wall]
         self.roles = dict(roles)
         self.underlying = underlying
         self.epoch, self.generation = epoch, generation
         self.runner = EarlyImpulseLiveRunner(elapsed_time_windows=True,
             latest_available=True, impulse_lifecycle=True, futures_intelligence=True,
+            confirmation_only=confirmation_only,
             monotonic_clock=lambda: self.clocks[0], wall_clock=lambda: self.clocks[1])
+        if confirmation_only:
+            self.runner.set_confirmation_structure(structure_context)
         self.runner.configure_roles(self.roles)
         self.runner.set_option_underlying(underlying)
         if selection is not None:
@@ -146,8 +157,9 @@ class HistoryEngine:
                             self.epoch, record.received_at_monotonic_ns, publish=False)
             entry = self.runner.commit_candidate(result) if result is not None else False
             warning = (not entry and self.runner.commit_warning(result)) if result is not None else False
+            decision_keys=DECISION_KEYS + ("decision_policy","confirmation_gates","noise_floor","pressure_sequence","prior_structure_evidence") if self.runner._confirmation_only else DECISION_KEYS
             results.append({"sequence": n,
-                "decision": {k: result.get(k) for k in DECISION_KEYS} if result is not None else None,
+                "decision": {k: result.get(k) for k in decision_keys} if result is not None else None,
                 "shadow_entry": bool(entry), "shadow_warning": bool(warning)})
             self.sequence = n
         return results

@@ -190,6 +190,9 @@ class EarlyImpulseHubAdapter:
             if self._shadow_service:
                 from .early_impulse_history_service import HistoryServiceClient
                 transport["transport_factory"] = HistoryServiceClient
+            if self._confirmation_only:
+                transport.update(confirmation_only=True,
+                    structure_context=self.signal_runner.confirmation_structure_snapshot())
             self._shadow = HistoryShadow(roles=self._roles, underlying=plan.underlying,
                 epoch=plan.epoch, generation=self._generation,
                 mono=self._floor_ns, wall=time_ns(), selection=plan.selection, **transport)

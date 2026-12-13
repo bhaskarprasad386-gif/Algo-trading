@@ -1,5 +1,5 @@
 """Score-independent Early Impulse candidate; provisional research parameters."""
-from math import isfinite
+from math import isfinite, isclose
 from statistics import median
 from .common_futures_pressure import Pressure
 from .early_impulse_structure import directional_room, session_matches
@@ -23,7 +23,9 @@ def is_confirmed(r):
             or not all(num(r.get(k)) and r[k] > 0 for k in ("entry", "invalidation", "target_1", "noise_floor"))):
         return False
     s = 1 if r["direction"] == "BUY" else -1
-    return s*(r["entry"]-r["invalidation"]) >= r["noise_floor"] and s*(r["target_1"]-r["entry"]) > 0
+    risk=s*(r["entry"]-r["invalidation"])
+    reward=s*(r["target_1"]-r["entry"])
+    return r["noise_floor"]<=risk<=3*r["noise_floor"] and isclose(reward,1.5*risk,rel_tol=1e-9,abs_tol=1e-8)
 
 def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, session=None):
     """Direction and eligibility do not depend on legacy score, grade or votes."""

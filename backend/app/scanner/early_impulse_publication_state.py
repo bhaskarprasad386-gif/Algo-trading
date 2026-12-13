@@ -10,9 +10,12 @@ from math import isfinite
 
 from .early_impulse_lifecycle import ImpulseLifecycle, POLICY, EXHAUSTION_CONFIRMATIONS
 from .early_impulse_signal_store import EarlyImpulseSignalStore
+from .early_impulse_confirmation import POLICY as CONFIRMATION_POLICY, is_confirmed
 
 LIFECYCLE_CONTRACT = "impulse-lifecycle-state-v1"
 STORE_CONTRACT = "impulse-store-state-v1"
+CONFIRMATION_LIFECYCLE_CONTRACT = "impulse-confirmation-lifecycle-state-v1"
+CONFIRMATION_STORE_CONTRACT = "impulse-confirmation-store-state-v1"
 MAX_INTEGER = 2**63-1
 MAX_STORE_BYTES = 4*1024*1024
 MAX_DEPTH = 20
@@ -100,15 +103,19 @@ def export_lifecycle_state(lifecycle):
     state={k:deepcopy(getattr(lifecycle,k)) for k in LIFECYCLE_FIELDS}
     state["suppression_reasons"]=dict(state["suppression_reasons"])
     state["closed_history"]=list(state["closed_history"])
-    return {"contract":LIFECYCLE_CONTRACT,"policy":POLICY,"state":state}
+    return {"contract":CONFIRMATION_LIFECYCLE_CONTRACT if lifecycle._confirmation_only else LIFECYCLE_CONTRACT,
+            "policy":CONFIRMATION_POLICY if lifecycle._confirmation_only else POLICY,"state":state}
 
 
-def restore_lifecycle_state(envelope,*,expected_identity):
+def restore_lifecycle_state(envelope,*,expected_identity,confirmation_only=False):
     _fields(envelope,("contract","policy","state"))
-    if envelope["contract"]!=LIFECYCLE_CONTRACT or envelope["policy"]!=POLICY:
+    contract=CONFIRMATION_LIFECYCLE_CONTRACT if confirmation_only else LIFECYCLE_CONTRACT
+    policy=CONFIRMATION_POLICY if confirmation_only else POLICY
+    reasons=REASONS | {"AWAITING_DISTINCT_FUTURES"} if confirmation_only else REASONS
+    if envelope["contract"]!=contract or envelope["policy"]!=policy:
         raise ValueError("lifecycle contract mismatch")
     state=_fields(deepcopy(envelope["state"]),LIFECYCLE_FIELDS)
-    if state["identity"]!=_text(expected_identity) or state["reason"] not in REASONS:
+    if state["identity"]!=_text(expected_identity) or state["reason"] not in reasons:
         raise ValueError("lifecycle identity or reason mismatch")
     for k in COUNTERS:
         _count(state[k])
@@ -135,7 +142,9 @@ def restore_lifecycle_state(envelope,*,expected_identity):
     if state["exhaustion_streak"]>=EXHAUSTION_CONFIRMATIONS:
         raise ValueError("unclosed exhausted impulse")
     if candidate is not None:
-        _fields(candidate,("direction","price","serial"))
+        _fields(candidate,("direction","price","serial","pressure_sequence") if confirmation_only else ("direction","price","serial"))
+        if confirmation_only and not _count(candidate["pressure_sequence"]):
+            raise ValueError("missing confirmation pressure watermark")
         _direction(candidate["direction"])
         _number(candidate["price"],positive=True)
         if not 0<_count(candidate["serial"],serial) or state["price"] is None:
@@ -161,14 +170,16 @@ def restore_lifecycle_state(envelope,*,expected_identity):
         if not outcomes or any(terminal[k]!=outcomes[-1][k]
                               for k in terminal if k not in ("extreme","rearmed")):
             raise ValueError("terminal outcome mismatch")
-    reasons=state["suppression_reasons"]
-    if (type(reasons) is not dict or not set(reasons)<=REASONS
-        or sum(_count(v) for v in reasons.values())!=state["suppressed"]):
+    counts=state["suppression_reasons"]
+    if (type(counts) is not dict or not set(counts)<=reasons
+        or sum(_count(v) for v in counts.values())!=state["suppressed"]):
         raise ValueError("suppression accounting mismatch")
-    state["suppression_reasons"]=Counter(reasons)
+    state["suppression_reasons"]=Counter(counts)
     state["closed_history"]=deque(outcomes,maxlen=16)
     warning=state["warning_episode"]
     if warning is not None:
+        if confirmation_only:
+            raise ValueError("warning in confirmation-only state")
         bounds=_fields(warning,("bounds",))["bounds"]
         if type(bounds) not in (tuple,list) or len(bounds)!=2:
             raise ValueError("invalid warning bounds")
@@ -176,7 +187,7 @@ def restore_lifecycle_state(envelope,*,expected_identity):
         if not lo<hi:
             raise ValueError("invalid warning corridor")
         state["warning_episode"]={"bounds":(lo,hi)}
-    fresh=ImpulseLifecycle()
+    fresh=ImpulseLifecycle(confirmation_only=confirmation_only)
     for k,v in state.items():
         setattr(fresh,k,v)
     return fresh
@@ -237,11 +248,11 @@ def _size(state):
         raise ValueError("signal store checkpoint exceeds byte budget")
 
 
-def export_store_state(store):
+def export_store_state(store,*,confirmation_only=False):
     if type(store) is not EarlyImpulseSignalStore:
         raise ValueError("exact signal store required")
     with store._lock:
-        state={"contract":STORE_CONTRACT,"max_signals":store.max_signals,
+        state={"contract":CONFIRMATION_STORE_CONTRACT if confirmation_only else STORE_CONTRACT,"max_signals":store.max_signals,
                "cooldown_seconds":store.cooldown_seconds,"ttl_seconds":store.signal_ttl_seconds,
                "epoch":store._feed_epoch,"suppressed":store._suppressed,
                "items":[_pack(row) for row in store._items],
@@ -271,10 +282,11 @@ def _key(raw):
     return canonical
 
 
-def restore_store_state(state,*,expected_epoch,max_signals=300,cooldown_seconds=30.,signal_ttl_seconds=300.):
+def restore_store_state(state,*,expected_epoch,max_signals=300,cooldown_seconds=30.,signal_ttl_seconds=300.,confirmation_only=False):
     _size(state)
     _fields(state,("contract","max_signals","cooldown_seconds","ttl_seconds","epoch","suppressed","items","cooldowns"))
-    if (state["contract"]!=STORE_CONTRACT or _count(state["epoch"])!=_count(expected_epoch)
+    contract=CONFIRMATION_STORE_CONTRACT if confirmation_only else STORE_CONTRACT
+    if (state["contract"]!=contract or _count(state["epoch"])!=_count(expected_epoch)
         or not 1<=_count(state["max_signals"],300)==max_signals
         or _number(state["cooldown_seconds"],nonnegative=True)!=cooldown_seconds
         or _number(state["ttl_seconds"],positive=True)!=signal_ttl_seconds):
@@ -301,8 +313,11 @@ def restore_store_state(state,*,expected_epoch,max_signals=300,cooldown_seconds=
         key=_key(store._key(row))
         if row.get("underlying")!=key[0] or row.get("direction")!=key[1]:
             raise ValueError("noncanonical history identity")
-        if not 75<=_number(row.get("score"))<=100:
-            raise ValueError("invalid history score")
+        if confirmation_only:
+            if not is_confirmed(row):
+                raise ValueError("invalid confirmed history evidence")
+        elif row.get("decision_policy") is not None or not 75<=_number(row.get("score"))<=100:
+            raise ValueError("invalid legacy history score/policy")
         _number(row.get("published_at_monotonic"),nonnegative=True)
         epoch=row.get("feed_epoch")
         if epoch is not None and _count(epoch)>expected_epoch:

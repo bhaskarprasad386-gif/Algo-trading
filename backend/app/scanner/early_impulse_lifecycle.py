@@ -155,13 +155,18 @@ class ImpulseLifecycle:
 
     def evaluate(self, result):
         self.ready = False
+        confirmed=True
+        if self._confirmation_only:
+            from .early_impulse_confirmation import is_confirmed
+            sequence=result.get("pressure_sequence")
+            confirmed=is_confirmed(result) and type(sequence) is int and sequence>0
         if self.active is not None:
             self.reason = "ACTIVE_IMPULSE"
             self.candidate = None
             self._observe_exhaustion(result)
             if self.active is not None and self.exhaustion_streak:
                 self.reason = "EXHAUSTION_CONFIRMING"
-        elif self.price is None or not result.get("eligible"):
+        elif self.price is None or not result.get("eligible") or not confirmed:
             self.reason = "CANDIDATE_NOT_ELIGIBLE"
             self.candidate = None
         else:

@@ -5,6 +5,8 @@ broker/alert authority. Not an IPC command or persistent cursor contract.
 """
 from dataclasses import asdict,fields
 from hashlib import sha256
+from math import isfinite
+from .early_impulse_structure import validate_structure, session_matches
 import json
 
 from .early_impulse_history_process import HistoryEngine
@@ -18,6 +20,7 @@ from .common_futures_evidence import LaneIdentity,Evidence
 from .common_futures_pressure import Pressure
 
 CONTRACT="impulse-detached-engine-state-v1"
+CONFIRMATION_CONTRACT="impulse-detached-confirmation-state-v1"
 MAX_BYTES=5*1024*1024
 
 
@@ -37,16 +40,37 @@ def _fields(value,keys):
     return value
 
 
+def _contract(setup):
+    flag=setup.get("confirmation_only",False)
+    if type(flag) is not bool:
+        raise ValueError("invalid detached policy flag")
+    return CONFIRMATION_CONTRACT if flag else CONTRACT
+
+
 def _config(setup):
-    # Role ordering participates in synchronization signatures.
-    return sha256(_wire({"setup":_pack(setup),"contract":CONTRACT})).hexdigest()
+    # Role ordering and pinned EOD context participate in identity.
+    return sha256(_wire({"setup":_pack(setup),"contract":_contract(setup)})).hexdigest()
+
+
+def _oi_context(value, latest):
+    if value is None:
+        return None
+    _fields(value,("positioning","price","sequence"))
+    if (latest is None or value["positioning"] not in (None,"LONG_BUILD_UP","SHORT_COVERING","SHORT_BUILD_UP","LONG_UNWINDING")
+            or type(value["price"]) not in (int,float) or not isfinite(value["price"]) or value["price"]<=0
+            or type(value["sequence"]) is not int or not 0<value["sequence"]<=latest.evidence.sequence):
+        raise ValueError("invalid confirmation OI watermark")
+    return dict(value)
 
 
 def export_engine_state(engine,*,setup):
     if type(engine) is not HistoryEngine or engine.runner is None:
         raise ValueError("configured detached engine required")
     r=engine.runner
+    candidate=_contract(setup)==CONFIRMATION_CONTRACT
     with r._lock:
+        if r._confirmation_only is not candidate or (candidate and r._confirmation_structure!=validate_structure(setup["structure_context"])):
+            raise ValueError("detached confirmation configuration mismatch")
         if (r._impulse is None or engine.roles!=setup["roles"]
             or engine.epoch!=setup["epoch"] or engine.underlying!=setup["underlying"]
             or r._consumer_generation!=engine.generation
@@ -55,15 +79,17 @@ def export_engine_state(engine,*,setup):
         lane=r._pressure_lane
         if (lane is None)!=(r._pressure_latest is None) or (lane is None)!=(r._pressure_identity is None):
             raise ValueError("incomplete pressure component")
-        state={"contract":CONTRACT,"config":_config(setup),
+        state={"contract":_contract(setup),"config":_config(setup),
                "sequence":engine.sequence,"journal_sequence":engine.journal_sequence,
                "generation":engine.generation,"clocks":list(engine.clocks),
                "option_records":engine.option_records,"signals":r._signals,
                "window":export_window_state(r),"lifecycle":export_lifecycle_state(r._impulse),
-               "store":export_store_state(r.store),
+               "store":export_store_state(r.store,confirmation_only=candidate),
                "pressure":export_pressure_state(lane) if lane is not None else None,
                "pressure_latest":asdict(r._pressure_latest) if lane is not None else None,
                "last_result":_pack(r._last_result)}
+        if candidate:
+            state["confirmation_oi"]=_oi_context(r._confirmation_oi,r._pressure_latest)
     _wire(state)
     return state
 
@@ -80,9 +106,11 @@ def _scalar_dataclass(raw,cls,*,skip=()):
 
 def restore_engine_state(state,*,setup):
     _wire(state)
-    _fields(state,("contract","config","sequence","journal_sequence","generation","clocks",
-                   "option_records","signals","window","lifecycle","store","pressure","pressure_latest","last_result"))
-    if state["contract"]!=CONTRACT or state["config"]!=_config(setup):
+    candidate=_contract(setup)==CONFIRMATION_CONTRACT
+    keys=("contract","config","sequence","journal_sequence","generation","clocks",
+          "option_records","signals","window","lifecycle","store","pressure","pressure_latest","last_result")
+    _fields(state,keys+("confirmation_oi",) if candidate else keys)
+    if state["contract"]!=_contract(setup) or state["config"]!=_config(setup):
         raise ValueError("engine checkpoint contract mismatch")
     sequence=_count(state["sequence"])
     generation=_count(state["generation"])
@@ -99,8 +127,8 @@ def restore_engine_state(state,*,setup):
     window=decode_window_state(state["window"],setup=current,mono=clocks[0],wall=clocks[1])
     spot=next(k for k,v in setup["roles"].items() if v=="spot")
     future=next(k for k,v in setup["roles"].items() if v=="future")
-    lifecycle=restore_lifecycle_state(state["lifecycle"],expected_identity=spot)
-    store=restore_store_state(state["store"],expected_epoch=setup["epoch"])
+    lifecycle=restore_lifecycle_state(state["lifecycle"],expected_identity=spot,confirmation_only=candidate)
+    store=restore_store_state(state["store"],expected_epoch=setup["epoch"],confirmation_only=candidate)
     if lifecycle.admitted!=signals or window["evaluations"]+option_records>sequence:
         raise ValueError("engine component accounting mismatch")
     lane=identity=latest=None
@@ -121,6 +149,9 @@ def restore_engine_state(state,*,setup):
             or type(evidence.source_ns) is not int or evidence.source_ns<=0):
             raise ValueError("latest pressure watermark mismatch")
         latest=Pressure(**{**raw,"evidence":evidence})
+    oi=_oi_context(state["confirmation_oi"],latest) if candidate else None
+    if candidate and lifecycle.candidate is not None and (latest is None or lifecycle.candidate["pressure_sequence"]>latest.evidence.sequence):
+        raise ValueError("candidate pressure watermark exceeds lane")
     result=_unpack(state["last_result"])
     if result is not None:
         if type(result) is not dict:
@@ -137,6 +168,7 @@ def restore_engine_state(state,*,setup):
     for key,value in window.items():setattr(r,"_"+key,value)
     r._impulse,r.store=lifecycle,store
     r._pressure_lane,r._pressure_identity,r._pressure_latest=lane,identity,latest
+    r._confirmation_oi=oi
     r._last_result,r._signals=result,signals
     engine.sequence,engine.journal_sequence=sequence,journal
     engine.option_records=option_records
