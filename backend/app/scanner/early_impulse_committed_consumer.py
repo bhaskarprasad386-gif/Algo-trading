@@ -19,10 +19,11 @@ from .early_impulse_sequence_handover import SequenceHandoverGate, PrefixReceipt
 
 class CommittedHistoryConsumer:
     def __init__(self, reader, transport, *, boundary, setup, identities,
-                 prior_shards=(), page_size=128, budget_seconds=5.):
+                 prior_shards=(), page_size=128, budget_seconds=5., commit_hook=None):
         self.reader,self.transport=reader,transport
         self._closed=False
         self._fenced=False
+        self._commit_hook=commit_hook
         try:
             if (not isinstance(boundary,RecoveryBoundary)
                 or type(page_size) is not int or not 1<=page_size<=256
@@ -53,7 +54,7 @@ class CommittedHistoryConsumer:
             self.close()
             raise
 
-    def consume_once(self):
+    def consume_once(self, *, through_sequence=None):
         if self._closed or self._fenced:
             raise ExternalReplayUnavailable("committed consumer retired")
         try:
@@ -63,6 +64,12 @@ class CommittedHistoryConsumer:
             limit=self.page_size
             if cursor<self.boundary.through_sequence:
                 limit=min(limit,self.boundary.through_sequence-cursor)
+            if through_sequence is not None:
+                if type(through_sequence) is not int or through_sequence<cursor:
+                    raise ValueError("invalid explicit continuation end")
+                if through_sequence==cursor:
+                    return 0
+                limit=min(limit,through_sequence-cursor)
             page=self.reader.page(after_sequence=cursor,limit=limit,
                 expected_stream=self.boundary.stream_id,prior_shards=self._shards)
             if (page.stream_id!=self.boundary.stream_id or page.after_sequence!=cursor
@@ -128,7 +135,13 @@ class CommittedHistoryConsumer:
             flush()
             if monotonic()-started>=self.budget_seconds:
                 raise ExternalReplayUnavailable("committed page budget exhausted")
-            self.gate.acknowledge(PrefixReceipt(page.stream_id,cursor,page.next_sequence,tuple(processed)))
+            receipt=PrefixReceipt(page.stream_id,cursor,page.next_sequence,tuple(processed))
+            if self._commit_hook is not None:
+                # The hook may persist a reconstruction recipe only after
+                # all actual worker receipts have been verified. Any failure
+                # retires this worker before it can process another page.
+                self._commit_hook(page,receipt,self)
+            self.gate.acknowledge(receipt)
             self._shards=page.shards
             self._pages+=1
             return len(observations)
