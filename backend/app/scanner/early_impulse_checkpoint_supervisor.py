@@ -28,6 +28,7 @@ class CheckpointRecoverySupervisor:
         self._recoveries=0
         self._attempts=0
         self._cursor=0
+        self._origin=None
         self._source_observations=0
         self._proof_mode=None
         self._stream=None
@@ -83,20 +84,24 @@ class CheckpointRecoverySupervisor:
                 self._transport=self._transport_factory()
                 self._consumer=self._consumer_factory(self._transport)
                 state=self._consumer.snapshot()
+                origin=state.get("origin_sequence",0)
                 if (state.get("live_alert_authority") is not False
                     or state.get("checkpoint_mode")!="ATOMIC_RECONSTRUCTION_RECIPE"
                     or type(state.get("cursor")) is not int
+                    or type(origin) is not int or not 0<=origin<=state["cursor"]
+                    or (self._origin is not None and origin!=self._origin)
                     or state["cursor"]<self._cursor
                     or type(state.get("source_observations")) is not int
                     or state["source_observations"]<self._source_observations
-                    or state["source_observations"]>state["cursor"]
+                    or state["source_observations"]>state["cursor"]-origin
                     or type(state.get("receipt_proof_required")) is not bool
                     or (self._proof_mode is not None and state["receipt_proof_required"]!=self._proof_mode)
                     or (state["cursor"]==self._cursor and state["source_observations"]!=self._source_observations)
                     or (self._stream is not None and self._stream!=state["stream_id"])
-                    or (self._cursor and state.get("recovered_cursor")!=state["cursor"])):
+                    or (state["cursor"]>origin and state.get("recovered_cursor")!=state["cursor"])):
                     raise RuntimeError("recovery continuation identity mismatch")
                 self._cursor=state["cursor"]
+                self._origin=origin
                 self._source_observations=state["source_observations"]
                 self._proof_mode=state["receipt_proof_required"]
                 self._stream=state["stream_id"]
@@ -107,6 +112,7 @@ class CheckpointRecoverySupervisor:
             delta=state["cursor"]-self._cursor
             if (type(count) is not int or count<0
                 or state.get("stream_id")!=self._stream
+                or state.get("origin_sequence",0)!=self._origin
                 or state.get("receipt_proof_required") is not self._proof_mode
                 or state.get("source_observations")!=self._source_observations+count
                 or (delta!=count if not self._proof_mode else
@@ -124,6 +130,7 @@ class CheckpointRecoverySupervisor:
         return {"status":self._state,"reason":self._reason,
                 "stream_id":self._stream,"last_acknowledged_cursor":self._cursor,
                 "source_observations":self._source_observations,
+                "origin_sequence":self._origin,
                 "receipt_proof_required":self._proof_mode,
                 "attempts":self._attempts,"recoveries":self._recoveries,
                 "max_recoveries":self._max_recoveries,

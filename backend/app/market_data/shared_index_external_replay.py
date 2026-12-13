@@ -546,8 +546,14 @@ class ExternalConsumerCheckpoint:
             names.add(name)
         return stream, _sequence(seq), tuple(tuple(item) for item in previous)
 
+    def _initial_checkpoint_cursor(self):
+        """Default consumers must begin at zero; explicit scoped subclasses may pin an origin."""
+        return 0
+
     def _checkpoint_values(self, page: ExternalReplayPage):
         stream, cursor, prior = self.load()
+        if stream is None and cursor == 0:
+            cursor = _sequence(self._initial_checkpoint_cursor())
         if (stream is not None and stream != page.stream_id) or cursor != page.after_sequence:
             raise ExternalReplayUnavailable("checkpoint ownership or cursor changed")
         if not cursor < page.next_sequence <= page.committed_sequence:

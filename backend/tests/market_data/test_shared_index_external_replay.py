@@ -1409,3 +1409,74 @@ def test_proof_checkpoint_supervisor_rebuilds_real_journal_across_reserved_gap(t
         journal.close()
     with ExternalProjectionCheckpoint(private,"proof",reducer_contract=PROOF_CONTRACT) as cp:
         assert cp.load_projection()[1]==15
+
+
+def test_session_origin_checkpoint_real_journal_is_scoped_and_recoverable(tmp_path):
+    from datetime import datetime,timezone
+    from zoneinfo import ZoneInfo
+    from app.market_data.shared_admission_roster import AdmissionRosterStamp
+    from app.scanner.early_impulse_durable_bootstrap import RecoveryBoundary,record_identity,MAX_BOOTSTRAP_ROWS
+    from app.scanner.early_impulse_history_process import HistoryProcess,_decode_record
+    from app.scanner.early_impulse_reconstruction_checkpoint import (
+        ReconstructionCheckpointConsumer,SessionReconstructionCheckpoint,
+    )
+    from app.scanner.early_impulse_checkpoint_supervisor import CheckpointRecoverySupervisor
+    from tests.test_early_impulse_history_process import events,SETUP,BASE
+
+    path,mailbox=tmp_path/"session.sqlite3",tmp_path/"feed.json"
+    private=tmp_path/"private"
+    private.mkdir()
+    journal=_journal(path)
+    journal.start()
+    pub=FeedProcessSnapshotPublisher(_DataOnlyProjection(),mailbox,journal=journal)
+    supervisor=None
+    workers=[]
+    clock=[0.]
+    try:
+        records=[_decode_record(e["record"]) for e in events()[:12]]
+        identities={r.instrument.value:record_identity(r) for r in records}
+        stamp=AdmissionRosterStamp.for_keys("a"*32,1,SETUP["roles"],descriptor_sha256="b"*64)
+        # Simulate a long-lived arrival ledger. No old data is silently
+        # treated as new-session evidence: the caller supplies the origin.
+        origin=journal._sequence_coordinator.reserve_range(
+            source="shared-index-runner",timeframe="tick",count=MAX_BOOTSTRAP_ROWS+10)[-1]
+        _ingest(journal,[stamp.tag(r) for r in records])
+        assert _wait(lambda:_manifest_sequence(journal)==origin+12)
+        assert pub.publish_once()
+        reader=ExternalFeedReplayReader(path,mailbox)
+        page=reader.proof_page(after_sequence=origin,limit=1)
+        day=datetime.fromtimestamp(BASE//10**9,timezone.utc).astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+        boundary=RecoveryBoundary(page.stream_id,origin,origin+6,stamp,day)
+        def transport():
+            w=HistoryProcess(timeout=1.)
+            workers.append(w)
+            return w
+        def consumer(w):
+            cp=SessionReconstructionCheckpoint(private,"session",boundary=boundary)
+            return ReconstructionCheckpointConsumer(reader,w,cp,boundary=boundary,
+                setup=SETUP,identities=identities,page_size=8,require_receipt_proof=True)
+        supervisor=CheckpointRecoverySupervisor(transport,consumer,clock=lambda:clock[0])
+        assert supervisor.step()==0
+        assert supervisor.snapshot()["last_acknowledged_cursor"]==origin
+        assert supervisor.snapshot()["source_observations"]==0
+        assert supervisor.step()==6
+        assert supervisor.snapshot()["last_acknowledged_cursor"]==origin+6
+        workers[0]._process.kill()
+        workers[0]._process.wait(timeout=2)
+        assert supervisor.step()==0
+        assert supervisor.snapshot()["status"]=="BACKOFF"
+        clock[0]=1.
+        assert pub.publish_once()
+        assert supervisor.step()==0
+        assert supervisor.snapshot()["last_acknowledged_cursor"]==origin+6
+        assert supervisor.step()==6
+        assert supervisor.snapshot()["source_observations"]==12
+        assert supervisor.snapshot()["last_acknowledged_cursor"]==origin+12
+        assert supervisor.snapshot()["live_alert_authority"] is False
+    finally:
+        if supervisor is not None:supervisor.close()
+        pub.stop()
+        journal.close()
+    with SessionReconstructionCheckpoint(private,"session",boundary=boundary) as cp:
+        assert cp.load_projection()[1]==origin+12
+        assert cp.load_projection()[0]==boundary.stream_id
