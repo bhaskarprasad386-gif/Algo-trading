@@ -436,6 +436,30 @@ class GrowingSourceIsolation(CrashIsolation):
         self.publication_ms=[]
         self.batch_count=0
         self.peak_parent_rss_kib=0
+        self.lane_cursors=dict.fromkeys(INDICES,0)
+        self.peak_pending_rows=dict.fromkeys(INDICES,0)
+        self.final_publication_at=None
+        self.final_lane_at={}
+        self.final_cursor=count+GAP
+
+    def _sample_backlog_locked(self):
+        # The one synthetic reservation hole is not a source observation.
+        def rows(cursor):
+            return cursor if cursor<=10 else max(10,cursor-GAP)
+        published=rows(self.published_cursor)
+        for index,cursor in self.lane_cursors.items():
+            self.peak_pending_rows[index]=max(self.peak_pending_rows[index],
+                max(0,published-rows(cursor)))
+
+    def after_step(self,index,prior,state,advanced):
+        with self.changed:
+            cursor=state["last_acknowledged_cursor"]
+            require(cursor>=self.lane_cursors[index],"lane cursor regressed")
+            self.lane_cursors[index]=cursor
+            self._sample_backlog_locked()
+            if cursor==self.final_cursor:
+                self.final_lane_at.setdefault(index,monotonic())
+        super().after_step(index,prior,state,advanced)
 
     def before_step(self,index,prior):
         if index==self.peer and prior["source_observations"]>=self.half and not self.peer_advanced.is_set():
@@ -459,6 +483,9 @@ class GrowingSourceIsolation(CrashIsolation):
         with self.changed:
             require(cursor>self.published_cursor,"source publication did not advance")
             self.published_cursor=cursor
+            if cursor==self.final_cursor:
+                self.final_publication_at=monotonic()
+            self._sample_backlog_locked()
             self.changed.notify_all()
 
     def wait_for_source(self,cursor):
@@ -585,9 +612,16 @@ def growing_source_qualification(root,cycles,serial_runs):
                 require(result["digest"]==expected[result["index"]],"growing-source state parity mismatch")
                 require(result["recoveries"]==int(result["index"]==failed),"growing-source recovery leak")
                 require(result["final_cursor"]==final_cursor,"growing-source final cursor mismatch")
+            require(coordination.final_publication_at is not None
+                and set(coordination.final_lane_at)==set(INDICES),"missing final drain evidence")
+            drain_ms={index:round(max(0.,coordination.final_lane_at[index]
+                -coordination.final_publication_at)*1000,3) for index in INDICES}
             scenarios.append(dict(failed_index=failed,peer_progress=evidence,initial_cursor=cursor,
                 final_cursor=final_cursor,new_source_observations=cycles*10-half,
                 source_batches=coordination.batch_count,
+                peak_pending_source_rows=coordination.peak_pending_rows,
+                final_publication_to_durable_cursor_ms=drain_ms,
+                source_admission_commit_max_ms=percentile(coordination.admission_ms,1.),
                 source_observations_published_during_backoff=coordination.backoff_published_observations,
                 source_admission_commit_p95_ms=percentile(coordination.admission_ms,.95),
                 source_publish_p95_ms=percentile(coordination.publication_ms,.95),
@@ -600,6 +634,34 @@ def growing_source_qualification(root,cycles,serial_runs):
             pub.stop()
             journal.close()
     return scenarios
+
+
+# Synthetic CI guardrails, deliberately distinct from VPS production SLOs.
+# Measured samples and logical file sizes are not cgroup peaks or disk IOPS.
+RESOURCE_LIMITS={
+    "parent_rss_kib":256*1024,
+    "worker_hwm_kib":128*1024,
+    "worker_blob_bytes":5*1024*1024,
+    "private_db_bytes":32*1024*1024,
+    "private_wal_bytes":32*1024*1024,
+}
+
+
+def resource_qualification(serial,concurrent,growing):
+    all_runs=serial+[r for scenario in concurrent+growing for r in scenario["runs"]]
+    observed={
+        "parent_rss_kib":max([r["parent_sampled_rss_kib"] for r in serial]
+            +[s["parent_rss_at_source_publication_max_kib"] for s in growing]),
+        "worker_hwm_kib":max(r["child_sampled_hwm_kib"] for r in all_runs),
+        "worker_blob_bytes":max(r["worker_blob_bytes"] for r in all_runs),
+        "private_db_bytes":max(max(r["db_sampled_bytes"],r["final_db_bytes"]) for r in all_runs),
+        "private_wal_bytes":max(max(r["wal_sampled_bytes"],r["final_wal_bytes"]) for r in all_runs),
+    }
+    for field,limit in RESOURCE_LIMITS.items():
+        require(0<observed[field]<=limit,
+            f"synthetic resource envelope exceeded: {field}={observed[field]} limit={limit}")
+    return dict(status="PASS",scope="SAMPLED_SYNTHETIC_CI_ONLY",limits=RESOURCE_LIMITS,
+                observed=observed)
 
 
 def benchmark(root,cycles):
@@ -648,6 +710,7 @@ def benchmark(root,cycles):
             require(grouped["commits"]<single["commits"],"grouping did not reduce transaction count")
         concurrent=concurrent_qualification(path,mailbox,pub,private,descriptors,boundary,cycles,runs)
         growing=growing_source_qualification(root,cycles,runs)
+        resources=resource_qualification(runs,concurrent,growing)
         return dict(qualification="SYNTHETIC_SESSION_SPAN_ONLY",cycles=cycles,source_observations=cycles*10,
                     selected_observations_per_index=cycles*5,simulated_span_seconds=SPAN_NS//10**9,
                     reserved_sequence_gap=GAP,source_end_cursor=expected,serial_lanes=True,
@@ -655,7 +718,7 @@ def benchmark(root,cycles):
                     parity="PASS",runs=runs,concurrent_lanes=concurrent,
                     concurrent_parity="PASS",bidirectional_crash_isolation="PASS",
                     growing_source_lanes=growing,growing_source_parity="PASS",
-                    growing_source_bidirectional_isolation="PASS")
+                    growing_source_bidirectional_isolation="PASS",resource_qualification=resources)
     finally:
         pub.stop()
         journal.close()
