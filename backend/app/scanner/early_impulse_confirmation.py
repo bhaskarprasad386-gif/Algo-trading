@@ -1,0 +1,77 @@
+"""Score-independent Early Impulse candidate; provisional research parameters."""
+from math import isfinite
+from statistics import median
+from .common_futures_pressure import Pressure
+
+POLICY = "CONFIRMATION_ONLY_V1"
+FLOORS = {"NIFTY": 10., "BANKNIFTY": 20.}
+GATES = ("data", "pressure", "volume", "oi", "basis", "spread", "structure",
+         "risk", "options", "cross")
+
+def num(x):
+    return type(x) in (int, float) and isfinite(x)
+
+def series(x):
+    return list(x) if isinstance(x, (list, tuple)) and all(num(v) and v > 0 for v in x) else []
+
+def is_confirmed(r):
+    g = r.get("confirmation_gates")
+    if (r.get("decision_policy") != POLICY or r.get("direction") not in ("BUY", "SELL")
+            or not isinstance(g, dict) or set(g) != set(GATES)
+            or not all(g[k] is True for k in GATES)
+            or not all(num(r.get(k)) and r[k] > 0 for k in ("entry", "invalidation", "target_1", "noise_floor"))):
+        return False
+    s = 1 if r["direction"] == "BUY" else -1
+    return s*(r["entry"]-r["invalidation"]) >= r["noise_floor"] and s*(r["target_1"]-r["entry"]) > 0
+
+def apply_confirmation(result, f, p, underlying, oi=None):
+    """Direction and eligibility do not depend on legacy score, grade or votes."""
+    g = dict.fromkeys(GATES, False)
+    spot = series(f.get("prices"))[-24:]
+    fut = series(f.get("future_prices"))[-12:]
+    paired = series(f.get("spot_prices"))[-12:]
+    cross = series(f.get("cross_prices"))[-24:]
+    current = f.get("current_price")
+    floor = FLOORS.get(underlying)
+    steps = [abs(b-a) for a,b in zip(spot,spot[1:]) if b != a]
+    noise = max(floor,3*median(steps)) if floor and steps else floor
+    d = {"BULLISH":"BUY","BEARISH":"SELL"}.get(p.direction if isinstance(p,Pressure) else None,"NEUTRAL")
+    s = 1 if d == "BUY" else -1 if d == "SELL" else 0
+    g["data"] = bool(floor and len(spot)>=8 and num(current) and current==spot[-1] and f.get("feed_ready") is True)
+    e = p.evidence if isinstance(p,Pressure) else None
+    if e is not None and s:
+        g["pressure"] = bool(p.status=="PERSISTENT" and p.persistence>=2 and num(e.price_delta)
+            and s*e.price_delta>0 and num(e.normalized_ofi) and s*e.normalized_ofi>=.1
+            and num(e.book_imbalance) and s*e.book_imbalance>=.1 and p.price_flow_divergence is not True)
+        g["volume"] = bool(e.volume_status=="OBSERVED" and num(e.volume_delta) and e.volume_delta>0
+            and num(e.signed_touch_volume_proxy) and s*e.signed_touch_volume_proxy>0 and p.volume_expansion is True)
+        g["spread"] = bool(num(e.spread) and e.spread>0 and num(e.spread_bps)
+            and e.spread_bps<=2 and p.spread_expansion is not True)
+        g["oi"] = bool(isinstance(oi,dict) and oi.get("positioning") in (
+            ("LONG_BUILD_UP","SHORT_COVERING") if s>0 else ("SHORT_BUILD_UP","LONG_UNWINDING"))
+            and num(oi.get("price")) and num(e.price) and noise and s*(e.price-oi["price"])>=-noise
+            and type(oi.get("sequence")) is int and oi["sequence"]<=e.sequence)
+        if len(fut)==len(paired) and len(fut)>=3:
+            g["basis"] = bool(num(e.basis) and s*((fut[-1]-paired[-1])-(fut[0]-paired[0]))>0
+                              and s*(fut[-1]-fut[0])>0)
+    stop=target=risk=None
+    if g["data"] and s and noise:
+        prior=spot[:-1]
+        boundary=max(prior[-4:]) if s>0 else min(prior[-4:])
+        g["structure"] = s*(current-spot[0])>=noise and s*(current-boundary)>0
+        stop=min(prior) if s>0 else max(prior)
+        risk=s*(current-stop)
+        g["risk"]=noise<=risk<=3*noise
+        if g["risk"]:
+            target=current+s*1.5*risk
+            g["risk"]=target>0
+        option=result.get("features",{}).get("option_confirmation")
+        g["options"]=option != ("SELL" if s>0 else "BUY")
+        g["cross"]=len(cross)>=2 and s*(cross[-1]-cross[0])/cross[0]>=-noise/current
+    eligible=all(g.values())
+    return {**result,"decision_policy":POLICY,"direction":d,"confirmation_gates":g,
+            "noise_floor":noise,"eligible":eligible,"grade":"CONFIRMED" if eligible else "WAIT",
+            "rejection_reasons":[k.upper() for k,v in g.items() if not v],
+            "entry":current if eligible else None,"invalidation":stop if eligible else None,
+            "target_1":target if eligible else None,"risk_distance":risk if eligible else None,
+            "risk_reward":1.5 if eligible else None}
