@@ -5,6 +5,12 @@ on:
       - 'backend/app/scanner/early_impulse_*.py'
       - 'backend/app/scanner/common_futures_*'
       - 'backend/app/market_data/shared_index_external_*'
+      - 'backend/app/market_data/shared_index_spool_recorder.py'
+      - 'backend/app/market_data/shared_index_observation_journal.py'
+      - 'backend/app/market_data/shared_index_process_snapshot.py'
+      - 'backend/app/market_data/contracts.py'
+      - 'backend/app/backtesting/market_data_replay.py'
+      - 'backend/tests/market_data/test_shared_index_external_replay.py'
       - 'backend/benchmarks/early_impulse_compact_recovery.py'
       - '.github/workflows/impulse-compact-recovery-benchmark.yml'
   workflow_dispatch:
@@ -19,12 +25,16 @@ jobs:
   compact-session-span:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cycles: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('[{0}]', inputs.cycles || 3600) || '[360,1200]') }}
     defaults:
       run:
         working-directory: backend
     env:
       PYTHONPATH: .
-      BENCHMARK_CYCLES: ${{ inputs.cycles || 360 }}
+      BENCHMARK_CYCLES: ${{ matrix.cycles }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,7 +53,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: impulse-compact-recovery-evidence
+          name: impulse-compact-recovery-evidence-${{ matrix.cycles }}
           path: backend/benchmark-results/
           if-no-files-found: error
           retention-days: 7
