@@ -5,9 +5,10 @@ Not a broker replay or full market-rate certification. Run from backend.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, Event, Lock
+from threading import Barrier, Condition, Event, Lock
 from datetime import datetime
 from hashlib import sha256
+from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -199,7 +200,7 @@ def diagnose_prefix(reader,pub,directory,*,index,setup,identities,boundary,group
         else:transport.close()
 
 
-def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group,inject_crash,coordination=None):
+def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group,inject_crash,coordination=None,streaming=False):
     name=f"{index.lower()}-g{group}"
     workers,consumers=[],[]
     clock=[0.]
@@ -282,6 +283,9 @@ def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group
                     "SELECT length(worker_blob) FROM compact_state WHERE singleton=1").fetchone()[0]
                 maxima["worker_blob_bytes"]=max(maxima["worker_blob_bytes"],size)
             elif state["status"]=="CAUGHT_UP":
+                if streaming and state["source_observations"]<count:
+                    coordination.wait_for_source(state["last_acknowledged_cursor"])
+                    continue
                 break
         state=supervisor.snapshot()
         require(state["status"]=="CAUGHT_UP" and state["source_observations"]==count
@@ -413,6 +417,151 @@ def concurrent_qualification(path,mailbox,pub,directory,descriptors,boundary,cyc
     return scenarios
 
 
+class GrowingSourceIsolation(CrashIsolation):
+    """Single source publisher, independently paced reader lanes and bounded waits."""
+    def __init__(self,failed,count,initial_cursor):
+        super().__init__(failed,count)
+        self.changed=Condition()
+        self.published_cursor=initial_cursor
+        self.first_tail=Event()
+        self.admission_ms=[]
+        self.publication_ms=[]
+        self.batch_count=0
+        self.peak_parent_rss_kib=0
+
+    def before_step(self,index,prior):
+        super().before_step(index,prior)
+        if index==self.peer and prior["source_observations"]>=self.half and not self.peer_advanced.is_set():
+            require(self.first_tail.wait(30.),"new source prefix not published during backoff")
+
+    def publish_cursor(self,cursor):
+        with self.changed:
+            require(cursor>self.published_cursor,"source publication did not advance")
+            self.published_cursor=cursor
+            self.changed.notify_all()
+
+    def wait_for_source(self,cursor):
+        with self.changed:
+            require(self.changed.wait_for(lambda:self.published_cursor>cursor,timeout=30.),
+                "growing source did not advance")
+
+
+class ReaderPublication:
+    """Reader pump never publishes; the synthetic writer alone owns the mailbox."""
+    def publish_once(self):
+        return True
+
+
+def growing_source_qualification(root,cycles,serial_runs):
+    """Append real spool observations while detached recovery lanes are active.
+
+    A half-tape prefix makes the crash boundary deterministic. Publish new
+    source observations during BACKOFF and require a healthy durable commit
+    before the failed worker restarts. Finish the same tape and prove parity.
+    This is synthetic burst ingestion, not a broker-rate or live-owner test.
+    """
+    expected={r["index"]:r["digest"] for r in serial_runs if r["group_pages"]==4}
+    scenarios=[]
+    for failed in INDICES:
+        scenario=root/("growing-"+failed.lower())
+        scenario.mkdir()
+        path,mailbox=scenario/"source.sqlite3",scenario/"feed.json"
+        private=scenario/"private"
+        private.mkdir()
+        journal=_journal(path)
+        journal.start()
+        pub=FeedProcessSnapshotPublisher(_DataOnlyProjection(),mailbox,journal=journal)
+        try:
+            source=iter(records(cycles))
+            first=list(islice(source,10))
+            descriptors={r.instrument.value:record_identity(r) for r in first}
+            stamp=AdmissionRosterStamp.for_keys("a"*32,1,descriptors,descriptor_sha256="b"*64)
+            _ingest(journal,[stamp.tag(r) for r in first])
+            require(_wait(lambda:_manifest_sequence(journal)==10),"initial source prefix unavailable")
+            reserved=journal._sequence_coordinator.reserve_range(source="shared-index-runner",timeframe="tick",count=GAP)
+            require(len(reserved)==GAP and reserved[0]==11 and reserved[-1]==10+GAP,"growing source gap mismatch")
+            del reserved
+            half=cycles*10//2
+            cursor=10+GAP
+            remaining=half-10
+            while remaining:
+                batch=list(islice(source,min(INGEST_BATCH,remaining)))
+                require(bool(batch),"initial source truncated")
+                _ingest(journal,[stamp.tag(r) for r in batch])
+                cursor+=len(batch)
+                remaining-=len(batch)
+                require(_wait(lambda:_manifest_sequence(journal)==cursor),"initial source commit stalled")
+            require(pub.publish_once(),"initial source publication failed")
+            reader=ExternalFeedReplayReader(path,mailbox)
+            stream=reader.proof_page(after_sequence=0,limit=1).stream_id
+            boundary=RecoveryBoundary(stream,0,10,stamp,DAY)
+            coordination=GrowingSourceIsolation(failed,cycles*10,cursor)
+            reader_pub=ReaderPublication()
+            started,cpu,children=monotonic(),process_time(),child_cpu()
+
+            def write_tail():
+                require(coordination.backoff.wait(30.),"writer did not observe recovery backoff")
+                current=cursor
+                while True:
+                    batch=list(islice(source,INGEST_BATCH))
+                    if not batch:break
+                    tick=monotonic()
+                    _ingest(journal,[stamp.tag(r) for r in batch])
+                    current+=len(batch)
+                    require(_wait(lambda:_manifest_sequence(journal)==current),"tail source commit stalled")
+                    coordination.admission_ms.append((monotonic()-tick)*1000)
+                    tick=monotonic()
+                    require(pub.publish_once(),"growing source publication failed")
+                    coordination.publication_ms.append((monotonic()-tick)*1000)
+                    coordination.batch_count+=1
+                    coordination.peak_parent_rss_kib=max(coordination.peak_parent_rss_kib,
+                        proc_memory(os.getpid())["VmRSS"])
+                    coordination.publish_cursor(current)
+                    if coordination.batch_count==1:
+                        coordination.first_tail.set()
+                        # Keep this source prefix stable until independent peer
+                        # progress is proven, then append the remaining bursts.
+                        require(coordination.peer_advanced.wait(30.),"first tail not consumed during backoff")
+                require(current==cycles*10+GAP,"tail source count mismatch")
+                return current
+
+            def run(index):
+                setup,identities=plan(index,descriptors)
+                return run_lane(ExternalFeedReplayReader(path,mailbox),reader_pub,private,
+                    index=index,setup=setup,identities=identities,boundary=boundary,
+                    cycles=cycles,group=4,inject_crash=index==failed,
+                    coordination=coordination,streaming=True)
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                writer=pool.submit(write_tail)
+                tasks=[pool.submit(run,index) for index in INDICES]
+                results=[task.result() for task in tasks]
+                final_cursor=writer.result()
+            evidence=coordination.evidence
+            require(evidence is not None and evidence["failed_cursor"]==cursor
+                and evidence["healthy_cursor_before"]==cursor
+                and evidence["healthy_cursor_after"]>cursor,"missing growing-source isolation proof")
+            require(coordination.batch_count>=2,"insufficient growing-source bursts")
+            for result in results:
+                require(result["digest"]==expected[result["index"]],"growing-source state parity mismatch")
+                require(result["recoveries"]==int(result["index"]==failed),"growing-source recovery leak")
+                require(result["final_cursor"]==final_cursor,"growing-source final cursor mismatch")
+            scenarios.append(dict(failed_index=failed,peer_progress=evidence,initial_cursor=cursor,
+                final_cursor=final_cursor,new_source_observations=cycles*10-half,
+                source_batches=coordination.batch_count,
+                source_admission_commit_p95_ms=percentile(coordination.admission_ms,.95),
+                source_publish_p95_ms=percentile(coordination.publication_ms,.95),
+                parent_rss_at_source_publication_max_kib=coordination.peak_parent_rss_kib,
+                wall_seconds=round(monotonic()-started,3),
+                parent_process_cpu_seconds=round(process_time()-cpu,3),
+                reaped_children_cpu_seconds=round(child_cpu()-children,3),
+                parity="PASS",runs=results))
+        finally:
+            pub.stop()
+            journal.close()
+    return scenarios
+
+
 def benchmark(root,cycles):
     path,mailbox=root/"source.sqlite3",root/"feed.json"
     private=root/"private"
@@ -458,12 +607,15 @@ def benchmark(root,cycles):
             require(single["digest"]==grouped["digest"],"checkpoint continuation parity mismatch")
             require(grouped["commits"]<single["commits"],"grouping did not reduce transaction count")
         concurrent=concurrent_qualification(path,mailbox,pub,private,descriptors,boundary,cycles,runs)
+        growing=growing_source_qualification(root,cycles,runs)
         return dict(qualification="SYNTHETIC_SESSION_SPAN_ONLY",cycles=cycles,source_observations=cycles*10,
                     selected_observations_per_index=cycles*5,simulated_span_seconds=SPAN_NS//10**9,
                     reserved_sequence_gap=GAP,source_end_cursor=expected,serial_lanes=True,
                     source_ingest_batched_before_replay=True,live_alert_authority=False,
                     parity="PASS",runs=runs,concurrent_lanes=concurrent,
-                    concurrent_parity="PASS",bidirectional_crash_isolation="PASS")
+                    concurrent_parity="PASS",bidirectional_crash_isolation="PASS",
+                    growing_source_lanes=growing,growing_source_parity="PASS",
+                    growing_source_bidirectional_isolation="PASS")
     finally:
         pub.stop()
         journal.close()
