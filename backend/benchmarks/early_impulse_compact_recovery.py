@@ -4,6 +4,8 @@ Real source journal/spool, proof reader, private SQLite and exec workers.
 Not a broker replay or full market-rate certification. Run from backend.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event, Lock
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -197,7 +199,7 @@ def diagnose_prefix(reader,pub,directory,*,index,setup,identities,boundary,group
         else:transport.close()
 
 
-def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group,inject_crash):
+def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group,inject_crash,coordination=None):
     name=f"{index.lower()}-g{group}"
     workers,consumers=[],[]
     clock=[0.]
@@ -234,10 +236,14 @@ def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group
         require(pub.publish_once(),"source mailbox publication failed")
         supervisor.step()
         require(supervisor.snapshot()["status"]=="RUNNING","compact setup failed")
+        if coordination is not None:
+            coordination.ready.wait(timeout=30.)
         # Bounded by the number of source rows, not numeric reservation holes.
         for _ in range(count+16):
             require(pub.publish_once(),"source mailbox publication failed")
             prior=supervisor.snapshot()
+            if coordination is not None:
+                coordination.before_step(index,prior)
             if inject_crash and not crashed and count//2<=prior["source_observations"]<count:
                 sample()
                 proc=workers[-1]._process
@@ -248,6 +254,8 @@ def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group
                 require(state["status"]=="BACKOFF" and state["prior_retirement_confirmed"]
                         and state["last_acknowledged_cursor"]==prior["last_acknowledged_cursor"],
                         "worker crash did not preserve durable cursor")
+                if coordination is not None:
+                    coordination.during_backoff(state)
                 clock[0]+=10.
                 restored=monotonic()
                 supervisor.step()
@@ -262,6 +270,8 @@ def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group
             elapsed=(monotonic()-tick)*1000
             state=supervisor.snapshot()
             require(state["status"] in ("RUNNING","CAUGHT_UP"),"compact supervisor fenced: "+str(state["reason"]))
+            if coordination is not None:
+                coordination.after_step(index,prior,state,advanced)
             sample()
             if advanced:
                 durations.append(elapsed)
@@ -320,7 +330,87 @@ def run_lane(reader,pub,directory,*,index,setup,identities,boundary,cycles,group
                   reaped_children_cpu_seconds=round(child_cpu()-children,3),
                   final_db_bytes=file_bytes(directory/(name+".sqlite3")),
                   final_wal_bytes=file_bytes(directory/(name+".sqlite3-wal")))
+    if coordination is not None:
+        # Process CPU and reaped-child CPU overlap between concurrent lanes.
+        # Report these only once, at the enclosing concurrent scenario level.
+        result.pop("parent_process_cpu_seconds")
+        result.pop("reaped_children_cpu_seconds")
+        result.pop("parent_sampled_rss_kib")
     return result
+
+
+class SerializedPublisher:
+    """One owner publication at a time; readers and workers remain independent."""
+    def __init__(self,publisher):
+        self.publisher=publisher
+        self.lock=Lock()
+
+    def publish_once(self):
+        with self.lock:
+            return self.publisher.publish_once()
+
+
+class CrashIsolation:
+    """Force a healthy peer commit while the failed lane is in BACKOFF."""
+    def __init__(self,failed,count):
+        self.failed=failed
+        self.peer=next(index for index in INDICES if index!=failed)
+        self.half=count//2
+        self.ready=Barrier(2)
+        self.backoff=Event()
+        self.peer_advanced=Event()
+        self.evidence=None
+        self.failed_cursor=None
+
+    def before_step(self,index,prior):
+        if index==self.peer and prior["source_observations"]>=self.half and not self.peer_advanced.is_set():
+            require(self.backoff.wait(30.),"failed lane did not reach backoff")
+
+    def during_backoff(self,state):
+        require(state["status"]=="BACKOFF","isolation must exercise actual backoff")
+        self.failed_cursor=state["last_acknowledged_cursor"]
+        self.backoff.set()
+        require(self.peer_advanced.wait(30.),"healthy peer did not commit during backoff")
+
+    def after_step(self,index,prior,state,advanced):
+        if (index==self.peer and prior["source_observations"]>=self.half
+                and self.backoff.is_set() and not self.peer_advanced.is_set()):
+            require(advanced>0 and state["last_acknowledged_cursor"]>prior["last_acknowledged_cursor"]
+                    and state["recoveries"]==0,"peer did not independently advance")
+            self.evidence=dict(failed_index=self.failed,failed_cursor=self.failed_cursor,
+                healthy_index=index,healthy_cursor_before=prior["last_acknowledged_cursor"],
+                healthy_cursor_after=state["last_acknowledged_cursor"],healthy_recoveries=0)
+            self.peer_advanced.set()
+
+
+def concurrent_qualification(path,mailbox,pub,directory,descriptors,boundary,cycles,serial_runs):
+    """Bidirectional crash isolation over a shared pre-ingested committed tape."""
+    published=SerializedPublisher(pub)
+    expected={r["index"]:r["digest"] for r in serial_runs if r["group_pages"]==4}
+    scenarios=[]
+    for failed in INDICES:
+        private=directory/("concurrent-"+failed.lower())
+        private.mkdir()
+        coordination=CrashIsolation(failed,cycles*10)
+        started,cpu,children=monotonic(),process_time(),child_cpu()
+        def run(index):
+            setup,identities=plan(index,descriptors)
+            return run_lane(ExternalFeedReplayReader(path,mailbox),published,private,
+                index=index,setup=setup,identities=identities,boundary=boundary,
+                cycles=cycles,group=4,inject_crash=index==failed,coordination=coordination)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks=[pool.submit(run,index) for index in INDICES]
+            results=[task.result() for task in tasks]
+        require(coordination.evidence is not None,"missing peer progress evidence")
+        for result in results:
+            require(result["digest"]==expected[result["index"]],"concurrent state parity mismatch")
+            require(result["recoveries"]==int(result["index"]==failed),"cross-lane recovery leak")
+        scenarios.append(dict(failed_index=failed,peer_progress=coordination.evidence,
+            wall_seconds=round(monotonic()-started,3),
+            parent_process_cpu_seconds=round(process_time()-cpu,3),
+            reaped_children_cpu_seconds=round(child_cpu()-children,3),
+            parity="PASS",runs=results))
+    return scenarios
 
 
 def benchmark(root,cycles):
@@ -367,11 +457,13 @@ def benchmark(root,cycles):
             single,grouped=runs[-2:]
             require(single["digest"]==grouped["digest"],"checkpoint continuation parity mismatch")
             require(grouped["commits"]<single["commits"],"grouping did not reduce transaction count")
+        concurrent=concurrent_qualification(path,mailbox,pub,private,descriptors,boundary,cycles,runs)
         return dict(qualification="SYNTHETIC_SESSION_SPAN_ONLY",cycles=cycles,source_observations=cycles*10,
                     selected_observations_per_index=cycles*5,simulated_span_seconds=SPAN_NS//10**9,
                     reserved_sequence_gap=GAP,source_end_cursor=expected,serial_lanes=True,
                     source_ingest_batched_before_replay=True,live_alert_authority=False,
-                    parity="PASS",runs=runs)
+                    parity="PASS",runs=runs,concurrent_lanes=concurrent,
+                    concurrent_parity="PASS",bidirectional_crash_isolation="PASS")
     finally:
         pub.stop()
         journal.close()
