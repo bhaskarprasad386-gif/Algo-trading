@@ -11,8 +11,9 @@ from time import monotonic
 
 from .early_impulse_feature_process import _read, _write, _remaining
 from .early_impulse_history_process import (
-    HistoryEngine, HistoryTransportUnavailable, transport_interrupted,
+    HistoryTransportUnavailable, transport_interrupted,
 )
+from .early_impulse_checkpoint_ipc import CheckpointHistorySession, CHECKPOINT_COMMANDS
 
 SOCKET_PATH = "/run/algo-impulse-history.sock"
 PEER = struct.Struct("3i")
@@ -47,7 +48,7 @@ def serve_connection(sock, *, allowed_uid=0):
             if expected == 1:
                 if command != "setup":
                     raise ValueError("explicit bootstrap required")
-                engine = HistoryEngine()
+                engine = CheckpointHistorySession()
             elif command == "setup":
                 raise ValueError("one engine per connection")
             result = engine.command(command,args)
@@ -83,7 +84,7 @@ class HistoryServiceClient:
     def request(self, command, **args):
         if self.fenced or self.closed:
             raise RuntimeError("history service fenced or closed")
-        if command not in ("setup","consume","consume_sequenced","snapshot"):
+        if command not in ("setup","consume","consume_sequenced","snapshot",*CHECKPOINT_COMMANDS):
             raise ValueError("unsupported history service command")
         self.requests+=1
         try:

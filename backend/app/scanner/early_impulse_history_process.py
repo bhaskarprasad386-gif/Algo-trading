@@ -204,7 +204,10 @@ def _child(fd):
     limit = 256 * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     os.nice(10)
-    engine = HistoryEngine()
+    # Import the canonical module through the dispatcher: under python -m,
+    # the __main__ HistoryEngine class is not the codec's canonical type.
+    from .early_impulse_checkpoint_ipc import CheckpointHistorySession
+    engine = CheckpointHistorySession()
     expected = 1
     with socket.socket(fileno=fd) as sock:
         while True:
