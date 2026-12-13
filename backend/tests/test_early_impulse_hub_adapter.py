@@ -116,6 +116,28 @@ class HubAdapterTests(TestCase):
     def processed(self, count):
         return wait_for(lambda: self.owner.consumer_snapshot(CONSUMER)["consumers"].get(CONSUMER, {}).get("processed", 0) >= count)
 
+    def test_opt_in_history_shadow_uses_existing_hub_without_alert_authority(self):
+        self.adapter.stop()
+        with patch.dict("os.environ", {"EARLY_IMPULSE_HISTORY_SHADOW":"1"}):
+            self.adapter = EarlyImpulseHubAdapter(self.owner)
+        self.adapter.configure_roles(self.roles)
+        peers = []
+        self.owner.hub.register("iv-peer", peers.append, capacity=32)
+        self.adapter.start()
+        for d in (self.owner.spot, self.owner.future, self.owner.cross):
+            self.owner.publish(d, price=26000)
+        self.assertTrue(self.processed(3))
+        self.assertTrue(wait_for(lambda: len(peers)==3))
+        self.assertTrue(wait_for(lambda: self.adapter.snapshot()["history_shadow"]["worker"]["processed"]==3, timeout=5))
+        shadow=self.adapter.snapshot()["history_shadow"]
+        self.assertTrue(shadow["current_plan"])
+        self.assertFalse(shadow["live_alert_authority"])
+        self.assertEqual(self.owner.registrations,1)
+        worker=self.adapter._shadow
+        self.adapter.stop()
+        self.assertTrue(wait_for(lambda:worker.retired,timeout=5))
+        self.assertFalse(self.adapter.snapshot()["history_shadow"]["current_plan"])
+
     def test_hub_only_delivery_and_peer_isolation(self):
         peers = []
         self.owner.hub.register("iv-peer", peers.append, capacity=32)

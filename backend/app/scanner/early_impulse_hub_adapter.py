@@ -96,6 +96,10 @@ class EarlyImpulseHubAdapter:
         self._session_open = session_open
         self._alert_callback_errors = 0
         self._early_warnings = environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
+        self._shadow_enabled = environ.get("EARLY_IMPULSE_HISTORY_SHADOW") == "1"
+        self._shadow = None
+        self._shadow_plan_generation = None
+        self._shadow_start_failures = 0
         self.signal_runner = EarlyImpulseLiveRunner(
             elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle,
             futures_intelligence=environ.get("EARLY_IMPULSE_FUTURES_INTELLIGENCE") == "1",
@@ -133,6 +137,7 @@ class EarlyImpulseHubAdapter:
         return _make_plan(self.runner.strategy_universe_snapshot(), self._specs)
 
     def _fence_locked(self, reason: str | None = None) -> None:
+        self._retire_shadow_locked()
         self._plan = None
         self._identities.clear()
         self._provider_fence = None
@@ -161,6 +166,32 @@ class EarlyImpulseHubAdapter:
         self.signal_runner.close_feature_worker()
         return True
 
+    def _retire_shadow_locked(self):
+        self._shadow_plan_generation = None
+        if self._shadow is not None:
+            self._shadow.request_stop()
+
+    def _start_shadow_locked(self, plan):
+        self._retire_shadow_locked()
+        if not self._shadow_enabled:
+            return
+        # Never spawn a second child before actual retirement. A rebind that
+        # overlaps retirement skips shadow for that entire plan; no partial
+        # warmup is advertised as complete history.
+        if self._shadow is not None and not self._shadow.retired:
+            self._shadow_start_failures += 1
+            return
+        try:
+            from .early_impulse_history_shadow import HistoryShadow
+            self._shadow = HistoryShadow(roles=self._roles, underlying=plan.underlying,
+                epoch=plan.epoch, generation=self._generation,
+                mono=self._floor_ns, wall=time_ns())
+            self._shadow.start()
+            self._shadow_plan_generation = self._generation
+        except Exception:
+            self._shadow_start_failures += 1
+            self._retire_shadow_locked()
+
     def _apply_plan_locked(self, plan: _Plan) -> None:
         self._generation += 1
         self._floor_ns = monotonic_ns()
@@ -176,6 +207,7 @@ class EarlyImpulseHubAdapter:
         self._plan = plan
         self._last_error = None
         self._rebinds += 1
+        self._start_shadow_locked(plan)
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
         if not isinstance(roles, dict) or len(roles) != 3 or set(roles.values()) != {"spot", "future", "cross"}:
@@ -355,8 +387,15 @@ class EarlyImpulseHubAdapter:
                 self._generation += 1
                 self._floor_ns = max(self._floor_ns, received)
                 self.signal_runner.set_consumer_generation(self._generation)
+                if self._shadow_plan_generation is not None:
+                    self._shadow.advance_generation(self._generation)
             result = None
             if key in self._roles:
+                if self._shadow_plan_generation is not None:
+                    # Only bounded enqueue here. Serialization, subprocess
+                    # startup, IPC and calculation belong to the shadow pump.
+                    self._shadow.offer(record, self._generation,
+                                       max(monotonic_ns(), received), time_ns())
                 result = self.signal_runner.on_tick(
                     record, plan.epoch, True, received, self._generation, publish=False,
                 )
@@ -456,6 +495,13 @@ class EarlyImpulseHubAdapter:
                              "rebinds_total": self._rebinds, "retirement_pending": self._owned and self._off.is_set()},
                 "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
                 "alert_callback_errors": self._alert_callback_errors,
+                "history_shadow": {
+                    "enabled": self._shadow_enabled,
+                    "current_plan": current and self._shadow_plan_generation is not None,
+                    "start_failures": self._shadow_start_failures,
+                    "worker": self._shadow.snapshot() if self._shadow is not None else None,
+                    "live_alert_authority": False,
+                },
                 "role_clock_diagnostics": {
                     role: {name: counts[name] for name in ROLE_CLOCK_COUNTERS}
                     for role, counts in self._role_clock_counts.items()

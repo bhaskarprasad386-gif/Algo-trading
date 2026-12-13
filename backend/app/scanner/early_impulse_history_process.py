@@ -46,7 +46,7 @@ class HistoryEngine:
         from .early_impulse_signal_runner import EarlyImpulseLiveRunner
         if self.runner is not None or underlying not in ("NIFTY", "BANKNIFTY"):
             raise ValueError("one core lane per process")
-        if any(type(n) is not int or n <= 0 for n in (epoch, generation, mono, wall)):
+        if type(epoch) is not int or epoch < 0 or any(type(n) is not int or n <= 0 for n in (generation, mono, wall)):
             raise ValueError("invalid detached identity")
         self.clocks[:] = [mono, wall]
         self.roles = dict(roles)
@@ -73,7 +73,10 @@ class HistoryEngine:
             n, gen, clock, wall = (event[k] for k in ("sequence", "generation", "mono", "wall"))
             if any(type(v) is not int or v <= 0 for v in (n, gen, clock, wall)):
                 raise ValueError("invalid event identity")
-            if n != seq + 1 or gen not in (generation, generation + 1) or clock < mono:
+            # Generation is a fencing token, not an event counter. An
+            # option-only session transition may consume a generation without
+            # a core event. The event sequence itself must remain contiguous.
+            if n != seq + 1 or gen < generation or clock < mono:
                 raise ValueError("detached stream discontinuity")
             record = _decode_record(event["record"])
             role = self.roles.get(record.instrument.value)
@@ -197,6 +200,10 @@ class HistoryProcess(FeatureProcess):
     def close(self):
         self.closed = True
         super().close()
+
+    @property
+    def retirement_confirmed(self):
+        return self._process is None or self._process.poll() is not None
 
 
 if __name__ == "__main__":
