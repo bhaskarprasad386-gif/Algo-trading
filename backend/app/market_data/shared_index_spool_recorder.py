@@ -12,7 +12,7 @@ import os
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
-from time import monotonic, monotonic_ns, time_ns
+from time import monotonic, monotonic_ns, thread_time_ns, time_ns
 from typing import Any, Callable
 
 from .arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
@@ -24,6 +24,11 @@ from .shared_index_durable_spool import SharedIndexDurableSpool, SpoolFullError
 from .shared_index_segmented_spool import SharedIndexSegmentedSpool
 
 
+def _append_collector_needs_wake(previous: int, current: int, target: int) -> bool:
+    """Wake only on an empty-to-nonempty or ready-threshold transition."""
+    return previous == 0 or previous < target <= current
+
+
 class SpoolRecorderError(RuntimeError):
     """The background recorder failed and admission is fenced until recovery."""
 
@@ -32,12 +37,17 @@ class SharedIndexSpoolRecorder:
     """One bounded-memory, ordered SQLite recorder over an append-only spool."""
 
     COMPACTION_THRESHOLD_BYTES = 16 * 1024 * 1024
+    # Defer optional legacy copy/rename work during active ingress, but
+    # never defer at the smaller of 64 MiB or half the configured cap.
+    COMPACTION_PRESSURE_BYTES = 64 * 1024 * 1024
     RECEIVE_IDENTITY_BLOCK_SIZE = 2048
-    # Coalesce concurrent lane workers inside the existing 1ms budget.
-    # The deadline belongs to the oldest queued request, not to each
-    # successive writer iteration. Never increase the 64-record hard bound.
+    # Bounded group-commit tuning: one additional millisecond of default
+    # collection can amortize fsyncs at paced ingress. This is not an ACK
+    # deadline extension. The oldest request owns the fixed deadline, ready
+    # groups flush immediately, and the 64-record hard bound is unchanged.
+    # Exclusive IPC owners bypass this collector entirely.
     APPEND_READY_GROUP_SIZE = 16
-    DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.001
+    DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.002
     # Background SQLite/checkpoint coalescing; not the callback fsync window.
     DEFAULT_COMMIT_BATCH_SIZE = 128
     DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012
@@ -125,6 +135,7 @@ class SharedIndexSpoolRecorder:
         self._append_in_flight = 0
         self._append_active_requests: list[dict[str, Any]] = []
         self._append_queue_capacity = max_pending_append_requests
+        self._append_ready_target = min(self.APPEND_READY_GROUP_SIZE, max_pending_append_requests)
         self._append_queue_high_watermark = 0
         self._append_queue_overflows = 0
         self._append_flushing = False
@@ -162,6 +173,7 @@ class SharedIndexSpoolRecorder:
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
             "checkpoint_writes": 0, "recorder_errors": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
+            "spool_compaction_pressure_deferrals": 0,
             "spool_segment_reclaims": 0, "spool_maintenance_total_ns": 0, "spool_maintenance_max_ns": 0,
             "record_serialize_count": 0, "record_serialize_total_ns": 0, "record_serialize_max_ns": 0,
             "append_ack_count": 0, "append_ack_total_ns": 0, "append_ack_max_ns": 0,
@@ -174,9 +186,13 @@ class SharedIndexSpoolRecorder:
             "identity_abandoned_ids": 0, "identity_cached_groups": 0,
             "replay_frames_read": 0, "replay_pages_read": 0,
             "replay_read_total_ns": 0, "replay_read_max_ns": 0,
+            "replay_read_cpu_total_ns": 0, "replay_read_cpu_max_ns": 0,
             "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
+            "commit_empty_tail_read_skips": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
+            "sqlite_commit_cpu_total_ns": 0, "sqlite_commit_cpu_max_ns": 0,
             "checkpoint_sync_total_ns": 0, "checkpoint_sync_max_ns": 0,
+            "checkpoint_sync_cpu_total_ns": 0, "checkpoint_sync_cpu_max_ns": 0,
             "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
         }
         try:
@@ -258,15 +274,19 @@ class SharedIndexSpoolRecorder:
 
     def _persist_checkpoint(self, offset: int) -> None:
         """Only the recorder thread publishes a confirmed recovery watermark."""
-        started = monotonic_ns()
+        started, cpu_started = monotonic_ns(), thread_time_ns()
         self._save_checkpoint(offset)
         elapsed = max(0, monotonic_ns() - started)
+        cpu_elapsed = max(0, thread_time_ns() - cpu_started)
         with self._lock:
             self._checkpoint_cursor = offset
             self._checkpoint_dirty_frames = 0
             self._checkpoint_dirty_since = None
             self._metrics["checkpoint_offset"] = offset
             self._metrics["checkpoint_writes"] += 1
+            self._metrics["checkpoint_sync_cpu_total_ns"] += cpu_elapsed
+            self._metrics["checkpoint_sync_cpu_max_ns"] = max(
+                self._metrics["checkpoint_sync_cpu_max_ns"], cpu_elapsed)
             self._metrics["checkpoint_sync_total_ns"] += elapsed
             self._metrics["checkpoint_sync_max_ns"] = max(
                 self._metrics["checkpoint_sync_max_ns"], elapsed)
@@ -308,7 +328,8 @@ class SharedIndexSpoolRecorder:
             volume=data.get("volume"), oi=data.get("oi"),
             open=data.get("open"), high=data.get("high"), low=data.get("low"),
             close=data.get("close"), underlying=data.get("underlying"),
-            expiry=data.get("expiry"), strike=data.get("strike"),
+            expiry=data.get("expiry"), expiry_type=data.get("expiry_type"),
+            strike=data.get("strike"),
             option_type=option, lot_size=data.get("lot_size"),
             tick_size=data.get("tick_size"),
             payload=data.get("payload") or {},
@@ -375,6 +396,7 @@ class SharedIndexSpoolRecorder:
                 raise SpoolRecorderError(
                     "spool append queue is full; callback admission rejected"
                 )
+            previous_pending = len(self._append_pending)
             self._append_pending.extend(requests)
             self._append_queue_high_watermark = max(
                 self._append_queue_high_watermark,
@@ -388,7 +410,11 @@ class SharedIndexSpoolRecorder:
                     request["error"] = exc
                     request["event"].set()
                 raise
-            self._append_condition.notify_all()
+            # The sole collector waits for work or its oldest request's
+            # fixed deadline. Subthreshold arrivals cannot change that deadline.
+            if _append_collector_needs_wake(previous_pending, len(self._append_pending),
+                                            self._append_ready_target):
+                self._append_condition.notify_all()
 
         for request in requests:
             if not request["event"].wait(max(0, (deadline_ns - monotonic_ns()) / 1e9)):
@@ -583,6 +609,9 @@ class SharedIndexSpoolRecorder:
                         item["error"] = error
                         item["event"].set()
                     self._append_condition.notify_all()
+                    # A clean, caught-up recorder no longer polls. Wake it
+                    # explicitly so it observes the newly latched writer fault.
+                    self._wake.set()
                 return
 
     def _reserve_receive_identities(self, count: int) -> tuple[int, ...]:
@@ -670,7 +699,7 @@ class SharedIndexSpoolRecorder:
                     oldest["deadline_ns"],
                 )
                 while (
-                    len(self._append_pending) < self.APPEND_READY_GROUP_SIZE
+                    len(self._append_pending) < self._append_ready_target
                     and self._failed_error is None
                     and not self._closing
                     and self._append_batch_wait_seconds > 0
@@ -774,6 +803,8 @@ class SharedIndexSpoolRecorder:
                         item["error"] = error
                         item["event"].set()
                     self._append_condition.notify_all()
+                    if not capacity_rejection:
+                        self._wake.set()
                 return
 
             append_duration_ns = max(0, monotonic_ns() - append_started_ns)
@@ -900,14 +931,18 @@ class SharedIndexSpoolRecorder:
         if after_offset is None:
             with self._lock:
                 after_offset = self._cursor
-        read_started_ns = monotonic_ns()
+        read_started_ns, cpu_started = monotonic_ns(), thread_time_ns()
         iterator = self.spool.replay_with_offsets(after_offset=after_offset)
         try:
             frames = list(islice(iterator, self._batch_size if limit is None else limit))
         finally:
             iterator.close()
         elapsed = max(0, monotonic_ns() - read_started_ns)
+        cpu_elapsed = max(0, thread_time_ns() - cpu_started)
         with self._lock:
+            self._metrics["replay_read_cpu_total_ns"] += cpu_elapsed
+            self._metrics["replay_read_cpu_max_ns"] = max(
+                self._metrics["replay_read_cpu_max_ns"], cpu_elapsed)
             self._metrics["replay_pages_read"] += 1
             self._metrics["replay_frames_read"] += len(frames)
             self._metrics["replay_read_total_ns"] += elapsed
@@ -916,15 +951,49 @@ class SharedIndexSpoolRecorder:
             )
         return frames
 
+    def _idle_checkpoint_timeout(self) -> float | None:
+        """Only a dirty durable checkpoint requires a timed idle wakeup.
+
+        The recorder alone owns the read cursor and dirty watermark. Append,
+        writer failure, startup and shutdown publish explicit wakeups.
+        """
+        with self._lock:
+            if self._checkpoint_dirty_since is None:
+                return None
+            return max(0.0, self._checkpoint_dirty_since + self._checkpoint_interval_seconds
+                       - monotonic())
+
+    def _legacy_compaction_due(self, committed_offset: int) -> bool:
+        """Keep optional copy/rename I/O out of busy append periods when safe.
+
+        This is only a scheduling hint. The existing compaction path still
+        verifies the actual extent, persists checkpoint zero and fsyncs the
+        replacement. Hard spool capacity and all admission fences remain.
+        """
+        if committed_offset < self.COMPACTION_THRESHOLD_BYTES:
+            return False
+        extent = self.spool.published_durable_bytes()
+        if committed_offset * 2 < extent:
+            return False
+        pressure_limit = min(self.COMPACTION_PRESSURE_BYTES, max(1, self.spool.max_bytes // 2))
+        if extent >= pressure_limit or self._stop.is_set():
+            return True
+        with self._lock:
+            if self._append_pending or self._append_in_flight or self._append_flushing:
+                self._metrics["spool_compaction_pressure_deferrals"] += 1
+                return False
+        return True
+
     def _run(self) -> None:
         while True:
             try:
+                # Clear before inspecting either the failure latch or spool.
+                # No concurrent append, failure or shutdown wakeup can be lost
+                # between the predicate read and the following idle wait.
+                self._wake.clear()
                 with self._lock:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
-                # Clear before inspecting the spool, not after waiting. An
-                # append racing this read remains signalled for the idle wait.
-                self._wake.clear()
                 frames = self._read_batch()
                 if not frames:
                     self._flush_checkpoint_if_due(force=self._stop.is_set())
@@ -932,7 +1001,10 @@ class SharedIndexSpoolRecorder:
                         self._retire_committed_segments()
                     if self._stop.is_set():
                         return  # append worker has already retired
-                    self._wake.wait(0.05)
+                    # No speculative spool scans or segment-maintenance lock
+                    # acquisitions while caught up. A dirty recovery cursor
+                    # still flushes at its original deadline without new ticks.
+                    self._wake.wait(self._idle_checkpoint_timeout())
                     continue
                 if (len(frames) < self._batch_size and self._batch_wait_seconds > 0
                         and not self._stop.is_set()):
@@ -941,14 +1013,22 @@ class SharedIndexSpoolRecorder:
                     # interrupts this bounded window; no callback waits for it.
                     self._stop.wait(self._batch_wait_seconds)
                     # Read just the new suffix; never decode existing frames twice.
-                    tail = self._read_batch(
-                        after_offset=frames[-1][1],
+                    end = frames[-1][1]
+                    # The frame boundary has already been verified by replay.
+                    # If the published durable extent is unchanged, avoid
+                    # another descriptor pin / boundary read / empty iterator.
+                    # A later append is drained on the next recorder pass;
+                    # its wakeup is not cleared by this shortcut.
+                    skip = self.spool.at_verified_durable_end(end)
+                    tail = [] if skip else self._read_batch(
+                        after_offset=end,
                         limit=self._batch_size - len(frames),
                     )
                     frames.extend(tail)
                     with self._lock:
                         self._metrics["commit_coalesced_batches"] += 1
                         self._metrics["commit_coalesced_frames"] += len(tail)
+                        self._metrics["commit_empty_tail_read_skips"] += int(skip)
                 requests = []
                 for _start, _end, payload in frames:
                     record = self._record(payload)
@@ -974,9 +1054,10 @@ class SharedIndexSpoolRecorder:
                         "receive_identity_ns": receive_identity_ns,
                         "enqueued_at_monotonic_ns": monotonic_ns(),
                     })
-                commit_started = monotonic_ns()
+                commit_started, commit_cpu_started = monotonic_ns(), thread_time_ns()
                 results = self._commit_batch(requests)
                 commit_elapsed = max(0, monotonic_ns() - commit_started)
+                commit_cpu_elapsed = max(0, thread_time_ns() - commit_cpu_started)
                 if len(results) != len(frames):
                     raise RuntimeError("SQLite recorder returned incomplete batch acknowledgements")
                 # The in-memory read cursor advances only after the entire
@@ -994,8 +1075,7 @@ class SharedIndexSpoolRecorder:
                 if self._segmented_spool:
                     self._flush_checkpoint_if_due()
                     self._retire_committed_segments()
-                elif (next_offset >= self.COMPACTION_THRESHOLD_BYTES
-                        and next_offset * 2 >= self.spool.published_durable_bytes()):
+                elif self._legacy_compaction_due(next_offset):
                     # Confirm checkpoint zero BEFORE changing the physical
                     # file. No optimistic cursor can cross this boundary.
                     self._persist_checkpoint(0)
@@ -1012,6 +1092,9 @@ class SharedIndexSpoolRecorder:
                 else:
                     self._flush_checkpoint_if_due()
                 with self._lock:
+                    self._metrics["sqlite_commit_cpu_total_ns"] += commit_cpu_elapsed
+                    self._metrics["sqlite_commit_cpu_max_ns"] = max(
+                        self._metrics["sqlite_commit_cpu_max_ns"], commit_cpu_elapsed)
                     self._metrics["sqlite_commit_total_ns"] += commit_elapsed
                     self._metrics["sqlite_commit_max_ns"] = max(
                         self._metrics["sqlite_commit_max_ns"], commit_elapsed)
@@ -1077,6 +1160,7 @@ class SharedIndexSpoolRecorder:
                 "checkpoint_path": str(self.checkpoint_path),
                 "committed_offset": self._cursor,
                 "checkpoint_interval_seconds": self._checkpoint_interval_seconds,
+                "recorder_idle_wait_policy": "APPEND_EVENT_OR_CHECKPOINT_DEADLINE",
                 "checkpoint_max_frames": self._checkpoint_max_frames,
                 "checkpoint_dirty_frames": self._checkpoint_dirty_frames,
                 "checkpoint_lag_bytes": max(0, self._cursor - self._checkpoint_cursor),

@@ -6,7 +6,7 @@ from app.scanner import page_push_websocket as push
 
 
 def test_page_channels_cover_all_scanner_pages():
-    expected = {"iv-skew-flip", "weekly-swing"}
+    expected = {"iv-skew-flip", "weekly-swing", "early-impulse"}
     assert expected.issubset(push.PAGE_CHANNELS)
 
 
@@ -167,6 +167,25 @@ def test_non_object_snapshot_provider_is_not_authoritative(monkeypatch):
     push.configure_snapshot_provider(page, lambda: [])
     assert push._snapshot(page) == {"snapshot_status": "UNAVAILABLE"}
     push.configure_snapshot_provider(page, None)
+
+
+def test_origin_policy_normalizes_implicit_and_explicit_default_ports(monkeypatch):
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://terminal.example.com:443")
+    assert push._origin_allowed(SimpleNamespace(headers={"origin": "https://terminal.example.com"}))
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://terminal.example.com")
+    assert push._origin_allowed(SimpleNamespace(headers={"origin": "https://terminal.example.com:443"}))
+
+
+def test_origin_rejection_logs_normalized_authorities_without_raw_secrets(monkeypatch, caplog):
+    import asyncio
+    from unittest.mock import AsyncMock
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://terminal.example.com:443,https://bad.example/path?secret=hidden")
+    ws=SimpleNamespace(headers={"origin":"https://evil.example/path?secret=private"},close=AsyncMock())
+    asyncio.run(push.page_updates(ws))
+    ws.close.assert_awaited_once_with(code=1008)
+    assert "configured_origins" in caplog.text and "terminal.example.com" in caplog.text
+    assert "policy_env_present=True" in caplog.text
+    assert "secret=private" not in caplog.text and "secret=hidden" not in caplog.text
 
 
 def test_origin_policy_rejects_untrusted_hosts(monkeypatch):
@@ -870,3 +889,4 @@ def test_page_enrichment_runs_on_writer_and_preserves_original_sample(monkeypatc
     publisher.close()
     assert calls and calls[0] != caller
     assert writes == [{"sampled_at_ms": 123, "diagnostic": "ready"}]
+

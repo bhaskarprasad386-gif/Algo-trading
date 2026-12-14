@@ -527,3 +527,34 @@ def test_published_extent_does_not_wait_for_append_file_lock(tmp_path):
                 assert pending.result(timeout=1.0) == expected
     finally:
         spool.close()
+
+
+@pytest.mark.parametrize("read_size", [257, 4096, 65536])
+def test_replay_and_recovery_preserve_exact_offsets_across_short_reads(tmp_path, monkeypatch, read_size):
+    import app.market_data.shared_index_durable_spool as spool_module
+
+    path = tmp_path / "indexed-chunks.spool"
+    payloads = [
+        {"index": i, "value": "α" * (i % 13 * 91 + 1), "newline": "\n"}
+        for i in range(90)
+    ]
+    with SharedIndexDurableSpool(path) as spool:
+        offsets = spool.append_many(payloads)
+        complete_end = path.stat().st_size
+        expected = list(zip(offsets, (*offsets[1:], complete_end), payloads))
+        original_pread = spool_module.os.pread
+
+        def short_pread(fd, count, offset):
+            return original_pread(fd, min(count, read_size), offset)
+
+        monkeypatch.setattr(spool_module.os, "pread", short_pread)
+        assert list(spool.replay_with_offsets()) == expected
+        assert list(spool.replay_with_offsets(after_offset=offsets[17])) == expected[17:]
+        iterator = spool.replay_with_offsets(after_offset=offsets[3])
+        assert next(iterator) == expected[3]
+        iterator.close()
+    with path.open("ab") as handle:
+        handle.write(b'{"torn":')
+    with SharedIndexDurableSpool(path) as recovered:
+        assert path.stat().st_size == complete_end
+        assert list(recovered.replay_with_offsets()) == expected

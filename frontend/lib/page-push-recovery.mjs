@@ -47,3 +47,18 @@ export function runtimeSpotPrice(runtime, underlying) {
   const spot = runtime?.spot_feed?.spot?.[symbol]?.price;
   return typeof spot === "number" && Number.isFinite(spot) ? spot : null;
 }
+
+/** Backend-accepted IV entry, not a historical row or a browser quote-age gate. */
+export function isActiveIvEntryAlert(row, alertState, chain, underlying) {
+  if (underlying !== "NIFTY" && underlying !== "BANKNIFTY") return false;
+  const feed = chain?.option_feed;
+  const expiry = chain?.expiry_selection?.selected_expiry ?? feed?.expiry;
+  const expected = underlying === "NIFTY" ? 26 : 22;
+  return row?.underlying === underlying && row.state === "EARLY_ENTRY" &&
+    Number.isSafeInteger(row.id) && !!expiry && row.expiry === expiry &&
+    alertState?.expiry === expiry && feed?.expiry === expiry && !chain?.error &&
+    feed.expected_contracts === expected && feed.available_contracts === expected &&
+    alertState.state === "EARLY_ENTRY" && alertState.signals_allowed === true &&
+    Array.isArray(alertState.accepted_alerts) &&
+    alertState.accepted_alerts.some(item => item?.accepted === true && item.event_id === row.id);
+}

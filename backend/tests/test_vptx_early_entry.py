@@ -178,3 +178,75 @@ def test_recent_alert_history_only_records_transitions_and_resets():
     assert next(c for c in result["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")["status"] == "EXPANSION"
     f["enabled"] = False
     assert state(scanner.step(f, now))["recent_alerts"] == []
+
+
+@pytest.mark.parametrize("direction", ["BUY", "SELL"])
+def test_direct_transfer_diagnostic_uses_prior_pivot_and_never_chases(direction):
+    from app.scanner.vptx_live_worker import classified_ticks
+    sign = 1 if direction == "BUY" else -1
+    prices = [p if sign == 1 else 50000-p for p in IMPULSE]
+    for moves in ((), (.4,), (.4,.8,1.2), (.4,.8,1.2,4)):
+        f, _ = replay_frame(prices+[prices[-1]+sign*x for x in moves])
+        ticks, _ = classified_ticks(f["tapes"]["NIFTY"]["future"])
+        for c in early_candidates(ticks):
+            if c["direction"] != direction:
+                continue
+            assert c["direct_pivot"] == sign*max(sign*t["price"] for t in ticks[-3:-1])
+            assert isinstance(c["arm_blockers"], list)
+            if c["direct_entry_ready"]:
+                assert c["control_shift"]
+                assert sign*(c["price"]-c["direct_pivot"]) > c["pivot_margin"]
+                assert sign*(c["price"]-c["entry_limit"]) <= 0
+
+
+def test_adaptive_invalidation_buffer_is_bounded_and_directional_reference_unchanged():
+    from app.scanner.vptx_adaptive_geometry import calibrate_geometry
+    def rows(prices):
+        return [{"price":p,"bid":p-.05,"ask":p+.05} for p in prices]
+    directional=calibrate_geometry(rows([100+i for i in range(30)]),129)
+    assert directional["invalidation_buffer"] == pytest.approx(directional["unit"])
+    noisy=calibrate_geometry(rows([100,101,100,103,100,101,100,104]*4),104)
+    assert noisy["unit"] <= noisy["invalidation_buffer"] <= 2*noisy["unit"]
+    assert noisy["invalidation_buffer"] > noisy["unit"]
+
+
+@pytest.mark.parametrize("side",[1,-1])
+def test_pattern_shadow_geometry_is_prior_only_and_pattern_specific(side):
+    from app.scanner.vptx_live_worker import classified_ticks
+    prices=[p if side==1 else 50000-p for p in IMPULSE]
+    f,_=replay_frame(prices)
+    ticks,_=classified_ticks(f["tapes"]["NIFTY"]["future"])
+    candidates={c["pattern"]:c for c in early_candidates(ticks) if c["direction"]==("BUY" if side==1 else "SELL")}
+    for pattern,window in (("SWING_EXHAUSTION",ticks[-3:-1]),("COMPRESSION_REVERSAL",ticks[-7:-1]),("V_REVERSAL",ticks[-2:-1])):
+        c=candidates[pattern];g=c["pattern_geometry_shadow"]
+        assert g["pivot"]==side*max(side*t["price"] for t in window)
+        assert side*(g["pivot"]-g["invalidation"])>0
+        if g["direct_entry_ready"]:
+            assert c["control_shift"]
+            assert side*(c["price"]-g["pivot"])>c["pivot_margin"]
+            assert side*(c["price"]-g["entry_limit"])<=0
+    assert candidates["COMPRESSION_REVERSAL"]["pattern_geometry_shadow"]["pivot"] != candidates["V_REVERSAL"]["pattern_geometry_shadow"]["pivot"]
+
+
+def test_paired_flow_window_reuse_matches_independent_direction_pressure():
+    from app.scanner.vptx_pressure import paired_flow_windows, flow_window, directional_pressure
+    from random import Random
+    rng=Random(920921)
+    for _ in range(50):
+        price=25000.
+        ticks=[]
+        for i in range(37):
+            move=rng.choice((-1.,-.15,0.,.2,1.5))
+            price+=move
+            buy=rng.choice((0,0,5,20))
+            sell=rng.choice((0,0,10,30))
+            tick={"price":price,"buy_volume":buy,"sell_volume":sell,"price_change":move}
+            if i%3:
+                tick["volume_delta"]=buy+sell+rng.choice((0,0,20))
+                tick["volume_known"]=bool(i%4)
+            ticks.append(tick)
+        slow,fast,micro=ticks[:-7],ticks[-7:],ticks[-4:]
+        paired=paired_flow_windows(slow,fast,micro)
+        for side in (1,-1):
+            assert paired[side]==tuple(flow_window(w,side) for w in (slow,fast,micro))
+            assert directional_pressure(slow,fast,micro,side,.5,windows=paired[side])==directional_pressure(slow,fast,micro,side,.5)

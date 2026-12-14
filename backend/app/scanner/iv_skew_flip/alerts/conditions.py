@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from math import isfinite
+from statistics import median
 
+from ..iv_provenance import valid_alert_iv_input
 from .models import AlertCandidate, AlertState, OptionObservation, SpotBar, StrategyEvaluation
 
 NS = 1_000_000_000
@@ -12,14 +14,16 @@ def _positive(value: float | int | None) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value > 0
 
 
-def _structurally_valid(row: OptionObservation, underlying: str = "NIFTY") -> tuple[str, ...]:
+def _structurally_valid(row: OptionObservation, underlying: str = "NIFTY", now_ns: int | None = None) -> tuple[str, ...]:
     errors: list[str] = []
     if not row.token or not row.expiry or row.underlying.upper() != underlying.upper(): errors.append("WRONG_UNIVERSE")
     if row.option_type not in {"CE", "PE"}: errors.append("INVALID_OPTION_TYPE")
     if row.source_timestamp_ns <= 0 or row.spot_timestamp_ns <= 0: errors.append("INVALID_SOURCE_TIMESTAMP")
     if not _positive(row.spot_price): errors.append("INVALID_SPOT")
     if not _positive(row.iv): errors.append("INVALID_IV")
-    if row.iv_input != "BID_ASK_MIDPOINT": errors.append("IV_NOT_BID_ASK_MIDPOINT")
+    if not valid_alert_iv_input(row.iv_input, getattr(row, "iv_source", None),
+                                getattr(row, "iv_timestamp_ns", None), now_ns):
+        errors.append("INVALID_IV_PROVENANCE")
     if not (_positive(row.bid) and _positive(row.ask) and row.ask >= row.bid): errors.append("INVALID_MARKET_DEPTH")
     if (row.oi is None or isinstance(row.oi, bool) or not isinstance(row.oi, int) or row.oi < 0
             or isinstance(row.oi_timestamp_ns, bool)
@@ -27,6 +31,17 @@ def _structurally_valid(row: OptionObservation, underlying: str = "NIFTY") -> tu
         errors.append("INVALID_OI")
     if row.volume is None or row.volume < 0: errors.append("INVALID_VOLUME")
     return tuple(errors)
+
+
+def _oi_absent(row: OptionObservation) -> bool:
+    return row.oi is None and row.oi_timestamp_ns is None
+
+
+def _momentum_errors(row: OptionObservation, underlying: str, now_ns: int) -> tuple[str, ...]:
+    errors = _structurally_valid(row, underlying, now_ns)
+    # Only explicit absence may be observed without OI; malformed, negative
+    # or future OI data must not be treated as a missing field.
+    return tuple(error for error in errors if not (error == "INVALID_OI" and _oi_absent(row)))
 
 
 def _same_contract(rows: Sequence[OptionObservation], option_type: str) -> bool:
@@ -37,11 +52,125 @@ def _same_contract(rows: Sequence[OptionObservation], option_type: str) -> bool:
     )
 
 
+def consolidation_shadow(bars: Sequence[SpotBar], *, fixed_limit: float,
+                         session_start_ns: int, now_ns: int) -> dict[str, object]:
+    """Observe bounded, non-authorizing calibration from prior spot ranges.
+
+    Three disjoint earlier 15-bar windows provide the reference. Current
+    evaluation bars never enter the proposed limit. No live gate changes.
+    """
+    result = {"status": "WARMING", "fixed_limit": fixed_limit,
+              "shadow_limit": None, "current_range": None,
+              "fixed_pass": None, "shadow_pass": None,
+              "authorization": "OBSERVATION_ONLY"}
+    if not _positive(fixed_limit):
+        return {**result, "status": "INVALID_LIMIT"}
+    recent = tuple(bars[-60:])
+    if len(recent) < 60 or any(
+        type(b.timestamp_ns) is not int or not session_start_ns <= b.timestamp_ns <= now_ns
+        for b in recent
+    ):
+        return result
+    if any(b.timestamp_ns <= a.timestamp_ns for a,b in zip(recent,recent[1:])):
+        return {**result, "status": "INVALID_BAR_ORDER"}
+    if any(not all(_positive(v) for v in (b.open,b.high,b.low,b.close))
+           or b.high < max(b.open,b.close,b.low) or b.low > min(b.open,b.close,b.high)
+           for b in recent):
+        return {**result, "status": "INVALID_BAR"}
+    def price_range(rows):
+        return max(b.high for b in rows)-min(b.low for b in rows)
+    prior_ranges = [price_range(recent[i:i+15]) for i in (0,15,30)]
+    current_range = price_range(recent[-15:])
+    # Research-only bound, not a calibrated live threshold.
+    shadow_limit = min(1.5*fixed_limit, max(fixed_limit, float(median(prior_ranges))))
+    return {**result, "status": "READY", "prior_ranges": prior_ranges,
+            "current_range": current_range, "shadow_limit": shadow_limit,
+            "fixed_pass": current_range <= fixed_limit,
+            "shadow_pass": current_range <= shadow_limit,
+            "reference_end_ns": recent[44].timestamp_ns,
+            "evaluation_end_ns": recent[-1].timestamp_ns}
+
+
+def _established_breakout(bars: Sequence[SpotBar], direction: str,
+                          spot: float, spot_timestamp_ns: int) -> dict[str, object] | None:
+    """Detect a completed two-close continuation, not an age or cooldown gate.
+
+    Use the preceding 13 completed bars as the reference range. One initial
+    breakout close is deliberately insufficient. Require the latest spot to
+    remain outside the range; a reclaim back into the range is not a chase.
+    This is a provisional structure rule, not a calibrated probability.
+    """
+    if len(bars) != 15 or not _positive(spot) or type(spot_timestamp_ns) is not int:
+        return None
+    if spot_timestamp_ns < bars[-1].timestamp_ns:
+        return None
+    reference = bars[:-2]
+    high, low = max(b.high for b in reference), min(b.low for b in reference)
+    closes = [b.close for b in bars[-2:]]
+    beyond = (all(close > high for close in closes) and spot > high
+              if direction == "BULLISH" else
+              all(close < low for close in closes) and spot < low)
+    if not beyond:
+        return None
+    return {"reference_high": high, "reference_low": low,
+            "breakout_closes": closes, "spot": spot,
+            "spot_timestamp_ns": spot_timestamp_ns,
+            "breakout_bar_timestamps_ns": [b.timestamp_ns for b in bars[-2:]]}
+
+
+def _opposite_trade_evidence(target_previous, target_live, opposite_history, opposite_live):
+    """Bounded same-strike counterflow inference using actual source intervals.
+
+    No maximum age or pair-skew restriction. Overlap is needed only to call
+    two changes competing evidence, never to accept an otherwise valid tick.
+    Reuse the existing 2.5x participation and 2x spread-quality conventions.
+    """
+    a, b = opposite_history[-2:]
+    z = opposite_live
+    result = {"status": "UNAVAILABLE", "conflict": False,
+              "opposite_option_type": z.option_type,
+              "provenance": "SAMPLED_TRADE_INFERENCE_NOT_AGGRESSOR_PROOF"}
+    if (not all(type(row.volume) is int and row.volume >= 0 for row in (a,b,z))
+            or not all(_positive(row.ltp) for row in (b,z,target_previous,target_live))):
+        return result
+    baseline_volume = b.volume-a.volume
+    baseline_interval = b.source_timestamp_ns-a.source_timestamp_ns
+    current_volume = z.volume-b.volume
+    current_interval = z.source_timestamp_ns-b.source_timestamp_ns
+    if (baseline_volume <= 0 or baseline_interval <= 0
+            or current_interval <= 0 or current_volume < 0):
+        return result
+    overlap = (max(b.source_timestamp_ns,target_previous.source_timestamp_ns)
+               < min(z.source_timestamp_ns,target_live.source_timestamp_ns))
+    ratio = (current_volume*baseline_interval)/(baseline_volume*current_interval)
+    opposite_return = (z.ltp-b.ltp)/b.ltp
+    target_return = (target_live.ltp-target_previous.ltp)/target_previous.ltp
+    checks = {
+        "overlapping_observed_changes": overlap,
+        "volume_rate_expansion": ratio >= 2.5,
+        "rising_traded_premium": z.ltp > b.ltp and z.ltp >= b.ask and z.ltp > z.bid,
+        "supportive_quotes": z.ask > b.ask and z.bid >= b.bid,
+        "spread_quality": 0 < z.ask-z.bid <= 2*(b.ask-b.bid) and b.ask > b.bid,
+        "relative_premium_progress": opposite_return >= target_return > 0,
+    }
+    conflict = all(checks.values())
+    return {**result, "status": "OPPOSING_PARTICIPATION" if conflict else "NO_CONFIRMED_CONFLICT",
+            "conflict": conflict, "checks": checks,
+            "opposite_volume_increment": current_volume, "opposite_volume_rate_ratio": ratio,
+            "opposite_premium_return": opposite_return, "target_premium_return": target_return,
+            "opposite_source_interval_ns": [b.source_timestamp_ns,z.source_timestamp_ns],
+            "target_source_interval_ns": [target_previous.source_timestamp_ns,target_live.source_timestamp_ns]}
+
+
 def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], underlying: str = "NIFTY", max_consolidation_points: float = 55.0, spot_sync_tolerance_points: float = 5.0,
                          ce: Sequence[OptionObservation], pe: Sequence[OptionObservation],
                          target: Sequence[OptionObservation], direction: str,
                          live_ce: OptionObservation, live_pe: OptionObservation,
-                         live_target: OptionObservation) -> StrategyEvaluation:
+                         live_target: OptionObservation,
+                         current_spot: float | None = None,
+                         current_spot_timestamp_ns: int | None = None,
+                         early_futures: dict | None = None,
+                         _short_joint: bool = False) -> StrategyEvaluation:
     """Evaluate independent source-event history against current live observations.
 
     CE/PE use two prior source observations. Target volume uses four prior
@@ -52,9 +181,27 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     direction = direction.upper()
     if direction not in {"BULLISH", "BEARISH"}:
         return StrategyEvaluation(AlertState.INVALIDATED, reasons=("INVALID_DIRECTION",))
-    if len(bars) < 15:
+    # Try a short joint lane only when the longer native setup would be
+    # delayed by its history or range requirement. Never relax native rules.
+    if (not _short_joint and early_futures
+            and early_futures.get("label") == "EARLY_PRESSURE"
+            and early_futures.get("direction") == direction
+            and (len(bars) < 15 or len(target) < 4
+                 or max(b.high for b in bars[-15:])-min(b.low for b in bars[-15:]) > max_consolidation_points)):
+        short = evaluate_strategy_a(now_ns=now_ns, expiry=expiry, bars=bars,
+            underlying=underlying, max_consolidation_points=max_consolidation_points,
+            spot_sync_tolerance_points=spot_sync_tolerance_points,
+            ce=ce, pe=pe, target=target, direction=direction,
+            live_ce=live_ce, live_pe=live_pe, live_target=live_target,
+            current_spot=current_spot, current_spot_timestamp_ns=current_spot_timestamp_ns,
+            early_futures=early_futures, _short_joint=True)
+        if short.candidate is not None or short.reasons == ("JOINT_OPPOSITE_OPTION_PARTICIPATION",):
+            return short
+    min_bars = 2 if _short_joint else 15
+    target_count = 2 if _short_joint else 4
+    if len(bars) < min_bars:
         return StrategyEvaluation(AlertState.WATCH, reasons=("INSUFFICIENT_SPOT_BUCKETS",))
-    last_bars = tuple(bars[-15:])
+    last_bars = tuple(bars[-3:] if _short_joint else bars[-15:])
     stamps = [b.timestamp_ns for b in last_bars]
     if (any(b.timestamp_ns <= 0 or b.timestamp_ns > now_ns for b in last_bars)
             or any(b <= a for a, b in zip(stamps, stamps[1:]))):
@@ -65,10 +212,10 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_SPOT_BAR",))
     if max(b.high for b in last_bars)-min(b.low for b in last_bars) > max_consolidation_points:
         return StrategyEvaluation(AlertState.WATCH, reasons=("NOT_CONSOLIDATING",))
-    if len(ce) < 2 or len(pe) < 2 or len(target) < 4:
+    if len(ce) < 2 or len(pe) < 2 or len(target) < target_count:
         return StrategyEvaluation(AlertState.WATCH, reasons=("INSUFFICIENT_OPTION_HISTORY",))
 
-    ce3, pe3, tgt = tuple(ce[-2:]), tuple(pe[-2:]), tuple(target[-4:])
+    ce3, pe3, tgt = tuple(ce[-2:]), tuple(pe[-2:]), tuple(target[-target_count:])
     if (not _same_contract(ce3, "CE") or not _same_contract(pe3, "PE")
             or not _same_contract(tgt, tgt[-1].option_type)):
         return StrategyEvaluation(AlertState.WATCH, reasons=("CONTRACT_OR_EXPIRY_MISMATCH",))
@@ -85,10 +232,10 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     # Reject malformed observations before event-order checks so corrupt
     # source/OI timestamps cannot be hidden by a secondary validation result.
     for series in (ce3, pe3, tgt):
-        if any(_structurally_valid(row, underlying) for row in series):
+        if any(_momentum_errors(row, underlying, now_ns) for row in series):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_HISTORICAL_OBSERVATION",))
         if any(row.source_timestamp_ns > now_ns or row.spot_timestamp_ns > now_ns
-               or row.oi_timestamp_ns is None or row.oi_timestamp_ns > now_ns for row in series):
+               or (row.oi_timestamp_ns is not None and row.oi_timestamp_ns > now_ns) for row in series):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_HISTORICAL_TIMESTAMP",))
 
     # Each feed is asynchronous. Compare ordered changes from each source;
@@ -98,10 +245,10 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         if any(b <= a for a, b in zip(event_keys, event_keys[1:])):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_OBSERVATION_ORDER",))
     for row, history in ((live_ce, ce3), (live_pe, pe3), (live_target, tgt)):
-        if _structurally_valid(row, underlying):
+        if _momentum_errors(row, underlying, now_ns):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_LIVE_OBSERVATION",))
         if (row.source_timestamp_ns > now_ns or row.spot_timestamp_ns > now_ns
-                or row.oi_timestamp_ns is None or row.oi_timestamp_ns > now_ns):
+                or (row.oi_timestamp_ns is not None and row.oi_timestamp_ns > now_ns)):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_LIVE_TIMESTAMP",))
         # A recently sampled snapshot may still contain the exact last quote
         # from the prior captured event. Require each live leg to advance its
@@ -114,8 +261,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     # A quote refresh does not prove that OI itself was refreshed. The target
     # leg must carry a strictly newer broker OI observation than its prior
     # event before an OI-decrease condition can authorize an alert.
-    if live_target.oi_timestamp_ns <= (tgt[-1].oi_timestamp_ns or 0):
-        return StrategyEvaluation(AlertState.WATCH, reasons=("LIVE_OI_NOT_UPDATED",))
+    oi_missing = any(_oi_absent(row) for row in (*ce3, *pe3, *tgt, *live_rows))
+    oi_pending = oi_missing or live_target.oi_timestamp_ns <= (tgt[-1].oi_timestamp_ns or 0)
     if (abs(live_ce.spot_price-live_pe.spot_price) > spot_sync_tolerance_points
             or abs(live_target.spot_price-live_ce.spot_price) > spot_sync_tolerance_points):
         return StrategyEvaluation(AlertState.WATCH, reasons=("UNSYNCHRONIZED_SPOT",))
@@ -128,31 +275,121 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         return StrategyEvaluation(AlertState.WATCH, reasons=("IV_FLIP_NOT_CONFIRMED",))
 
     baseline_increments = [
-        int(tgt[i].volume)-int(tgt[i-1].volume) for i in range(1, 4)
+        int(tgt[i].volume)-int(tgt[i-1].volume) for i in range(1, len(tgt))
     ]
     current_increment = int(live_target.volume)-int(tgt[-1].volume)
     if any(delta < 0 for delta in baseline_increments) or current_increment < 0:
         return StrategyEvaluation(AlertState.WATCH, reasons=("CUMULATIVE_VOLUME_RESET",))
-    baseline = sum(baseline_increments)/3
+    baseline = sum(baseline_increments)/len(baseline_increments)
+    volume_basis = "OBSERVATION_INCREMENT"
+    if _short_joint:
+        # Compare actual source-interval volume rates, not polling counts.
+        previous_interval = tgt[-1].source_timestamp_ns-tgt[0].source_timestamp_ns
+        current_interval = live_target.source_timestamp_ns-tgt[-1].source_timestamp_ns
+        if previous_interval <= 0 or current_interval <= 0:
+            return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_VOLUME_SOURCE_INTERVAL",))
+        baseline = sum(baseline_increments)*current_interval/previous_interval
+        volume_basis = "SOURCE_INTERVAL_NORMALIZED"
+        # Preserve a genuine local structure reference; do not chase a move
+        # already extended outside the observed spot corridor.
+        low, high = min(b.low for b in last_bars), max(b.high for b in last_bars)
+        if (not _positive(current_spot) or type(current_spot_timestamp_ns) is not int
+                or not last_bars[-1].timestamp_ns <= current_spot_timestamp_ns <= now_ns
+                or not low <= current_spot <= high):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("SHORT_JOINT_SPOT_OUTSIDE_CORRIDOR",))
+        if any(live.iv_timestamp_ns <= prior[-1].iv_timestamp_ns
+               for live, prior in ((live_ce, ce3), (live_pe, pe3))):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("SHORT_JOINT_IV_NOT_ADVANCED",))
     if baseline <= 0 or current_increment < 2.5*baseline:
         return StrategyEvaluation(AlertState.WATCH, reasons=("VOLUME_EXPANSION_MISSING",))
 
     premium_now, premium_prev = live_target.ask, tgt[-1].ask
     if not (_positive(premium_now) and _positive(premium_prev) and premium_now > premium_prev):
         return StrategyEvaluation(AlertState.WATCH, reasons=("PREMIUM_NOT_RISING",))
-    if live_target.oi is None or tgt[-1].oi is None or live_target.oi >= tgt[-1].oi:
+    # Separate a confirmed price continuation from an early entry. Use the
+    # authoritative spot passed by the live runtime; do not infer a new move
+    # from the evaluation clock or a cached option-side spot alone.
+    if (current_spot is not None and type(current_spot_timestamp_ns) is int
+            and 0 < current_spot_timestamp_ns <= now_ns):
+        breakout = _established_breakout(tuple(bars[-15:]), direction, current_spot,
+                                         current_spot_timestamp_ns)
+        if breakout is not None:
+            return StrategyEvaluation(AlertState.WATCH, reasons=("BREAKOUT_ALREADY_ESTABLISHED",),
+                pressure_warning={
+                    "state": "CONTINUATION", "reason": "BREAKOUT_ALREADY_ESTABLISHED",
+                    "underlying": underlying.upper(), "expiry": expiry,
+                    "strike": live_target.strike, "direction": direction,
+                    "option_type": "CE" if direction == "BULLISH" else "PE",
+                    "spot": current_spot, "iv_change_points": iv_jump,
+                    "volume_ratio": current_increment/baseline, "premium": premium_now,
+                    "source_timestamp_ns": live_target.source_timestamp_ns,
+                    "signals_allowed": False, "structure": breakout,
+                })
+    # All native IV/volume/structure checks above remain mandatory.
+    # Joint early pressure does not need a refreshed or falling OI reading.
+    joint_early = bool(
+        early_futures and early_futures.get("label") == "EARLY_PRESSURE"
+        and early_futures.get("direction") == direction
+        and all(live.source_timestamp_ns > prior[-1].source_timestamp_ns
+                for live, prior in ((live_ce, ce3), (live_pe, pe3), (live_target, tgt)))
+        and _positive(live_target.ltp) and _positive(tgt[-1].ltp)
+        and live_target.ltp > tgt[-1].ltp
+        and live_target.ltp >= tgt[-1].ask
+        # Both CE and PE entries buy the target premium. An LTP at/below
+        # the repriced bid is ambiguous, even after reaching the prior ask.
+        and live_target.ltp > live_target.bid
+        and live_target.ask > live_target.bid
+        and tgt[-1].ask > tgt[-1].bid
+        and live_target.ask-live_target.bid <= 2*(tgt[-1].ask-tgt[-1].bid)
+    )
+    counterflow = None
+    if joint_early:
+        counterflow = _opposite_trade_evidence(tgt[-1], live_target, opposite[0], opposite[1])
+        if counterflow["conflict"]:
+            # Do not turn an explicitly conflicted joint candidate into a
+            # native fallback simply because OI happened to qualify as well.
+            return StrategyEvaluation(AlertState.WATCH, reasons=("JOINT_OPPOSITE_OPTION_PARTICIPATION",))
+    if _short_joint and not joint_early:
+        return StrategyEvaluation(AlertState.WATCH, reasons=("SHORT_JOINT_TRADE_EVIDENCE_MISSING",))
+    if oi_pending and not joint_early:
+        # Warning only: require real quote progression, not an OI-only change.
+        # No new trade candidate, persistence claim or Telegram outbox row.
+        warning = None
+        if (live_ce.source_timestamp_ns > ce3[-1].source_timestamp_ns
+                and live_pe.source_timestamp_ns > pe3[-1].source_timestamp_ns
+                and live_target.source_timestamp_ns > tgt[-1].source_timestamp_ns):
+            warning = {
+                "state": "PRE_MOVE", "reason": "OI_MISSING" if oi_missing else "OI_PENDING",
+                "underlying": underlying.upper(), "expiry": expiry,
+                "strike": live_target.strike, "direction": direction,
+                "option_type": "CE" if direction == "BULLISH" else "PE",
+                "spot": live_target.spot_price,
+                "iv_change_points": iv_jump, "volume_ratio": current_increment/baseline,
+                "premium": premium_now, "previous_premium": premium_prev,
+                "source_timestamp_ns": live_target.source_timestamp_ns,
+                "oi_timestamp_ns": live_target.oi_timestamp_ns,
+                "signals_allowed": False,
+            }
+        return StrategyEvaluation(AlertState.WATCH,
+                                  reasons=("OI_MISSING" if oi_missing else "LIVE_OI_NOT_UPDATED",),
+                                  pressure_warning=warning)
+    if not joint_early and (live_target.oi is None or tgt[-1].oi is None or live_target.oi >= tgt[-1].oi):
         return StrategyEvaluation(AlertState.WATCH, reasons=("OI_NOT_DECREASING",))
     candidate = AlertCandidate(
         "IV_VOLUME_MOMENTUM", underlying.upper(), expiry, live_target.strike, direction,
         "CE" if direction == "BULLISH" else "PE", AlertState.EARLY_ENTRY, now_ns,
         live_target.spot_price, float(premium_now), iv_jump,
         current_increment/baseline,
-        "IV expansion, observed-interval volume surge, rising premium and falling OI before confirmed breakout",
+        ("Joint IV/option traded participation and futures early liquidity pressure before confirmed breakout"
+         if joint_early else
+         "IV expansion, observed-interval volume surge, rising premium and falling OI before confirmed breakout"),
         {
             "checks": {
-                "spot_bars_minimum": {"threshold": 15, "actual": len(last_bars), "passed": len(last_bars) >= 15},
+                "spot_bars_minimum": {"threshold": min_bars, "actual": len(last_bars), "passed": len(last_bars) >= min_bars},
                 "spot_range_points": {"threshold_max": max_consolidation_points, "actual": max(b.high for b in last_bars)-min(b.low for b in last_bars), "passed": max(b.high for b in last_bars)-min(b.low for b in last_bars) <= max_consolidation_points},
-                "option_history": {"threshold": "CE/PE 2 each; target 4", "actual": {"ce": len(ce3), "pe": len(pe3), "target": len(tgt)}, "passed": True},
+                "consolidation_geometry": {"low": min(b.low for b in last_bars),
+                    "high": max(b.high for b in last_bars)},
+                "option_history": {"threshold": f"CE/PE 2 each; target {target_count}", "actual": {"ce": len(ce3), "pe": len(pe3), "target": len(tgt)}, "passed": True},
                 "change_timestamps_ns": {"ce_quote": live_ce.source_timestamp_ns, "pe_quote": live_pe.source_timestamp_ns, "target_quote": live_target.source_timestamp_ns, "ce_spot": live_ce.spot_timestamp_ns, "pe_spot": live_pe.spot_timestamp_ns, "target_spot": live_target.spot_timestamp_ns, "target_oi": live_target.oi_timestamp_ns},
                 "history_timestamps_ns": {
                     "ce": [{"quote": row.source_timestamp_ns, "oi": row.oi_timestamp_ns} for row in ce3],
@@ -161,14 +398,26 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                     "spot_bars": [bar.timestamp_ns for bar in last_bars],
                 },
                 "iv_change_points": {"threshold_min": threshold, "actual": iv_jump, "opposite_max": 0.05, "opposite_actual": opposite_jump, "passed": iv_jump >= threshold and opposite_jump <= 0.05},
-                "volume_expansion": {"threshold_min_ratio": 2.5, "baseline_increment": baseline, "live_increment": current_increment, "actual_ratio": current_increment/baseline, "passed": current_increment >= 2.5*baseline},
+                "volume_expansion": {"threshold_min_ratio": 2.5, "basis": volume_basis, "baseline_increment": baseline, "live_increment": current_increment, "actual_ratio": current_increment/baseline, "passed": current_increment >= 2.5*baseline},
                 "premium_rising": {"previous_ask": premium_prev, "live_ask": premium_now, "passed": premium_now > premium_prev},
-                "oi_falling": {"previous": tgt[-1].oi, "live": live_target.oi, "passed": live_target.oi < tgt[-1].oi},
-                "midpoint_iv": {"required_source": "BID_ASK_MIDPOINT", "actual": [row.iv_input for row in live_rows], "passed": True},
+                "oi_falling": {"previous": tgt[-1].oi, "live": live_target.oi,
+                    "required": not joint_early,
+                    "passed": (live_target.oi < tgt[-1].oi
+                               if live_target.oi is not None and tgt[-1].oi is not None else False)},
+                "iv_provenance": {"actual": [row.iv_input for row in live_rows], "sources": [row.iv_source for row in live_rows], "capture_timestamps_ns": [row.iv_timestamp_ns for row in live_rows], "passed": True},
                 "market_depth": {"required": "positive bid/ask; ask >= bid", "passed": True},
                 "same_strike_expiry": {"strike": live_target.strike, "expiry": expiry, "passed": True},
                 "spot_sync": {"threshold_max_points": spot_sync_tolerance_points, "actual_max_points": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)), "passed": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)) <= spot_sync_tolerance_points},
             },
+            **({"short_joint_geometry": "OBSERVED_SPOT_BARS_V1"} if _short_joint else {}),
+            **({"joint_early_pressure": early_futures,
+                "opposite_option_participation": counterflow,
+                "option_trade_evidence": {"previous_ltp": tgt[-1].ltp,
+                    "live_ltp": live_target.ltp, "previous_ask": tgt[-1].ask,
+                    "current_bid": live_target.bid, "current_ask": live_target.ask,
+                    "volume_increment": current_increment,
+                    "provenance": "SAMPLED_TRADE_INFERENCE"}}
+               if joint_early else {}),
             "live_quotes": {
                 "ce": {"bid": live_ce.bid, "ask": live_ce.ask, "iv": live_ce.iv, "oi": live_ce.oi, "volume": live_ce.volume},
                 "pe": {"bid": live_pe.bid, "ask": live_pe.ask, "iv": live_pe.iv, "oi": live_pe.oi, "volume": live_pe.volume},
@@ -212,7 +461,7 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
     if any(row.expiry != expiry for row in wall_rows):
         return StrategyEvaluation(AlertState.WATCH, reasons=("WALL_EXPIRY_MISMATCH",))
     for row in wall_rows:
-        if _structurally_valid(row, underlying):
+        if _structurally_valid(row, underlying, now_ns):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_WALL_OBSERVATION",))
     event_keys = [(row.source_timestamp_ns, int(row.oi_timestamp_ns or 0)) for row in wall_rows]
     if any(b <= a for a, b in zip(event_keys, event_keys[1:])):
@@ -233,7 +482,7 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
     if (entry_quote.underlying.upper() != underlying.upper() or entry_quote.option_type != entry_type
             or entry_quote.expiry != expiry or entry_quote.strike != latest.strike):
         return StrategyEvaluation(AlertState.WATCH, reasons=("ENTRY_CONTRACT_MISMATCH",))
-    if _structurally_valid(entry_quote, underlying):
+    if _structurally_valid(entry_quote, underlying, now_ns):
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_ENTRY_OBSERVATION",))
     if (entry_quote.source_timestamp_ns > now_ns or entry_quote.spot_timestamp_ns > now_ns
             or entry_quote.oi_timestamp_ns is None or entry_quote.oi_timestamp_ns > now_ns):

@@ -70,6 +70,39 @@ def _greek_key(row: dict[str, Any], expected_expiry: str) -> tuple[float, str] |
     return round(strike, 4), side
 
 
+def _validated_greeks_by_key(rows: list[dict[str, Any]], universe: Any) -> dict[tuple[float, str], dict[str, Any]]:
+    """Accept exact current identities and reject contradictory native IV rows."""
+    expected = {
+        (round(float(c.strike), 4), str(c.option_type).upper()): str(c.token)
+        for c in universe.contracts
+    }
+    underlying = str(universe.underlying).strip().upper()
+    result: dict[tuple[float, str], dict[str, Any]] = {}
+    ambiguous: set[tuple[float, str]] = set()
+    for row in rows:
+        key = _greek_key(row, str(universe.expiry))
+        if key is None or key not in expected or key in ambiguous:
+            continue
+        # The request context is authoritative when the optional echoed
+        # underlying/token fields are absent. If present, they must agree.
+        if any(str(row[field]).strip().upper() != underlying
+               for field in ("name", "underlying") if row.get(field) not in (None, "")):
+            continue
+        if any(str(row[field]).strip() != expected[key]
+               for field in ("symbolToken", "symboltoken", "token") if row.get(field) not in (None, "")):
+            continue
+        iv = _number(row.get("impliedVolatility"))
+        if iv is None or not 0 < iv <= 500:
+            continue
+        prior = result.get(key)
+        if prior is not None and _number(prior.get("impliedVolatility")) != iv:
+            result.pop(key)
+            ambiguous.add(key)
+            continue
+        result.setdefault(key, row)
+    return result
+
+
 def _quote_depth(row: dict[str, Any]) -> tuple[float | None, float | None]:
     depth = row.get("depth")
     if not isinstance(depth, dict):
@@ -95,16 +128,11 @@ def capture_angelone_option_snapshot(
     import time
 
     broker = client or MarketDataClient()
-    captured_ns = int(captured_at_ns or time.time_ns())
-    expiry_date = datetime.strptime(str(universe.expiry), "%Y-%m-%d").date().isoformat()
     expiry = datetime.strptime(str(universe.expiry), "%Y-%m-%d").strftime("%d%b%Y").upper()
     greeks_response = broker.option_greeks(universe.underlying, expiry)
+    captured_ns = int(captured_at_ns or time.time_ns())
     greek_rows = _rows(greeks_response.get("data"))
-    greek_by_key: dict[tuple[float, str], dict[str, Any]] = {}
-    for row in greek_rows:
-        key = _greek_key(row, expiry_date)
-        if key is not None:
-            greek_by_key[key] = row
+    greek_by_key = _validated_greeks_by_key(greek_rows, universe)
 
     instruments = [{"symboltoken": str(contract.token)} for contract in universe.contracts]
     quote_error = None
@@ -132,6 +160,7 @@ def capture_angelone_option_snapshot(
     if not isinstance(spot_timestamp_ns, int) or isinstance(spot_timestamp_ns, bool) or spot_timestamp_ns <= 0:
         spot_timestamp_ns = 0
 
+    sampled_ns = int(captured_at_ns or time.time_ns())
     db = session_factory()
     saved = 0
     iv_count = 0
@@ -141,6 +170,8 @@ def capture_angelone_option_snapshot(
             greek = greek_by_key.get((round(float(contract.strike), 4), str(contract.option_type).upper()), {})
             quote = quote_by_token.get(str(contract.token), {})
             iv = _number(greek.get("impliedVolatility"))
+            if iv is not None and not 0 < iv <= 500:
+                iv = None
             # FULL quote is authoritative for traded price, OI and volume.
             ltp = _number(quote.get("ltp"))
             oi = _integer(quote.get("opnInterest", quote.get("openInterest", quote.get("oi"))))
@@ -155,12 +186,13 @@ def capture_angelone_option_snapshot(
                 expiry=str(universe.expiry),
                 strike=float(contract.strike),
                 option_type=str(contract.option_type).upper(),
-                # Option Greeks does not expose an exchange tick timestamp.
-                # This is the broker-response capture time, not a fabricated tick.
-                source_timestamp_ns=captured_ns,
+                # REST is display-only. Its local response clock must never
+                # become an authoritative WS source event or cursor.
+                observation_kind="REST_SNAPSHOT",
+                source_timestamp_ns=sampled_ns,
                 spot_timestamp_ns=spot_timestamp_ns,
                 spot_price=spot_price,
-                sampled_at_ns=captured_ns,
+                sampled_at_ns=sampled_ns,
                 iv=iv,
                 iv_source="ANGEL_ONE",
                 iv_timestamp_ns=captured_ns if iv is not None else None,

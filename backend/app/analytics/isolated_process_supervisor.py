@@ -20,6 +20,7 @@ from pathlib import Path
 from multiprocessing.queues import Queue as ProcessQueue
 import queue
 import resource
+import socket
 import threading
 import time
 import uuid
@@ -40,6 +41,9 @@ class AnalyticsProcessBudget:
     startup_timeout_seconds: float = 5.0
     max_payload_bytes: int = 256 * 1024
     max_result_bytes: int = 256 * 1024
+    # Opt-in for dedicated single-job services. This is an accepted-work
+    # deadline, not a market-data age or strategy eligibility rule.
+    job_wall_timeout_seconds: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("queue_capacity", "result_capacity", "memory_limit_bytes",
@@ -51,8 +55,14 @@ class AnalyticsProcessBudget:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
+        wall = self.job_wall_timeout_seconds
+        if wall is not None and (isinstance(wall, bool) or not isinstance(wall, (int, float))
+                                 or not math.isfinite(wall) or wall <= 0):
+            raise ValueError("job_wall_timeout_seconds must be finite and positive")
         if self.max_result_bytes < 512:
             raise ValueError("max_result_bytes must be at least 512 bytes for error envelopes")
+        if wall is not None and self.max_result_bytes > 65536:
+            raise ValueError("watchdog result packets must be <= 65536 bytes")
 
 
 def _resolve_handler(path: str):
@@ -107,10 +117,38 @@ def _strip_inherited_database_environment() -> tuple[str, ...]:
             removed.append(key)
     return tuple(sorted(removed))
 
+class _PacketResultReader:
+    """Dedicated single-job result IPC; one atomic, nonblocking packet read.
+
+    multiprocessing.Queue.get_nowait() can still block reading the body of a
+    partially written frame after a child is killed. SOCK_SEQPACKET eliminates
+    that failure mode. The spawned worker alone owns the sending endpoint.
+    """
+
+    def __init__(self, reader: socket.socket, limit: int):
+        self.reader = reader
+        self.limit = limit
+        self.reader.setblocking(False)
+
+    def get_nowait(self) -> bytes:
+        try:
+            packet, _, flags, _ = self.reader.recvmsg(self.limit + 1)
+        except BlockingIOError:
+            raise queue.Empty from None
+        if not packet:  # peer closed; recovery fences any unresolved IDs
+            raise queue.Empty
+        if flags & socket.MSG_TRUNC or len(packet) > self.limit:
+            raise ValueError("oversized analytics result packet")
+        return packet
+
+    def close(self) -> None:
+        self.reader.close()
+
+
 def _analytics_worker(
     handler_path: str,
     jobs: ProcessQueue,
-    results: ProcessQueue,
+    results: ProcessQueue | socket.socket,
     memory_limit_bytes: int,
     cpu_time_limit_seconds: int,
     max_result_bytes: int,
@@ -148,7 +186,12 @@ def _analytics_worker(
                 "duration_ns": time.monotonic_ns() - started,
             }, separators=(",", ":"))
         # Result backpressure blocks only this isolated child, never the feed.
-        results.put(encoded)
+        if isinstance(results, socket.socket):
+            packet = encoded.encode("utf-8")
+            if results.send(packet) != len(packet):
+                raise RuntimeError("incomplete dedicated analytics result packet")
+        else:
+            results.put(encoded)
 
 
 
@@ -190,7 +233,7 @@ def _terminate_process_bounded(
 
 
 
-def _close_queue_without_waiting(channel: ProcessQueue | None) -> None:
+def _close_queue_without_waiting(channel: ProcessQueue | _PacketResultReader | None) -> None:
     """Close IPC without allowing a feeder-thread join to stall recovery/shutdown.
 
     Any accepted jobs still buffered at this point are fenced as unknown by the
@@ -312,7 +355,7 @@ class IsolatedAnalyticsProcessSupervisor:
         self.cpu_period_us = cpu_period_us
         self._ctx = mp.get_context("spawn")
         self._jobs: ProcessQueue | None = None
-        self._results: ProcessQueue | None = None
+        self._results: ProcessQueue | _PacketResultReader | None = None
         self._process: mp.Process | None = None
         self._lock = threading.Lock()
         self._started = False
@@ -325,6 +368,8 @@ class IsolatedAnalyticsProcessSupervisor:
         self._rejected_full = 0
         self._rejected_disabled = 0
         self._worker_errors = 0
+        self._watchdog_timeouts = 0
+        self._watchdog_quarantined = False
         self._outstanding: dict[str, float] = {}
         self._terminal_results: deque[dict[str, Any]] = deque()
 
@@ -333,6 +378,8 @@ class IsolatedAnalyticsProcessSupervisor:
             if not self.enabled or self._stopping:
                 return False
             if self._process is not None and self._process.is_alive():
+                if self._watchdog_quarantined:
+                    return False
                 self._started = True
                 return True
             # Initial start is always allowed. Subsequent starts are only allowed
@@ -342,7 +389,21 @@ class IsolatedAnalyticsProcessSupervisor:
             if self._restart_count > self.budget.restart_limit:
                 return False
             self._jobs = self._ctx.Queue(maxsize=self.budget.queue_capacity)
-            self._results = self._ctx.Queue(maxsize=self.budget.result_capacity)
+            result_sender = None
+            try:
+                if self.budget.job_wall_timeout_seconds is not None:
+                    reader, result_sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                    self._results = _PacketResultReader(reader, self.budget.max_result_bytes)
+                else:
+                    self._results = self._ctx.Queue(maxsize=self.budget.result_capacity)
+            except Exception:
+                _close_queue_without_waiting(self._jobs)
+                self._jobs = None
+                self._restart_authorized = False
+                if result_sender is not None:
+                    result_sender.close()
+                    reader.close()
+                raise
             cgroup_ready = self._ctx.Event()
             start_gate = self._ctx.Event()
             ready = self._ctx.Event()
@@ -350,7 +411,8 @@ class IsolatedAnalyticsProcessSupervisor:
                 target=_analytics_worker,
                 name=self.process_name,
                 args=(
-                    self.handler_path, self._jobs, self._results,
+                    self.handler_path, self._jobs,
+                    result_sender if result_sender is not None else self._results,
                     self.budget.memory_limit_bytes,
                     self.budget.cpu_time_limit_seconds,
                     self.budget.max_result_bytes,
@@ -362,6 +424,10 @@ class IsolatedAnalyticsProcessSupervisor:
             )
             try:
                 self._process.start()
+                # The parent must not retain the writer, otherwise peer
+                # termination cannot be observed. Spawn has duplicated it.
+                if result_sender is not None:
+                    result_sender.close()
                 if not cgroup_ready.wait(timeout=self.budget.startup_timeout_seconds):
                     raise RuntimeError("analytics worker did not reach the cgroup placement barrier")
                 if self.cgroup_path:
@@ -372,6 +438,8 @@ class IsolatedAnalyticsProcessSupervisor:
                 if not ready.wait(timeout=self.budget.startup_timeout_seconds):
                     raise RuntimeError("analytics worker did not become ready before startup timeout")
             except Exception as startup_error:
+                if result_sender is not None:
+                    result_sender.close()
                 try:
                     if self._process is not None and self._process.pid is not None:
                         _terminate_process_bounded(self._process)
@@ -404,12 +472,17 @@ class IsolatedAnalyticsProcessSupervisor:
             raise ValueError("analytics payload exceeds max_payload_bytes")
         job_id = uuid.uuid4().hex
         with self._lock:
-            if not self.enabled or not self._started or self._stopping:
+            if not self.enabled or not self._started or self._stopping or self._watchdog_quarantined:
                 self._rejected_disabled += 1
                 return None
             process, jobs, results = self._process, self._jobs, self._results
             if process is None or not process.is_alive() or jobs is None:
                 self._rejected_disabled += 1
+                return None
+            if self.budget.job_wall_timeout_seconds is not None and self._outstanding:
+                # The deadline is meaningful for one active job. Enforce
+                # this in the supervisor, not just the Unix service ingress.
+                self._rejected_full += 1
                 return None
             try:
                 jobs.put_nowait((job_id, payload_json))
@@ -428,7 +501,7 @@ class IsolatedAnalyticsProcessSupervisor:
         with self._lock:
             while self._terminal_results and len(found) < limit:
                 found.append(self._terminal_results.popleft())
-        results = self._results
+            results = None if self._watchdog_quarantined else self._results
         while results is not None and len(found) < limit:
             try:
                 raw = results.get_nowait()
@@ -499,8 +572,44 @@ class IsolatedAnalyticsProcessSupervisor:
             self._terminal_results.append({"job_id": job_id, "ok": False, "outcome": "unknown", "error": reason})
         self._outstanding.clear()
 
+    def _expire_overdue_work(self) -> None:
+        limit = self.budget.job_wall_timeout_seconds
+        if limit is None:
+            return
+        with self._lock:
+            if not self.enabled or self._stopping:
+                return
+            overdue = bool(self._outstanding) and time.monotonic() - min(self._outstanding.values()) >= limit
+            if not overdue and not self._watchdog_quarantined:
+                return
+            # Quarantine before TERM/KILL. A failed reap must keep ownership,
+            # refuse every admission and never start an overlapping child.
+            if not self._watchdog_quarantined:
+                self._watchdog_timeouts += 1
+                self._worker_errors += 1
+                LOGGER.warning("isolated analytics accepted-work deadline exceeded; quarantining worker")
+            self._watchdog_quarantined = True
+            self._started = False
+            process = self._process
+            if process is not None:
+                _terminate_process_bounded(process)
+            # At this point the child is proved dead. Do not read its old
+            # result channel: termination may have interrupted a packet.
+            self._fence_unresolved_jobs_locked(
+                "analytics job wall deadline exceeded; outcome unknown; job was not replayed"
+            )
+            old_jobs, old_results = self._jobs, self._results
+            self._jobs = self._results = None
+            self._process = None
+            self._watchdog_quarantined = False
+        for channel in (old_jobs, old_results):
+            _close_queue_without_waiting(channel)
+
     def recover_if_needed(self) -> bool:
         """Fence unresolved work, then restart within a bounded restart budget."""
+        # An optional dedicated-work watchdog handles an alive but wedged
+        # process, including non-CPU hangs that RLIMIT_CPU cannot detect.
+        self._expire_overdue_work()
         # A result can arrive after the service's normal drain but before
         # recovery starts. Preserve every drained envelope for the service's
         # next accounting pass instead of silently discarding it here.
@@ -532,6 +641,7 @@ class IsolatedAnalyticsProcessSupervisor:
                 )
                 if restart_allowed:
                     self._restart_count += 1
+                    self._last_restart_monotonic = time.monotonic()
                     self._restart_authorized = True
             for channel in (old_jobs, old_results):
                 _close_queue_without_waiting(channel)
@@ -555,6 +665,7 @@ class IsolatedAnalyticsProcessSupervisor:
             if time.monotonic() - self._last_restart_monotonic < self.budget.restart_backoff_seconds:
                 return False
             self._restart_count += 1
+            self._last_restart_monotonic = time.monotonic()
             self._restart_authorized = True
             old_jobs, old_results = self._jobs, self._results
             self._jobs = None
@@ -579,6 +690,14 @@ class IsolatedAnalyticsProcessSupervisor:
                 "result_capacity": self.budget.result_capacity,
                 "memory_limit_bytes": self.budget.memory_limit_bytes,
                 "cpu_time_limit_seconds": self.budget.cpu_time_limit_seconds,
+                "job_wall_timeout_seconds": self.budget.job_wall_timeout_seconds,
+                "result_transport": "UNIX_SEQPACKET" if self.budget.job_wall_timeout_seconds is not None else "PROCESS_QUEUE",
+                "watchdog_timeouts": self._watchdog_timeouts,
+                "watchdog_quarantined": self._watchdog_quarantined,
+                "oldest_outstanding_seconds": (
+                    round(max(0.0, time.monotonic() - min(self._outstanding.values())), 3)
+                    if self._outstanding else None
+                ),
                 "max_payload_bytes": self.budget.max_payload_bytes,
                 "max_result_bytes": self.budget.max_result_bytes,
                 "cgroup_path_configured": bool(self.cgroup_path),
@@ -597,7 +716,7 @@ class IsolatedAnalyticsProcessSupervisor:
             }
 
     @staticmethod
-    def _safe_qsize(value: ProcessQueue | None) -> int | None:
+    def _safe_qsize(value: ProcessQueue | _PacketResultReader | None) -> int | None:
         if value is None:
             return 0
         try:

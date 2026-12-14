@@ -356,3 +356,75 @@ def test_state_sampler_does_not_scan_unrelated_instruments_or_guess_rollovers():
     shared.retain_instruments([spot, future, *unrelated])
     tapes, arrivals = shared.strategy_tape_snapshot(include_arrivals=True)
     assert len(tapes[("NIFTY", "future")]) == len(arrivals[("NIFTY", "future")]) == 1
+
+
+@pytest.mark.parametrize("direction", ["BUY", "SELL"])
+def test_retired_geometry_survives_watch_and_blocks_same_structure(direction):
+    scanner = LiveScanner()
+    side = 1 if direction == "BUY" else -1
+    def price(offset): return 100 + side * offset
+    c = {"direction": direction, "pattern": "V_REVERSAL", "setup_ready": True,
+         "control_shift": False, "invalidation_price": price(-1), "extreme_price": price(0),
+         "micro_pivot": price(.2), "entry_limit": price(2), "unit": 1, "score": 80, "price": price(0)}
+    assert scanner._lifecycle("NIFTY", c, NOW, NOW)["status"] == "ARMED"
+    assert scanner._lifecycle("NIFTY", {**c, "price": price(-2)}, NOW+1, NOW+1)["status"] == "INVALIDATED"
+    assert scanner._lifecycle("NIFTY", {**c, "setup_ready": False}, NOW+2, NOW+2)["status"] == "WATCH"
+    assert scanner._lifecycle("NIFTY", c, NOW+3, NOW+3)["status"] == "WATCH"
+    fresh = {**c, **{k: c[k]+side*3 for k in ("price", "extreme_price", "micro_pivot", "entry_limit", "invalidation_price")}}
+    assert scanner._lifecycle("NIFTY", fresh, NOW+4, NOW+4)["status"] == "ARMED"
+    assert len(scanner.notification_events) == 2
+
+
+@pytest.mark.parametrize("direction",["BUY","SELL"])
+def test_fresh_structure_rearms_without_intermediate_watch_and_revision_cannot_retire(direction):
+    scanner=LiveScanner()
+    side=1 if direction=="BUY" else -1
+    def price(x): return 100+side*x
+    c={"direction":direction,"pattern":"V_REVERSAL","setup_ready":True,
+       "control_shift":False,"invalidation_price":price(-1),"extreme_price":price(0),
+       "micro_pivot":price(.2),"entry_limit":price(2),"unit":1,"score":80,"price":price(0)}
+    assert scanner._lifecycle("NIFTY",c,NOW,NOW)["status"]=="ARMED"
+    breach={**c,"price":price(-2)}
+    assert scanner._lifecycle("NIFTY",breach,NOW+1,NOW+1,transition=False)["status"]=="ARMED"
+    invalid=scanner._lifecycle("NIFTY",breach,NOW+2,NOW+2)
+    assert invalid["status"]=="INVALIDATED"
+    assert invalid["lifecycle_reason"]=="STRUCTURAL_INVALIDATION"
+    fresh={**c,**{k:c[k]+side*3 for k in ("price","extreme_price","micro_pivot","entry_limit","invalidation_price")}}
+    assert scanner._lifecycle("NIFTY",fresh,NOW+3,NOW+3)["status"]=="ARMED"
+
+
+@pytest.mark.parametrize("direction", ["BUY", "SELL"])
+def test_armed_revalidation_tracks_forward_retest_and_freezes_entry(direction):
+    scanner = LiveScanner()
+    side = 1 if direction == "BUY" else -1
+    def price(x): return 100 + side*x
+    c = {"direction": direction, "pattern": "V_REVERSAL", "setup_ready": True,
+         "control_shift": False, "invalidation_price": price(-2),
+         "extreme_price": price(0), "micro_pivot": price(.2),
+         "entry_limit": price(3), "unit": 1, "score": 80, "price": price(0)}
+    def step(n, offset, **kwargs):
+        candidate = {**c, "price": price(offset), **kwargs.pop("candidate", {})}
+        return scanner._lifecycle("NIFTY", candidate, NOW+n, NOW+n, **kwargs)
+    arm = step(0, 0)
+    assert arm["armed_revalidation"]["adverse_extension"] == 0
+    revision = step(1, -1.8, transition=False)
+    assert revision["armed_revalidation"]["adverse_extension"] == 0
+    small = step(2, -.5)
+    assert small["armed_revalidation"]["extreme_extended"]
+    assert not small["armed_revalidation"]["material_retest"]
+    retest = step(3, -1.25)
+    assert retest["status"] == "ARMED"
+    assert retest["armed_revalidation"]["extension_units"] == pytest.approx(1.25)
+    entry = step(4, .8, candidate={"control_shift": True, "setup_ready": False,
+        "components": {"pattern_geometry": 0, "adverse_impulse": 20},
+        "direct_pivot": price(1.0)})
+    assert entry["status"] == "TRIGGERED"  # shadow evidence does not delay live entry
+    audit = entry["armed_revalidation"]
+    assert audit["material_retest"]
+    assert audit["pattern_geometry_at_entry"] is False
+    assert audit["adverse_impulse_at_entry"] is True
+    assert audit["current_prior_pivot_reclaimed"] is False
+    assert step(5, -1.8)["armed_revalidation"] == audit
+    assert step(6, 4)["armed_revalidation"] == audit
+    assert scanner.recent_alerts["NIFTY"][-1]["armed_revalidation"] == audit
+    assert arm["armed_revalidation"]["adverse_extension"] == 0

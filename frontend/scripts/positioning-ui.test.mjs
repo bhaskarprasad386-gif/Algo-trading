@@ -83,7 +83,7 @@ test("React renders each bounded view with missing and calculated data",async()=
   new Function("require","exports","module",compile(pageSource+"\nexport {Overview, FlowView, LiquidityView, EventsView, DiagnosticsView};",true))(
     name=>name==="./model"?model.exports:name==="./use-positioning"?{usePositioning:fakeHook}:require(name),mod.exports,mod);
   const C=mod.exports,overview=renderToStaticMarkup(createElement(C.default));
-  assert.match(overview,/Positioning Intelligence/);assert.match(overview,/NO AGE FILTER/);assert.match(overview,/Short covering/);
+  assert.match(overview,/Short Covering &amp; Long Unwinding/);assert.match(overview,/NO AGE FILTER/);assert.match(overview,/Short covering/);
   assert.doesNotMatch(overview,/Session liquidity map|Options confirmation|Telegram delivery|Runtime &amp; resource diagnostics/);
   for(const [name,headline] of [["Overview","Four-regime positioning"],["FlowView","Options confirmation"],["LiquidityView","Session liquidity map"],["EventsView","Recent event transitions"],["DiagnosticsView","Arrival integrity"]]){
     for(const props of [{row:undefined,data:null,selected:"NIFTY",current:false},{row,data:f,selected:"NIFTY",current:true}]){

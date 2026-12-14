@@ -13,14 +13,14 @@ const nav = [
   { href: "/strategies/short-covering-long-unwinding", label: "Four-regime Positioning", icon: Activity },
   { href: "/strategies/vpt-x", label: "VPT-X Reversal Scanner", icon: Activity },
   { href: "/strategies/bi-directional-microstructure", label: "Bi-Directional System", icon: Activity },
-  { href: "/strategies/iv-skew-flip", label: "IV Skew / IV Flip", icon: Activity },
+  { href: "/strategies/iv-skew-flip", label: "Volatility Pulse Pro", icon: Activity },
   { href: "/custom-alert", label: "Custom Alert", icon: Bell },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const pageChannel = pathname.startsWith("/strategies/iv-skew-flip") ? "iv-skew-flip"
-    : null;
+    : pathname.startsWith("/strategies/early-impulse") ? "early-impulse" : null;
   const [mobileOpen, setMobileOpen] = useState(false);
   const { theme, setTheme } = useTheme();
 
@@ -111,3 +111,4 @@ function Navigation({ pathname, onNavigate }: { pathname: string; onNavigate?: (
     </nav>
   );
 }
+

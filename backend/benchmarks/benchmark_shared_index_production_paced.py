@@ -65,6 +65,41 @@ def percentile(values, q):
     return round(sorted(values)[int((len(values) - 1) * q)], 3)
 
 
+def paired_tail_evidence(samples, budget_ms):
+    """Post-drain attribution for the exact events in the total-latency tail.
+
+    Handler elapsed includes durable admission/continuation waits; it is not
+    CPU time. Marginal p99 values from different events cannot be added.
+    This report does not change the existing percentile gate.
+    """
+    if not samples:
+        raise RuntimeError("lane did not process any observations")
+    ordered = sorted(samples, key=lambda item: item[0])
+    rank = int((len(ordered) - 1) * .99)
+    tail = ordered[rank:]
+    over = [item for item in ordered if item[0] > budget_ms]
+    total, dispatch, handler = ordered[rank]
+    def split(rows):
+        return {
+            "events": len(rows),
+            "dispatch_dominant": sum(dispatch > handler for _, dispatch, handler in rows),
+            "handler_elapsed_dominant": sum(handler > dispatch for _, dispatch, handler in rows),
+            "equal": sum(dispatch == handler for _, dispatch, handler in rows),
+            "dispatch_alone_over_budget": sum(dispatch > budget_ms for _, dispatch, _ in rows),
+            "handler_elapsed_alone_over_budget": sum(handler > budget_ms for _, _, handler in rows),
+        }
+    return {
+        "sample_count": len(samples),
+        "total_p99_event": {"total_ms": round(total, 3),
+                            "dispatch_ms": round(dispatch, 3),
+                            "handler_elapsed_ms": round(handler, 3)},
+        "total_p99_tail": split(tail),
+        "over_budget": split(over),
+        "handler_semantics": "ELAPSED_INCLUDING_DURABLE_ADMISSION_AND_CONTINUATIONS",
+        "attribution_scope": "PAIRED_EVENT_TIMING_NOT_CAUSAL_IO_PROOF",
+    }
+
+
 class _BenchmarkProjection:
     def capture_process_export(self):
         return {
@@ -235,9 +270,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         state = SharedIndexMarketDataState(admit=journal.admit_with_sequence,
                                           submit_admission=journal.submit_admission if continuation_admission else None,
                                           submit_batch_admission=journal.submit_batch_admission if microbatch_admission else None)
-        latencies = defaultdict(list)
-        dispatch_latencies = defaultdict(list)
-        handler_latencies = defaultdict(list)
+        # One atomic list append retains the phase pairing across lane workers.
+        # All attribution and sorting happen after the measured run.
+        paired_latencies = defaultdict(list)
         rejected = defaultdict(int)
         accepted = defaultdict(int)
         fast = []
@@ -280,9 +315,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 raise RuntimeError("live state rejected a unique synthetic event")
             hub.publish(event.record, journal_sequence=state.take_admission_sequence(event.record))
             ended_ns = monotonic_ns()
-            latencies[event.lane].append((ended_ns - event.enqueued_at_ns) / 1e6)
-            dispatch_latencies[event.lane].append((started_ns - event.enqueued_at_ns) / 1e6)
-            handler_latencies[event.lane].append((ended_ns - started_ns) / 1e6)
+            paired_latencies[event.lane].append(((ended_ns - event.enqueued_at_ns) / 1e6,
+                                                 (started_ns - event.enqueued_at_ns) / 1e6,
+                                                 (ended_ns - started_ns) / 1e6))
             return True
 
         transport = SharedIndexEventTransport(
@@ -377,13 +412,32 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 thread.join(seconds + 5)
             if any(thread.is_alive() for thread in threads) or producer_errors:
                 raise RuntimeError(f"paced producer failed: {producer_errors}")
-            if not wait_for(lambda: state.snapshot()["accepted_ticks"] == expected):
+            # After all producers exit, a rejected event is irreversible in
+            # this unique-event benchmark. Do not spend the full catch-up
+            # deadline waiting for an impossible expected count. Preserve
+            # the failure gate and report counters observed at this instant.
+            rejected_total = sum(rejected.values())
+            if rejected_total or not wait_for(lambda: state.snapshot()["accepted_ticks"] == expected):
                 lane_info = transport.snapshot()["lanes"]
                 diagnostics = {lane: {k: v for k, v in info.items() if k != "partitions"}
                                for lane, info in lane_info.items()}
+                recorder_status = journal.recorder_snapshot()
+                evidence = {
+                    "result": "FAIL", "reason": "INGRESS_REJECTED" if rejected_total else "LIVE_DRAIN_TIMEOUT",
+                    "expected": expected, "accepted": sum(accepted.values()), "rejected": rejected_total,
+                    "state_ticks": state.snapshot()["accepted_ticks"],
+                    "durable_committed_at_observation": recorder_status.get("sqlite_committed"),
+                    "recorder_process": recorder_process, "continuation_admission": continuation_admission,
+                    "microbatch_admission": microbatch_admission, "segmented_spool": segmented_spool,
+                    "lanes": {lane: {key: info.get(key) for key in (
+                        "status", "queue_capacity", "queue_high_watermark", "overflow_events",
+                        "overflow_rejected", "overflow_discarded", "local_delivery_loss_events",
+                        "accepted", "processed", "in_flight", "queue_depth")} for lane, info in lane_info.items()},
+                }
+                print("ADMISSION_FAILURE_EVIDENCE=" + json.dumps(evidence, sort_keys=True), flush=True)
                 raise RuntimeError(f"live state incomplete: accepted={accepted}, rejected={rejected}, "
-                                   f"state_ticks={state.snapshot()['accepted_ticks']}, "
-                                   f"recorder={journal.recorder_snapshot()}, lanes={diagnostics}")
+                                   f"state_ticks={evidence['state_ticks']}, "
+                                   f"recorder={recorder_status}, lanes={diagnostics}")
             if not wait_for(lambda: len(fast) == expected):
                 raise RuntimeError("healthy consumer did not receive every live event")
             if not wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected):
@@ -398,12 +452,17 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     f"replayed={[progress.value for progress in external_progress]}, "
                     f"budget_pauses={[p.value for p in external_budget_pauses]}, "
                     f"reader_processes_alive={[worker.is_alive() for worker in external_workers[:len(external_progress)]]}, "
-                    f"lane_p99_ms={dict((lane, percentile(values, .99)) for lane, values in latencies.items())}, "
+                    f"lane_p99_ms={dict((lane, percentile([row[0] for row in values], .99)) for lane, values in paired_latencies.items() if values)}, "
                     f"recorder={journal.recorder_snapshot()}"
                 )
             if continuation_admission:
                 if not wait_for(lambda: all(info["in_flight"] == 0 for info in transport.snapshot()["lanes"].values())):
                     raise RuntimeError("continuation ownership did not drain")
+            # The state counter advances before the final timing append.
+            # Reconcile measured samples rather than silently omit the tail.
+            if not wait_for(lambda: all(len(paired_latencies[lane]) == count
+                                        for lane, count in targets.items())):
+                raise RuntimeError("paired latency samples did not reconcile with accepted events")
             lanes = transport.snapshot()["lanes"]
             if continuation_admission:
                 for lane, info in lanes.items():
@@ -437,6 +496,13 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "max_commit_batch": recorder["max_batch_size"],
                     "coalesced_frames": recorder["commit_coalesced_frames"],
                     "append_fsyncs": recorder["append_fsync_count"],
+                    "append_collection_window_ms": (
+                        round(recorder["append_batch_wait_seconds"] * 1000, 3)
+                        if recorder.get("append_batch_wait_seconds") is not None else None),
+                    "append_frames_per_fsync": (
+                        round(recorder["spool_appended"] / recorder["append_fsync_count"], 3)
+                        if recorder["append_fsync_count"] and "spool_appended" in recorder else None),
+                    "append_max_group_frames": recorder.get("max_spool_append_batch_size"),
                     "replay_read_pages": recorder["replay_pages_read"],
                     "replay_read_max_ms": round(recorder["replay_read_max_ns"] / 1e6, 3),
                     "replay_isolation": recorder["spool"]["replay_isolation"],
@@ -450,8 +516,16 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "identity_reservation_max_ms": round(recorder["identity_reservation_max_ns"] / 1e6, 3),
                     "segment_reclaims": recorder.get("spool_segment_reclaims", 0),
                     "spool_bytes_reclaimed": recorder.get("spool_bytes_reclaimed", 0),
+                    "compaction_pressure_deferrals": recorder.get("spool_compaction_pressure_deferrals", 0),
                     "status_sample_max_ms": round(recorder.get("status_sample_max_ns", 0) / 1e6, 3),
                     "append_queue_wait_max_ms": round(recorder["append_queue_wait_max_ns"] / 1e6, 3),
+                    # Same-thread CPU clocks distinguish executed work from
+                    # elapsed time; the residual includes I/O, locks and scheduling.
+                    "background_phase_timing": {
+                        phase: {key: recorder.get(f"{phase}_{key}")
+                                for key in ("total_ns", "max_ns", "cpu_total_ns", "cpu_max_ns")}
+                        for phase in ("replay_read", "sqlite_commit", "checkpoint_sync")
+                    },
                     "spool_phases": {key: value for key, value in recorder["spool"].items()
                                      if key.endswith(("_ns", "_count")) or key.startswith(("segment", "logical_", "stored_", "pinned_"))},
                 },
@@ -472,13 +546,27 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "completion_dispatches": info.get("completion_dispatches", 0),
                     "completion_wait_max_ms": round(info.get("completion_wait_max_ns", 0) / 1e6, 3),
                     "fair_new_claims": info.get("fair_new_claims", 0),
-                    "p95_ms": percentile(latencies[lane], .95),
-                    "p99_ms": percentile(latencies[lane], .99),
-                    "dispatch_p99_ms": percentile(dispatch_latencies[lane], .99),
-                    "handler_p99_ms": percentile(handler_latencies[lane], .99),
-                    "max_ms": percentile(latencies[lane], 1),
+                    "p50_ms": percentile([row[0] for row in paired_latencies[lane]], .50),
+                    "p95_ms": percentile([row[0] for row in paired_latencies[lane]], .95),
+                    "p99_ms": percentile([row[0] for row in paired_latencies[lane]], .99),
+                    "p999_ms": percentile([row[0] for row in paired_latencies[lane]], .999),
+                    "dispatch_p99_ms": percentile([row[1] for row in paired_latencies[lane]], .99),
+                    "handler_p99_ms": percentile([row[2] for row in paired_latencies[lane]], .99),
+                    "max_ms": percentile([row[0] for row in paired_latencies[lane]], 1),
+                    "paired_tail_evidence": paired_tail_evidence(paired_latencies[lane], p99_budget_ms),
                 } for lane, info in lanes.items()},
             }
+            # Sample only after paced ingress/drain, not on the live path.
+            report["journal_admission_phases"] = journal.snapshot()["admission"]["phases"]
+            # File length is an end-of-run observation, not checkpoint latency
+            # or a high-water mark. Do not run a checkpoint to gather evidence.
+            wal_sizes = {}
+            for path in sorted(Path(root).glob("journal*.sqlite3-wal")):
+                try:
+                    wal_sizes[path.name] = path.stat().st_size
+                except FileNotFoundError:
+                    continue
+            report["journal_wal_bytes_at_drain"] = wal_sizes
             if external_consumers:
                 report["external_durable_delivered"] = [progress.value for progress in external_progress]
                 report["external_consumer_processes"] = len(external_progress)
@@ -534,9 +622,15 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
             assert report["accepted"] == expected and report["rejected"] == 0
             assert report["blocked_consumer_fenced"]
-            assert all(info["status"] == "RUNNING" and info["p99_ms"] <= p99_budget_ms
-                       for info in report["lanes"].values()), report
-            return {**report, "result": "PASS", "p99_budget_ms": p99_budget_ms}
+            report["p99_budget_ms"] = p99_budget_ms
+            violations = [lane for lane, info in report["lanes"].items()
+                          if info["status"] != "RUNNING" or info["p99_ms"] > p99_budget_ms]
+            if violations:
+                report["result"] = "FAIL"
+                report["latency_gate_violations"] = violations
+                print("LATENCY_FAILURE_EVIDENCE=" + json.dumps(report, sort_keys=True), flush=True)
+                raise AssertionError(report)
+            return {**report, "result": "PASS"}
         finally:
             if external_stop is not None:
                 external_stop.set()

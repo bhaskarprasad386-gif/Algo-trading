@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
 
 
@@ -45,7 +47,10 @@ def test_early_move_detector_does_not_double_count_repeated_volume_ticks():
     assert first["volume_ratio"] is None
 
 
-def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
+@pytest.mark.parametrize("native", [False, True])
+def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence(native):
+    def provenance(rows):
+        return tuple({**row, "iv_input":"BROKER_NATIVE","iv_source":"ANGEL_ONE", "iv_timestamp_ns":row["source_timestamp_ns"]-2_000_000_000} for row in rows) if native else rows
     detector = IVEarlyMoveDetector()
     base = 100_000_000_000
     # Warm the rolling buckets with modest cumulative volume.
@@ -59,7 +64,7 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
             {"token": "ce1", "iv": 18.0 + i * .01, "iv_input": "BID_ASK_MIDPOINT", "source_timestamp_ns": ts, "spot_timestamp_ns": ts},
             {"token": "ce2", "iv": 19.0 + i * .01, "iv_input": "BID_ASK_MIDPOINT", "source_timestamp_ns": ts, "spot_timestamp_ns": ts},
         )
-        detector.update(quotes=quotes, metrics=metrics, spot_price=24000 + i * .01, now_ns=ts)
+        detector.update(quotes=quotes, metrics=provenance(metrics), spot_price=24000 + i * .01, now_ns=ts)
     # A sharp new burst across two contracts.
     ts = base + 250_000_000_000
     quotes = (
@@ -67,7 +72,7 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
         SimpleNamespace(token="ce2", timestamp_ns=ts, volume=1100, option_type="CE", mark=27.0, bid=26.9, ask=27.1),
     )
     metrics = ({"token": "ce1", "iv": 20.0, "iv_input": "BID_ASK_MIDPOINT", "source_timestamp_ns": ts, "spot_timestamp_ns": ts}, {"token": "ce2", "iv": 21.0, "iv_input": "BID_ASK_MIDPOINT", "source_timestamp_ns": ts, "spot_timestamp_ns": ts})
-    result = detector.update(quotes=quotes, metrics=metrics, spot_price=24010, now_ns=ts)
+    result = detector.update(quotes=quotes, metrics=provenance(metrics), spot_price=24010, now_ns=ts)
     assert result["direction"] == "BULLISH"
     assert result["volume_ratio"] >= 4
     assert result["signals_allowed"] is True
@@ -77,7 +82,7 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
     # the last source quote is older than the former freshness gate.
     held = detector.update(
         quotes=quotes,
-        metrics=metrics,
+        metrics=provenance(metrics),
         spot_price=24010,
         now_ns=ts + 1_000_000_000,
         spot_timestamp_ns=ts,

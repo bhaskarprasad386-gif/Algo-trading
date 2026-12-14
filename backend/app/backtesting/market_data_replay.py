@@ -49,7 +49,7 @@ class MarketDataReplay:
             bid_qty=p.get("bid_qty"), ask_qty=p.get("ask_qty"),
             volume=p.get("volume"), oi=p.get("oi"),
             open=p.get("open"), high=p.get("high"), low=p.get("low"), close=p.get("close"),
-            underlying=p.get("underlying"), expiry=p.get("expiry"), strike=p.get("strike"),
+            underlying=p.get("underlying"), expiry=p.get("expiry"), expiry_type=p.get("expiry_type"), strike=p.get("strike"),
             option_type=option_type, lot_size=p.get("lot_size"), tick_size=p.get("tick_size"),
             payload=p if include_payload else {},
         )
@@ -64,3 +64,4 @@ class MarketDataReplay:
         return count
 
 __all__ = ["MarketDataReplay", "ReplayEvent"]
+

@@ -1,8 +1,9 @@
 """Minimal Linux AF_UNIX/SOCK_SEQPACKET transport for isolated analytics.
 
-This is an opt-in prototype only: it is not wired to Shared Runner or IV runtime.
-The producer path is non-blocking and one-way. A dedicated service identity must
-own the server; both peers verify SO_PEERCRED before accepting data.
+Result delivery is opt-in for the IV runtime; the Shared Runner never uses IPC.
+Version 1 remains a non-blocking one-way producer; version 2 adds optional,
+bounded result lookup for a dedicated off-feed consumer thread. A dedicated
+service identity owns the server; both peers verify SO_PEERCRED.
 """
 from __future__ import annotations
 
@@ -16,9 +17,10 @@ import stat
 import struct
 import uuid
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 _PROTOCOL_VERSION = 1
+_RESULT_PROTOCOL_VERSION = 2
 _PEERCRED = struct.Struct("3i")
 _PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux 6.5+
 
@@ -84,7 +86,7 @@ def _peer_in_allowed_cgroup(
 
 
 class UnixAnalyticsClient:
-    """One-way non-blocking submitter; any local congestion is analytics-only loss."""
+    """Non-blocking submitter with optional bounded off-feed result retrieval."""
 
     def __init__(
         self,
@@ -103,6 +105,14 @@ class UnixAnalyticsClient:
         self.max_message_bytes = max_message_bytes
 
     def submit(self, payload: dict[str, Any], *, job_id: str | None = None) -> str | None:
+        """Legacy one-way submission; no result is retained."""
+        return self._submit(payload, job_id=job_id, result_requested=False)
+
+    def submit_with_result(self, payload: dict[str, Any], *, job_id: str | None = None) -> str | None:
+        """Opt-in result protocol; admission remains non-blocking."""
+        return self._submit(payload, job_id=job_id, result_requested=True)
+
+    def _submit(self, payload: dict[str, Any], *, job_id: str | None, result_requested: bool) -> str | None:
         """Return a job id only when a complete packet is accepted by the kernel.
 
         No connect/send wait, retry, response wait, or queue wait is performed.
@@ -114,8 +124,12 @@ class UnixAnalyticsClient:
         if not isinstance(identifier, str) or not identifier or len(identifier) > 64:
             raise ValueError("job_id must be a non-empty string of at most 64 characters")
         try:
+            message = {"version": _RESULT_PROTOCOL_VERSION if result_requested else _PROTOCOL_VERSION,
+                       "job_id": identifier, "payload": payload}
+            if result_requested:
+                message["operation"] = "submit"
             packet = json.dumps(
-                {"version": _PROTOCOL_VERSION, "job_id": identifier, "payload": payload},
+                message,
                 allow_nan=False,
                 separators=(",", ":"),
             ).encode("utf-8")
@@ -143,6 +157,42 @@ class UnixAnalyticsClient:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINPROGRESS, errno.ENOENT, errno.ECONNREFUSED):
                 return None
             raise
+        finally:
+            client.close()
+
+
+    def request_result(self, job_id: str, *, timeout_seconds: float = 0.2) -> dict[str, Any] | None:
+        """Read one bounded response on a dedicated off-feed analytics thread.
+
+        No broker/DB/network I/O; AF_UNIX only. A timeout/old server is
+        indistinguishable from unavailable results and never a successful job.
+        """
+        if not isinstance(job_id, str) or not 1 <= len(job_id) <= 64:
+            raise ValueError("invalid result job id")
+        if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) or not 0 < timeout_seconds <= 0.5:
+            raise ValueError("result request timeout must be between 0 and 0.5 seconds")
+        packet = json.dumps({"version": _RESULT_PROTOCOL_VERSION, "operation": "result",
+                             "job_id": job_id}, separators=(",", ":")).encode()
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            client.settimeout(timeout_seconds)
+            client.connect(self.socket_path)
+            _pid, uid, _gid = _peer_credentials(client)
+            if uid != self.expected_server_uid or client.send(packet) != len(packet):
+                return None
+            raw, _ancillary, flags, _address = client.recvmsg(self.max_message_bytes + 1)
+            if flags & getattr(socket, "MSG_TRUNC", 0) or len(raw) > self.max_message_bytes:
+                return None
+            response = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
+            if (not isinstance(response, dict) or type(response.get("version")) is not int
+                    or response.get("version") != _RESULT_PROTOCOL_VERSION
+                    or response.get("job_id") != job_id
+                    or not isinstance(response.get("status"), str)
+                    or response.get("status") not in {"PENDING", "UNKNOWN", "READY", "FAILED", "REJECTED"}):
+                return None
+            return response
+        except (OSError, ValueError, UnicodeError):
+            return None
         finally:
             client.close()
 
@@ -221,7 +271,10 @@ class UnixAnalyticsServer:
                 pass
             raise
 
-    def receive_one(self, *, timeout_seconds: float = 0.05) -> dict[str, Any] | None:
+    def receive_one(
+        self, *, timeout_seconds: float = 0.05,
+        result_reader: Callable[[str], dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
         """Receive at most one packet; timeout/invalid peer/message returns None."""
         listener = self._socket
         if listener is None:
@@ -259,16 +312,36 @@ class UnixAnalyticsServer:
                 )
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 return None
-            if not isinstance(message, dict) or set(message) != {"version", "job_id", "payload"}:
+            if not isinstance(message, dict):
                 return None
             version = message.get("version")
-            if isinstance(version, bool) or not isinstance(version, int) or version != _PROTOCOL_VERSION:
+            if isinstance(version, bool) or not isinstance(version, int):
                 return None
-            if not isinstance(message.get("job_id"), str) or not 1 <= len(message["job_id"]) <= 64:
+            job_id = message.get("job_id")
+            if not isinstance(job_id, str) or not 1 <= len(job_id) <= 64:
                 return None
-            if not isinstance(message.get("payload"), dict):
+            if version == _PROTOCOL_VERSION:
+                if set(message) != {"version", "job_id", "payload"} or not isinstance(message.get("payload"), dict):
+                    return None
+                return message
+            if version != _RESULT_PROTOCOL_VERSION or result_reader is None:
                 return None
-            return message
+            if message.get("operation") == "submit":
+                if set(message) != {"version", "job_id", "operation", "payload"} or not isinstance(message.get("payload"), dict):
+                    return None
+                return message
+            if message.get("operation") != "result" or set(message) != {"version", "job_id", "operation"}:
+                return None
+            # Returning cached results never waits for the worker. The same
+            # authenticated peer policy applies to both protocol versions.
+            response = {"version": _RESULT_PROTOCOL_VERSION, "job_id": job_id, **result_reader(job_id)}
+            encoded = json.dumps(response, allow_nan=False, separators=(",", ":")).encode()
+            if len(encoded) > self.max_message_bytes:
+                encoded = json.dumps({"version": _RESULT_PROTOCOL_VERSION, "job_id": job_id,
+                                      "status": "FAILED"}, separators=(",", ":")).encode()
+            connection.setblocking(False)
+            connection.send(encoded)
+            return None
         except (TimeoutError, OSError):
             return None
         finally:

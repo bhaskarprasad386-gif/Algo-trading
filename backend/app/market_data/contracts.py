@@ -76,6 +76,7 @@ class MarketDataRecord:
     payload: Mapping[str, Any] = field(default_factory=dict)
     # Local wall-clock callback identity; distinct from broker exchange time.
     received_at_wall_ns: int | None = None
+    expiry_type: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument, InstrumentKey):
@@ -174,6 +175,7 @@ class MarketDataRecord:
             "close": self.close,
             "underlying": self.underlying,
             "expiry": self.expiry,
+            "expiry_type": self.expiry_type,
             "strike": self.strike,
             "option_type": self.option_type.value if self.option_type else None,
             "lot_size": self.lot_size,
@@ -181,3 +183,4 @@ class MarketDataRecord:
         }
         result["payload"] = dict(self.payload)
         return result
+

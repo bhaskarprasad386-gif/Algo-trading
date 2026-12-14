@@ -196,6 +196,7 @@ def test_no_data_age_filter_in_state_machine_and_fixed_levels():
     setup.step(m,scores,oi,BASE,actionable=True)
     assert setup.state=="PRE_IMPULSE" and setup.pivot==101
     m.update(price=101.2,high=110)
+    oi={"classification":"SHORT_COVERING","source_ns":BASE+7200*10**9,"interval_start_ns":BASE,"price_delta":1.2,"delta":-10}
     setup.step(m,scores,oi,BASE+7200*10**9,actionable=True)
     assert setup.state=="TRIGGERED" and setup.pivot==101
     m["price"]=102
@@ -375,3 +376,61 @@ def test_end_to_end_pre_impulse_precedes_crossing_and_oi_print():
     assert early["source_ns"]<triggered["source_ns"]
     assert early["positioning"] is None
     assert triggered["positioning"]=="SHORT_COVERING"
+
+
+def test_futures_oi_dynamics_from_distinct_prints_and_late_revisions():
+    tracker=OIChanges()
+    for i,p,oi in ((0,100,1000),(10,102,990),(20,105,970)):
+        tracker.insert(row(i,p,oi=oi))
+    e=tracker.evidence()
+    assert e["classification"]=="SHORT_COVERING"
+    assert e["velocity"]==-20 and e["previous_velocity"]==-10
+    assert e["acceleration"]==-10 and e["interval_seconds"]==1
+    assert e["dynamics"]=="ACCELERATING" and e["same_quadrant_continuation"]
+    for i in range(21,300):
+        tracker.insert(row(i,106,oi=970))
+    assert tracker.evidence()==e
+    tracker.insert(row(15,103,oi=990))
+    assert tracker.evidence()==e
+    tracker.insert(row(300,99,oi=980))
+    e=tracker.evidence()
+    assert e["classification"]=="SHORT_BUILD_UP"
+    assert e["dynamics"]=="OI_DIRECTION_CHANGED"
+    assert not e["same_quadrant_continuation"]
+
+
+def test_oi_dynamics_do_not_invent_rate_at_equal_source_timestamp():
+    tracker=OIChanges()
+    a=row(0,100,oi=1000)
+    b={**a,"price":101,"oi":990,"received_ns":a["received_ns"]+1,"sequence":1}
+    tracker.insert(a);tracker.insert(b)
+    e=tracker.evidence()
+    assert e["classification"]=="SHORT_COVERING"
+    assert e["velocity"] is None and e["acceleration"] is None
+    assert e["dynamics"]=="UNAVAILABLE"
+
+
+def test_oi_evidence_cache_reuses_unchanged_tail_and_rebuilds_on_revision(monkeypatch):
+    tracker=OIChanges()
+    for i,p,oi in ((0,100,1000),(10,102,990),(20,105,970),(21,105,970)):
+        tracker.insert(row(i,p,oi=oi))
+    calls=[]
+    calculate=tracker._calculate_evidence
+    def counted():
+        calls.append(1)
+        return calculate()
+    monkeypatch.setattr(tracker,"_calculate_evidence",counted)
+    initial=tracker.evidence()
+    for i in range(22,1022):
+        tracker.insert(row(i,106,oi=970))
+        assert tracker.evidence()==initial
+    assert len(calls)==1
+    tampered=tracker.evidence()
+    tampered["delta"]=0
+    assert tracker.evidence()==initial
+    tracker.insert(row(15,103,oi=980))
+    revised=tracker.evidence()
+    assert len(calls)==2 and revised["delta"]==-10
+    tracker.insert(row(1022,107,oi=960))
+    assert tracker.evidence()["delta"]==-10 and len(calls)==3
+    assert tracker.evidence()==tracker._calculate_evidence()
