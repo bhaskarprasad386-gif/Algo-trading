@@ -121,7 +121,69 @@ def summary(rows, end=None):
                            identity_end=identity if end is None else end)
 
 
+def isolated_payload(index=0):
+    data = payload(index)
+    recorder = data["shared_runner"]["observation_journal"]["recorder"]
+    recorder.update({
+        "process_isolated": True,
+        **{key: 0 for key in probe.IPC_COUNTERS + probe.IPC_GAUGES},
+        "process_generation": 1, "ipc_capacity": 4096,
+        "ipc_worker_alive": True, "ipc_deadline_watchdog_alive": True,
+        "status_age_seconds": 0.1, "ipc_last_reply_age_seconds": 0.01,
+        "error": "secret-ipc-error",
+    })
+    return data
+
+
 class IntegrityProbeTests(unittest.TestCase):
+    def test_isolated_recorder_ipc_allowlist_and_fail_closed(self):
+        embedded = probe.extract(payload())
+        self.assertNotIn("ipc", embedded["journal"])
+        self.assertNotIn("isolated_recorder_ipc", embedded["checks"])
+        data = isolated_payload()
+        evidence = probe.extract(data)
+        self.assertTrue(all(evidence["checks"].values()), evidence["checks"])
+        self.assertEqual(evidence["journal"]["ipc"]["gauges"]["status_age_seconds"], 0.1)
+        self.assertEqual(evidence["journal"]["ipc"]["gauges"]["ipc_last_reply_age_seconds"], 0.01)
+        self.assertNotIn("secret-ipc-error", json.dumps(evidence))
+        recorder = data["shared_runner"]["observation_journal"]["recorder"]
+        recorder["ipc_fault_notifications_in_flight"] = 1
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+        recorder["ipc_fault_notifications_in_flight"] = 0
+        del recorder["status_age_seconds"]
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+
+    def test_ipc_watchdog_liveness_and_capacity_gate_observation(self):
+        data = isolated_payload()
+        recorder = data["shared_runner"]["observation_journal"]["recorder"]
+        recorder["ipc_deadline_watchdog_alive"] = False
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+        recorder["ipc_deadline_watchdog_alive"] = True
+        recorder["ipc_pending"] = recorder["ipc_capacity"]
+        recorder["ipc_in_flight"] = 1
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+        recorder["ipc_pending"] -= 1
+        self.assertTrue(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+
+    def test_ipc_fault_delta_and_generation_change_gate_observation(self):
+        rows = [sample(i, isolated_payload(i)) for i in range(61)]
+        self.assertTrue(summary(rows)["observation_complete"])
+        ipc = rows[-1]["snapshot"]["journal"]["ipc"]
+        ipc["counters"]["ipc_uncertain"] = 1
+        ipc["gauges"]["process_generation"] = 2
+        report = summary(rows)
+        self.assertFalse(report["observation_complete"])
+        self.assertEqual(report["integrity_counter_increases"]["journal.ipc.ipc_uncertain"], 1)
+        self.assertEqual(report["generation_changes"]["journal.ipc.process_generation"], 1)
+
+    def test_ipc_missing_samples_gate_observation(self):
+        rows = [sample(i, isolated_payload(i)) for i in range(61)]
+        rows[10] = sample(10)
+        report = summary(rows)
+        self.assertFalse(report["observation_complete"])
+        self.assertIn("journal.ipc.ipc_uncertain", report["missing_counter_samples"])
+
+
     def test_actual_schema_and_allowlist(self):
         evidence = probe.extract(payload())
         self.assertTrue(all(evidence["checks"].values()), evidence["checks"])
@@ -629,6 +691,27 @@ class IntegrityProbeTests(unittest.TestCase):
             self.assertTrue(result["observation_complete"], result)
             self.assertFalse(result["production_certified"])
             self.assertEqual(len(result["phase_artifacts"]["baseline"]["sha256"]), 64)
+            # Mixed extended-resource phases cannot certify continuity.
+            docs[1]["samples"][0]["extended_resources"] = None
+            paths[1].write_text(json.dumps(docs[1]))
+            self.assertIn("CROSS_PHASE_RESOURCE_EVIDENCE_MODE", probe.compare_captures(paths, SHA)["failed_checks"])
+            del docs[1]["samples"][0]["extended_resources"]
+            paths[1].write_text(json.dumps(docs[1]))
+            original = copy.deepcopy(docs)
+            for j, doc in enumerate(docs):
+                for i, row in enumerate(doc["samples"]):
+                    ipc = probe.extract(isolated_payload(i))["journal"]["ipc"]
+                    ipc["gauges"]["process_generation"] = 1 if j < 2 else 2
+                    row["snapshot"]["journal"].update(isolated_recorder=True, ipc=ipc)
+                    row["snapshot"]["checks"]["isolated_recorder_ipc"] = True
+                doc["summary"] = probe.summarize(doc["samples"], duration=900, interval=15,
+                    identity_start=identity, identity_end=identity)
+                self.assertTrue(doc["summary"]["observation_complete"], doc["summary"]["failed_checks"])
+                paths[j].write_text(json.dumps(doc))
+            self.assertIn("CROSS_PHASE_IPC_GENERATION", probe.compare_captures(paths, SHA)["failed_checks"])
+            docs = original
+            for j, doc in enumerate(docs):
+                paths[j].write_text(json.dumps(doc))
             docs[2]["identity_start"]["main_pid"] = 4
             docs[2]["identity_end"]["main_pid"] = 4
             paths[2].write_text(json.dumps(docs[2]))
