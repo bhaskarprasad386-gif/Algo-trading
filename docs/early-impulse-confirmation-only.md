@@ -52,3 +52,14 @@ fall back to legacy admission. Confirmed entries require a supported index,
 positive futures sequence, all gates and the instrument noise floor.
 Changing durable policy cancels pending rows from the prior policy, retains
 terminal dedup history and never retries ambiguous in-flight attempts.
+
+## Multi-session paired qualification
+The immutable manifest runner accepts compare_confirmation_only=true, explicit
+positive audit_move_points for both indices, audit_horizon_seconds, and per
+segment partition (development or holdout) plus pinned structure_context.
+Both policies read identical journal ranges, with equal independent opportunity
+accounting. Development and holdout trading dates cannot overlap, even across
+indices, and holdout must follow development. Reports separate each partition
+and underlying, missed moves, first-touch outcomes and sole gate blockers.
+Zero-signal/zero-outcome or missing partitions cannot qualify for review.
+Even recorded comparable evidence is not automatic approval or activation.
