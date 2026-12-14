@@ -89,13 +89,16 @@ def _make_plan(universe: dict, specs: dict[str, tuple[str, str]]) -> _Plan:
 
 class EarlyImpulseHubAdapter:
     """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
-    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True, impulse_lifecycle=False):
+    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True, impulse_lifecycle=False, confirmation_only=None):
         self.runner = runner
         self.consumer_name = consumer_name
         self._on_signal = on_signal
         self._session_open = session_open
         self._alert_callback_errors = 0
-        self._confirmation_only = environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1"
+        if confirmation_only is not None and type(confirmation_only) is not bool:
+            raise ValueError("invalid impulse confirmation policy")
+        self._confirmation_only = (environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1"
+                                   if confirmation_only is None else confirmation_only)
         self._early_warnings = not self._confirmation_only and environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
         self._shadow_enabled = environ.get("EARLY_IMPULSE_HISTORY_SHADOW") == "1"
         self._shadow_service = environ.get("EARLY_IMPULSE_HISTORY_SERVICE") == "1"
