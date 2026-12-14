@@ -108,3 +108,17 @@ same-side exhaustion blocks this reversal path. Local pre-pivot range room
 is checked where its edge lies ahead. Thresholds are provisional. These are
 quote-based proxies, not identified aggressor trades. Breakout remains a
 separate path; no new subscriptions or OI polling.
+
+
+## Directional flow quality and no-chase veto
+Both structure paths retain the mandatory instantaneous futures gates, but
+also reject explicitly adverse smoothed OFI, signed touch-volume bias,
+microprice displacement, opposite absorption, directional exhaustion and
+price/flow divergence. Missing optional proxy data is not affirmative evidence
+and does not by itself veto a breakout; the reversal path still requires its
+explicit positive book-flow support. Negative acceleration alone does not
+veto a still-supportive flow. Breakout clearance above one noise floor is
+rejected as extended. A major-level reversal requires positive observed local
+range room sufficient for the projected target; an already passed range edge
+cannot substitute for room. These are bounded provisional research rules;
+they are not a guaranteed estimate of remaining market movement.
