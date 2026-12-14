@@ -5,7 +5,7 @@ No injected scores, no broker or external notification. Source lag is deliberate
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 from app.scanner.early_impulse_alerts import alert_text
-from tests.test_early_impulse_confirmation import structure,SOURCE_NS
+from impulse_test_support import structure,SOURCE_NS
 
 NS=1_000_000_000
 IDS={role:InstrumentKey("NFO" if role=="future" else "NSE",

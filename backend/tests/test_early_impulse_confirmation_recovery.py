@@ -10,8 +10,8 @@ from app.scanner.early_impulse_publication_state import (
 from app.scanner.early_impulse_engine_state import export_engine_state,restore_engine_state
 from app.scanner.early_impulse_history_process import HistoryEngine,MAX_RECORDS
 from app.scanner.early_impulse_structure import prior_week,IST
-from tests.test_early_impulse_history_process import SETUP,events
-from tests.test_early_impulse_confirmation import sample,evaluate_confirmation
+from impulse_test_support import SETUP,events
+from impulse_test_support import sample,evaluate_confirmation
 
 def wire(s):
     return json.loads(json.dumps(s,allow_nan=False))

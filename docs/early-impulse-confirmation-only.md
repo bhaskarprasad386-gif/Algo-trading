@@ -68,3 +68,12 @@ Detached checkpoint restore now also verifies the last evaluated confirmation
 policy, null legacy score, complete boolean gate set, eligibility, pressure
 watermark and publication-ready lifecycle consistency. Warmup-only states
 remain valid; malformed evaluated decisions fail before fresh-engine creation.
+
+## Offline performance qualification
+The dedicated Early Impulse Confirmation Qualification workflow runs targeted
+regressions with importlib collection and a paired 512-frame benchmark, three
+fresh-process runs per policy. It records per-index callbacks and decisions,
+CPU/wall time, p50/p95/p99/max callback latency and peak RSS. Decision digests
+must be deterministic within each policy; callback counts must match across
+policies. No arbitrary timing threshold is called a production certificate.
+This is synthetic runner-only evidence, not actual VPS or broker latency.

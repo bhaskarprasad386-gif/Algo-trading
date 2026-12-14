@@ -4,8 +4,8 @@ from app.scanner.early_impulse_confirmation import is_confirmed
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 from app.scanner.early_impulse_alerts import EarlyImpulseAlerts
 from app.scanner.early_impulse_durable_outbox import DurableImpulseOutbox
-from tests.test_early_impulse_confirmation import sample,evaluate_confirmation
-from tests.test_early_impulse_durable_delivery import Notifier,worker,wait,signal
+from impulse_test_support import sample,evaluate_confirmation
+from impulse_test_support import Notifier,worker,wait,signal
 
 def confirmed():
     f,p,oi=sample()
