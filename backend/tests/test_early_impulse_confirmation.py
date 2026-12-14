@@ -1,0 +1,113 @@
+from dataclasses import replace
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from app.scanner.early_impulse_structure import validate_structure
+
+SESSION="2026-12-11"
+SOURCE_NS=int(datetime(2026,12,11,10,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1e9)
+
+def structure():
+    row={"previous_high":25100,"previous_low":24900,"weekly_high":25200,"weekly_low":24800}
+    return validate_structure({"contract":"impulse-prior-structure-v1","source":"NSE_AUTHORIZED_EOD",
+        "for_session":SESSION,"previous_session":"2026-12-10","weekly_first_session":"2026-11-30",
+        "weekly_last_session":"2026-12-04","weekly_observations":5,"indices":{"NIFTY":row,"BANKNIFTY":dict(row)}})
+
+from app.scanner.common_futures_evidence import Evidence
+from app.scanner.common_futures_pressure import Pressure
+from app.scanner.early_impulse_confirmation import apply_confirmation, is_confirmed
+from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
+from app.scanner.early_impulse_alerts import alert_text
+
+def evaluate_confirmation(*args,**kwargs):
+    kwargs.setdefault("structure",structure())
+    kwargs.setdefault("session",SESSION)
+    return apply_confirmation(*args,**kwargs)
+
+def sample():
+    spot=[25000,25001,25002,25003,25004,25006,25008,25010,25012]
+    f=dict(prices=spot,current_price=spot[-1],feed_ready=True,
+           future_prices=[25050,25057,25065],spot_prices=[25000,25005,25012],
+           cross_prices=[64000,64020])
+    e=Evidence("OBSERVED",10,SOURCE_NS,price=25065,price_delta=2,volume_status="OBSERVED",
+               volume_delta=20,signed_touch_volume_proxy=20,normalized_ofi=.3,
+               book_imbalance=.3,spread=.5,spread_bps=.2,basis=53)
+    return f,Pressure(e,"PERSISTENT","BULLISH",2,volume_expansion=True),dict(positioning="LONG_BUILD_UP",price=25060,sequence=8)
+
+def test_score_independence_and_delivery():
+    f,p,oi=sample()
+    for score in (0,74,100):
+        r=evaluate_confirmation(dict(score=score,eligible=False,features={}),f,p,"NIFTY",oi)
+        assert r["eligible"] and is_confirmed(r)
+        assert EarlyImpulseSignalStore(confirmation_only=True).publish(dict(r,underlying="NIFTY"),now=1)
+        message=alert_text(dict(r,underlying="NIFTY"))
+        assert "CONFIRMED BUY" in message and "Score" not in message and "Grade" not in message
+
+def test_unconfirmed_evidence_rejected_even_at_score_100():
+    f,p,oi=sample()
+    base=dict(score=100,eligible=True,features={})
+    for bad in (None,replace(p,status="BUILDING"),replace(p,volume_expansion=False),replace(p,direction="BEARISH")):
+        assert not evaluate_confirmation(base,f,bad,"NIFTY",oi)["eligible"]
+    assert not evaluate_confirmation(base,f,p,"NIFTY",None)["eligible"]
+    assert not evaluate_confirmation(base,f,p,"NIFTY",dict(oi,positioning="SHORT_BUILD_UP"))["eligible"]
+    assert not evaluate_confirmation(base,dict(f,prices=[25000+i*.1 for i in range(9)],current_price=25000.8),p,"NIFTY",oi)["eligible"]
+    assert not evaluate_confirmation(dict(base,features={"option_confirmation":"SELL"}),f,p,"NIFTY",oi)["eligible"]
+
+def test_distinct_spot_and_future_confirmation():
+    from app.scanner.early_impulse_lifecycle import ImpulseLifecycle
+    f,p,oi=sample()
+    a=evaluate_confirmation(dict(score=0,features={}),f,p,"NIFTY",oi)
+    lifecycle=ImpulseLifecycle(confirmation_only=True)
+    lifecycle.observe_spot(a["entry"])
+    assert not lifecycle.evaluate(a)
+    price=a["entry"]+6
+    lifecycle.observe_spot(price)
+    b=dict(a,entry=price,target_1=price+18,invalidation=price-12)
+    assert not lifecycle.evaluate(b)
+    assert lifecycle.reason=="AWAITING_DISTINCT_FUTURES"
+    assert lifecycle.evaluate(dict(b,pressure_sequence=11))
+
+def test_prior_structure_required_and_target_room():
+    f,p,oi=sample()
+    base=dict(score=100,eligible=True,features={})
+    assert not evaluate_confirmation(base,f,p,"NIFTY",oi,structure=None)["eligible"]
+    assert not evaluate_confirmation(base,f,p,"NIFTY",oi,session="2026-12-14")["eligible"]
+    nearby=structure()
+    nearby["indices"]["NIFTY"]["previous_high"]=25015
+    r=evaluate_confirmation(base,f,p,"NIFTY",oi,structure=nearby)
+    assert r["confirmation_gates"]["prior_structure"] and not r["confirmation_gates"]["target_room"]
+    assert r["prior_structure_evidence"]["room_points"]==3 and not r["eligible"]
+
+def test_banknifty_sell_requires_mirrored_futures_and_support_room():
+    spot=[64024,64022,64020,64018,64016,64012,64008,64004,64000]
+    f=dict(prices=spot,current_price=spot[-1],feed_ready=True,
+           future_prices=[64100,64089,64075],spot_prices=[64024,64012,64000],
+           cross_prices=[25900,25890])
+    e=Evidence("OBSERVED",10,SOURCE_NS,price=64075,price_delta=-2,
+               volume_status="OBSERVED",volume_delta=20,signed_touch_volume_proxy=-20,
+               normalized_ofi=-.3,book_imbalance=-.3,spread=.5,spread_bps=.1,basis=75)
+    p=Pressure(e,"PERSISTENT","BEARISH",2,volume_expansion=True)
+    oi=dict(positioning="SHORT_BUILD_UP",price=64080,sequence=8)
+    context=structure()
+    context["indices"]["BANKNIFTY"]=dict(previous_high=64500,previous_low=63800,
+                                         weekly_high=65000,weekly_low=63500)
+    result=evaluate_confirmation(dict(score=0,eligible=False,features={}),f,p,"BANKNIFTY",oi,structure=context)
+    assert result["eligible"] and result["direction"]=="SELL" and is_confirmed(result)
+    assert result["entry"]==64000 and result["invalidation"]==64024 and result["target_1"]==63964
+    assert "CONFIRMED SELL" in alert_text(dict(result,underlying="BANKNIFTY"))
+    context["indices"]["BANKNIFTY"]["previous_low"]=63995
+    blocked=evaluate_confirmation(dict(score=100,eligible=True,features={}),f,p,"BANKNIFTY",oi,structure=context)
+    assert not blocked["eligible"] and not blocked["confirmation_gates"]["target_room"]
+
+def test_micro_target_geometry_cannot_bypass_store_or_formatter():
+    import pytest
+    f,p,oi=sample()
+    valid=evaluate_confirmation(dict(score=100,features={}),f,p,"NIFTY",oi)
+    assert is_confirmed(valid)
+    for distance in (.95,1.4,2.2,4.0,5.05):
+        forged=dict(valid,underlying="NIFTY",invalidation=valid["entry"]-distance,
+                    target_1=valid["entry"]+distance)
+        assert not is_confirmed(forged)
+        with pytest.raises(ValueError):
+            EarlyImpulseSignalStore(confirmation_only=True).publish(forged,now=1)
+        with pytest.raises(ValueError):
+            alert_text(forged)

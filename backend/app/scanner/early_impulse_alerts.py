@@ -13,10 +13,15 @@ from time import monotonic_ns
 def alert_text(signal: dict) -> str:
     if signal.get("underlying") not in {"NIFTY", "BANKNIFTY"} or signal.get("direction") not in {"BUY", "SELL"}:
         raise ValueError("invalid Early Impulse alert identity")
+    confirmed = signal.get("decision_policy") is not None
+    if confirmed:
+        from .early_impulse_confirmation import is_confirmed
+        if not is_confirmed(signal) or signal.get("stage") == "PRE_IMPULSE_WARNING":
+            raise ValueError("unconfirmed entry")
     if not all(type(signal.get(k)) in (int, float) and isfinite(signal[k])
-               for k in ("score", "entry", "invalidation", "target_1")):
+               for k in (("entry", "invalidation", "target_1") if confirmed else ("score", "entry", "invalidation", "target_1"))):
         raise ValueError("invalid Early Impulse alert numbers")
-    if not 75 <= signal["score"] <= 100:
+    if not confirmed and not 75 <= signal["score"] <= 100:
         raise ValueError("ineligible score")
     observed = signal.get("timestamp") or "-"
     try:
@@ -25,6 +30,15 @@ def alert_text(signal: dict) -> str:
             observed = stamp.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %H:%M:%S.%f")[:-3] + " IST"
     except (TypeError, ValueError):
         pass
+    if confirmed:
+        color = "🟢" if signal["direction"] == "BUY" else "🔴"
+        return (f"{color} EARLY IMPULSE PRO | {signal['underlying']}\n"
+                f"CONFIRMED {signal['direction']} | EARLY ENTRY\n"
+                f"Entry: {signal['entry']:.2f}\n"
+                f"Invalidation: {signal['invalidation']:.2f}\n"
+                f"Projected target: {signal['target_1']:.2f}\n"
+                f"Observed: {observed}\n"
+                "Scanner only. No order placed.")
     warning = signal.get("stage") == "PRE_IMPULSE_WARNING"
     if warning:
         return (f"EARLY IMPULSE PRO | {signal['underlying']}\n"
@@ -47,7 +61,10 @@ def alert_text(signal: dict) -> str:
 class EarlyImpulseAlerts:
     """Single sender thread, bounded memory, no blind retry of ambiguous sends."""
 
-    def __init__(self, notifier: Any, chat_id: str, *, capacity: int = 128):
+    def __init__(self, notifier: Any, chat_id: str, *, capacity: int = 128, confirmation_only=False):
+        if type(confirmation_only) is not bool:
+            raise ValueError("invalid delivery policy")
+        self.confirmation_only = confirmation_only
         self.notifier = notifier
         self.chat_id = chat_id
         self.queue = Queue(maxsize=capacity)
@@ -86,6 +103,8 @@ class EarlyImpulseAlerts:
             if not self.configured or self._stop.is_set() or not self._thread or not self._thread.is_alive():
                 self._increment("disabled")
                 return
+            from .early_impulse_confirmation import validate_delivery_policy
+            validate_delivery_policy(signal, self.confirmation_only)
             message = alert_text(signal)
             queued = monotonic_ns()
             underlying = signal["underlying"]
@@ -182,7 +201,7 @@ class EarlyImpulseAlerts:
 
     def snapshot(self):
         with self._lock:
-            return {**self._counts, "configured": self.configured,
+            return {**self._counts, "confirmation_only": self.confirmation_only, "configured": self.configured,
                     "running": bool(self._thread and self._thread.is_alive()),
                     "pending": self.queue.qsize(), "capacity": self.queue.maxsize,
                     "health_pending": self.health_queue.qsize(), "health_capacity": self.health_queue.maxsize,

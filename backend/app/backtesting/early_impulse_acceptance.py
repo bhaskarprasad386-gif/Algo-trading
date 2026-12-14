@@ -12,7 +12,8 @@ import hashlib
 import json
 import math
 import sqlite3
-from collections import defaultdict
+from collections import defaultdict, Counter
+from app.scanner.early_impulse_structure import validate_structure, source_day
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,58 @@ def _aggregate(reports: list[dict]) -> dict:
             "horizons": horizons}
 
 
+def _quality_aggregate(reports):
+    totals=Counter()
+    failed=Counter()
+    sole=Counter()
+    lead_sum=0.
+    for report in reports:
+        audit=report["quality_audit"]
+        totals.update(audit["counts"])
+        failed.update(audit["failed_gate_counts"])
+        sole.update(audit["sole_failed_gate_counts"])
+        if audit["mean_covered_lead_seconds"] is not None:
+            lead_sum+=audit["mean_covered_lead_seconds"]*audit["counts"]["covered_opportunities"]
+    resolved=totals["target_first"]+totals["stop_first"]
+    covered=totals["covered_opportunities"]
+    return {"counts":dict(totals),
+            "first_touch_rate":totals["target_first"]/resolved if resolved else None,
+            "opportunity_coverage":covered/totals["opportunities"] if totals["opportunities"] else None,
+            "mean_covered_lead_seconds":lead_sum/covered if covered else None,
+            "failed_gate_counts":dict(failed),"sole_failed_gate_counts":dict(sole)}
+
+
+def _paired_review(groups,kind,days):
+    out={}
+    ready=True
+    for partition in ("development","holdout"):
+        for underlying in ("NIFTY","BANKNIFTY"):
+            rows=groups.get((partition,underlying),[])
+            if not rows:
+                ready=False
+                continue
+            baseline=_quality_aggregate([a for a,b in rows])
+            candidate=_quality_aggregate([b for a,b in rows])
+            bc,cc=baseline["counts"],candidate["counts"]
+            comparable=bool(bc.get("opportunities") and cc.get("opportunities")
+                and bc.get("target_first",0)+bc.get("stop_first",0)>0
+                and cc.get("target_first",0)+cc.get("stop_first",0)>0
+                and all(not r["counts"].get("provider_session_history_exhausted")
+                        for pair in rows for r in pair)
+                and all(not r["quality_audit"]["counts"]["path_capacity_censored"]
+                        for pair in rows for r in pair))
+            ready=ready and comparable
+            out[f"{partition}:{underlying}"]={"baseline":baseline,"candidate":candidate,
+                "comparable_nonzero_outcomes":comparable,
+                "missed_move_delta":cc.get("missed_opportunities",0)-bc.get("missed_opportunities",0),
+                "stop_first_delta":cc.get("stop_first",0)-bc.get("stop_first",0)}
+    return {"status":"SYNTHETIC_ONLY" if kind=="synthetic" else
+            "RECORDED_PAIRED_EVIDENCE_FOR_REVIEW" if ready else "INSUFFICIENT_PAIRED_EVIDENCE",
+            "partitions":{k:sorted(v) for k,v in days.items()},
+            "groups":out,"live_accuracy_verified":False,"calibration_accepted":False,
+            "automatic_activation_allowed":False}
+
+
 def replay_manifest(manifest: dict, *, directory: Path) -> dict:
     _require(isinstance(manifest, dict), "manifest must be an object")
     kind = manifest.get("dataset_kind")
@@ -95,6 +148,18 @@ def replay_manifest(manifest: dict, *, directory: Path) -> dict:
     segments = manifest.get("segments")
     _require(isinstance(segments, list) and 0 < len(segments) <= MAX_SEGMENTS,
              "manifest requires 1..256 segments")
+    paired=manifest.get("compare_confirmation_only",False)
+    _require(type(paired) is bool,"invalid comparison mode")
+    audit_points=manifest.get("audit_move_points")
+    audit_horizon=manifest.get("audit_horizon_seconds",180)
+    if paired:
+        _require(type(audit_points) is dict and set(audit_points)=={"NIFTY","BANKNIFTY"}
+            and all(type(v) in (int,float) and math.isfinite(v) and v>0 for v in audit_points.values()),
+            "predeclared audit_move_points required for both indices")
+        _require(type(audit_horizon) in (int,float) and math.isfinite(audit_horizon)
+            and 0<audit_horizon<=3600,"invalid audit horizon")
+    paired_groups=defaultdict(list)
+    partition_days={"development":set(),"holdout":set()}
     verified: dict[Path, tuple[tuple, str]] = {}
     ranges: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
     wall_ranges: dict[str, list[tuple[int, int]]] = defaultdict(list)
@@ -129,6 +194,11 @@ def replay_manifest(manifest: dict, *, directory: Path) -> dict:
         roles, pair = segment.get("roles"), segment.get("option_pair")
         _require(isinstance(roles, dict), "explicit canonical role mapping required")
         _require(pair is None or isinstance(pair, dict), "option_pair must be an explicit object or null")
+        partition=segment.get("partition")
+        structure=None
+        if paired:
+            _require(partition in partition_days,"explicit development/holdout partition required")
+            structure=validate_structure(segment.get("structure_context"))
         first_seq = last_seq = None
         first_wall = last_wall = None
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
@@ -153,8 +223,32 @@ def replay_manifest(manifest: dict, *, directory: Path) -> dict:
                         last_wall = wall if last_wall is None else max(last_wall, wall)
                     yield HistoricalRecord(source, instrument, timeframe, stamp, payload, sequence)
 
+            audit_args={"audit_move_points":audit_points[underlying],
+                        "audit_horizon_seconds":audit_horizon} if paired else {}
             report = replay_early_impulse(rows(), roles=roles, underlying=underlying,
-                                          option_pair=pair, minimum_move_bps=move, dataset_kind=kind)
+                                          option_pair=pair, minimum_move_bps=move, dataset_kind=kind,**audit_args)
+            candidate=None
+            if paired:
+                _require(first_wall is not None and last_wall is not None
+                         and source_day(first_wall)==source_day(last_wall)==structure["for_session"],
+                         "paired replay requires exact single trading-session context")
+                session=structure["for_session"]
+                other="holdout" if partition=="development" else "development"
+                _require(session not in partition_days[other],"development/holdout session leakage")
+                partition_days[partition].add(session)
+                cursor=connection.execute(
+                    "SELECT source,instrument,timeframe,timestamp_ns,payload_json,sequence FROM data_catalog "
+                    "WHERE source=? AND timeframe=? AND sequence BETWEEN ? AND ? ORDER BY sequence",
+                    ("shared-index-runner","tick",start,end))
+                candidate=replay_early_impulse(rows(),roles=roles,underlying=underlying,
+                    option_pair=pair,minimum_move_bps=move,dataset_kind=kind,
+                    confirmation_only=True,structure_context=structure,**audit_args)
+                _require(report["counts"].get("records",0)==candidate["counts"].get("records",0),
+                         "paired record accounting mismatch")
+                left,right=report["quality_audit"]["counts"],candidate["quality_audit"]["counts"]
+                _require(all(left[k]==right[k] for k in ("opportunities","buy_opportunities","sell_opportunities",
+                    "opportunity_censored","opportunity_window_expired")),"paired opportunity accounting mismatch")
+                paired_groups[(partition,underlying)].append((report,candidate))
         _require(_file_identity(path) == file_id, "journal changed during replay")
         _require(first_seq == start and last_seq == end, "requested sequence boundaries missing")
         _require(first_wall is not None and last_wall is not None, "segment has no valid recorded wall clocks")
@@ -172,7 +266,12 @@ def replay_manifest(manifest: dict, *, directory: Path) -> dict:
                         "underlying": underlying, "sequence_range": [start, end], "receive_wall_range_ns": [first_wall, last_wall],
                         "profile": profile, "roles": roles, "replay": report})
         groups[(underlying, profile)].append(report)
+        if paired:
+            results[-1].update(partition=partition,structure_context=structure,candidate_replay=candidate)
 
+    if paired and partition_days["development"] and partition_days["holdout"]:
+        _require(max(partition_days["development"])<min(partition_days["holdout"]),
+                 "holdout sessions must follow development sessions")
     profiles = {f"{u}:{p}": _aggregate(reports) for (u, p), reports in sorted(groups.items())}
     comparable = {
         u: sorted(p for underlying, p in groups if underlying == u and p != "EXACT_ATM_INSUFFICIENT"
@@ -188,6 +287,7 @@ def replay_manifest(manifest: dict, *, directory: Path) -> dict:
         "live_accuracy_verified": False, "calibration_accepted": False,
         "comparable_profiles_with_evaluated_outcomes": common,
         "segments": results, "profiles": profiles,
+        **({"confirmation_comparison":_paired_review(paired_groups,kind,partition_days)} if paired else {}),
         "limitations": ["dataset origin and exact owner/ATM boundaries are operator-supplied",
                         "exact ATM reports mix admitted signals with and without usable option evidence; counts are separate",
                         "no execution, transaction costs or P&L",

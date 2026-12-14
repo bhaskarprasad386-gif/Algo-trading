@@ -11,13 +11,20 @@ from .early_impulse_history_process import HistoryProcess, MAX_RECORDS
 
 class HistoryShadow:
     def __init__(self, *, roles, underlying, epoch, generation, mono, wall,
-                 capacity=256, transport_factory=HistoryProcess, selection=None):
+                 capacity=256, transport_factory=HistoryProcess, selection=None,
+                 confirmation_only=False, structure_context=None):
         if type(capacity) is not int or not 1 <= capacity <= 1024:
             raise ValueError("bounded shadow capacity required")
         self._setup = dict(roles=dict(roles), underlying=underlying, epoch=epoch,
                            generation=generation, mono=mono, wall=wall)
         if selection is not None:
             self._setup["selection"] = dict(selection)
+        if confirmation_only:
+            from .early_impulse_structure import validate_structure,session_matches
+            context=validate_structure(structure_context)
+            if not session_matches(wall,context["for_session"]):
+                raise ValueError("shadow structure session mismatch")
+            self._setup.update(confirmation_only=True,structure_context=context)
         self._factory = transport_factory
         self._capacity = capacity
         self._condition = Condition()
