@@ -691,6 +691,27 @@ class IntegrityProbeTests(unittest.TestCase):
             self.assertTrue(result["observation_complete"], result)
             self.assertFalse(result["production_certified"])
             self.assertEqual(len(result["phase_artifacts"]["baseline"]["sha256"]), 64)
+            # Mixed extended-resource phases cannot certify continuity.
+            docs[1]["samples"][0]["extended_resources"] = None
+            paths[1].write_text(json.dumps(docs[1]))
+            self.assertIn("CROSS_PHASE_RESOURCE_EVIDENCE_MODE", probe.compare_captures(paths, SHA)["failed_checks"])
+            del docs[1]["samples"][0]["extended_resources"]
+            paths[1].write_text(json.dumps(docs[1]))
+            original = copy.deepcopy(docs)
+            for j, doc in enumerate(docs):
+                for i, row in enumerate(doc["samples"]):
+                    ipc = probe.extract(isolated_payload(i))["journal"]["ipc"]
+                    ipc["gauges"]["process_generation"] = 1 if j < 2 else 2
+                    row["snapshot"]["journal"].update(isolated_recorder=True, ipc=ipc)
+                    row["snapshot"]["checks"]["isolated_recorder_ipc"] = True
+                doc["summary"] = probe.summarize(doc["samples"], duration=900, interval=15,
+                    identity_start=identity, identity_end=identity)
+                self.assertTrue(doc["summary"]["observation_complete"], doc["summary"]["failed_checks"])
+                paths[j].write_text(json.dumps(doc))
+            self.assertIn("CROSS_PHASE_IPC_GENERATION", probe.compare_captures(paths, SHA)["failed_checks"])
+            docs = original
+            for j, doc in enumerate(docs):
+                paths[j].write_text(json.dumps(doc))
             docs[2]["identity_start"]["main_pid"] = 4
             docs[2]["identity_end"]["main_pid"] = 4
             paths[2].write_text(json.dumps(docs[2]))
