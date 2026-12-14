@@ -193,3 +193,43 @@ def test_major_resistance_sell_mirrors_support_and_rejects_nearby_target():
     context["indices"]["BANKNIFTY"]["previous_low"]=63970
     blocked=evaluate_confirmation(dict(score=None,features={}),f,p,"BANKNIFTY",oi,structure=context)
     assert not blocked["eligible"] and not blocked["confirmation_gates"]["target_room"]
+
+
+def test_directional_flow_conflicts_block_both_paths_even_with_positive_current_ofi():
+    f,p,oi=sample()
+    base=dict(score=None,features={})
+    assert evaluate_confirmation(base,f,p,"NIFTY",oi)["eligible"]
+    for bad,reason in (
+        (replace(p,flow_ema=-.1),"FLOW_EMA"),
+        (replace(p,touch_volume_bias=-.1),"TOUCH_VOLUME_BIAS"),
+        (replace(p,evidence=replace(p.evidence,microprice_displacement=-.1)),"MICROPRICE"),
+        (replace(p,exhaustion_proxy="BULLISH"),"DIRECTIONAL_EXHAUSTION"),
+        (replace(p,absorption_proxy="BEARISH"),"OPPOSING_ABSORPTION"),
+    ):
+        r=evaluate_confirmation(base,f,bad,"NIFTY",oi)
+        assert not r["eligible"] and not r["confirmation_gates"]["pressure"]
+        assert reason in r["futures_release_quality"]["conflicts"]
+    # A decelerating but still supportive flow must not be mistaken for exhaustion.
+    assert evaluate_confirmation(base,f,replace(p,flow_ema=.3,flow_acceleration=-.02),
+                                 "NIFTY",oi)["eligible"]
+
+
+def test_extended_range_breakout_cannot_chase_large_jump():
+    from app.scanner.early_impulse_confirmation import directional_regime
+    prior=[25000,25001,25002,25003,25004,25005,25006,25007]
+    normal=directional_regime(prior+[25010,25014],1,10.)
+    assert normal["accepted"] and normal["no_chase"]
+    late=directional_regime(prior+[25010,25026],1,10.)
+    assert late["state"]=="EXTENDED_BREAKOUT" and not late["accepted"]
+    mirror=directional_regime([64000-2*(x-25000) for x in prior+[25010,25026]],-1,20.)
+    assert mirror["state"]=="EXTENDED_BREAKOUT" and not mirror["accepted"]
+
+
+def test_sell_pressure_quality_is_directional_not_absolute():
+    from app.scanner.early_impulse_confirmation import futures_release_quality
+    _,p,_=sample()
+    bearish=replace(p,direction="BEARISH",flow_ema=-.3,touch_volume_bias=-.2,
+                    evidence=replace(p.evidence,microprice_displacement=-.1))
+    assert futures_release_quality(bearish,-1)["accepted"]
+    assert not futures_release_quality(replace(bearish,flow_ema=.2),-1)["accepted"]
+    assert not futures_release_quality(replace(bearish,exhaustion_proxy="BEARISH"),-1)["accepted"]
