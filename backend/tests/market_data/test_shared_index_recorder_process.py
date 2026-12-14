@@ -944,3 +944,32 @@ def test_recovery_cannot_overlap_fault_notification_on_non_owner_thread(tmp_path
         release.set()
         thread.join(2)
         proxy.close()
+
+
+def test_recorder_status_age_distinguishes_ack_and_validated_status(tmp_path, monkeypatch):
+    import app.market_data.shared_index_recorder_process as module
+    proxy = _new(tmp_path)
+    clock = [100.]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    try:
+        assert proxy.recorder_snapshot()["status_age_seconds"] is None
+        with proxy._condition:
+            proxy._apply_status_locked(({"recorder": {"running": True, "failed": False}}, None))
+            proxy._last_reply = 104.
+        clock[0] = 105.
+        state = proxy.recorder_snapshot()
+        assert state["status_age_seconds"] == 5.
+        assert state["ipc_last_reply_age_seconds"] == 1.
+        assert state["ipc_worker_alive"] is False
+        assert state["ipc_deadline_watchdog_alive"] is False
+        with proxy._condition:
+            with pytest.raises(RuntimeError, match="invalid durable recorder status"):
+                proxy._apply_status_locked(({}, None))
+        assert proxy.recorder_snapshot()["status_age_seconds"] == 5.
+        with proxy._condition:
+            proxy._apply_status_locked(({"recorder": {"running": True, "failed": False}}, None))
+        assert proxy.recorder_snapshot()["status_age_seconds"] == 0.
+    finally:
+        # No child was spawned; avoid manufacturing a live deadline.
+        proxy._last_reply = 0.
+        proxy.close()
