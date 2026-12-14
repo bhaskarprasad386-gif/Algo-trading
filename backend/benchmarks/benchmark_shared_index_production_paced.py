@@ -549,6 +549,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                         round(recorder["spool_appended"] / recorder["append_fsync_count"], 3)
                         if recorder["append_fsync_count"] and "spool_appended" in recorder else None),
                     "append_max_group_frames": recorder.get("max_spool_append_batch_size"),
+                    "append_pressure_collection_batches": recorder.get("append_pressure_collection_batches", 0),
+                    "append_pressure_collection_records": recorder.get("append_pressure_collection_records", 0),
                     "replay_read_pages": recorder["replay_pages_read"],
                     "replay_read_max_ms": round(recorder["replay_read_max_ns"] / 1e6, 3),
                     "replay_isolation": recorder["spool"]["replay_isolation"],
@@ -630,7 +632,15 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 assert api_worker.is_alive()
                 with api_counters.get_lock():
                     served, full_roster, unavailable, live, pause_requests, budget_timeouts = list(api_counters)
-                assert served >= max(20, int(seconds*50)), "insufficient API pressure"
+                if served < max(20, int(seconds*50)):
+                    print("API_PRESSURE_FAILURE_EVIDENCE=" + json.dumps({
+                        "served": served, "required": max(20, int(seconds*50)),
+                        "complete_roster": full_roster, "unavailable": unavailable,
+                        "liveness": live, "pause_requests": pause_requests,
+                        "budget_timeouts": budget_timeouts, "producer_pacing": pacing,
+                        "host_pressure": host_pressure, "lanes": report["lanes"],
+                    }, sort_keys=True), flush=True)
+                    raise AssertionError("insufficient API pressure")
                 report["api_pressure"] = {"processes": 1, "successful_requests": served,
                                           "complete_roster_responses": full_roster,
                                           "unavailable_responses": unavailable, "liveness_success": live,
