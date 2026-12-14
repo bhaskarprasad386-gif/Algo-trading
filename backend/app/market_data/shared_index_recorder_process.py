@@ -215,6 +215,7 @@ class SharedIndexRecorderProcess:
         self._snapshot = {}
         self._manifest = None
         self._last_reply = 0.
+        self._last_status_reply = None
         self._ipc_phase = "NOT_STARTED"
         self._last_fence_evidence = None
         self._generation = 0
@@ -324,6 +325,7 @@ class SharedIndexRecorderProcess:
             raise RuntimeError("invalid durable recorder status")
         self._snapshot = snapshot
         self._manifest = manifest
+        self._last_status_reply = monotonic()
         if snapshot["recorder"].get("failed") or snapshot["recorder"].get("running") is not True:
             self._fence_locked(str(snapshot["recorder"].get("error") or "child recorder not running"))
 
@@ -534,6 +536,7 @@ class SharedIndexRecorderProcess:
             self._snapshot = {}
             self._manifest = None
             self._last_reply = 0.
+            self._last_status_reply = None
             self._ipc_phase = "STARTING"
             self._pipe = parent
             self._process = process
@@ -695,7 +698,11 @@ class SharedIndexRecorderProcess:
                                                if oldest is not None else None),
             "ipc_oldest_ack_budget_remaining_ms": (round(max(0., oldest["deadline"] - now) * 1000, 3)
                                                     if oldest is not None else None),
-            "status_age_seconds": max(0., monotonic() - self._last_reply) if self._last_reply else None,
+            # A durable ACK may precede its status sample. Keep separate clocks.
+            "status_age_seconds": max(0., now - self._last_status_reply) if self._last_status_reply is not None else None,
+            "ipc_last_reply_age_seconds": max(0., now - self._last_reply) if self._last_reply else None,
+            "ipc_worker_alive": bool(self._io and self._io.is_alive()),
+            "ipc_deadline_watchdog_alive": bool(self._watchdog and self._watchdog.is_alive()),
             "ipc_phase": self._ipc_phase,
             "last_fence_evidence": self._last_fence_evidence,
         }
