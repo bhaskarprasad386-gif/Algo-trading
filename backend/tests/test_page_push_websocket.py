@@ -890,3 +890,43 @@ def test_page_enrichment_runs_on_writer_and_preserves_original_sample(monkeypatc
     assert calls and calls[0] != caller
     assert writes == [{"sampled_at_ms": 123, "diagnostic": "ready"}]
 
+
+
+def test_page_push_persist_exception_fences_delta_and_retries_marker():
+    from threading import Event
+    first_delta = Event()
+    first_marker = Event()
+    marker_ok = Event()
+    calls = []
+
+    def persist(page, event, data):
+        calls.append((page, event, data))
+        if event == "PATCH":
+            first_delta.set()
+            raise OSError("injected write failure")
+        first_marker.set()
+        if not marker_ok.is_set():
+            raise OSError("injected marker failure")
+        return True
+
+    publisher = push._PagePushPublisher(persist, capacity=2)
+    try:
+        assert publisher.publish("iv-skew-flip", "PATCH", {"x": 1})
+        assert first_delta.wait(2)
+        assert first_marker.wait(2)
+        assert publisher.snapshot()["pending_resync_pages"] == ["iv-skew-flip"]
+        assert not publisher.publish("iv-skew-flip", "PATCH", {"x": 2})
+        assert publisher.snapshot()["worker_alive"]
+        marker_ok.set()
+        publisher.close(timeout_seconds=3)
+        snapshot = publisher.snapshot()
+        assert snapshot["pending_resync_pages"] == []
+        assert snapshot["persistence_failures"] >= 1
+        assert 1 <= snapshot["queue_high_watermark"] <= 2
+        assert snapshot["max_persistence_ms"] >= snapshot["last_persistence_ms"] >= 0
+        assert snapshot["max_serialization_ms"] >= snapshot["last_serialization_ms"] >= 0
+        assert sum(event == "PATCH" for _, event, _ in calls) == 1
+        assert sum(event == "SNAPSHOT" for _, event, _ in calls) >= 2
+    finally:
+        marker_ok.set()
+        publisher.close(timeout_seconds=3)
