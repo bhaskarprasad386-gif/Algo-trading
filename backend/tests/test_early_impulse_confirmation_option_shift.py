@@ -56,3 +56,61 @@ def test_premium_conflict_vetoes_futures_buy_but_unavailable_is_not_confirmation
     assert not result["eligible"] and not result["confirmation_gates"]["options"]
     base["features"]["option_premium_shift"]={"state":"UNAVAILABLE","direction":None}
     assert evaluate_confirmation(base,f,p,"NIFTY",oi)["eligible"]
+
+
+from app.scanner.early_impulse_option_breadth import option_breadth
+
+def rows(strikes=(24950,25000,25050),bull=True):
+    result=[]
+    for strike in strikes:
+        for side, row in pair(bull).items():
+            row.update(strike=strike,key=f"{strike}:{side}")
+            row["ask"]=row["bid"]+.2
+            row["premium_interval"]["ask"]=row["premium_interval"]["bid"]+.2
+            result.append(row)
+    return result
+
+def audit(r,**kwargs):
+    args=dict(underlying="NIFTY",atm=25000,expiry="2026-12-17",
+              session=SESSION,epoch=1,generation=1)
+    args.update(kwargs)
+    return option_breadth(r,**args)
+
+def test_independent_three_strike_participation_and_mirror():
+    for bull,direction in ((True,"BUY"),(False,"SELL")):
+        r=audit(rows(bull=bull))
+        assert r["state"]=="DIRECTIONAL" and r["direction"]==direction
+        assert r["valid_pairs"]==3 and r["expected_pairs"]==13
+        assert len(r["buy_strikes"] if bull else r["sell_strikes"])==3
+
+def test_atm_only_is_not_breadth_and_mixed_is_not_confirmation():
+    assert audit(rows((25000,)))["state"]=="INSUFFICIENT_PARTICIPATION"
+    assert audit(rows()+rows((25100,),False))["state"]=="MIXED"
+    assert audit(rows((24900,24950,25050)))["direction"] is None
+
+def test_wrong_expiry_generation_and_outside_window_are_not_votes():
+    extra=rows((25100,))
+    for r in extra:
+        r["expiry"]="2026-12-24"
+    assert audit(rows((25000,24950))+extra)["direction"] is None
+    extra=rows((25100,))
+    for r in extra:
+        r["consumer_generation"]=2
+    assert audit(rows((25000,24950))+extra)["direction"] is None
+    assert audit(rows((25000,24950,25350)))["direction"] is None
+
+def test_duplicate_and_nonoverlap_fail_closed():
+    data=rows()
+    assert audit(data+[deepcopy(data[0])])["state"]=="AMBIGUOUS_WINDOW"
+    for r in data[-2:]:
+        r["premium_interval"]["source_ns"]+=3_000_000_000
+        r["exchange_timestamp_ns"]+=3_000_000_000
+    assert audit(data)["state"]=="NON_OVERLAPPING_INTERVALS"
+
+def test_banknifty_monthly_window():
+    data=rows((25000,24950,25050))
+    for r in data:
+        r.update(underlying="BANKNIFTY",expiry_type="MONTHLY",
+                 strike=64000+2*(r["strike"]-25000))
+    r=audit(data,underlying="BANKNIFTY",atm=64000)
+    assert r["direction"]=="BUY" and r["expected_pairs"]==11
