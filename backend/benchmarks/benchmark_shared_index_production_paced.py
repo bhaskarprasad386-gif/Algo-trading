@@ -65,6 +65,40 @@ def percentile(values, q):
     return round(sorted(values)[int((len(values) - 1) * q)], 3)
 
 
+def producer_pacing_evidence(samples, interval_seconds):
+    """Producer schedule delay is distinct from enqueue-to-publication latency."""
+    if not samples:
+        return {"sample_count": 0}
+    lateness_ms = [max(0., (actual - scheduled) * 1000) for scheduled, actual in samples]
+    return {
+        "sample_count": len(samples),
+        "scheduled_interval_ms": round(interval_seconds * 1000, 3),
+        "schedule_lag_p95_ms": percentile(lateness_ms, .95),
+        "schedule_lag_p99_ms": percentile(lateness_ms, .99),
+        "schedule_lag_max_ms": max(lateness_ms),
+        "more_than_one_interval_late": sum(lag > interval_seconds * 1000 for lag in lateness_ms),
+        "actual_producer_span_seconds": round(samples[-1][1] - samples[0][1], 6),
+    }
+
+
+def host_pressure_evidence():
+    """Optional Linux host PSI observation; never substitute zero for missing data."""
+    result = {}
+    for resource in ("cpu", "io", "memory"):
+        try:
+            rows = Path("/proc/pressure", resource).read_text().splitlines()
+            some = next(row for row in rows if row.startswith("some "))
+            fields = dict(field.split("=", 1) for field in some.split()[1:])
+            total = int(fields["total"])
+            avg10 = float(fields["avg10"])
+            if total < 0 or not isfinite(avg10) or not 0 <= avg10 <= 100:
+                raise ValueError("invalid PSI")
+            result[resource] = {"avg10": avg10, "total_us": total}
+        except (OSError, ValueError, KeyError, StopIteration):
+            result[resource] = None
+    return result
+
+
 def paired_tail_evidence(samples, budget_ms):
     """Post-drain attribution for the exact events in the total-latency tail.
 
@@ -333,13 +367,16 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         targets = {lane: int(rate * fraction * seconds)
                    for lane, fraction in (("spot", .05), ("futures", .10), ("options", .85))}
         expected = sum(targets.values())
+        producer_pacing = {lane: [] for lane in targets}
 
         def produce(lane, count):
             try:
                 for i in range(count):
-                    remaining = start + i * seconds / count - monotonic()
+                    scheduled = start + i * seconds / count
+                    remaining = scheduled - monotonic()
                     if remaining > 0:
                         sleep(remaining)
+                    producer_pacing[lane].append((scheduled, monotonic()))
                     tick = record(lane, i)
                     if coarse_source_time:
                         stamp = tick.timestamp_ns // 1_000_000_000 * 1_000_000_000
@@ -406,6 +443,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     if not api_ready.wait(30):
                         raise RuntimeError("projection API pressure worker did not start")
                 start = monotonic() + .1
+            pressure_before = host_pressure_evidence()
             for thread in threads:
                 thread.start()
             for thread in threads:
@@ -416,6 +454,11 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             # this unique-event benchmark. Do not spend the full catch-up
             # deadline waiting for an impossible expected count. Preserve
             # the failure gate and report counters observed at this instant.
+            pressure_after = host_pressure_evidence()
+            pacing = {lane: producer_pacing_evidence(producer_pacing[lane], seconds / count)
+                      for lane, count in targets.items() if count}
+            host_pressure = {"scope": "LINUX_HOST_WIDE_NOT_CAUSAL_ATTRIBUTION",
+                             "before": pressure_before, "after_producers": pressure_after}
             rejected_total = sum(rejected.values())
             if rejected_total or not wait_for(lambda: state.snapshot()["accepted_ticks"] == expected):
                 lane_info = transport.snapshot()["lanes"]
@@ -426,6 +469,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "result": "FAIL", "reason": "INGRESS_REJECTED" if rejected_total else "LIVE_DRAIN_TIMEOUT",
                     "expected": expected, "accepted": sum(accepted.values()), "rejected": rejected_total,
                     "state_ticks": state.snapshot()["accepted_ticks"],
+                    "producer_pacing": pacing, "host_pressure": host_pressure,
                     "durable_committed_at_observation": recorder_status.get("sqlite_committed"),
                     "recorder_process": recorder_process, "continuation_admission": continuation_admission,
                     "microbatch_admission": microbatch_admission, "segmented_spool": segmented_spool,
@@ -475,6 +519,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             recorder = journal.recorder_snapshot()
             report = {
                 "tick_rate": rate, "duration_seconds": seconds, "expected": expected,
+                "producer_pacing": pacing, "host_pressure": host_pressure,
                 "cpu_affinity_count": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                 "accepted": sum(accepted.values()), "rejected": sum(rejected.values()),
                 "healthy_consumer_delivered": len(fast), "durable_committed": expected,
