@@ -231,6 +231,7 @@ class SharedIndexRecorderProcess:
             "ipc_cancelled_before_send": 0, "ipc_uncertain": 0,
             "ipc_batches": 0, "ipc_max_batch": 0, "ipc_queue_highwater": 0,
             "ipc_ack_timeouts": 0,
+            "ipc_watchdog_wakes": 0, "ipc_watchdog_max_lateness_ns": 0,
             "ipc_submission_groups": 0, "ipc_max_submission_group": 0,
             "ipc_collection_exit_ready": 0, "ipc_collection_exit_closing": 0,
             "ipc_collection_exit_deadline_headroom": 0,
@@ -342,8 +343,14 @@ class SharedIndexRecorderProcess:
     def _watch_deadlines(self) -> None:
         # Startup already has its own deadline; ready is also set on fencing.
         self._ready.wait()
+        scheduled_deadline = None
         while not self._watchdog_stop.is_set():
             with self._receipt_guard():
+                if scheduled_deadline is not None:
+                    self._metrics["ipc_watchdog_wakes"] += 1
+                    self._metrics["ipc_watchdog_max_lateness_ns"] = max(
+                        self._metrics["ipc_watchdog_max_lateness_ns"],
+                        int(max(0., monotonic() - scheduled_deadline) * 1e9))
                 if self._failed or (self._closing and not self._pending and not self._active):
                     return
                 self._check_locked(check_process=False)
@@ -358,6 +365,7 @@ class SharedIndexRecorderProcess:
                 # earlier than the previous reply's deadline. Thus a sleeping
                 # watchdog may wake early, never late due to a newer admission.
                 # Fencing/retirement interrupts the wait without per-tick wakes.
+                scheduled_deadline = deadline
                 remaining = max(0., deadline - monotonic())
             if self._watchdog_stop.wait(remaining):
                 return

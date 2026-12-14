@@ -6,6 +6,7 @@ on:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_recorder_fault_recovery.py"
       - "backend/benchmarks/benchmark_shared_index_external_replay.py"
       - "backend/app/backtesting/market_data_replay.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
@@ -143,6 +144,7 @@ on:
       - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_recorder_fault_recovery.py"
       - "backend/benchmarks/benchmark_shared_index_external_replay.py"
       - "backend/app/backtesting/market_data_replay.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
@@ -492,6 +494,15 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run isolated recorder crash and durable recovery smoke
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
+        timeout-minutes: 5
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python -m py_compile benchmarks/benchmark_recorder_fault_recovery.py
+          python benchmarks/benchmark_recorder_fault_recovery.py --cycles 3 --normal-per-cycle 128 --hog-workers 2 --segmented-spool
       - name: Run spawned Model IV process benchmark
         id: spawned_model_iv
         # Collect independent model evidence after recorder performance failure.
