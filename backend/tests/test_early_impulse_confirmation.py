@@ -233,3 +233,41 @@ def test_sell_pressure_quality_is_directional_not_absolute():
     assert futures_release_quality(bearish,-1)["accepted"]
     assert not futures_release_quality(replace(bearish,flow_ema=.2),-1)["accepted"]
     assert not futures_release_quality(replace(bearish,exhaustion_proxy="BEARISH"),-1)["accepted"]
+
+
+def test_release_that_moves_too_far_while_awaiting_confirmation_resets():
+    from app.scanner.early_impulse_lifecycle import ImpulseLifecycle
+    from app.scanner.early_impulse_publication_state import export_lifecycle_state,restore_lifecycle_state
+    f,p,oi=sample()
+    first=evaluate_confirmation(dict(score=None,features={}),f,p,"NIFTY",oi)
+    assert first["eligible"]
+    life=ImpulseLifecycle(confirmation_only=True)
+    life.bind("SPOT")
+    life.observe_spot(first["entry"])
+    assert not life.evaluate(first)
+    price=first["entry"]+11
+    late=dict(first,entry=price,invalidation=price-12,target_1=price+18,pressure_sequence=11)
+    life.observe_spot(price)
+    assert not life.evaluate(late)
+    assert life.reason=="RELEASE_EXTENDED_RESET" and life.candidate is None
+    recovered=restore_lifecycle_state(export_lifecycle_state(life),expected_identity="SPOT",confirmation_only=True)
+    assert recovered.reason=="RELEASE_EXTENDED_RESET"
+    assert not recovered.evaluate(late)
+    assert recovered.reason=="AWAITING_DIRECTION_CONFIRMATION"
+    assert not recovered.evaluate(late)
+    assert recovered.reason=="AWAITING_DISTINCT_SPOT"
+
+
+def test_release_with_small_progress_and_new_futures_sequence_can_enter():
+    from app.scanner.early_impulse_lifecycle import ImpulseLifecycle
+    f,p,oi=sample()
+    first=evaluate_confirmation(dict(score=None,features={}),f,p,"NIFTY",oi)
+    life=ImpulseLifecycle(confirmation_only=True)
+    life.observe_spot(first["entry"])
+    assert not life.evaluate(first)
+    price=first["entry"]+5
+    life.observe_spot(price)
+    next_result=dict(first,entry=price,invalidation=price-12,target_1=price+18)
+    assert not life.evaluate(next_result)
+    assert life.reason=="AWAITING_DISTINCT_FUTURES"
+    assert life.evaluate(dict(next_result,pressure_sequence=11))
