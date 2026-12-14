@@ -133,3 +133,16 @@ def test_range_escape_requires_two_distinct_prices_not_duplicate_ticks():
     mirrored=directional_regime([64000-2*(x-25000) for x in prior+[25011,25014]],-1,20.)
     assert mirrored["accepted"]
     assert not directional_regime([64000-2*(x-25000) for x in prior+[25014]*12],-1,20.)["accepted"]
+
+
+def test_explicit_live_confirmation_policy_cannot_be_downgraded_by_legacy_env(monkeypatch):
+    from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
+    monkeypatch.setenv("EARLY_IMPULSE_CONFIRMATION_ONLY","0")
+    monkeypatch.setenv("EARLY_IMPULSE_EARLY_WARNINGS","1")
+    runtime=EarlyImpulseAutoRuntime(object(),confirmation_only=True)
+    assert runtime._structure_reader is not None
+    for adapter in runtime.adapters.values():
+        assert adapter._confirmation_only is True
+        assert adapter._early_warnings is False
+        assert adapter.signal_runner._confirmation_only is True
+        assert adapter.signal_runner.store.confirmation_only is True
