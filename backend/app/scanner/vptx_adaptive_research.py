@@ -6,7 +6,9 @@ from app.scanner.vptx_adaptive_geometry import calibrate_geometry
 from app.scanner.vptx_quote_research import POLICY, quote_anticipation
 from app.scanner.vptx_corridor_research import POLICY as CORRIDOR_POLICY, annotate as annotate_corridor
 
-POLICIES = ("adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", POLICY, CORRIDOR_POLICY)
+from app.scanner.vptx_sparse_research import POLICY as SPARSE_POLICY, sparse_candidates
+
+POLICIES = (SPARSE_POLICY, "adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", POLICY, CORRIDOR_POLICY)
 LONG_SLOW = 90
 LONG_FAST = 12
 LONG_CONTEXT = 150
@@ -95,6 +97,8 @@ def independent_geometry(c):
 def research_candidates(ticks, policy, *, calibrator=calibrate_geometry):
     if policy not in POLICIES:
         raise ValueError("unknown VPT-X research policy")
+    if policy == SPARSE_POLICY:
+        return sparse_candidates(ticks)
     if policy == "adaptive_flow":
         return early_candidates(ticks, micro_ticks=adaptive_micro_count(ticks), calibrator=calibrator)
     baseline = early_candidates(ticks, calibrator=calibrator)
