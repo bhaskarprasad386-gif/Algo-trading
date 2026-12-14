@@ -122,3 +122,15 @@ rejected as extended. A major-level reversal requires positive observed local
 range room sufficient for the projected target; an already passed range edge
 cannot substitute for room. These are bounded provisional research rules;
 they are not a guaranteed estimate of remaining market movement.
+
+
+## Release timing and independent lead measurement
+The confirmation lifecycle still requires new distinct spot and futures
+observations. Candidate progress beyond one noise floor before publication
+resets the candidate without issuing an immediate entry; the existing
+minimum half-noise-floor progress and new futures sequence remain required.
+This is an observation/price-geometry rule, not a waiting timer or age cutoff.
+The new reset reason is recognized by checkpoint restoration. Replay reports
+exclusive lead buckets under 10 seconds, 10–60 seconds, and over 60 seconds
+relative to independent excursion threshold crossing. They measure coverage
+timing, not true move onset, execution latency, or a guaranteed prediction.
