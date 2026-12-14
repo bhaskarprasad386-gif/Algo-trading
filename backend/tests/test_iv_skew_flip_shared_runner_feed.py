@@ -760,3 +760,65 @@ def test_signal_inputs_discards_capture_if_attachment_retires_during_read(monkey
     monkeypatch.setattr(runner.state, "latest_records_for_tokens", retired)
     coverage, quotes = adapter.signal_inputs(now_ns=now)
     assert coverage["available_contracts"]==0 and quotes==()
+
+
+def test_delayed_durable_oi_cannot_rewind_price_only_latest_quote():
+    """Keep delayed observations for history, but never rewind current OI."""
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+
+    now = time_ns()
+    universe = make_universe()
+    contract = universe.contracts[0]
+    records = make_records(universe, now)
+    for row in records:
+        if row.get("token") == contract.token:
+            row["oi"] = None
+    runner = FakeSharedRunner(records, make_descriptors(universe))
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="BANKNIFTY_MONTHLY", clock_ns=lambda: now)
+    adapter.start(universe)
+    try:
+        def record(stamp, oi):
+            return MarketDataRecord(
+                instrument=InstrumentKey("NFO", "NFO", contract.token),
+                symbol=contract.symbol, instrument_type=InstrumentType.OPTION,
+                timestamp_ns=stamp, exchange_timestamp_ns=stamp, ltp=120.0,
+                oi=oi, underlying=universe.underlying, expiry=universe.expiry,
+                strike=contract.strike, option_type=OptionType(contract.option_type),
+                lot_size=contract.lot_size)
+        newer = record(now - 1_000_000_000, 12000)
+        older = record(now - 2_000_000_000, 9000)
+        for event in (newer, older, older):
+            adapter._on_durable_record(event, universe, adapter._attachment_generation)
+        quote = next(q for q in adapter.latest_quotes() if q.token == contract.token)
+        assert quote.timestamp_ns == now
+        assert quote.oi == 12000
+        assert quote.oi_timestamp_ns == newer.timestamp_ns
+        assert len(adapter._event_history) == 2
+        assert {q.timestamp_ns for q in adapter._event_history} == {newer.timestamp_ns, older.timestamp_ns}
+    finally:
+        adapter.stop()
+
+
+def test_projection_sampling_uses_latest_quotes_without_copying_full_history(monkeypatch):
+    now = time_ns()
+    universe = make_universe()
+    runner = FakeSharedRunner(make_records(universe, now), make_descriptors(universe))
+    registrations = []
+    runner.register_durable_consumer = lambda *args, **kwargs: None
+    runner.register_durable_projection_consumer = lambda *args, **kwargs: registrations.append(args)
+    runner.unregister_consumer = lambda *args, **kwargs: True
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="BANKNIFTY_MONTHLY", journal=object(),
+        clock_ns=lambda: now)
+    adapter.start(universe)
+    try:
+        assert len(registrations) == 1
+        expected = adapter.latest_quotes()
+        assert len(expected) == 22
+        def reject_history():
+            raise AssertionError("projection sampling copied full history")
+        monkeypatch.setattr(adapter, "observation_history", reject_history)
+        assert adapter.sampling_observations() == expected
+    finally:
+        adapter.stop()
