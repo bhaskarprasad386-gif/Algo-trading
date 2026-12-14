@@ -43,19 +43,55 @@ def directional_regime(prices, sign, noise):
     clearance = sign*(rows[-1]-boundary)
     # A trivial marginal new high/low is not the first accepted breakout.
     # Require meaningful clearance on BOTH prices, not only the final jump.
+    # Avoid chasing a jump already far beyond its observed range boundary.
+    # This is a provisional geometry limit, not an estimate of future return.
+    no_chase = clearance <= noise
     accepted = (displacement >= noise and first_clearance >= .15*noise
-                and clearance >= .25*noise
+                and clearance >= .25*noise and no_chase
                 and sign*(rows[-1]-rows[-2]) > 0)
     trend = efficiency >= .55 and tail_efficiency >= .65
     expansion = prior_width <= 2*noise and tail_efficiency >= .65
     state = ("TRENDING" if trend else "RANGE_EXPANSION" if expansion else "SIDEWAYS") if accepted else (
+        "EXTENDED_BREAKOUT" if not no_chase else
         "BREAKOUT_UNCONFIRMED" if clearance > 0 else "SIDEWAYS")
     return {"state": state, "accepted": bool(accepted and (trend or expansion)),
             "distinct_prices": len(rows), "prior_boundary": boundary,
             "prior_range_points": prior_width, "clearance_points": clearance,
-            "first_clearance_points": first_clearance,
+            "first_clearance_points": first_clearance, "no_chase": no_chase,
             "directional_efficiency": efficiency, "recent_directional_efficiency": tail_efficiency,
             "displacement_points": displacement}
+
+
+def futures_release_quality(pressure, sign):
+    """Veto explicitly conflicting flow; absent optional proxies are not proof.
+
+    The mandatory price, volume, OFI and book gates remain independent.
+    Acceleration alone is not a veto: sustained positive flow may decelerate.
+    """
+    if not isinstance(pressure, Pressure) or sign not in (-1, 1):
+        return {"accepted": False, "conflicts": ["DIRECTION_UNAVAILABLE"]}
+    e = pressure.evidence
+    if e is None:
+        return {"accepted": False, "conflicts": ["EVIDENCE_UNAVAILABLE"]}
+    side = "BULLISH" if sign > 0 else "BEARISH"
+    opposite = "BEARISH" if sign > 0 else "BULLISH"
+    conflicts = []
+    for name, value in (("FLOW_EMA", pressure.flow_ema),
+                        ("TOUCH_VOLUME_BIAS", pressure.touch_volume_bias),
+                        ("MICROPRICE", e.microprice_displacement)):
+        if value is not None and (not num(value) or sign*value < 0):
+            conflicts.append(name)
+    if pressure.exhaustion_proxy == side:
+        conflicts.append("DIRECTIONAL_EXHAUSTION")
+    if pressure.absorption_proxy == opposite:
+        conflicts.append("OPPOSING_ABSORPTION")
+    if pressure.price_flow_divergence is True:
+        conflicts.append("PRICE_FLOW_DIVERGENCE")
+    return {"accepted": not conflicts, "conflicts": conflicts,
+            "flow_acceleration": pressure.flow_acceleration,
+            "touch_volume_bias": pressure.touch_volume_bias,
+            "exhaustion_proxy": pressure.exhaustion_proxy,
+            "absorption_proxy": pressure.absorption_proxy}
 
 
 def major_level_release(prices, sign, noise, context, underlying, session, pressure):
@@ -156,10 +192,11 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
     s = 1 if d == "BUY" else -1 if d == "SELL" else 0
     g["data"] = bool(floor and len(spot)>=8 and num(current) and current==spot[-1] and f.get("feed_ready") is True)
     e = p.evidence if isinstance(p,Pressure) else None
+    quality = futures_release_quality(p, s)
     if e is not None and s:
         g["pressure"] = bool(p.status=="PERSISTENT" and p.persistence>=2 and num(e.price_delta)
             and s*e.price_delta>0 and num(e.normalized_ofi) and s*e.normalized_ofi>=.1
-            and num(e.book_imbalance) and s*e.book_imbalance>=.1 and p.price_flow_divergence is not True)
+            and num(e.book_imbalance) and s*e.book_imbalance>=.1 and quality["accepted"])
         g["volume"] = bool(e.volume_status=="OBSERVED" and num(e.volume_delta) and e.volume_delta>0
             and num(e.signed_touch_volume_proxy) and s*e.signed_touch_volume_proxy>0 and p.volume_expansion is True)
         g["spread"] = bool(num(e.spread) and e.spread>0 and num(e.spread_bps)
@@ -197,14 +234,15 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
         g["target_room"]=bool(room and room["target_room_ok"])
         if level_release["accepted"] and not regime["accepted"]:
             local_room = level_release["local_room_points"]
-            if local_room is not None:
-                g["target_room"] = g["target_room"] and local_room >= s*(target-current)
+            g["target_room"] = (g["target_room"] and local_room is not None
+                                and local_room >= s*(target-current))
     eligible=all(g.values())
     return {**result,"underlying":underlying,"decision_policy":POLICY,"direction":d,"confirmation_gates":g,
             "pressure_sequence": e.sequence if e is not None else None,
             "prior_structure_evidence":room,
             "regime_evidence":regime,
             "major_level_evidence":level_release,
+            "futures_release_quality":quality,
             "setup_kind":("RANGE_BREAKOUT" if regime["accepted"] else
                           "MAJOR_LEVEL_REVERSAL" if level_release["accepted"] else "WAIT"),
             "futures_confirmation_evidence":{
