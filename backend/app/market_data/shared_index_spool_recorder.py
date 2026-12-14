@@ -55,6 +55,9 @@ class SharedIndexSpoolRecorder:
     # the fsynced spool until the existing crash-safe compaction protocol.
     PRODUCTION_CHECKPOINT_INTERVAL_SECONDS = 0.25
     DEFAULT_CHECKPOINT_MAX_FRAMES = 512
+    # Only time-triggered background cursor fsync may yield briefly to a
+    # live durable append. Frame bounds and forced checkpoints never yield.
+    CHECKPOINT_APPEND_YIELD_SECONDS = 0.025
 
     def __init__(
         self,
@@ -171,7 +174,7 @@ class SharedIndexSpoolRecorder:
             "spool_appended": 0, "spool_append_batches": 0, "max_spool_append_batch_size": 0,
             "sqlite_committed": 0, "sqlite_duplicates": 0,
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
-            "checkpoint_writes": 0, "recorder_errors": 0,
+            "checkpoint_writes": 0, "checkpoint_append_pressure_deferrals": 0, "recorder_errors": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
             "spool_compaction_pressure_deferrals": 0,
             "spool_segment_reclaims": 0, "spool_maintenance_total_ns": 0, "spool_maintenance_max_ns": 0,
@@ -291,14 +294,29 @@ class SharedIndexSpoolRecorder:
             self._metrics["checkpoint_sync_max_ns"] = max(
                 self._metrics["checkpoint_sync_max_ns"], elapsed)
 
+    def _checkpoint_due_at_locked(self) -> float | None:
+        """Bound time-only checkpoint deferral during active durable admission."""
+        dirty_since = self._checkpoint_dirty_since
+        if dirty_since is None:
+            return None
+        if self._checkpoint_dirty_frames >= self._checkpoint_max_frames:
+            return dirty_since
+        interval = self._checkpoint_interval_seconds
+        nominal = dirty_since + interval
+        if (interval > 0 and not self._stop.is_set() and
+                (self._append_pending or self._append_in_flight or self._append_flushing)):
+            return nominal + min(interval, self.CHECKPOINT_APPEND_YIELD_SECONDS)
+        return nominal
+
     def _flush_checkpoint_if_due(self, *, force: bool = False) -> None:
         with self._lock:
-            dirty_since = self._checkpoint_dirty_since
+            deadline = self._checkpoint_due_at_locked()
             offset = self._cursor
-            due = dirty_since is not None and (
-                force or self._checkpoint_dirty_frames >= self._checkpoint_max_frames
-                or monotonic() - dirty_since >= self._checkpoint_interval_seconds
-            )
+            now = monotonic()
+            due = deadline is not None and (force or now >= deadline)
+            if (deadline is not None and not due and
+                    now >= self._checkpoint_dirty_since + self._checkpoint_interval_seconds):
+                self._metrics["checkpoint_append_pressure_deferrals"] += 1
         if due:
             self._persist_checkpoint(offset)
 
@@ -958,10 +976,8 @@ class SharedIndexSpoolRecorder:
         writer failure, startup and shutdown publish explicit wakeups.
         """
         with self._lock:
-            if self._checkpoint_dirty_since is None:
-                return None
-            return max(0.0, self._checkpoint_dirty_since + self._checkpoint_interval_seconds
-                       - monotonic())
+            deadline = self._checkpoint_due_at_locked()
+            return None if deadline is None else max(0.0, deadline - monotonic())
 
     def _legacy_compaction_due(self, committed_offset: int) -> bool:
         """Keep optional copy/rename I/O out of busy append periods when safe.
