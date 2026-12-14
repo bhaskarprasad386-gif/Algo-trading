@@ -134,3 +134,18 @@ The new reset reason is recognized by checkpoint restoration. Replay reports
 exclusive lead buckets under 10 seconds, 10–60 seconds, and over 60 seconds
 relative to independent excursion threshold crossing. They measure coverage
 timing, not true move onset, execution latency, or a guaranteed prediction.
+
+
+## ATM option premium-release corroboration
+The existing selected ATM CE/PE pair now carries a compact optional prior BBO
+interval for identical canonical contracts and the same feed epoch, consumer
+generation and source trading session. Regressing/equal source timestamps do
+not create premium evidence, but no quote-age cutoff is applied. Both leg
+intervals must overlap; complementary beyond-spread changes with positive
+cumulative-volume increments on both legs produce a directional proxy. The
+CE-minus-PE midpoint change is labelled a synthetic-forward change proxy,
+not synchronized fair value or aggressor truth. Explicit opposite premium
+release vetoes the futures entry; unavailable or neutral option evidence
+does not claim positive confirmation. Checkpoint validation accepts legacy
+rows without the optional interval and validates any present interval.
+Full multi-strike IV/flow and strike migration remain unimplemented.
