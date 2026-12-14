@@ -25,7 +25,7 @@ type Status = {
   calculation_window_samples?: number | null;
   time_windows?: Record<string, { ready: boolean; coverage_seconds: number; samples: number; span_seconds?: number; spot_move_bps?: number; basis_change?: number }> | null;
   confirmation_only_enabled?: boolean;
-  current_evaluation?: { decision_policy?: string; confirmation_gates?: Record<string, boolean>; noise_floor?: number; score: number; grade?: string; direction?: string; eligible: boolean; publication_ready?: boolean; rejection_reasons?: string[] } | null;
+  current_evaluation?: { decision_policy?: string; confirmation_gates?: Record<string, boolean>; noise_floor?: number; score: number | null; grade?: string; direction?: string; eligible: boolean; publication_ready?: boolean; rejection_reasons?: string[] } | null;
   impulse_lifecycle?: { status?: string; active?: { direction: string; entry: number; invalidation: number; target_1: number } | null; suppressed_evaluations?: number; admitted?: number; target_observations?: number; invalidation_observations?: number; exhaustion_observations?: number; uncertain_terminal_observations?: number };
   order_routing_enabled?: boolean;
   iv_scanner_dependency?: boolean;

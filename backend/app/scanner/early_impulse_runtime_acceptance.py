@@ -146,7 +146,7 @@ def page_errors(payload, now_ms: int, mode: str) -> list[str]:
         if candidate:
             from .early_impulse_confirmation import GATES, POLICY
             gates = e.get("confirmation_gates")
-            invalid_decision = (e.get("decision_policy") != POLICY or not isinstance(gates, dict)
+            invalid_decision = (e.get("decision_policy") != POLICY or e.get("score") is not None or not isinstance(gates, dict)
                 or set(gates) != set(GATES) or any(type(v) is not bool for v in gates.values())
                 or e.get("eligible") is not all(gates.values())
                 or e.get("grade") != ("CONFIRMED" if e.get("eligible") else "WAIT"))

@@ -12,7 +12,11 @@ IDS={role:InstrumentKey("NFO" if role=="future" else "NSE",
                         "NFO" if role=="future" else "NSE",role)
      for role in ("spot","future","cross")}
 
-def test_live_runner_confirmation_without_age_gate_and_regression_fencing():
+def test_live_runner_confirmation_without_age_gate_and_regression_fencing(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("legacy scoring must never run in confirmation mode")
+    monkeypatch.setattr("app.scanner.early_impulse_signal_runner.evaluate_market_features", forbidden)
+    monkeypatch.setattr("app.scanner.early_impulse_engine.evaluate_early_impulse", forbidden)
     clocks=[1,SOURCE_NS+12*NS]
     runner=EarlyImpulseLiveRunner(elapsed_time_windows=True,latest_available=True,
         impulse_lifecycle=True,confirmation_only=True,monotonic_clock=lambda:clocks[0],
@@ -57,6 +61,8 @@ def test_live_runner_confirmation_without_age_gate_and_regression_fencing():
             break
     assert admitted is not None, (failures,runner.snapshot().get("last_result"))
     assert admitted["decision_policy"]=="CONFIRMATION_ONLY_V1"
+    assert admitted["score"] is None and "components" not in admitted
+    assert runner.snapshot()["impulse_lifecycle"]["active"]["entry_score"] is None
     assert admitted["direction"]=="BUY" and all(admitted["confirmation_gates"].values())
     assert "CONFIRMED BUY" in alert_text(admitted)
     assert runner.snapshot()["impulse_lifecycle"]["admitted"]==1

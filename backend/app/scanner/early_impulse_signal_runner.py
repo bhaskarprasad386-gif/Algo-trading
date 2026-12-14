@@ -88,7 +88,7 @@ class EarlyImpulseLiveRunner:
         self._pressure_latest = None
         self._basis_cache = BasisCache()
         self._feature_worker = None
-        if feature_isolation and latest_available:
+        if feature_isolation and latest_available and not confirmation_only:
             from app.scanner.early_impulse_feature_process import FeatureProcess
             self._feature_worker = FeatureProcess()
         self._impulse = ImpulseLifecycle(confirmation_only=confirmation_only) if impulse_lifecycle else None
@@ -947,10 +947,10 @@ class EarlyImpulseLiveRunner:
             last = spot_quotes[-1]
             if len(spot_quotes) < 2 or len(future_quotes) < 2:
                 basis_spot, basis_future = [], []
-            if self._futures_intelligence:
+            if self._futures_intelligence and not self._confirmation_only:
                 basis_future, basis_spot = self._basis_cache.evaluate(future_quotes, spot_quotes)
         executable = future_quotes[-1]
-        impact_prices, volumes = _aligned_impact_window(future_quotes)
+        impact_prices, volumes = ([], []) if self._confirmation_only else _aligned_impact_window(future_quotes)
         reference_high, reference_low = (
             (max(prices[:-2]), min(prices[:-2])) if (self._elapsed_time_windows or self._latest_available) and len(prices) >= 5
             else _auction_reference(prices)
@@ -1016,7 +1016,11 @@ class EarlyImpulseLiveRunner:
                 features.update(impact_prices=[], volumes=[])
             features.update(impact_elapsed_seconds=impact_span,
                             entry_reference_high=max(prices), entry_reference_low=min(prices))
-        if self._feature_worker is not None:
+        if self._confirmation_only:
+            from .early_impulse_engine import confirmation_option_features
+            # Null is a compatibility marker only; no legacy score is computed.
+            result = {"score": None, "features": confirmation_option_features(features)}
+        elif self._feature_worker is not None:
             result = self._feature_worker.evaluate(features, pressure=self._pressure_latest,
                 futures_intelligence=self._futures_intelligence)
             if result is None:
@@ -1217,7 +1221,7 @@ class EarlyImpulseLiveRunner:
                     for q in self._aligned_history[-1].values()
                 )
             current_result = self._last_result
-            if current_result and "components" in current_result:
+            if current_result and ("components" in current_result or "decision_policy" in current_result):
                 if (not core_ready
                         or (self._elapsed_time_windows and not frame_fresh)
                         or (not self._latest_available and now_ns - current_result.get("received_at_ns", 0) > self.max_age_ns)

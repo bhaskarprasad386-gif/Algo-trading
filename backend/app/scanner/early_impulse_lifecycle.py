@@ -129,18 +129,19 @@ class ImpulseLifecycle:
             return
         self.exhaustion_serial = self.serial
         opposing = "SELL" if a["direction"] == "BUY" else "BUY"
-        directions = result.get("features", {}).get("engine_directions", {})
-        score = result.get("score")
-        gates = result.get("gates", {})
-        credible = (gates.get("data_valid") is True and gates.get("spread_ok") is True
-                    and result.get("direction") == opposing
-                    and type(score) in (int, float) and isfinite(score) and score >= EXHAUSTION_MIN_SCORE
-                    and sum(directions.get(k) == opposing for k in (
-                        "absorption", "synthetic_spot", "failed_auction", "market_impact", "cross_instrument")) >= 3
-                    and any(directions.get(k) == opposing for k in ("absorption", "failed_auction")))
         if self._confirmation_only:
             from .early_impulse_confirmation import is_confirmed
             credible = result.get("direction") == opposing and is_confirmed(result)
+        else:
+            directions = result.get("features", {}).get("engine_directions", {})
+            score = result.get("score")
+            gates = result.get("gates", {})
+            credible = (gates.get("data_valid") is True and gates.get("spread_ok") is True
+                        and result.get("direction") == opposing
+                        and type(score) in (int, float) and isfinite(score) and score >= EXHAUSTION_MIN_SCORE
+                        and sum(directions.get(k) == opposing for k in (
+                            "absorption", "synthetic_spot", "failed_auction", "market_impact", "cross_instrument")) >= 3
+                        and any(directions.get(k) == opposing for k in ("absorption", "failed_auction")))
         move = a["current_move_r"]
         # Require a real price deterioration as well as opposing structure.
         # A monotonic continuation or stationary quote cannot cause exhaustion.

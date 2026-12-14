@@ -36,3 +36,11 @@ A same-direction alert must occur before crossing and within the first half of
 the excursion; this is a proxy, not total market recall. No zero-signal success
 or live P&L claim. Raw observations stay in history; forward-only feature views
 exclude source regressions from directional confirmation, never by tick age.
+
+## Score-free runtime
+Confirmation-only runner no longer invokes legacy weighted evaluation or its
+feature subprocess. It reuses the same option identity/quote corroboration
+function, skips unused legacy impact and duplicate raw basis calculations, and
+keeps a null score field only for historical API schema compatibility. Legacy
+mode and legacy checkpoint contract are unchanged. End-to-end regression
+forbids invoking either scoring entry point while confirming a valid signal.
