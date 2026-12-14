@@ -184,7 +184,13 @@ def decode_window_state(state, *, setup, mono, wall):
             or any(type(v) is not str or not 0<len(v)<=128 for v in reasons.values())):
         raise ValueError("invalid option state keys")
     for key,row in options.items():
-        _dict(row,OPTION_FIELDS | ({"premium_interval"} if "premium_interval" in row else set()))
+        _dict(row,OPTION_FIELDS | (set(row) & {"premium_interval","premium_source_watermark"}))
+        if "premium_source_watermark" in row:
+            from .early_impulse_structure import source_day
+            watermark = _int(row["premium_source_watermark"],1)
+            source = _int(row["exchange_timestamp_ns"],1)
+            if watermark < source or source_day(watermark)!=source_day(source):
+                raise ValueError("invalid option premium watermark")
         if "premium_interval" in row:
             from .early_impulse_option_record import valid_premium_interval
             if not valid_premium_interval(row):
