@@ -94,3 +94,17 @@ not fixed-duration candle ADX/Bollinger indicators or proven trade accuracy.
 No new schema gate, subscription, strict quote-age check, or daily alert cap.
 
 Missing prior-session structure is retried by the supervisor at most once per 60 seconds until valid. A valid session snapshot stays pinned. No per-tick read, network fetch, or quote-age admission rule.
+
+
+## Major-level reversal path
+A sideways range can produce a confirmed reversal at validated previous-day
+or previous-week support/resistance. A recent observed pivot must be within
+half a noise floor of the level, followed by a directional reclaim of one to
+two noise floors and two distinct release prices. Positive signed futures
+flow EMA, microprice displacement and supportive refill or liquidity thinning
+are required in addition to all existing OI positioning, volume, pressure,
+basis, spread, option conflict and target-room gates. Opposing absorption or
+same-side exhaustion blocks this reversal path. Local pre-pivot range room
+is checked where its edge lies ahead. Thresholds are provisional. These are
+quote-based proxies, not identified aggressor trades. Breakout remains a
+separate path; no new subscriptions or OI polling.
