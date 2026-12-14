@@ -525,6 +525,14 @@ class IntegrityProbeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe.capture("short-sha", "baseline", identity_reader=lambda _: identity)
 
+    def test_missing_extended_resource_samples_fail_closed(self):
+        rows = [sample(i) for i in range(61)]
+        rows[0]["extended_resources"] = None
+        result = summary(rows)
+        self.assertFalse(result["observation_complete"])
+        self.assertIn("EXTENDED_RESOURCE_EVIDENCE_INCOMPLETE", result["failed_checks"])
+        self.assertFalse(result["extended_resource_evidence"]["production_certified"])
+
     def test_exact_repeat_is_not_integrity_error_but_durable_drop_is(self):
         rows = [sample(i) for i in range(61)]
         self.assertEqual(summary(rows)["integrity_counter_increases"], {})
