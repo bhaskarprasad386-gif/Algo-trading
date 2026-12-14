@@ -15,6 +15,46 @@ def num(x):
 def series(x):
     return list(x) if isinstance(x, (list, tuple)) and all(num(v) and v > 0 for v in x) else []
 
+def directional_regime(prices, sign, noise):
+    """Bounded quote-path evidence, not candle ADX or a weighted score.
+
+    Ignore consecutive unchanged prices for geometry. Compare the final two
+    distinct prices with the *preceding* range, so one local high/low inside
+    a wider balanced range cannot become an entry. No tick-age cutoff.
+    Thresholds are provisional and must be assessed on recorded holdout data.
+    """
+    distinct = []
+    for price in prices[-120:]:
+        if not distinct or price != distinct[-1]:
+            distinct.append(price)
+    rows = distinct[-24:]
+    if len(rows) < 8 or sign not in (-1, 1) or not num(noise) or noise <= 0:
+        return {"state": "INSUFFICIENT", "accepted": False, "distinct_prices": len(rows)}
+    prior = rows[:-2]
+    boundary = max(prior) if sign > 0 else min(prior)
+    prior_width = max(prior) - min(prior)
+    path = sum(abs(b-a) for a,b in zip(rows,rows[1:]))
+    tail = rows[-6:]
+    tail_path = sum(abs(b-a) for a,b in zip(tail,tail[1:]))
+    displacement = sign * (rows[-1] - rows[0])
+    efficiency = displacement/path if path else 0.
+    tail_efficiency = sign*(tail[-1]-tail[0])/tail_path if tail_path else 0.
+    first_clearance = sign*(rows[-2]-boundary)
+    clearance = sign*(rows[-1]-boundary)
+    accepted = (displacement >= noise and first_clearance > 0
+                and clearance >= .25*noise
+                and sign*(rows[-1]-rows[-2]) > 0)
+    trend = efficiency >= .55 and tail_efficiency >= .65
+    expansion = prior_width <= 2*noise and tail_efficiency >= .65
+    state = ("TRENDING" if trend else "RANGE_EXPANSION" if expansion else "SIDEWAYS") if accepted else (
+        "BREAKOUT_UNCONFIRMED" if clearance > 0 else "SIDEWAYS")
+    return {"state": state, "accepted": bool(accepted and (trend or expansion)),
+            "distinct_prices": len(rows), "prior_boundary": boundary,
+            "prior_range_points": prior_width, "clearance_points": clearance,
+            "directional_efficiency": efficiency, "recent_directional_efficiency": tail_efficiency,
+            "displacement_points": displacement}
+
+
 def is_confirmed(r):
     if not isinstance(r, dict):
         return False
@@ -47,7 +87,8 @@ def validate_delivery_policy(signal, confirmation_only):
 def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, session=None):
     """Direction and eligibility do not depend on legacy score, grade or votes."""
     g = dict.fromkeys(GATES, False)
-    spot = series(f.get("prices"))[-24:]
+    raw_spot = series(f.get("prices"))[-120:]
+    spot = raw_spot[-24:]
     fut = series(f.get("future_prices"))[-12:]
     paired = series(f.get("spot_prices"))[-12:]
     cross = series(f.get("cross_prices"))[-24:]
@@ -75,10 +116,10 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
             g["basis"] = bool(num(e.basis) and s*((fut[-1]-paired[-1])-(fut[0]-paired[0]))>0
                               and s*(fut[-1]-fut[0])>0)
     stop=target=risk=None
+    regime = directional_regime(raw_spot, s, noise)
     if g["data"] and s and noise:
         prior=spot[:-1]
-        boundary=max(prior[-4:]) if s>0 else min(prior[-4:])
-        g["structure"] = s*(current-spot[0])>=noise and s*(current-boundary)>0
+        g["structure"] = regime["accepted"]
         stop=min(prior) if s>0 else max(prior)
         risk=s*(current-stop)
         g["risk"]=noise<=risk<=3*noise
@@ -99,6 +140,7 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
     return {**result,"underlying":underlying,"decision_policy":POLICY,"direction":d,"confirmation_gates":g,
             "pressure_sequence": e.sequence if e is not None else None,
             "prior_structure_evidence":room,
+            "regime_evidence":regime,
             "noise_floor":noise,"eligible":eligible,"grade":"CONFIRMED" if eligible else "WAIT",
             "rejection_reasons":[k.upper() for k,v in g.items() if not v],
             "entry":current if eligible else None,"invalidation":stop if eligible else None,
