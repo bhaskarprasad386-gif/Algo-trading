@@ -28,7 +28,18 @@ def option_row(record: MarketDataRecord, previous: dict, *, epoch: int, generati
     same_identity = all(previous.get(k) == row[k] for k in
                         ("key","underlying","strike","expiry","expiry_type",
                          "option_type","feed_epoch","consumer_generation"))
+    prior_watermark = previous.get("premium_source_watermark", old_source)
+    if type(source) is int and 0 < source < 10**19:
+        # Keep a source high-water mark through regressing/equal callbacks.
+        # A historical correction cannot become a new interval baseline.
+        if (same_identity and type(prior_watermark) is int
+                and 0 < prior_watermark < 10**19
+                and source_day(prior_watermark) == source_day(source)):
+            row["premium_source_watermark"] = max(source, prior_watermark)
+        else:
+            row["premium_source_watermark"] = source
     if (same_identity and type(old_source) is int and type(source) is int
+            and old_source == prior_watermark
             and 0 < old_source < source < 10**19
             and source_day(old_source) == source_day(source)
             and type(previous.get("received_at_monotonic_ns")) is int
