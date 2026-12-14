@@ -13,14 +13,14 @@ INDICES = ("NIFTY", "BANKNIFTY")
 class EarlyImpulseAutoRuntime:
     """Two independent local lanes; one failed index does not stop its peer."""
 
-    def __init__(self, owner: Any, *, on_signal=None, alert_status=None, session_open=lambda: True):
+    def __init__(self, owner: Any, *, on_signal=None, alert_status=None, session_open=lambda: True, confirmation_only=None):
         self.owner = owner
         self._alert_status = alert_status
         self._session_open = session_open
         self.adapters = {
             index: EarlyImpulseHubAdapter(
                 owner, consumer_name=f"{CONSUMER}:{index.lower()}", on_signal=on_signal,
-                session_open=session_open, impulse_lifecycle=True
+                session_open=session_open, impulse_lifecycle=True, confirmation_only=confirmation_only
             )
             for index in INDICES
         }
