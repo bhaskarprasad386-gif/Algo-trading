@@ -128,6 +128,7 @@ def test_range_escape_requires_two_distinct_prices_not_duplicate_ticks():
     prior=[25000,25002,25000,25002,25000,25001,25002,25003,25004]
     one=directional_regime(prior+[25014]*12,1,10.)
     assert one["state"]=="BREAKOUT_UNCONFIRMED" and not one["accepted"]
+    assert one["first_clearance_points"]==1.0
     two=directional_regime(prior+[25011,25014],1,10.)
     assert two["accepted"] and two["state"] in ("TRENDING","RANGE_EXPANSION")
     mirrored=directional_regime([64000-2*(x-25000) for x in prior+[25011,25014]],-1,20.)
