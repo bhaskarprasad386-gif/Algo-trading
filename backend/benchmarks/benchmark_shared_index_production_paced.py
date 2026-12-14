@@ -489,6 +489,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "recorder_io": {
                     "commit_batches": recorder["batches"],
                     "checkpoint_writes": recorder["checkpoint_writes"],
+                    "checkpoint_append_pressure_deferrals": recorder.get("checkpoint_append_pressure_deferrals", 0),
                     "checkpoint_dirty_frames": recorder["checkpoint_dirty_frames"],
                     "checkpoint_lag_bytes": recorder["checkpoint_lag_bytes"],
                     "sqlite_pending_bytes": recorder["sqlite_pending_bytes"],
