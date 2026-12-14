@@ -147,3 +147,49 @@ def test_explicit_live_confirmation_policy_cannot_be_downgraded_by_legacy_env(mo
         assert adapter._early_warnings is False
         assert adapter.signal_runner._confirmation_only is True
         assert adapter.signal_runner.store.confirmation_only is True
+
+
+def test_major_support_buy_requires_oi_and_directional_book_release():
+    f,p,oi=sample()
+    prices=[25040,25038,25036,25034,25030,25010,25007,25004,25000,25003,25006,25009,25012]
+    f=dict(f,prices=prices,current_price=prices[-1])
+    context=structure()
+    context["indices"]["NIFTY"]["previous_low"]=25000
+    p=replace(p,evidence=replace(p.evidence,microprice_displacement=.1),
+              flow_ema=.3,refill_support="BULLISH")
+    base=dict(score=None,features={})
+    r=evaluate_confirmation(base,f,p,"NIFTY",oi,structure=context)
+    assert r["eligible"] and r["setup_kind"]=="MAJOR_LEVEL_REVERSAL"
+    assert not r["regime_evidence"]["accepted"]
+    assert r["invalidation"]==25000 and r["target_1"]==25030
+    assert r["futures_confirmation_evidence"]["positioning"]=="LONG_BUILD_UP"
+    for bad in (replace(p,refill_support=None),replace(p,flow_ema=-.3),
+                replace(p,evidence=replace(p.evidence,microprice_displacement=-.1)),
+                replace(p,absorption_proxy="BEARISH"),replace(p,exhaustion_proxy="BULLISH")):
+        assert not evaluate_confirmation(base,f,bad,"NIFTY",oi,structure=context)["eligible"]
+    for bad in (None,dict(oi,positioning="SHORT_BUILD_UP"),dict(oi,sequence=11)):
+        assert not evaluate_confirmation(base,f,p,"NIFTY",bad,structure=context)["eligible"]
+    context["indices"]["NIFTY"]["previous_low"]=24900
+    assert not evaluate_confirmation(base,f,p,"NIFTY",oi,structure=context)["eligible"]
+
+
+def test_major_resistance_sell_mirrors_support_and_rejects_nearby_target():
+    f,p,oi=sample()
+    prices=[64000-2*(x-25000) for x in
+            [25040,25038,25036,25034,25030,25010,25007,25004,25000,25003,25006,25009,25012]]
+    f=dict(f,prices=prices,current_price=prices[-1],
+           future_prices=[64100,64089,64075],spot_prices=[64024,64012,64000],
+           cross_prices=[25900,25890])
+    e=replace(p.evidence,price=64075,price_delta=-2,signed_touch_volume_proxy=-20,
+              normalized_ofi=-.3,book_imbalance=-.3,microprice_displacement=-.1,basis=75)
+    p=replace(p,evidence=e,direction="BEARISH",flow_ema=-.3,refill_support="BEARISH")
+    oi=dict(positioning="LONG_UNWINDING",price=64080,sequence=8)
+    context=structure()
+    context["indices"]["BANKNIFTY"]=dict(previous_high=64000,previous_low=63800,
+                                           weekly_high=65000,weekly_low=63500)
+    r=evaluate_confirmation(dict(score=None,features={}),f,p,"BANKNIFTY",oi,structure=context)
+    assert r["eligible"] and r["setup_kind"]=="MAJOR_LEVEL_REVERSAL"
+    assert r["invalidation"]==64000 and r["target_1"]==63940
+    context["indices"]["BANKNIFTY"]["previous_low"]=63970
+    blocked=evaluate_confirmation(dict(score=None,features={}),f,p,"BANKNIFTY",oi,structure=context)
+    assert not blocked["eligible"] and not blocked["confirmation_gates"]["target_room"]
