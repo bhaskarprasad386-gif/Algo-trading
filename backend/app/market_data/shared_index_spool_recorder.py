@@ -48,6 +48,10 @@ class SharedIndexSpoolRecorder:
     # Exclusive IPC owners bypass this collector entirely.
     APPEND_READY_GROUP_SIZE = 16
     DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.002
+    PRESSURED_APPEND_BATCH_WAIT_SECONDS = 0.004
+    APPEND_PRESSURE_ENTER_NS = 5_000_000
+    APPEND_PRESSURE_EXIT_NS = 1_000_000
+    APPEND_PRESSURE_EXIT_GROUPS = 4
     # Background SQLite/checkpoint coalescing; not the callback fsync window.
     DEFAULT_COMMIT_BATCH_SIZE = 128
     DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012
@@ -144,6 +148,8 @@ class SharedIndexSpoolRecorder:
         self._append_flushing = False
         self._append_thread: Thread | None = None
         self._append_batch_wait_seconds = float(append_batch_wait_seconds)
+        self._append_pressure_active = False
+        self._append_pressure_fast_groups = 0
         self._append_ack_timeout_seconds = float(append_ack_timeout_seconds)
         self._last_spool_snapshot = self.spool.snapshot()
         self._closing = False
@@ -180,6 +186,7 @@ class SharedIndexSpoolRecorder:
             "spool_segment_reclaims": 0, "spool_maintenance_total_ns": 0, "spool_maintenance_max_ns": 0,
             "record_serialize_count": 0, "record_serialize_total_ns": 0, "record_serialize_max_ns": 0,
             "append_ack_count": 0, "append_ack_total_ns": 0, "append_ack_max_ns": 0,
+            "append_pressure_collection_batches": 0, "append_pressure_collection_records": 0,
             "append_ack_timeout_count": 0, "append_late_durable_count": 0,
             "append_cancelled_before_write_count": 0,
             "append_queue_wait_total_ns": 0, "append_queue_wait_max_ns": 0,
@@ -699,6 +706,27 @@ class SharedIndexSpoolRecorder:
             item["event"].set()
         self._append_pending.clear()
 
+    def _observe_append_pressure_locked(self, elapsed_ns: int) -> None:
+        """Adapt only the default embedded collector after a completed write."""
+        if self._append_batch_wait_seconds != self.DEFAULT_APPEND_BATCH_WAIT_SECONDS:
+            return
+        if elapsed_ns >= self.APPEND_PRESSURE_ENTER_NS:
+            self._append_pressure_active = True
+            self._append_pressure_fast_groups = 0
+        elif self._append_pressure_active:
+            if elapsed_ns <= self.APPEND_PRESSURE_EXIT_NS:
+                self._append_pressure_fast_groups += 1
+                if self._append_pressure_fast_groups >= self.APPEND_PRESSURE_EXIT_GROUPS:
+                    self._append_pressure_active = False
+                    self._append_pressure_fast_groups = 0
+            else:
+                self._append_pressure_fast_groups = 0
+
+    def _effective_append_wait_locked(self) -> float:
+        if self._append_pressure_active:
+            return self.PRESSURED_APPEND_BATCH_WAIT_SECONDS
+        return self._append_batch_wait_seconds
+
     def _flush_append_groups(self) -> None:
         while True:
             with self._append_condition:
@@ -712,8 +740,10 @@ class SharedIndexSpoolRecorder:
                 # must not pay a fresh collection window. Coalesce up to the
                 # ready target or the oldest request's existing time budget.
                 oldest = self._append_pending[0]
+                effective_wait = self._effective_append_wait_locked()
+                pressured_collection = self._append_pressure_active
                 collection_deadline_ns = min(
-                    oldest["enqueued_at_monotonic_ns"] + int(self._append_batch_wait_seconds * 1e9),
+                    oldest["enqueued_at_monotonic_ns"] + int(effective_wait * 1e9),
                     oldest["deadline_ns"],
                 )
                 while (
@@ -739,6 +769,9 @@ class SharedIndexSpoolRecorder:
                     return
                 batch = self._append_pending[:64]
                 del self._append_pending[:len(batch)]
+                if pressured_collection:
+                    self._metrics["append_pressure_collection_batches"] += 1
+                    self._metrics["append_pressure_collection_records"] += len(batch)
                 self._append_in_flight += len(batch)
                 self._append_active_requests = batch
                 append_started_ns = monotonic_ns()
@@ -847,6 +880,7 @@ class SharedIndexSpoolRecorder:
                 self._metrics["append_fsync_max_ns"] = max(
                     self._metrics["append_fsync_max_ns"], append_duration_ns
                 )
+                self._observe_append_pressure_locked(append_duration_ns)
                 self._append_in_flight -= len(batch)
                 self._append_active_requests = []
                 self._metrics["spool_appended"] += len(batch)
@@ -1153,6 +1187,8 @@ class SharedIndexSpoolRecorder:
                 "batch_size": self._batch_size,
                 "batch_wait_seconds": self._batch_wait_seconds,
                 "append_batch_wait_seconds": self._append_batch_wait_seconds,
+                "append_effective_batch_wait_seconds": self._effective_append_wait_locked(),
+                "append_pressure_active": self._append_pressure_active,
                 "append_ready_group_size": self.APPEND_READY_GROUP_SIZE,
                 "append_ack_timeout_seconds": self._append_ack_timeout_seconds,
                 "append_worker_alive": bool(self._append_thread and self._append_thread.is_alive()),
