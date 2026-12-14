@@ -63,3 +63,8 @@ indices, and holdout must follow development. Reports separate each partition
 and underlying, missed moves, first-touch outcomes and sole gate blockers.
 Zero-signal/zero-outcome or missing partitions cannot qualify for review.
 Even recorded comparable evidence is not automatic approval or activation.
+
+Detached checkpoint restore now also verifies the last evaluated confirmation
+policy, null legacy score, complete boolean gate set, eligibility, pressure
+watermark and publication-ready lifecycle consistency. Warmup-only states
+remain valid; malformed evaluated decisions fail before fresh-engine creation.

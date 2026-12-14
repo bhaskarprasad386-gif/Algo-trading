@@ -18,6 +18,7 @@ from .early_impulse_publication_state import (
 from .common_futures_state_codec import export_pressure_state,restore_pressure_state
 from .common_futures_evidence import LaneIdentity,Evidence
 from .common_futures_pressure import Pressure
+from .early_impulse_confirmation import POLICY as DECISION_POLICY, GATES, is_confirmed
 
 CONTRACT="impulse-detached-engine-state-v1"
 CONFIRMATION_CONTRACT="impulse-detached-confirmation-state-v1"
@@ -104,6 +105,40 @@ def _scalar_dataclass(raw,cls,*,skip=()):
             raise ValueError("oversize pressure text")
 
 
+def _validate_confirmation_result(result, lifecycle, latest, setup):
+    """Checkpoint integrity, not authentication or a new trading decision."""
+    if result is None or "decision_policy" not in result:
+        # Warmup status can exist without an evaluated market decision.
+        if result is not None and ("eligible" in result or "score" in result or "feed_epoch" in result):
+            raise ValueError("legacy decision in confirmation checkpoint")
+        if lifecycle.ready:
+            raise ValueError("ready lifecycle lacks confirmation decision")
+        return
+    gates=result.get("confirmation_gates")
+    if (result.get("decision_policy")!=DECISION_POLICY
+        or result.get("underlying")!=setup["underlying"]
+        or "score" not in result or result["score"] is not None
+        or type(gates) is not dict or set(gates)!=set(GATES)
+        or any(type(v) is not bool for v in gates.values())
+        or result.get("eligible") is not all(gates.values())
+        or type(result.get("publication_ready")) is not bool):
+        raise ValueError("invalid confirmation checkpoint decision")
+    sequence=result.get("pressure_sequence")
+    if latest is None:
+        if sequence is not None:
+            raise ValueError("confirmation decision without pressure lane")
+    elif type(sequence) is not int or sequence!=latest.evidence.sequence:
+        raise ValueError("confirmation result pressure watermark mismatch")
+    if result["eligible"] and not is_confirmed(result):
+        raise ValueError("invalid eligible confirmation checkpoint")
+    if result["publication_ready"] and not result["eligible"]:
+        raise ValueError("unconfirmed publication-ready result")
+    if lifecycle.ready and (not result["publication_ready"] or lifecycle.candidate is None
+                            or result["direction"]!=lifecycle.candidate["direction"]
+                            or result["entry"]!=lifecycle.price):
+        raise ValueError("confirmation lifecycle/result mismatch")
+
+
 def restore_engine_state(state,*,setup):
     _wire(state)
     candidate=_contract(setup)==CONFIRMATION_CONTRACT
@@ -161,6 +196,8 @@ def restore_engine_state(state,*,setup):
             or type(result.get("consumer_generation")) is not int
             or result["consumer_generation"]!=generation):
             raise ValueError("last result generation mismatch")
+    if candidate:
+        _validate_confirmation_result(result,lifecycle,latest,setup)
     # All component decoding precedes creation of the replacement engine.
     engine=HistoryEngine()
     engine.setup(**current)

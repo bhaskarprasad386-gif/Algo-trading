@@ -75,3 +75,24 @@ def test_detached_confirmation_checkpoint_continuation(split):
     assert wire(export_engine_state(b,setup=setup))==saved
     assert consume(b,rows[split:])==consume(a,rows[split:])
     assert wire(export_engine_state(b,setup=setup))==wire(export_engine_state(a,setup=setup))
+
+
+@pytest.mark.parametrize("fault",["legacy","missing_gate","score","watermark","false_ready"])
+def test_confirmation_result_corruption_rejected(fault):
+    from app.scanner.early_impulse_publication_state import _pack,_unpack
+    setup=setup_candidate()
+    engine=HistoryEngine()
+    engine.setup(**setup)
+    rows=[dict(row,journal_sequence=row["sequence"]+100) for row in events()]
+    consume(engine,rows[:36])
+    saved=wire(export_engine_state(engine,setup=setup))
+    result=_unpack(saved["last_result"])
+    assert result["decision_policy"]=="CONFIRMATION_ONLY_V1"
+    if fault=="legacy":result.pop("decision_policy")
+    elif fault=="missing_gate":result["confirmation_gates"].pop("oi")
+    elif fault=="score":result["score"]=100
+    elif fault=="watermark":result["pressure_sequence"]=0
+    else:result["publication_ready"]=True
+    saved["last_result"]=_pack(result)
+    with pytest.raises(ValueError):
+        restore_engine_state(saved,setup=setup)
