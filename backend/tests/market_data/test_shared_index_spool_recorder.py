@@ -2109,3 +2109,54 @@ def test_append_after_empty_tail_check_is_drained_next_pass(tmp_path, monkeypatc
         assert recorder.snapshot()["commit_empty_tail_read_skips"] >= 1
     finally:
         recorder.close()
+
+@pytest.mark.parametrize("pressure", ["pending", "in_flight", "flushing"])
+def test_time_checkpoint_yields_to_append_only_within_bounded_window(monkeypatch, pressure):
+    from threading import RLock
+    import app.market_data.shared_index_spool_recorder as module
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._lock = RLock()
+    recorder._stop = Event()
+    recorder._cursor = 123
+    recorder._checkpoint_dirty_since = 10.0
+    recorder._checkpoint_interval_seconds = .25
+    recorder._checkpoint_dirty_frames = 1
+    recorder._checkpoint_max_frames = 512
+    recorder._append_pending = [object()] if pressure == "pending" else []
+    recorder._append_in_flight = int(pressure == "in_flight")
+    recorder._append_flushing = pressure == "flushing"
+    recorder._metrics = {"checkpoint_append_pressure_deferrals": 0}
+    persisted = []
+    monkeypatch.setattr(recorder, "_persist_checkpoint", persisted.append)
+    clock = [10.25]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    recorder._flush_checkpoint_if_due()
+    assert persisted == []
+    assert recorder._metrics["checkpoint_append_pressure_deferrals"] == 1
+    assert recorder._idle_checkpoint_timeout() == pytest.approx(.025)
+
+    # Persistent pressure cannot move the absolute deadline.
+    clock[0] = 10.276
+    recorder._flush_checkpoint_if_due()
+    assert persisted == [123]
+
+    # Force and frame-bound recovery are never delayed by live append.
+    clock[0] = 10.251
+    recorder._flush_checkpoint_if_due(force=True)
+    recorder._checkpoint_dirty_frames = 512
+    recorder._flush_checkpoint_if_due()
+    assert persisted == [123, 123, 123]
+
+    # Default immediate checkpoints remain immediate.
+    recorder._checkpoint_dirty_frames = 1
+    recorder._checkpoint_interval_seconds = 0
+    recorder._flush_checkpoint_if_due()
+    assert persisted == [123, 123, 123, 123]
+
+    # A clean dirty watermark is due at the original cadence.
+    recorder._checkpoint_interval_seconds = .25
+    recorder._append_pending = []
+    recorder._append_in_flight = 0
+    recorder._append_flushing = False
+    recorder._flush_checkpoint_if_due()
+    assert persisted == [123, 123, 123, 123, 123]
