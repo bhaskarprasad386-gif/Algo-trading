@@ -52,7 +52,7 @@ def directional_regime(prices, sign, noise):
     trend = efficiency >= .55 and tail_efficiency >= .65
     expansion = prior_width <= 2*noise and tail_efficiency >= .65
     state = ("TRENDING" if trend else "RANGE_EXPANSION" if expansion else "SIDEWAYS") if accepted else (
-        "EXTENDED_BREAKOUT" if not no_chase else
+        "EXTENDED_BREAKOUT" if not no_chase and first_clearance >= .15*noise else
         "BREAKOUT_UNCONFIRMED" if clearance > 0 else "SIDEWAYS")
     return {"state": state, "accepted": bool(accepted and (trend or expansion)),
             "distinct_prices": len(rows), "prior_boundary": boundary,
