@@ -58,6 +58,59 @@ def directional_regime(prices, sign, noise):
             "displacement_points": displacement}
 
 
+def major_level_release(prices, sign, noise, context, underlying, session, pressure):
+    """Alternative to a range breakout: observed major-level rejection.
+
+    Require a prior-session/weekly level, a recent distinct-price pivot,
+    two forward release prices, supportive futures book and flow. No
+    inference of actual trade aggressors from quotes. No age cutoff.
+    """
+    out = {"accepted": False, "state": "NO_MAJOR_LEVEL_RELEASE"}
+    if (sign not in (-1, 1) or not num(noise) or noise <= 0
+            or not isinstance(context, dict) or context.get("for_session") != session
+            or not isinstance(pressure, Pressure) or pressure.status != "PERSISTENT"):
+        return out
+    row = context.get("indices", {}).get(underlying, {})
+    rows = []
+    for price in prices[-120:]:
+        if not rows or price != rows[-1]:
+            rows.append(price)
+    rows = rows[-12:]
+    if len(rows) < 8:
+        return out
+    pivot_index = min(range(len(rows)-2), key=lambda i: sign*rows[i])
+    pivot = rows[pivot_index]
+    if not 2 <= pivot_index <= len(rows)-3:
+        return out
+    names = ("previous_low", "weekly_low") if sign > 0 else ("previous_high", "weekly_high")
+    levels = [(abs(pivot-row[k]), k, row[k]) for k in names
+              if num(row.get(k)) and row[k] > 0]
+    if not levels:
+        return out
+    distance, kind, level = min(levels)
+    release = rows[pivot_index:]
+    progress = sign*(release[-1]-pivot)
+    path = sum(abs(b-a) for a,b in zip(release,release[1:]))
+    approach = sign*(rows[pivot_index-2]-pivot)
+    e = pressure.evidence
+    side = "BULLISH" if sign > 0 else "BEARISH"
+    opposite = "BEARISH" if sign > 0 else "BULLISH"
+    flow = (e is not None and num(pressure.flow_ema) and sign*pressure.flow_ema >= .1
+            and num(e.microprice_displacement) and sign*e.microprice_displacement > 0
+            and (pressure.refill_support == side or pressure.liquidity_thinning_proxy == side)
+            and pressure.absorption_proxy != opposite and pressure.exhaustion_proxy != side)
+    accepted = (distance <= .5*noise and approach >= .5*noise
+                and noise <= progress <= 2*noise and path > 0 and progress/path >= .65
+                and sign*(rows[-2]-level) >= .15*noise
+                and sign*(rows[-1]-rows[-2]) > 0 and flow)
+    edge = max(rows[:pivot_index]) if sign > 0 else min(rows[:pivot_index])
+    room = sign*(edge-rows[-1])
+    return {"accepted": bool(accepted), "state": "MAJOR_LEVEL_RELEASE" if accepted else "LEVEL_RELEASE_UNCONFIRMED",
+            "level_kind": kind, "level": level, "pivot": pivot,
+            "approach_points": approach, "release_points": progress,
+            "book_flow_support": bool(flow), "local_room_points": room if room > 0 else None}
+
+
 def is_confirmed(r):
     if not isinstance(r, dict):
         return False
@@ -120,10 +173,13 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
                               and s*(fut[-1]-fut[0])>0)
     stop=target=risk=None
     regime = directional_regime(raw_spot, s, noise)
+    level_release = major_level_release(raw_spot, s, noise, structure, underlying, session, p)
+    # Independent structure path; never bypass OI, volume, book or basis.
     if g["data"] and s and noise:
         prior=spot[:-1]
-        g["structure"] = regime["accepted"]
-        stop=min(prior) if s>0 else max(prior)
+        g["structure"] = regime["accepted"] or level_release["accepted"]
+        stop=(level_release["pivot"] if level_release["accepted"] and not regime["accepted"]
+              else min(prior) if s>0 else max(prior))
         risk=s*(current-stop)
         g["risk"]=noise<=risk<=3*noise
         if g["risk"]:
@@ -139,11 +195,28 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
     if g["prior_structure"] and g["risk"]:
         room=directional_room(structure,underlying,session,current,s,target)
         g["target_room"]=bool(room and room["target_room_ok"])
+        if level_release["accepted"] and not regime["accepted"]:
+            local_room = level_release["local_room_points"]
+            if local_room is not None:
+                g["target_room"] = g["target_room"] and local_room >= s*(target-current)
     eligible=all(g.values())
     return {**result,"underlying":underlying,"decision_policy":POLICY,"direction":d,"confirmation_gates":g,
             "pressure_sequence": e.sequence if e is not None else None,
             "prior_structure_evidence":room,
             "regime_evidence":regime,
+            "major_level_evidence":level_release,
+            "setup_kind":("RANGE_BREAKOUT" if regime["accepted"] else
+                          "MAJOR_LEVEL_REVERSAL" if level_release["accepted"] else "WAIT"),
+            "futures_confirmation_evidence":{
+                "positioning": oi.get("positioning") if isinstance(oi,dict) else None,
+                "positioning_sequence": oi.get("sequence") if isinstance(oi,dict) else None,
+                "book_imbalance": e.book_imbalance if e is not None else None,
+                "normalized_ofi": e.normalized_ofi if e is not None else None,
+                "microprice_displacement": e.microprice_displacement if e is not None else None,
+                "volume_delta": e.volume_delta if e is not None else None,
+                "flow_ema": p.flow_ema if isinstance(p,Pressure) else None,
+                "refill_support": p.refill_support if isinstance(p,Pressure) else None,
+                "liquidity_thinning_proxy": p.liquidity_thinning_proxy if isinstance(p,Pressure) else None},
             "noise_floor":noise,"eligible":eligible,"grade":"CONFIRMED" if eligible else "WAIT",
             "rejection_reasons":[k.upper() for k,v in g.items() if not v],
             "entry":current if eligible else None,"invalidation":stop if eligible else None,
