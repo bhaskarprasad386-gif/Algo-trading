@@ -41,7 +41,9 @@ def directional_regime(prices, sign, noise):
     tail_efficiency = sign*(tail[-1]-tail[0])/tail_path if tail_path else 0.
     first_clearance = sign*(rows[-2]-boundary)
     clearance = sign*(rows[-1]-boundary)
-    accepted = (displacement >= noise and first_clearance > 0
+    # A trivial marginal new high/low is not the first accepted breakout.
+    # Require meaningful clearance on BOTH prices, not only the final jump.
+    accepted = (displacement >= noise and first_clearance >= .15*noise
                 and clearance >= .25*noise
                 and sign*(rows[-1]-rows[-2]) > 0)
     trend = efficiency >= .55 and tail_efficiency >= .65
@@ -51,6 +53,7 @@ def directional_regime(prices, sign, noise):
     return {"state": state, "accepted": bool(accepted and (trend or expansion)),
             "distinct_prices": len(rows), "prior_boundary": boundary,
             "prior_range_points": prior_width, "clearance_points": clearance,
+            "first_clearance_points": first_clearance,
             "directional_efficiency": efficiency, "recent_directional_efficiency": tail_efficiency,
             "displacement_points": displacement}
 
