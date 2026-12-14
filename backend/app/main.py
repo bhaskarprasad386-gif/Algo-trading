@@ -141,15 +141,16 @@ if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
     early_impulse_alerts = DurableImpulseDelivery(
         _impulse_notifier, settings.TELEGRAM_CHAT_ID,
         path=environ.get("EARLY_IMPULSE_OUTBOX_PATH", ""),
-        confirmation_only=environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1",
+        confirmation_only=True,
         session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
     )
 else:
     early_impulse_alerts = EarlyImpulseAlerts(_impulse_notifier, settings.TELEGRAM_CHAT_ID,
-        confirmation_only=environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1")
+        confirmation_only=True)
 early_impulse_health = EarlyImpulseHealth(early_impulse_alerts.offer_health)
 early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
     shared_index_market_data_runner,
+    confirmation_only=True,
     on_signal=early_impulse_alerts.offer,
     alert_status=lambda: {**early_impulse_alerts.snapshot(), "health": early_impulse_health.snapshot()},
     session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
