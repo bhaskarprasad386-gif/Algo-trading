@@ -111,3 +111,25 @@ def test_micro_target_geometry_cannot_bypass_store_or_formatter():
             EarlyImpulseSignalStore(confirmation_only=True).publish(forged,now=1)
         with pytest.raises(ValueError):
             alert_text(forged)
+
+
+def test_sideways_local_breakout_does_not_qualify_even_with_strong_flow():
+    f,p,oi=sample()
+    prices=[25000,25004,25008,25012,25016,25018,25014,25010,25006,25002,25004,25006,25008,25010,25012]
+    result=evaluate_confirmation(dict(score=100,eligible=True,features={}),
+        dict(f,prices=prices,current_price=prices[-1]),p,"NIFTY",oi)
+    assert not result["eligible"]
+    assert not result["confirmation_gates"]["structure"]
+    assert result["regime_evidence"]["state"]=="SIDEWAYS"
+
+
+def test_range_escape_requires_two_distinct_prices_not_duplicate_ticks():
+    from app.scanner.early_impulse_confirmation import directional_regime
+    prior=[25000,25002,25000,25002,25000,25001,25002,25003,25004]
+    one=directional_regime(prior+[25014]*12,1,10.)
+    assert one["state"]=="BREAKOUT_UNCONFIRMED" and not one["accepted"]
+    two=directional_regime(prior+[25011,25014],1,10.)
+    assert two["accepted"] and two["state"] in ("TRENDING","RANGE_EXPANSION")
+    mirrored=directional_regime([64000-2*(x-25000) for x in prior+[25011,25014]],-1,20.)
+    assert mirrored["accepted"]
+    assert not directional_regime([64000-2*(x-25000) for x in prior+[25014]*12],-1,20.)["accepted"]
