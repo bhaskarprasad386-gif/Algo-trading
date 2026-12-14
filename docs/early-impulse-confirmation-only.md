@@ -1,6 +1,7 @@
 # Score-independent Early Impulse candidate
-EARLY_IMPULSE_CONFIRMATION_ONLY=1 is opt-in, default OFF. Do not activate
-before exact-head CI, recorded replay and full runtime qualification.
+Production application wiring requires confirmation-only scanner and delivery together.
+Legacy scoring remains available for offline replay and explicitly constructed research runners.
+Do not deploy this release before exact-head CI, recorded replay and runtime qualification.
 The candidate activates the existing futures evidence lane. The legacy score
 is diagnostic/API compatibility only, not an admission criterion. Confirmed
 Telegram entry has no score/grade; pre-entry warnings are disabled.
@@ -77,3 +78,17 @@ CPU/wall time, p50/p95/p99/max callback latency and peak RSS. Decision digests
 must be deterministic within each policy; callback counts must match across
 policies. No arbitrary timing threshold is called a production certificate.
 This is synthetic runner-only evidence, not actual VPS or broker latency.
+
+
+## Sideways / range acceptance
+The confirmation structure gate includes a bounded, consecutive-duplicate-collapsed
+quote path (up to 24 distinct prices from 120 observations). Two distinct forward
+prices must exceed the preceding range boundary, with a final clearance of at
+least 0.25 noise floor and directional displacement of at least one noise floor.
+The trend path uses whole-path efficiency >= 0.55 and recent six-price directional
+efficiency >= 0.65; a compact prior range (<= two noise floors) can instead
+qualify through recent directional expansion. Both paths still require the
+existing pressure, OI, volume, basis, spread, risk and target-room gates and
+lifecycle confirmation. These are provisional quote-observation heuristics,
+not fixed-duration candle ADX/Bollinger indicators or proven trade accuracy.
+No new schema gate, subscription, strict quote-age check, or daily alert cap.
