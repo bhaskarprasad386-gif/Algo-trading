@@ -42,8 +42,7 @@ def _build_projection(path: Path) -> _Projection:
     frame = read_feed_process_snapshot(path)
     records = []
     for record in frame.records:
-        data = record.as_dict()
-        data.pop("payload", None)
+        data = record.as_dict(include_payload=False)
         records.append(data)
     manifest = frame.replay_manifest
     # Shard file names / inode metadata are internal; expose only committed
@@ -106,44 +105,87 @@ class ProjectionCache:
             return None
         return current
 
-    async def run(self):
+    async def run(self, pacing=None):
         while True:
-            await self.refresh()
+            if pacing is None:
+                await self.refresh()
+            else:
+                # Account for periodic decode/encoding even when HTTP is idle.
+                # Keep the refresh claim until the bounded read completes.
+                pacing.begin_refresh()
+                try:
+                    if await pacing.acquire(refresh=True):
+                        await self.refresh()
+                    else:
+                        pacing.refresh_deferrals += 1
+                finally:
+                    pacing.end_refresh()
             await asyncio.sleep(.25)
 
 
 class ProjectionCPUPacing:
-    """Bounded async wait inside the existing HTTP admission slot.
+    """One budget for periodic projection work and bounded HTTP waiters.
 
-    Only the read-only latest route waits. Health remains independently
-    responsive; a hard OS quota still bounds the whole isolated process.
+    Refresh gets first claim on replenished credit so queued HTTP requests
+    cannot starve the only producer of immutable response bytes. Health
+    bypasses this cooperative limiter and uses its existing separate slots.
     """
 
     WAIT_LIMIT_SECONDS = .5
 
-    def __init__(self, fraction: float):
-        self.budget = ProcessCPUBudget(fraction)
-        self.lock = asyncio.Lock()
-        self.timeouts = 0
+    def __init__(self, fraction: float, *, min_fraction: float | None = None, shared_client=None):
+        self.budget = ProcessCPUBudget(fraction, min_fraction=min_fraction, shared_client=shared_client)
+        self.timeout_requests = self.refresh_deferrals = 0
+        self.refresh_done = asyncio.Event()
+        self.refresh_done.set()
+        self.request_lock = asyncio.Lock()
+        self.waiters = 0
 
-    async def acquire(self) -> bool:
+    def begin_refresh(self):
+        self.refresh_done.clear()
+
+    def end_refresh(self):
+        self.refresh_done.set()
+
+    async def _wait(self, refresh):
+        while True:
+            if not refresh:
+                await self.refresh_done.wait()
+            self.budget.set_demand(3 if self.waiters >= 8 else 2 if self.waiters >= 3 else
+                                   1 if self.waiters else 0)
+            delay = self.budget.delay_seconds()
+            if not delay:
+                return True
+            await asyncio.sleep(delay)
+
+    async def acquire(self, *, refresh=False) -> bool:
+        if not refresh:
+            self.waiters += 1
         try:
-            # Deadline includes lock acquisition; admitted waiters cannot
-            # form an unbounded second queue.
+            # Serialize HTTP debt waits without allowing their lock to delay
+            # the independent refresh claim. No await between eligibility and
+            # CPU bookkeeping; the event loop is the sole budget owner.
             async with asyncio.timeout(self.WAIT_LIMIT_SECONDS):
-                async with self.lock:
-                    while (delay := self.budget.delay_seconds()) > 0:
-                        await asyncio.sleep(delay)
-            return True
+                if refresh:
+                    return await self._wait(True)
+                async with self.request_lock:
+                    return await self._wait(False)
         except TimeoutError:
-            self.timeouts += 1
+            if not refresh:
+                self.timeout_requests += 1
             return False
+        finally:
+            if not refresh:
+                self.waiters -= 1
 
     def snapshot(self) -> dict:
-        return {**self.budget.snapshot(), "wait_timeouts": self.timeouts}
+        return {**self.budget.snapshot(), "wait_timeouts": self.timeout_requests,
+                "refresh_deferrals": self.refresh_deferrals, "request_waiters": self.waiters}
 
 
-def create_app(snapshot_path: str | Path | None = None, *, cpu_budget_fraction: float | None = None) -> FastAPI:
+def create_app(snapshot_path: str | Path | None = None, *, cpu_budget_fraction: float | None = None,
+               adaptive_min_cpu_fraction: float | None = None,
+               shared_cpu_client=None) -> FastAPI:
     configured = snapshot_path if snapshot_path is not None else os.environ.get("SHARED_INDEX_EXPORT_SNAPSHOT_PATH")
     if not configured or not Path(configured).is_absolute():
         raise ValueError("an absolute feed mailbox path is required")
@@ -153,17 +195,58 @@ def create_app(snapshot_path: str | Path | None = None, *, cpu_budget_fraction: 
         raw_budget = os.environ.get("SHARED_INDEX_PROJECTION_CPU_FRACTION")
         if raw_budget is not None:
             cpu_budget_fraction = float(raw_budget)
-    pacing = ProjectionCPUPacing(cpu_budget_fraction) if cpu_budget_fraction is not None else None
+    if adaptive_min_cpu_fraction is None:
+        raw_minimum = os.environ.get("SHARED_INDEX_PROJECTION_CPU_MIN_FRACTION")
+        if raw_minimum is not None:
+            adaptive_min_cpu_fraction = float(raw_minimum)
+    shared_directory = os.environ.get("SHARED_INDEX_CPU_ALLOCATION_DIRECTORY")
+    shared_policy = os.environ.get("SHARED_INDEX_CPU_ALLOCATION_POLICY")
+    shared_slot = os.environ.get("SHARED_INDEX_CPU_ALLOCATION_SLOT")
+    if any(x is not None for x in (shared_directory, shared_policy, shared_slot)):
+        if shared_cpu_client is not None or not all((shared_directory, shared_policy, shared_slot)):
+            raise ValueError("complete, unambiguous shared CPU allocation configuration required")
+        from app.core.shared_cpu_budget import AllocationPolicy
+        policy = AllocationPolicy.load(shared_policy)
+        slot = policy.worker(shared_slot)
+        if (cpu_budget_fraction is not None and cpu_budget_fraction != slot.ceiling / 10000
+                or adaptive_min_cpu_fraction is not None and adaptive_min_cpu_fraction != slot.floor / 10000):
+            raise ValueError("shared CPU slot does not match configured process limits")
+        cpu_budget_fraction, adaptive_min_cpu_fraction = slot.ceiling / 10000, slot.floor / 10000
+    if shared_cpu_client is not None:
+        slot = shared_cpu_client.limit
+        if (cpu_budget_fraction is not None and cpu_budget_fraction != slot.ceiling / 10000
+                or adaptive_min_cpu_fraction is not None and adaptive_min_cpu_fraction != slot.floor / 10000):
+            raise ValueError("shared CPU slot does not match configured process limits")
+        cpu_budget_fraction, adaptive_min_cpu_fraction = slot.ceiling / 10000, slot.floor / 10000
+    if adaptive_min_cpu_fraction is not None and cpu_budget_fraction is None:
+        raise ValueError("adaptive CPU pacing requires a configured maximum")
+    pacing = (ProjectionCPUPacing(cpu_budget_fraction, min_fraction=adaptive_min_cpu_fraction,
+                                  shared_client=shared_cpu_client)
+              if cpu_budget_fraction is not None else None)
 
     @asynccontextmanager
     async def lifespan(app):
-        task = asyncio.create_task(cache.run(), name="read-only-market-data-projection")
+        nonlocal pacing
+        owned = None
+        if shared_directory is not None:
+            from app.core.shared_cpu_budget import SharedCPUClient
+            owned = SharedCPUClient(shared_directory, policy, shared_slot)
+            try:
+                pacing = ProjectionCPUPacing(cpu_budget_fraction, min_fraction=adaptive_min_cpu_fraction,
+                                             shared_client=owned)
+            except BaseException:
+                owned.close()
+                raise
+            app.state.projection_cpu_budget = pacing
+        task = asyncio.create_task(cache.run(pacing), name="read-only-market-data-projection")
         try:
             yield
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             cache.current = None
+            if owned is not None:
+                owned.close()
 
     app = FastAPI(title="Read-only shared market-data projection", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
