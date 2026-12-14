@@ -2160,3 +2160,31 @@ def test_time_checkpoint_yields_to_append_only_within_bounded_window(monkeypatch
     recorder._append_flushing = False
     recorder._flush_checkpoint_if_due()
     assert persisted == [123, 123, 123, 123, 123]
+
+def test_embedded_append_pressure_window_is_bounded_and_recovers():
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._append_batch_wait_seconds = .002
+    recorder._append_pressure_active = False
+    recorder._append_pressure_fast_groups = 0
+    assert recorder._effective_append_wait_locked() == .002
+    recorder._observe_append_pressure_locked(5_000_000)
+    assert recorder._effective_append_wait_locked() == .004
+    for _ in range(3):
+        recorder._observe_append_pressure_locked(1_000_000)
+    assert recorder._effective_append_wait_locked() == .004
+    recorder._observe_append_pressure_locked(3_000_000)
+    for _ in range(3):
+        recorder._observe_append_pressure_locked(500_000)
+    assert recorder._effective_append_wait_locked() == .004
+    recorder._observe_append_pressure_locked(500_000)
+    assert recorder._effective_append_wait_locked() == .002
+
+
+@pytest.mark.parametrize("wait", [0, .001, .01])
+def test_explicit_nondefault_append_window_is_not_adapted(wait):
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._append_batch_wait_seconds = wait
+    recorder._append_pressure_active = False
+    recorder._append_pressure_fast_groups = 0
+    recorder._observe_append_pressure_locked(400_000_000)
+    assert recorder._effective_append_wait_locked() == wait
