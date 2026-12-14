@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, timezone
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -31,7 +32,16 @@ GROUPS = {"3:0", "3:1", "3:2"}
 FEED_GROUPS = tuple(f"{symbol}:{kind}" for symbol in ("NIFTY", "BANKNIFTY") for kind in ("index", "future", "option"))
 SHA = re.compile(r"[0-9a-f]{40}")
 PHASES = ("baseline", "pressure", "recovery")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+def load_resource_evidence():
+    path = Path(__file__).with_name("market_resource_evidence.py")
+    spec = importlib.util.spec_from_file_location("market_resource_evidence", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 # Process-lifetime counters survive lane-local recovery. Queue snapshots alone
 # can look healthy after a retirement even though delivery errors accumulated.
@@ -939,7 +949,15 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     resource_summary = summarize_resources(samples)
     if resource_summary is not None and not resource_summary["complete"]:
         failures["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
+    extended = None
+    if any("extended_resources" in row for row in samples):
+        extended = load_resource_evidence().summarize_resource_samples(
+            [{"resources": row.get("extended_resources")} for row in samples],
+            duration=duration, interval=interval, identity=identity_start)
+        if not extended["complete"]:
+            failures["EXTENDED_RESOURCE_EVIDENCE_INCOMPLETE"] = 1
     return {"observation_complete": not failures, "failed_checks": failures,
+            "extended_resource_evidence": extended,
             "resource_evidence": resource_summary,
             "storage_evidence": storage_summary,
             "iv_telegram_evidence": telegram_summary,
@@ -963,7 +981,7 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
 
 def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=read_identity,
             fetcher=fetch_status, monotonic=time.monotonic, wall_ns=time.time_ns, sleep=time.sleep,
-            resource_reader=None, scanner_reader=None):
+            resource_reader=None, scanner_reader=None, extended_resource_reader=None):
     if not SHA.fullmatch(expected_sha) or phase not in PHASES or type(duration) is not int or not 900 <= duration <= 3600 or type(interval) is not int or not 10 <= interval <= 60:
         raise ValueError("INVALID_CAPTURE_CONFIGURATION")
     identity_start = identity_reader(expected_sha)
@@ -993,6 +1011,11 @@ def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=r
                     row["resources"] = resource_reader(identity_start["main_pid"])
                 except (OSError, ValueError, KeyError, IndexError):
                     row["resources"] = None
+            if extended_resource_reader is not None:
+                try:
+                    row["extended_resources"] = extended_resource_reader()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    row["extended_resources"] = None
             if scanner_reader is not None and not error and isinstance(payload, dict) and payload.get("market_open") is True and payload.get("orders_enabled") is False:
                 name = tuple(SCANNER_PATHS)[len(samples) % len(SCANNER_PATHS)]
                 try:
@@ -1041,7 +1064,8 @@ def aware_datetime(value):
 
 def collector_sha256():
     """Bind the evidence contract to the actual standalone collector bytes."""
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    script = Path(__file__)
+    return hashlib.sha256(script.read_bytes() + script.with_name("market_resource_evidence.py").read_bytes()).hexdigest()
 
 
 def valid_identity(identity, expected_sha):
@@ -1068,6 +1092,7 @@ def compare_captures(paths, expected_sha):
     prior_end = None
     failures = []
     phases = {}
+    extended_modes = set()
     for name, path in zip(PHASES, paths):
         with Path(path).open("rb") as stream:
             raw = stream.read(32_000_001)
@@ -1108,6 +1133,7 @@ def compare_captures(paths, expected_sha):
         rows = doc["samples"]
         if not isinstance(rows, list) or not 1 <= len(rows) <= 362:
             raise ValueError("INVALID_SAMPLE_LIST")
+        extended_modes.add(any("extended_resources" in row for row in rows))
         start_ms, end_ms = started.timestamp() * 1000, ended.timestamp() * 1000
         for row in rows:
             offset = number(row.get("offset_seconds"))
@@ -1123,6 +1149,8 @@ def compare_captures(paths, expected_sha):
             failures.append(name + "_OBSERVATION_INCOMPLETE_OR_MISMATCH")
         phases[name] = {"sha256": digest, "bytes": len(raw), "sample_count": len(rows),
                         "recomputed_observation_complete": computed["observation_complete"]}
+    if len(extended_modes) != 1:
+        failures.append("CROSS_PHASE_RESOURCE_EVIDENCE_MODE")
     return {"evidence_kind": "market_hours_integrity_comparison", "expected_sha": expected_sha,
             "schema_version": SCHEMA_VERSION, "collector_sha256": collector_sha256(),
             "phase_artifacts": phases, "failed_checks": sorted(set(failures)),
@@ -1148,7 +1176,8 @@ def main():
             try:
                 report = (compare_captures(args.compare, args.expected_sha) if args.compare else
                           capture(args.expected_sha, args.phase, args.duration_seconds, args.interval_seconds,
-                                  resource_reader=read_resources, scanner_reader=fetch_scanner))
+                                  resource_reader=read_resources, scanner_reader=fetch_scanner,
+                                  extended_resource_reader=load_resource_evidence().collect_resource_sample))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 json.dump({"evidence_kind": "market_hours_integrity_observation", "status": "PRECONDITION_FAILED",
                            "production_certified": False}, stream)
