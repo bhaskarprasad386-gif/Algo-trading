@@ -153,6 +153,18 @@ class IntegrityProbeTests(unittest.TestCase):
         del recorder["status_age_seconds"]
         self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
 
+    def test_ipc_watchdog_liveness_and_capacity_gate_observation(self):
+        data = isolated_payload()
+        recorder = data["shared_runner"]["observation_journal"]["recorder"]
+        recorder["ipc_deadline_watchdog_alive"] = False
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+        recorder["ipc_deadline_watchdog_alive"] = True
+        recorder["ipc_pending"] = recorder["ipc_capacity"]
+        recorder["ipc_in_flight"] = 1
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+        recorder["ipc_pending"] -= 1
+        self.assertTrue(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+
     def test_ipc_fault_delta_and_generation_change_gate_observation(self):
         rows = [sample(i, isolated_payload(i)) for i in range(61)]
         self.assertTrue(summary(rows)["observation_complete"])
