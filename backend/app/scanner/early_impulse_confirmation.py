@@ -222,8 +222,14 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
         if g["risk"]:
             target=current+s*1.5*risk
             g["risk"]=target>0
-        option=result.get("features",{}).get("option_confirmation")
-        g["options"]=option != ("SELL" if s>0 else "BUY")
+        features=result.get("features",{})
+        option=features.get("option_confirmation")
+        shift=features.get("option_premium_shift")
+        opposite="SELL" if s>0 else "BUY"
+        premium_conflict=(isinstance(shift,dict) and shift.get("state")=="DIRECTIONAL"
+                          and shift.get("source_session")==session
+                          and shift.get("direction")==opposite)
+        g["options"]=option != opposite and not premium_conflict
         g["cross"]=len(cross)>=2 and s*(cross[-1]-cross[0])/cross[0]>=-noise/current
     room = None
     g["prior_structure"] = bool(structure and structure.get("for_session") == session
