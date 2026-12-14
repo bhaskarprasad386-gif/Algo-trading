@@ -149,3 +149,23 @@ release vetoes the futures entry; unavailable or neutral option evidence
 does not claim positive confirmation. Checkpoint validation accepts legacy
 rows without the optional interval and validates any present interval.
 Full multi-strike IV/flow and strike migration remain unimplemented.
+
+
+## Multi-strike premium breadth — detached research component
+The bounded breadth evaluator accepts canonical, already-approved option
+rows for the selected expiry and generation. NIFTY weekly uses 13 strikes
+(ATM ±6, 50-point spacing); BANKNIFTY monthly uses 11 (ATM ±5, 100-point
+spacing). Duplicate identities, overlapping-source-interval failure and
+capacity overflow cannot become directional breadth. Complementary
+beyond-spread premium changes and positive volume increments are required
+per pair; at least three distinct same-direction strikes including ATM
+are required for a directional research label. Opposing valid releases are
+mixed; missing strikes are not affirmative evidence. The median synthetic
+forward change is diagnostic only. These thresholds are provisional, and
+the common interval test is conservative; sparse or asynchronous quote
+streams may yield no breadth. This component has no live alert authority.
+The current adapter selects only the ATM pair. Full-window admission,
+bounded state serialization, replay parity, provider session fencing,
+and measured CPU cost must be implemented and qualified before using
+breadth in live decisions. IV skew and actual strike migration are not
+implemented in this component.
