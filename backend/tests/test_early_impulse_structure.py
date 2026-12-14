@@ -30,10 +30,43 @@ def test_mismatched_daily_and_rolling_fails():
     with pytest.raises(ValueError):
         build_structure(d,r,DAY)
 
-def test_reader_once_per_session_including_missing_cache():
+def test_reader_missing_cache_does_not_poll_within_retry_interval():
     calls=[]
     reader=ImpulseStructureReader(loader=lambda path,day:calls.append(day))
     ns=int(datetime(2026,12,11,9,15,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1e9)
     for _ in range(5):
         assert reader.snapshot_for(ns) is None
     assert calls==[DAY]
+
+
+def test_missing_structure_recovers_once_and_never_reloads_valid_snapshot():
+    calls=[]
+    daily,rolling=snapshots()
+    expected=build_structure(daily,rolling,DAY)
+    def loader(path,day):
+        calls.append(day)
+        return None if len(calls)==1 else expected
+    reader=ImpulseStructureReader(loader=loader)
+    ns=int(datetime(2026,12,11,9,15,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1e9)
+    assert reader.snapshot_for(ns) is None
+    assert reader.snapshot_for(ns+59_000_000_000) is None
+    assert reader.snapshot_for(ns+60_000_000_000)==expected
+    assert reader.snapshot_for(ns+600_000_000_000)==expected
+    assert calls==[DAY,DAY]
+
+
+def test_missing_structure_never_carries_prior_session_snapshot():
+    calls=[]
+    daily,rolling=snapshots()
+    expected=build_structure(daily,rolling,DAY)
+    def loader(path,day):
+        calls.append(day)
+        return expected if day==DAY else None
+    reader=ImpulseStructureReader(loader=loader)
+    ns=int(datetime(2026,12,11,9,15,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1e9)
+    assert reader.snapshot_for(ns)==expected
+    before=int(datetime(2026,12,14,8,59,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1e9)
+    assert reader.snapshot_for(before) is None
+    assert calls==[DAY]
+    assert reader.snapshot_for(before+60_000_000_000) is None
+    assert calls==[DAY,date(2026,12,14)]
