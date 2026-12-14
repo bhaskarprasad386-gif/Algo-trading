@@ -44,3 +44,11 @@ function, skips unused legacy impact and duplicate raw basis calculations, and
 keeps a null score field only for historical API schema compatibility. Legacy
 mode and legacy checkpoint contract are unchanged. End-to-end regression
 forbids invoking either scoring entry point while confirming a valid signal.
+
+## Policy boundary hardening
+Runner, signal store, recovery store, in-memory Telegram sender and durable
+sender use the same explicit opt-in policy. Missing metadata cannot silently
+fall back to legacy admission. Confirmed entries require a supported index,
+positive futures sequence, all gates and the instrument noise floor.
+Changing durable policy cancels pending rows from the prior policy, retains
+terminal dedup history and never retries ambiguous in-flight attempts.

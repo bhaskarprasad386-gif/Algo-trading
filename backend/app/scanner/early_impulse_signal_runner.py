@@ -74,7 +74,9 @@ class EarlyImpulseLiveRunner:
                  wall_clock: Callable[[], int] | None = None):
         if max_age_seconds <= 0 or max_skew_ms < 0:
             raise ValueError("age/skew limits invalid")
-        self.store = signal_store or EarlyImpulseSignalStore()
+        self.store = signal_store if signal_store is not None else EarlyImpulseSignalStore(confirmation_only=confirmation_only)
+        if self.store.confirmation_only is not confirmation_only:
+            raise ValueError("signal store policy mismatch")
         self._elapsed_time_windows = elapsed_time_windows
         self._latest_available = latest_available
         if confirmation_only and not (latest_available and impulse_lifecycle):
@@ -793,7 +795,8 @@ class EarlyImpulseLiveRunner:
                     self._pressure_latest = self._pressure_lane.observe(observation)
                     if self._confirmation_only:
                         evidence = self._pressure_latest.evidence
-                        if record.oi is None or evidence.status != "OBSERVED" or evidence.volume_status == "CUMULATIVE_RESET":
+                        if (type(record.oi) is not int or not 0 <= record.oi <= 10**15
+                                or evidence.status != "OBSERVED" or evidence.volume_status == "CUMULATIVE_RESET"):
                             self._confirmation_oi = None
                         elif evidence.oi_delta is not None:
                             self._confirmation_oi = {"positioning": evidence.positioning,

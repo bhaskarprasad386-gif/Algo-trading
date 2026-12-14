@@ -249,8 +249,8 @@ def _size(state):
 
 
 def export_store_state(store,*,confirmation_only=False):
-    if type(store) is not EarlyImpulseSignalStore:
-        raise ValueError("exact signal store required")
+    if type(store) is not EarlyImpulseSignalStore or store.confirmation_only is not confirmation_only:
+        raise ValueError("exact signal store policy required")
     with store._lock:
         state={"contract":CONFIRMATION_STORE_CONTRACT if confirmation_only else STORE_CONTRACT,"max_signals":store.max_signals,
                "cooldown_seconds":store.cooldown_seconds,"ttl_seconds":store.signal_ttl_seconds,
@@ -292,7 +292,7 @@ def restore_store_state(state,*,expected_epoch,max_signals=300,cooldown_seconds=
         or _number(state["ttl_seconds"],positive=True)!=signal_ttl_seconds):
         raise ValueError("signal store contract mismatch")
     store=EarlyImpulseSignalStore(max_signals=max_signals,cooldown_seconds=cooldown_seconds,
-                                  signal_ttl_seconds=signal_ttl_seconds)
+                                  signal_ttl_seconds=signal_ttl_seconds,confirmation_only=confirmation_only)
     items,cooldowns=state["items"],state["cooldowns"]
     if (type(items) is not list or len(items)>max_signals or type(cooldowns) is not list
         or len(cooldowns)>store._cooldown_capacity):

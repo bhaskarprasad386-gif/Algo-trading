@@ -61,7 +61,10 @@ def alert_text(signal: dict) -> str:
 class EarlyImpulseAlerts:
     """Single sender thread, bounded memory, no blind retry of ambiguous sends."""
 
-    def __init__(self, notifier: Any, chat_id: str, *, capacity: int = 128):
+    def __init__(self, notifier: Any, chat_id: str, *, capacity: int = 128, confirmation_only=False):
+        if type(confirmation_only) is not bool:
+            raise ValueError("invalid delivery policy")
+        self.confirmation_only = confirmation_only
         self.notifier = notifier
         self.chat_id = chat_id
         self.queue = Queue(maxsize=capacity)
@@ -100,6 +103,8 @@ class EarlyImpulseAlerts:
             if not self.configured or self._stop.is_set() or not self._thread or not self._thread.is_alive():
                 self._increment("disabled")
                 return
+            from .early_impulse_confirmation import validate_delivery_policy
+            validate_delivery_policy(signal, self.confirmation_only)
             message = alert_text(signal)
             queued = monotonic_ns()
             underlying = signal["underlying"]
@@ -196,7 +201,7 @@ class EarlyImpulseAlerts:
 
     def snapshot(self):
         with self._lock:
-            return {**self._counts, "configured": self.configured,
+            return {**self._counts, "confirmation_only": self.confirmation_only, "configured": self.configured,
                     "running": bool(self._thread and self._thread.is_alive()),
                     "pending": self.queue.qsize(), "capacity": self.queue.maxsize,
                     "health_pending": self.health_queue.qsize(), "health_capacity": self.health_queue.maxsize,

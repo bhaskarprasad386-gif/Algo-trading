@@ -16,8 +16,14 @@ def series(x):
     return list(x) if isinstance(x, (list, tuple)) and all(num(v) and v > 0 for v in x) else []
 
 def is_confirmed(r):
+    if not isinstance(r, dict):
+        return False
     g = r.get("confirmation_gates")
+    floor = FLOORS.get(r.get("underlying"))
+    sequence = r.get("pressure_sequence")
     if (r.get("decision_policy") != POLICY or r.get("direction") not in ("BUY", "SELL")
+            or floor is None or r.get("stage") == "PRE_IMPULSE_WARNING"
+            or type(sequence) is not int or sequence <= 0
             or not isinstance(g, dict) or set(g) != set(GATES)
             or not all(g[k] is True for k in GATES)
             or not all(num(r.get(k)) and r[k] > 0 for k in ("entry", "invalidation", "target_1", "noise_floor"))):
@@ -25,7 +31,18 @@ def is_confirmed(r):
     s = 1 if r["direction"] == "BUY" else -1
     risk=s*(r["entry"]-r["invalidation"])
     reward=s*(r["target_1"]-r["entry"])
-    return r["noise_floor"]<=risk<=3*r["noise_floor"] and isclose(reward,1.5*risk,rel_tol=1e-9,abs_tol=1e-8)
+    return floor<=r["noise_floor"]<=risk<=3*r["noise_floor"] and isclose(reward,1.5*risk,rel_tol=1e-9,abs_tol=1e-8)
+
+
+def validate_delivery_policy(signal, confirmation_only):
+    """Pin caller policy; never infer legacy fallback from missing metadata."""
+    if not isinstance(signal, dict):
+        raise ValueError("invalid signal payload")
+    if confirmation_only:
+        if not is_confirmed(signal):
+            raise ValueError("confirmation-only entry required")
+    elif signal.get("decision_policy") is not None:
+        raise ValueError("signal policy mismatch")
 
 def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, session=None):
     """Direction and eligibility do not depend on legacy score, grade or votes."""
@@ -53,7 +70,7 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
         g["oi"] = bool(isinstance(oi,dict) and oi.get("positioning") in (
             ("LONG_BUILD_UP","SHORT_COVERING") if s>0 else ("SHORT_BUILD_UP","LONG_UNWINDING"))
             and num(oi.get("price")) and num(e.price) and noise and s*(e.price-oi["price"])>=-noise
-            and type(oi.get("sequence")) is int and oi["sequence"]<=e.sequence)
+            and type(oi.get("sequence")) is int and 0<oi["sequence"]<=e.sequence)
         if len(fut)==len(paired) and len(fut)>=3:
             g["basis"] = bool(num(e.basis) and s*((fut[-1]-paired[-1])-(fut[0]-paired[0]))>0
                               and s*(fut[-1]-fut[0])>0)
@@ -79,7 +96,7 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
         room=directional_room(structure,underlying,session,current,s,target)
         g["target_room"]=bool(room and room["target_room_ok"])
     eligible=all(g.values())
-    return {**result,"decision_policy":POLICY,"direction":d,"confirmation_gates":g,
+    return {**result,"underlying":underlying,"decision_policy":POLICY,"direction":d,"confirmation_gates":g,
             "pressure_sequence": e.sequence if e is not None else None,
             "prior_structure_evidence":room,
             "noise_floor":noise,"eligible":eligible,"grade":"CONFIRMED" if eligible else "WAIT",

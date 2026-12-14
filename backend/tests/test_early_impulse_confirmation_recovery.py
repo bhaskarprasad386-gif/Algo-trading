@@ -35,7 +35,7 @@ def test_candidate_and_store_recovery_never_revert_to_score():
         assert not obj.evaluate(b)
         assert obj.evaluate(dict(b,pressure_sequence=11))
     assert wire(export_lifecycle_state(h))==wire(export_lifecycle_state(recovered))
-    store=EarlyImpulseSignalStore()
+    store=EarlyImpulseSignalStore(confirmation_only=True)
     assert store.publish(dict(a,underlying="NIFTY",feed_epoch=1),now=1)
     saved=wire(export_store_state(store,confirmation_only=True))
     with pytest.raises(ValueError):

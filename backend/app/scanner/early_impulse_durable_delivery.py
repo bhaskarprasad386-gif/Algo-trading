@@ -25,7 +25,10 @@ def session_identity():
 
 class DurableImpulseDelivery:
     def __init__(self, notifier, chat_id, *, path, session_open,
-                 session=session_identity, capacity=128, warning_capacity=16):
+                 session=session_identity, capacity=128, warning_capacity=16, confirmation_only=False):
+        if type(confirmation_only) is not bool:
+            raise ValueError("invalid delivery policy")
+        self.confirmation_only = confirmation_only
         self.notifier, self.chat_id = notifier, chat_id
         self.path = Path(path) if path and Path(path).is_absolute() else None
         self.session_open, self.session = session_open, session
@@ -68,6 +71,8 @@ class DurableImpulseDelivery:
             self._count("disabled")
             return
         try:
+            from .early_impulse_confirmation import validate_delivery_policy
+            validate_delivery_policy(signal,self.confirmation_only)
             message=alert_text(signal)
             stamp=datetime.fromisoformat(signal["timestamp"])
             if stamp.tzinfo is None:raise ValueError("missing observed timezone")
@@ -76,8 +81,11 @@ class DurableImpulseDelivery:
             identity=signal["delivery_identity"]
             if not isinstance(identity,(tuple,list)) or len(identity)!=5:
                 raise ValueError("missing delivery provenance")
-            event_id=sha256(json.dumps([day,signal["underlying"],signal["direction"],
-                "WARNING" if warning else "ENTRY",identity,signal["timestamp"]],
+            identity_fields=[day,signal["underlying"],signal["direction"],
+                "WARNING" if warning else "ENTRY",identity,signal["timestamp"]]
+            if self.confirmation_only:
+                identity_fields.append(signal["decision_policy"])
+            event_id=sha256(json.dumps(identity_fields,
                 separators=(",",":"),allow_nan=False).encode()).hexdigest()
             item=(day,event_id,signal["underlying"],"WARNING" if warning else "ENTRY",message,source_ns)
             (self.warnings if warning else self.entries).put_nowait(item)
@@ -130,7 +138,8 @@ class DurableImpulseDelivery:
                 if box is None or (current!=day and not inflight):
                     if box is not None:box.close()
                     box=DurableImpulseOutbox(self.path,destination=destination,session=current,
-                                             capacity=self.capacity,warning_capacity=self.warning_capacity)
+                                             capacity=self.capacity,warning_capacity=self.warning_capacity,
+                                             confirmation_only=self.confirmation_only)
                     day=current
                     with self.lock:self.fault=None
                     self.ready.set()
@@ -209,5 +218,6 @@ class DurableImpulseDelivery:
                 "running":self.ready.is_set(),"pending":self.entries.qsize(),"capacity":self.capacity,
                 "warning_pending":self.warnings.qsize(),"warning_capacity":self.warning_capacity,
                 "health_pending":self.health.qsize(),"health_capacity":8,
-                "delivery_mode":"DURABLE_OPT_IN","durable":dict(self.durable),"fault":self.fault,
+                "delivery_mode":"DURABLE_OPT_IN","confirmation_only":self.confirmation_only,
+                "durable":dict(self.durable),"fault":self.fault,
                 "precommit_ingress_is_durable":False}

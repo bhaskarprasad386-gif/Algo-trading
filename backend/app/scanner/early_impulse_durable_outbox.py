@@ -37,7 +37,7 @@ class DurableImpulseOutbox:
     """
 
     def __init__(self, path, *, destination, session, capacity=128,
-                 warning_capacity=16, terminal_capacity=2048):
+                 warning_capacity=16, terminal_capacity=2048, confirmation_only=False):
         if not isinstance(destination,str) or not HEX.fullmatch(destination):
             raise ValueError("destination digest required")
         if not isinstance(session,str) or not 0<len(session)<=128:
@@ -46,6 +46,10 @@ class DurableImpulseOutbox:
             type(warning_capacity) is not int or not 1<=warning_capacity<=128 or
             type(terminal_capacity) is not int or not 1<=terminal_capacity<=8192):
             raise ValueError("bounded capacities required")
+        if type(confirmation_only) is not bool:
+            raise ValueError("invalid durable delivery policy")
+        self.confirmation_only=confirmation_only
+        policy="CONFIRMATION_ONLY_V1" if confirmation_only else "LEGACY_SCORE"
         self.capacity=capacity
         self.warning_capacity=warning_capacity
         self.terminal_capacity=terminal_capacity
@@ -67,12 +71,15 @@ class DurableImpulseOutbox:
             with self.db:
                 self._count("unknown",self.db.execute(
                     "UPDATE alerts SET status='UNKNOWN' WHERE status='IN_FLIGHT'").rowcount)
-                changed=self._get("destination","")!=destination or self._get("session","")!=session
+                # Old databases without policy metadata are legacy.
+                changed=(self._get("destination","")!=destination or self._get("session","")!=session
+                         or self._get("decision_policy","LEGACY_SCORE")!=policy)
                 self._count("cancelled",self.db.execute(
                     "UPDATE alerts SET status='CANCELLED' WHERE status='PENDING' AND (? OR stage='WARNING')",
                     (int(changed),)).rowcount)
                 self._put("destination",destination)
                 self._put("session",session)
+                self._put("decision_policy",policy)
                 self._prune()
         except BaseException:
             self.close()
@@ -108,6 +115,8 @@ class DurableImpulseOutbox:
             or not isinstance(message,str) or not 0<len(message)<=MAX_MESSAGE
             or type(source_ns) is not int or not 0<source_ns<2**63):
             raise ValueError("invalid durable alert")
+        if self.confirmation_only and stage != "ENTRY":
+            raise ValueError("confirmation-only outbox cannot accept warnings")
         with self.db:
             if self.db.execute("SELECT 1 FROM alerts WHERE id=?",(event_id,)).fetchone():
                 self._count("duplicate")

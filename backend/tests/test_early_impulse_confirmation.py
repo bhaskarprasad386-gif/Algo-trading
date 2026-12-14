@@ -38,7 +38,7 @@ def test_score_independence_and_delivery():
     for score in (0,74,100):
         r=evaluate_confirmation(dict(score=score,eligible=False,features={}),f,p,"NIFTY",oi)
         assert r["eligible"] and is_confirmed(r)
-        assert EarlyImpulseSignalStore().publish(dict(r,underlying="NIFTY"),now=1)
+        assert EarlyImpulseSignalStore(confirmation_only=True).publish(dict(r,underlying="NIFTY"),now=1)
         message=alert_text(dict(r,underlying="NIFTY"))
         assert "CONFIRMED BUY" in message and "Score" not in message and "Grade" not in message
 
@@ -108,6 +108,6 @@ def test_micro_target_geometry_cannot_bypass_store_or_formatter():
                     target_1=valid["entry"]+distance)
         assert not is_confirmed(forged)
         with pytest.raises(ValueError):
-            EarlyImpulseSignalStore().publish(forged,now=1)
+            EarlyImpulseSignalStore(confirmation_only=True).publish(forged,now=1)
         with pytest.raises(ValueError):
             alert_text(forged)

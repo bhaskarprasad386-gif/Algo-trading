@@ -438,7 +438,7 @@ class EarlyImpulseHubAdapter:
                                 "underlying", "direction", "score", "grade", "entry", "invalidation", "target_1", "timestamp"
                             )}
                             if self._confirmation_only:
-                                for key in ("decision_policy", "confirmation_gates", "noise_floor"):
+                                for key in ("decision_policy", "confirmation_gates", "noise_floor", "pressure_sequence"):
                                     admitted[key] = result[key]
                             if warning:
                                 admitted["stage"] = "PRE_IMPULSE_WARNING"
