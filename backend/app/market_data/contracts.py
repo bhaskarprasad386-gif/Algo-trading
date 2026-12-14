@@ -148,7 +148,7 @@ class MarketDataRecord:
             and self.bid > 0 and self.ask > 0 and self.bid <= self.ask
         )
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self, *, include_payload: bool = True) -> dict[str, Any]:
         result = {
             "exchange": self.instrument.exchange,
             "segment": self.instrument.segment,
@@ -181,6 +181,7 @@ class MarketDataRecord:
             "lot_size": self.lot_size,
             "tick_size": self.tick_size,
         }
-        result["payload"] = dict(self.payload)
+        if include_payload:
+            result["payload"] = dict(self.payload)
         return result
 
