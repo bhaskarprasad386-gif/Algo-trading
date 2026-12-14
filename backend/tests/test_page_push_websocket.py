@@ -169,6 +169,25 @@ def test_non_object_snapshot_provider_is_not_authoritative(monkeypatch):
     push.configure_snapshot_provider(page, None)
 
 
+def test_origin_policy_normalizes_implicit_and_explicit_default_ports(monkeypatch):
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://terminal.example.com:443")
+    assert push._origin_allowed(SimpleNamespace(headers={"origin": "https://terminal.example.com"}))
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://terminal.example.com")
+    assert push._origin_allowed(SimpleNamespace(headers={"origin": "https://terminal.example.com:443"}))
+
+
+def test_origin_rejection_logs_normalized_authorities_without_raw_secrets(monkeypatch, caplog):
+    import asyncio
+    from unittest.mock import AsyncMock
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://terminal.example.com:443,https://bad.example/path?secret=hidden")
+    ws=SimpleNamespace(headers={"origin":"https://evil.example/path?secret=private"},close=AsyncMock())
+    asyncio.run(push.page_updates(ws))
+    ws.close.assert_awaited_once_with(code=1008)
+    assert "configured_origins" in caplog.text and "terminal.example.com" in caplog.text
+    assert "policy_env_present=True" in caplog.text
+    assert "secret=private" not in caplog.text and "secret=hidden" not in caplog.text
+
+
 def test_origin_policy_rejects_untrusted_hosts(monkeypatch):
     monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://terminal.example.com")
     assert not push._origin_allowed(SimpleNamespace(headers={"origin": "https://algo-trading.vercel.app"}))
