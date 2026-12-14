@@ -83,8 +83,8 @@ This is synthetic runner-only evidence, not actual VPS or broker latency.
 ## Sideways / range acceptance
 The confirmation structure gate includes a bounded, consecutive-duplicate-collapsed
 quote path (up to 24 distinct prices from 120 observations). Two distinct forward
-prices must exceed the preceding range boundary, with a final clearance of at
-least 0.25 noise floor and directional displacement of at least one noise floor.
+prices must exceed the preceding range boundary, with first clearance of at
+least 0.15 noise floor and final clearance of at least 0.25 noise floor and directional displacement of at least one noise floor.
 The trend path uses whole-path efficiency >= 0.55 and recent six-price directional
 efficiency >= 0.65; a compact prior range (<= two noise floors) can instead
 qualify through recent directional expansion. Both paths still require the
@@ -92,3 +92,5 @@ existing pressure, OI, volume, basis, spread, risk and target-room gates and
 lifecycle confirmation. These are provisional quote-observation heuristics,
 not fixed-duration candle ADX/Bollinger indicators or proven trade accuracy.
 No new schema gate, subscription, strict quote-age check, or daily alert cap.
+
+Missing prior-session structure is retried by the supervisor at most once per 60 seconds until valid. A valid session snapshot stays pinned. No per-tick read, network fetch, or quote-age admission rule.
