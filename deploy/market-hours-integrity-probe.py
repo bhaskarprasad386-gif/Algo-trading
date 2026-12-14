@@ -1136,6 +1136,8 @@ def compare_captures(paths, expected_sha):
     failures = []
     phases = {}
     extended_modes = set()
+    ipc_modes = set()
+    ipc_generations = set()
     for name, path in zip(PHASES, paths):
         with Path(path).open("rb") as stream:
             raw = stream.read(32_000_001)
@@ -1177,6 +1179,16 @@ def compare_captures(paths, expected_sha):
         if not isinstance(rows, list) or not 1 <= len(rows) <= 362:
             raise ValueError("INVALID_SAMPLE_LIST")
         extended_modes.add(any("extended_resources" in row for row in rows))
+        for row in rows:
+            journal = obj(obj(row.get("snapshot")).get("journal"))
+            if not journal:
+                continue
+            isolated = journal.get("isolated_recorder") is True
+            ipc_modes.add(isolated)
+            if isolated:
+                generation = count(obj(obj(journal.get("ipc")).get("gauges")).get("process_generation"))
+                if generation is not None:
+                    ipc_generations.add(generation)
         start_ms, end_ms = started.timestamp() * 1000, ended.timestamp() * 1000
         for row in rows:
             offset = number(row.get("offset_seconds"))
@@ -1194,6 +1206,10 @@ def compare_captures(paths, expected_sha):
                         "recomputed_observation_complete": computed["observation_complete"]}
     if len(extended_modes) != 1:
         failures.append("CROSS_PHASE_RESOURCE_EVIDENCE_MODE")
+    if len(ipc_modes) > 1:
+        failures.append("CROSS_PHASE_IPC_MODE")
+    if len(ipc_generations) > 1:
+        failures.append("CROSS_PHASE_IPC_GENERATION")
     return {"evidence_kind": "market_hours_integrity_comparison", "expected_sha": expected_sha,
             "schema_version": SCHEMA_VERSION, "collector_sha256": collector_sha256(),
             "phase_artifacts": phases, "failed_checks": sorted(set(failures)),
