@@ -535,3 +535,29 @@ installed or activated by these changes; it does not move or alter the
 existing live owner, analytics service, or scanner processes. Future
 strategy deployment must explicitly enroll its processes and qualify
 aggregate workload, memory, catch-up lag and actual VPS I/O.
+
+### Detached aggregate CPU qualification (opt-in, synthetic only)
+
+The shared allocation coordinator is not enabled by this benchmark in production.
+Run on an isolated test host with two available Linux CPUs from the repository root:
+
+```sh
+cd backend
+PYTHONPATH=. python benchmarks/benchmark_shared_index_production_paced.py \
+  --recorder-process --continuation-admission --microbatch-admission \
+  --segmented-spool --coarse-source-time --external-consumers --api-pressure \
+  --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 \
+  --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 \
+  --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+```
+
+The three temporary worker slots (fast replay, CPU-heavy replay, read-only API)
+have a combined floor of 3000 basis points of one core and a 5000 basis-point
+issued-plan cap. The synthetic pressure sequence covers healthy, pressured and
+unavailable samples. Omit the synthetic-pressure option for actual host PSI
+sampling; do not interpret injected PSI as production evidence. The run requires
+exact durable/live FIFO, complete replay and the unchanged 250 ms lane P99 gate.
+Grant accounting is cooperative, not a hard cgroup CPU guarantee. No broker,
+production journal, service installation or live-order access is required.
+Do not activate production allocation without separate target-host and market-hours
+qualification. Keep the existing fixed default and systemd hard limits.
