@@ -12,6 +12,9 @@ on:
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/core/runtime_admission.py"
       - "backend/app/core/process_cpu_budget.py"
+      - "backend/app/core/shared_cpu_budget.py"
+      - "backend/app/core/shared_cpu_coordinator.py"
+      - "backend/tests/market_data/test_shared_cpu_allocation.py"
       - "backend/app/core/bounded_read_executor.py"
       - "backend/app/core/daemon_worker.py"
       - "backend/app/core/service_watchdog.py"
@@ -150,6 +153,9 @@ on:
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/core/runtime_admission.py"
       - "backend/app/core/process_cpu_budget.py"
+      - "backend/app/core/shared_cpu_budget.py"
+      - "backend/app/core/shared_cpu_coordinator.py"
+      - "backend/tests/market_data/test_shared_cpu_allocation.py"
       - "backend/app/core/bounded_read_executor.py"
       - "backend/app/core/daemon_worker.py"
       - "backend/app/core/service_watchdog.py"
@@ -503,6 +509,16 @@ jobs:
         run: |
           python -m py_compile benchmarks/benchmark_recorder_fault_recovery.py
           python benchmarks/benchmark_recorder_fault_recovery.py --cycles 3 --normal-per-cycle 128 --hog-workers 2 --segmented-spool
+      - name: Qualify opt-in aggregate CPU allocation under paced durable load
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
+        timeout-minutes: 5
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python -m py_compile app/core/shared_cpu_budget.py app/core/shared_cpu_coordinator.py
+          python -m pytest tests/market_data/test_shared_cpu_allocation.py -q
+          python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
       - name: Run spawned Model IV process benchmark
         id: spawned_model_iv
         # Collect independent model evidence after recorder performance failure.
