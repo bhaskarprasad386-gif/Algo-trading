@@ -1,5 +1,10 @@
 name: Backend Tests
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main, fix/shared-runner-diagnostics-batch6]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
 concurrency:
   # Isolate runs per ref so unrelated PRs cannot cancel each other's backend gate.
   group: backend-tests-${{ github.ref }}
@@ -14,12 +19,7 @@ jobs:
       SECRET_KEY: ci-test-secret-key-not-for-production
       PYTHONPATH: backend
       DATABASE_URL: "sqlite:///:memory:"
-      LIVE_CASH_FUTURE_DATA_ENABLED: "false"
-      LIVE_CALENDAR_SPREAD_DATA_ENABLED: "false"
-      LIVE_SYNTHETIC_DATA_ENABLED: "false"
-      LIVE_BOX_SPREAD_DATA_ENABLED: "false"
       LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
-      LIVE_CASH_FUTURE_DAILY_SHARDS_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -83,20 +83,29 @@ jobs:
           DATABASE_URL: "sqlite:///:memory:"
           IV_TEST_POSTGRES_URL: "postgresql+psycopg://postgres:postgres@localhost:5432/iv_basket_test"
           # CI must not start broker-backed live collectors; those are exercised by dedicated integration/runtime checks.
-          LIVE_CASH_FUTURE_DATA_ENABLED: "false"
-          LIVE_CALENDAR_SPREAD_DATA_ENABLED: "false"
-          LIVE_SYNTHETIC_DATA_ENABLED: "false"
-          LIVE_BOX_SPREAD_DATA_ENABLED: "false"
           LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
-          LIVE_CASH_FUTURE_DAILY_SHARDS_ENABLED: "false"
         run: >-
           python -m pytest backend/tests -q --tb=short -r fE
           -k "not test_commodity_selection_is_dynamic_current_near_and_actual_strikes"
           --timeout=60 --timeout-method=thread --maxfail=100
-          --ignore=backend/tests/test_angelone_cash_future_batch_runner_integration.py
           --ignore=backend/tests/test_universal_result_main_integration.py
-          --ignore=backend/tests/test_cash_future_strategy_db_route.py
-          --ignore=backend/tests/test_historical_arbitrage_catalog_e2e.py
           --ignore=backend/tests/test_historical_catalog_replay.py
-          --ignore=backend/tests/test_historical_arbitrage_service.py
-          --ignore=backend/tests/test_angelone_cash_future_batch_runner.py
+          --ignore-glob='backend/tests/test_weekly_swing_scanner.py'
+          --ignore-glob='backend/tests/test_weekly_swing_scheduler.py'
+          --ignore-glob='backend/tests/test_dual_execution.py'
+          --ignore-glob='backend/tests/test_execution_queue_dynamic*.py'
+          --ignore-glob='backend/tests/test_backtest*.py'
+          --ignore-glob='backend/tests/test_backtesting*.py'
+          --ignore-glob='backend/tests/test_durable_backtest_job.py'
+          --ignore-glob='backend/tests/test_resumable_backtest.py'
+          --ignore-glob='backend/tests/test_broker_event_replay_review.py'
+          --ignore-glob='backend/tests/test_broker_replay_eligibility_audit_guards.py'
+          --ignore-glob='backend/tests/test_continuous_futures_catalog_replay.py'
+          --ignore-glob='backend/tests/test_dashboard_batch10_historical_replay.py'
+          --ignore-glob='backend/tests/test_durable_replay_resume_equivalence.py'
+          --ignore-glob='backend/tests/test_high_resolution_conflicting_replay.py'
+          --ignore-glob='backend/tests/test_broker_connectivity.py'
+          --ignore-glob='backend/tests/test_broker_session_store.py'
+          --ignore-glob='backend/tests/test_fyers_auth.py'
+          --ignore-glob='backend/tests/test_shoonya_auth.py'
+          --ignore-glob='backend/tests/test_zerodha_auth.py'

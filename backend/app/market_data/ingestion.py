@@ -27,8 +27,12 @@ class BoundedMarketDataIngestor:
         self._stop=Event(); self._lock=Lock(); self._started=False; self._thread=None
         self._accepted=self._inserted=self._errors=self._dropped=self._critical_timeouts=self._batches=0
         self._latency=self._max_latency=0.0; self._started_ns=None
+        self._fatal_error: Exception | None = None
+        self._failed_batch: tuple[PersistableRecord, ...] = ()
     def start(self):
         with self._lock:
+            if self._fatal_error is not None:
+                raise RuntimeError("market-data writer is failed; pending batch was not persisted") from self._fatal_error
             if self._started:return
             self._started=True; self._started_ns=monotonic_ns(); self._stop.clear()
             self._thread=Thread(target=self._run,name="market-data-writer",daemon=True); self._thread.start()
@@ -38,6 +42,9 @@ class BoundedMarketDataIngestor:
         return HistoricalRecord(source=source,instrument=record.instrument.value,timeframe=record.timeframe,timestamp_ns=record.timestamp_ns,payload=record.as_dict())
     def _submit(self,record,priority):
         if not isinstance(record,(MarketDataRecord,HistoricalRecord)):raise TypeError("record must be a MarketDataRecord or HistoricalRecord")
+        with self._lock:
+            if self._fatal_error is not None:
+                raise RuntimeError("market-data writer is failed; refusing new observations") from self._fatal_error
         self.start(); accepted=self._queue.put(record,priority=priority)
         with self._lock:
             if accepted:self._accepted+=1
@@ -62,6 +69,14 @@ class BoundedMarketDataIngestor:
     def _report(self,exc):
         with self._lock:self._errors+=1
         if self.on_error:self.on_error(exc)
+    def _fail_batch(self,batch,exc):
+        # Never discard a dequeued critical batch after a storage error. Keep
+        # the exact records inspectable in memory, stop accepting new work,
+        # and make shutdown fail before checkpoint/close can imply clean drain.
+        with self._lock:
+            self._failed_batch=tuple(batch)
+            self._fatal_error=exc
+        self._report(exc)
     def _run(self):
         batch=[]; deadline=monotonic_ns()+int(self.flush_seconds*1_000_000_000)
         while not self._stop.is_set() or self._queue.qsize()>0:
@@ -73,11 +88,14 @@ class BoundedMarketDataIngestor:
             if item is not None:batch.append(item);self._queue.task_done()
             if batch and (len(batch)>=self.batch_size or monotonic_ns()>=deadline):
                 try:self._write_batch(batch);batch.clear()
-                except Exception as exc:self._report(exc)
+                except Exception as exc:
+                    self._fail_batch(batch,exc)
+                    return
                 deadline=monotonic_ns()+int(self.flush_seconds*1_000_000_000)
         if batch:
             try:self._write_batch(batch)
-            except Exception as exc:self._report(exc)
+            except Exception as exc:
+                self._fail_batch(batch,exc)
     @staticmethod
     def _rss_bytes():
         try:
@@ -92,13 +110,22 @@ class BoundedMarketDataIngestor:
         if self._thread is not None:
             self._thread.join(timeout=max(.1,float(timeout)))
             if self._thread.is_alive():raise TimeoutError("market-data writer did not stop before timeout")
-        with self._lock:self._started=False;self._thread=None
+        with self._lock:
+            self._started=False
+            self._thread=None
+            fatal_error=self._fatal_error
+        if fatal_error is not None:
+            raise RuntimeError("market-data writer stopped after a failed batch; journal was not cleanly drained") from fatal_error
     def snapshot(self):
         with self._lock:
             elapsed=None if self._started_ns is None else max(.001,(monotonic_ns()-self._started_ns)/1_000_000_000)
             q=self._queue.qsize()
             return {"queue_depth":q,"queue_capacity":self.max_queue,"queue_utilization":q/self.max_queue,
                     "accepted":self._accepted,"inserted":self._inserted,"dropped":self._dropped,"critical_timeouts":self._critical_timeouts,
-                    "errors":self._errors,"batches":self._batches,"db_write_latency_ms":self._latency/self._batches if self._batches else 0.0,
+                    "errors":self._errors,"batches":self._batches,
+                    "writer_failed":self._fatal_error is not None,
+                    "failed_batch_size":len(self._failed_batch),
+                    "failed_batch_error":str(self._fatal_error) if self._fatal_error is not None else None,
+                    "db_write_latency_ms":self._latency/self._batches if self._batches else 0.0,
                     "max_db_write_latency_ms":self._max_latency,"records_per_second":self._accepted/elapsed if elapsed else 0.0,
                     "memory_rss_bytes":self._rss_bytes(),"running":bool(self._thread and self._thread.is_alive())}
