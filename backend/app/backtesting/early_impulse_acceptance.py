@@ -195,6 +195,8 @@ def replay_manifest(manifest: dict, *, directory: Path) -> dict:
         _require(isinstance(roles, dict), "explicit canonical role mapping required")
         _require(pair is None or isinstance(pair, dict), "option_pair must be an explicit object or null")
         partition=segment.get("partition")
+        research_roster=segment.get("research_option_roster")
+        _require(research_roster is None or paired,"research roster requires paired replay")
         structure=None
         if paired:
             _require(partition in partition_days,"explicit development/holdout partition required")
@@ -242,7 +244,8 @@ def replay_manifest(manifest: dict, *, directory: Path) -> dict:
                     ("shared-index-runner","tick",start,end))
                 candidate=replay_early_impulse(rows(),roles=roles,underlying=underlying,
                     option_pair=pair,minimum_move_bps=move,dataset_kind=kind,
-                    confirmation_only=True,structure_context=structure,**audit_args)
+                    confirmation_only=True,structure_context=structure,
+                    research_option_roster=research_roster,**audit_args)
                 _require(report["counts"].get("records",0)==candidate["counts"].get("records",0),
                          "paired record accounting mismatch")
                 left,right=report["quality_audit"]["counts"],candidate["quality_audit"]["counts"]
