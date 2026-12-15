@@ -260,3 +260,34 @@ A zero-signal report is not qualification. No session or roster state is
 inferred across journal boundaries. Actual recorded journals, prior-session
 context and explicit chronological development/holdout segments are still
 required; native-IV receipt replay and unified gate calibration remain open.
+
+
+## Off-market recorded qualification launcher
+Run only from a candidate checkout, not by restarting the VPS application:
+
+```bash
+cd backend
+PYTHONPATH=. nice -n 15 python -m app.backtesting.early_impulse_recorded_qualification \
+  --manifest /path/to/verified-recorded-segments.json \
+  --source-root /path/to/journal-directory \
+  --work /path/to/separate-existing-work-directory
+```
+
+The launcher checks the local market-health CLOSED state. It requires an
+explicit recorded paired manifest with 4–8 segments covering both indices
+and chronological development/holdout partitions. For each segment supply
+the actual source shard basename, exact start/end durable sequence, roles,
+ATM pair, research roster, pinned prior-session structure and
+`owner_boundary_verified: true` only after independent boundary review.
+Predeclare the move thresholds and audit horizon as for paired replay.
+No source digest is assumed; each bounded standalone range copy receives
+its own SHA-256. Reuse identical ranges, preserve all rows and sequence gaps,
+check free space before copying (4 GiB reserve plus copy allowance), limit
+aggregate temporary copies to 512 MiB after each bounded extraction, clean
+the temporary directory even on errors. The existing extraction limits
+apply (200,000 rows, 300,000 sequence span, 150 MB payload budget, per-query
+deadline). Source connections are read-only and released before replay.
+No raw data is uploaded, and output is research metrics, not automatic
+approval. Native-IV receipts remain unavailable in this replay. The operator
+must obtain real journal ranges and verified boundaries; synthetic tests
+exercise the contract only. No VPS runtime change or market-open run.
