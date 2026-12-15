@@ -41,14 +41,30 @@ jobs:
           chmod 600 /tmp/vps_key
           mkdir -p ~/.ssh
           keyscan_ok=0
+          keyscan_stdout=$(mktemp)
+          keyscan_stderr=$(mktemp)
           for attempt in 1 2 3; do
-            if timeout 10 ssh-keyscan -T 8 -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/tmp/offmarket-keyscan.err; then
-              keyscan_ok=1
-              break
+            if timeout 10 ssh-keyscan -T 8 -H "$VPS_HOST" > "$keyscan_stdout" 2>"$keyscan_stderr"; then
+              if [[ -s "$keyscan_stdout" ]]; then
+                cat "$keyscan_stdout" >> ~/.ssh/known_hosts
+                keyscan_ok=1
+                break
+              fi
+              keyscan_status=0
+            else
+              keyscan_status=$?
+            fi
+            printf 'SSH_KEYSCAN_ATTEMPT_FAILED=%s EXIT_CODE=%s STDOUT_BYTES=%s STDERR_BYTES=%s\n' "$attempt" "$keyscan_status" "$(wc -c < "$keyscan_stdout")" "$(wc -c < "$keyscan_stderr")" >&2
+            if [[ ! -s "$keyscan_stderr" ]]; then
+              printf 'SSH_KEYSCAN_NO_STDERR=true\n' >&2
             fi
             sleep 3
           done
-          test "$keyscan_ok" -eq 1
+          rm -f "$keyscan_stdout" "$keyscan_stderr"
+          if [[ "$keyscan_ok" -ne 1 ]]; then
+            printf 'SSH_KEYSCAN_FAILED: no host key received after 3 attempts; remote verification not started\n' >&2
+            exit 1
+          fi
 
           REMOTE_SCRIPT=$(cat <<'REMOTE'
           set -euo pipefail
