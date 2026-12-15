@@ -207,6 +207,11 @@ class ImpulseLifecycle:
                     if self._confirmation_only:
                         self.candidate["pressure_sequence"] = result.get("pressure_sequence")
                     self.reason = "DIRECTION_CONFIRMATION_RESET"
+                elif self._confirmation_only and move > result["noise_floor"]:
+                    # The original release moved too far while confirmation was
+                    # pending. Never convert that jump into an immediate entry.
+                    self.candidate = None
+                    self.reason = "RELEASE_EXTENDED_RESET"
                 elif (move >= threshold and self._confirmation_only
                       and (type(result.get("pressure_sequence")) is not int
                            or type(self.candidate.get("pressure_sequence")) is not int

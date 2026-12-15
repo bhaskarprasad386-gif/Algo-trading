@@ -377,7 +377,10 @@ def evaluate_option_evidence(snapshot: Mapping[str, Any], *, latest_available: b
 def confirmation_option_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Small standalone option corroboration payload for confirmation-only admission."""
     (option_confirmation, option_imbalance, option_confidence, option_spread_ok, option_volume_delta, option_oi_delta, option_flow_direction, pair, option_context, engine_option_contexts, option_frame_alignment_checked) = evaluate_option_evidence(snapshot, latest_available=True)
+    from .early_impulse_option_record import paired_premium_shift
+    premium_shift = paired_premium_shift(pair) if option_spread_ok else {"state":"UNAVAILABLE","direction":None}
     return {"option_confirmation": option_confirmation,
+            "option_premium_shift": premium_shift,
             "option_depth_imbalance": round(option_imbalance, 4) if option_imbalance is not None else None,
             "option_pair_available": pair is not None,
             "option_pair_spread_ok": option_spread_ok,

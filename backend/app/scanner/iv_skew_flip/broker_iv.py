@@ -474,6 +474,29 @@ class AngelOneBrokerIVCache:
             ))
         return tuple(enriched)
 
+    def research_values(self, stream_id: str, *, now_ns: int) -> tuple[BrokerIVValue, ...]:
+        """Read one accepted native response for research; never schedule REST.
+
+        No age-only rejection. Response time is local capture, not exchange
+        time. Missing, failed or mixed-response data are not affirmative evidence.
+        """
+        key = str(stream_id).strip().upper()
+        if type(now_ns) is not int or now_ns <= 0:
+            return ()
+        with self._lock:
+            universe = self._universes.get(key)
+            status = self._status.get(key, {})
+            captured = status.get("captured_at_ns")
+            if (universe is None or self._stop.is_set()
+                    or status.get("status") not in ("LIVE","PARTIAL")
+                    or type(captured) is not int or not 0 < captured <= now_ns):
+                return ()
+            expected = {(str(universe.underlying).upper(),str(universe.expiry),
+                         float(c.strike),str(c.option_type).upper(),str(c.token))
+                        for c in universe.contracts}
+            return tuple(value for identity,value in self._cache.items()
+                         if identity in expected and value.captured_at_ns == captured)
+
     def snapshot(self) -> dict[str, Any]:
         now = self.clock_ns()
         with self._lock:

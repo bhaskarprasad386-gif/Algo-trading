@@ -142,6 +142,47 @@ class HubAdapterTests(TestCase):
         self.assertTrue(wait_for(lambda:worker.retired,timeout=5))
         self.assertFalse(self.adapter.snapshot()["history_shadow"]["current_plan"])
 
+    def test_breadth_shadow_observes_only_active_pairs_without_core_rebind_on_peripheral_session_change(self):
+        self.adapter.stop()
+        with patch.dict("os.environ", {"EARLY_IMPULSE_OPTION_BREADTH_SHADOW":"1"}):
+            self.adapter=EarlyImpulseHubAdapter(self.owner,impulse_lifecycle=True,confirmation_only=True)
+        expiry=self.owner.ce.expiry
+        extra=tuple(descriptor(str(token),"option","NIFTY",expiry=expiry,
+                               strike=strike,side=side,family="WEEKLY")
+                    for token,strike,side in ((21,25950,"CE"),(22,25950,"PE"),
+                                              (23,26050,"CE"),(24,26050,"PE"),
+                                              (25,26000+350,"CE"),(26,26000+350,"PE")))
+        original=self.owner.strategy_universe_snapshot
+        def universe():
+            u=original()
+            u["active_descriptors"].update({d.key.value:d for d in extra})
+            u["option_descriptors"]+=extra
+            return u
+        with patch.object(self.owner,"strategy_universe_snapshot",side_effect=universe):
+            self.adapter.configure_roles(self.roles)
+            self.adapter.start()
+            self.assertEqual(self.adapter.snapshot()["option_breadth_shadow"]["evidence"]["selected_contracts"],6)
+            for d in (self.owner.spot,self.owner.future,self.owner.cross,self.owner.ce,self.owner.pe,*extra):
+                self.owner.hub.publish(replace(self.owner.record(d),provider_session_id="a"))
+            self.assertTrue(self.processed(11))
+            state=self.adapter.snapshot()
+            shadow=state["option_breadth_shadow"]
+            self.assertFalse(shadow["live_alert_authority"])
+            self.assertEqual(shadow["evidence"]["cached_contracts"],6)
+            self.assertEqual(state["option_context"]["selected_contract_count"],2)
+            generation=state["runner"]["consumer_generation"]
+            self.owner.hub.publish(replace(self.owner.record(extra[0]),provider_session_id="b"))
+            self.assertTrue(self.processed(12))
+            state=self.adapter.snapshot()
+            self.assertEqual(state["runner"]["consumer_generation"],generation)
+            self.assertEqual(state["option_breadth_shadow"]["evidence"]["cached_contracts"],1)
+            self.owner.hub.publish(replace(self.owner.record(extra[0]),provider_session_id="a"))
+            self.assertTrue(self.processed(13))
+            self.assertEqual(self.adapter.snapshot()["option_breadth_shadow"]["evidence"]["rejected"],1)
+            self.assertEqual(self.owner.registrations,1)
+            self.adapter.stop()
+            self.assertIsNone(self.adapter.snapshot()["option_breadth_shadow"]["evidence"])
+
     def test_hub_only_delivery_and_peer_isolation(self):
         peers = []
         self.owner.hub.register("iv-peer", peers.append, capacity=32)

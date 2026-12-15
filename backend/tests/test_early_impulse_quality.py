@@ -56,3 +56,18 @@ def test_single_blocker_and_no_coverage_is_not_success():
     assert r["opportunity_coverage"] is None
     with pytest.raises(ValueError):
         QualityAudit(0)
+
+
+@pytest.mark.parametrize("lead,bucket",[(5,"lead_under_10s"),(10,"lead_10_to_60s"),
+                                         (60,"lead_10_to_60s"),(61,"lead_over_60s")])
+def test_covered_lead_buckets_are_exclusive_and_not_live_gates(lead,bucket):
+    audit=QualityAudit(20,180)
+    audit.spot(NS,100)
+    audit.admit(signal(),2*NS)
+    audit.spot((2+lead)*NS,120)
+    r=audit.report()
+    counts=r["counts"]
+    assert counts["covered_opportunities"]==1 and counts[bucket]==1
+    assert sum(counts[k] for k in ("lead_under_10s","lead_10_to_60s","lead_over_60s"))==1
+    assert r["mean_covered_lead_seconds"]==lead
+    assert "not true onset" in r["timing_reference"]

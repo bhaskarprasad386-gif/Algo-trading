@@ -47,6 +47,7 @@ class _Plan:
     identities: tuple[tuple, ...]
     pair: tuple[tuple, ...]
     underlying: str
+    breadth: tuple[tuple, ...] = ()
 
     @property
     def selection(self) -> dict | None:
@@ -57,7 +58,7 @@ class _Plan:
                 "expiry": ce[4], "expiry_type": ce[7], "ce_key": ce[0], "pe_key": pe[0]}
 
 
-def _make_plan(universe: dict, specs: dict[str, tuple[str, str]]) -> _Plan:
+def _make_plan(universe: dict, specs: dict[str, tuple[str, str]], *, breadth_shadow=False) -> _Plan:
     epoch = universe.get("run_generation")
     if (universe.get("enabled") is not True
             or universe.get("initial_option_bootstrap_done") is not True
@@ -83,20 +84,32 @@ def _make_plan(universe: dict, specs: dict[str, tuple[str, str]]) -> _Plan:
     if pair and any(active.get(d.key.value) != d for d in pair):
         pair = None
     roles = tuple(sorted((d.key.value, role) for role, d in selected.items()))
+    breadth = ()
+    if breadth_shadow and pair:
+        from .early_impulse_option_breadth_shadow import select_breadth_descriptors
+        breadth = tuple(_identity(d) for d in select_breadth_descriptors(active,pair,underlying))
     return _Plan(epoch, roles, tuple(sorted((_identity(d) for d in selected.values()), key=lambda x: x[0])),
-                 tuple(_identity(d) for d in pair) if pair else (), underlying)
+                 tuple(_identity(d) for d in pair) if pair else (), underlying,breadth)
 
 
 class EarlyImpulseHubAdapter:
     """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
-    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True, impulse_lifecycle=False):
+    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True, impulse_lifecycle=False, confirmation_only=None, native_iv_reader=None):
         self.runner = runner
         self.consumer_name = consumer_name
         self._on_signal = on_signal
         self._session_open = session_open
         self._alert_callback_errors = 0
-        self._confirmation_only = environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1"
+        if confirmation_only is not None and type(confirmation_only) is not bool:
+            raise ValueError("invalid impulse confirmation policy")
+        self._confirmation_only = (environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1"
+                                   if confirmation_only is None else confirmation_only)
         self._early_warnings = not self._confirmation_only and environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
+        self._breadth_enabled = self._confirmation_only and environ.get("EARLY_IMPULSE_OPTION_BREADTH_SHADOW") == "1"
+        self._breadth_shadow = None
+        self._intraday_enabled = self._confirmation_only and environ.get("EARLY_IMPULSE_INTRADAY_SHADOW") == "1"
+        self._intraday_shadow = None
+        self._native_iv_reader = native_iv_reader
         self._shadow_enabled = environ.get("EARLY_IMPULSE_HISTORY_SHADOW") == "1"
         self._shadow_service = environ.get("EARLY_IMPULSE_HISTORY_SERVICE") == "1"
         self._shadow = None
@@ -137,11 +150,13 @@ class EarlyImpulseHubAdapter:
         return self.runner.consumer_snapshot(self.consumer_name)
 
     def _plan_now(self) -> _Plan:
-        return _make_plan(self.runner.strategy_universe_snapshot(), self._specs)
+        return _make_plan(self.runner.strategy_universe_snapshot(), self._specs, breadth_shadow=self._breadth_enabled)
 
     def _fence_locked(self, reason: str | None = None) -> None:
         self._retire_shadow_locked()
         self._plan = None
+        self._breadth_shadow = None
+        self._intraday_shadow = None
         self._identities.clear()
         self._provider_fence = None
         self._generation += 1
@@ -214,6 +229,16 @@ class EarlyImpulseHubAdapter:
         self.signal_runner.enable()
         self._identities = {d[0]: d for d in (*plan.identities, *plan.pair)}
         self._provider_fence = ProviderSessionFence(self._identities)
+        self._intraday_shadow = None
+        if self._intraday_enabled:
+            from .early_impulse_intraday_context import IntradayContext
+            self._intraday_shadow = IntradayContext()
+        self._breadth_shadow = None
+        if plan.breadth and plan.selection:
+            from .early_impulse_option_breadth_shadow import BreadthShadow
+            self._breadth_shadow = BreadthShadow(plan.breadth,underlying=plan.underlying,
+                atm=plan.selection["strike"],expiry=plan.selection["expiry"],epoch=plan.epoch,
+                generation=self._generation,floor_ns=self._floor_ns)
         self._plan = plan
         self._last_error = None
         self._rebinds += 1
@@ -344,6 +369,14 @@ class EarlyImpulseHubAdapter:
             key = record.instrument.value
             expected = self._identities.get(key)
             if expected is None:
+                shadow = self._breadth_shadow
+                if (shadow is not None and key in shadow.identities
+                        and _record_identity(record)==shadow.identities[key]
+                        and self.runner.state.is_instrument_allowed(record.instrument)
+                        and self.runner.strategy_epoch_snapshot()==(True,plan.epoch)):
+                    shadow.observe(record)
+                    self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns()-started)
+                # Peripheral options never evaluate or publish a live candidate.
                 return
             role = self._roles.get(key, "option")
             clocks = self._role_clock_counts[role]
@@ -397,8 +430,19 @@ class EarlyImpulseHubAdapter:
                 self._generation += 1
                 self._floor_ns = max(self._floor_ns, received)
                 self.signal_runner.set_consumer_generation(self._generation)
+                if self._intraday_shadow is not None:
+                    self._intraday_shadow.reset()
+                if self._breadth_shadow is not None:
+                    self._breadth_shadow.reset(self._generation,self._floor_ns)
                 if self._shadow_plan_generation is not None:
                     self._shadow.advance_generation(self._generation)
+            if self._intraday_shadow is not None and role in ("spot","future"):
+                self._intraday_shadow.observe(role,record)
+            if self._breadth_shadow is not None:
+                if key in self._breadth_shadow.identities:
+                    self._breadth_shadow.observe(record)
+                elif role=="future":
+                    self._breadth_shadow.observe_future(record)
             result = None
             if self._shadow_plan_generation is not None:
                 # The shadow applies its own per-leg receive-order checks.
@@ -467,6 +511,25 @@ class EarlyImpulseHubAdapter:
             self._detach()
         return self.snapshot()
 
+    def _breadth_evidence_locked(self, current):
+        shadow=self._breadth_shadow
+        if not current or shadow is None:
+            return None
+        wall=time_ns()
+        result=shadow.snapshot(wall)
+        from .early_impulse_iv_structure import native_iv_structure
+        values=()
+        if self._native_iv_reader is not None:
+            try:
+                stream="NIFTY_WEEKLY" if shadow.underlying=="NIFTY" else "BANKNIFTY_MONTHLY"
+                values=self._native_iv_reader(stream,now_ns=wall)
+            except (RuntimeError,ValueError,TypeError,AttributeError):
+                result["native_iv_read_error"]=True
+        result["native_iv_structure"]=native_iv_structure(
+            values,tuple(shadow.identities.values()),underlying=shadow.underlying,
+            expiry=shadow.expiry,atm=shadow.atm,wall_ns=wall)
+        return result
+
     def snapshot(self) -> dict:
         hub = self._hub()
         lane = hub.get("consumers", {}).get(self.consumer_name, {})
@@ -509,6 +572,11 @@ class EarlyImpulseHubAdapter:
                              "rebinds_total": self._rebinds, "retirement_pending": self._owned and self._off.is_set()},
                 "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
                 "alert_callback_errors": self._alert_callback_errors,
+                "intraday_shadow": {"enabled":self._intraday_enabled,"live_alert_authority":False,
+                    "evidence":self._intraday_shadow.snapshot(time_ns()) if current and self._intraday_shadow is not None else None},
+                "option_breadth_shadow": {"enabled":self._breadth_enabled,
+                    "live_alert_authority":False,
+                    "evidence":self._breadth_evidence_locked(current)},
                 "history_shadow": {
                     "enabled": self._shadow_enabled,
                     "transport": "SYSTEMD_SOCKET" if self._shadow_service else "LOCAL_SUBPROCESS",

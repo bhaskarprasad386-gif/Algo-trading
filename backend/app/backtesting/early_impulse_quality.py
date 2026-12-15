@@ -133,7 +133,14 @@ class QualityAudit:
         match=self.matches.get(side)
         if match is not None and match<stamp:
             self.counts["covered_opportunities"]+=1
-            self.lead_ns+=stamp-match
+            lead=stamp-match
+            self.lead_ns+=lead
+            # Research timing buckets relative to the independent excursion
+            # crossing, not a claim about its true onset or a live time gate.
+            bucket = ("lead_under_10s" if lead<10*NS else
+                      "lead_10_to_60s" if lead<=60*NS else
+                      "lead_over_60s")
+            self.counts[bucket]+=1
         else:
             self.counts["missed_opportunities"]+=1
         self._start(stamp,price)
@@ -148,10 +155,12 @@ class QualityAudit:
                     "eligible_not_publication_ready","admitted","invalid_geometry","target_first","stop_first",
                     "path_censored","path_capacity_censored","path_horizon_unresolved","opportunities",
                     "buy_opportunities","sell_opportunities","covered_opportunities","missed_opportunities",
-                    "opportunity_censored","opportunity_window_expired")},
+                    "opportunity_censored","opportunity_window_expired",
+                    "lead_under_10s","lead_10_to_60s","lead_over_60s")},
                 "resolved_first_touch_rate":c["target_first"]/resolved if resolved else None,
                 "opportunity_coverage":covered/total if total else None,
                 "mean_covered_lead_seconds":self.lead_ns/NS/covered if covered else None,
+                "timing_reference":"receive-clock lead to independent excursion threshold, not true onset",
                 "mean_resolved_mfe_points":self.mfe/resolved if resolved else None,
                 "mean_resolved_mae_points":self.mae/resolved if resolved else None,
                 "failed_gate_counts":dict(self.gates),"sole_failed_gate_counts":dict(self.only_gate),

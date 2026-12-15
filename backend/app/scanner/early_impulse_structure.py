@@ -1,6 +1,7 @@
 """Pinned, prior-session index levels. Read only from the existing local EOD archive.
 
-Only the supervisor loads files, once per session. Tick evaluation and detached
+Only the supervisor loads files, once per successful session load (bounded retries
+for missing context). Tick evaluation and detached
 replay receive a validated small snapshot; never download or read on a tick.
 Weekly ranges are observed prior-calendar-week sessions, not certified calendars.
 """
@@ -115,18 +116,26 @@ def load_structure(cache_path, trading):
 
 
 class ImpulseStructureReader:
+    # Missing local EOD files can arrive after the first supervisor attempt.
+    # Retry only missing context, never on individual ticks or via network.
+    RETRY_NS = 60_000_000_000
+
     def __init__(self,path=CACHE_PATH,*,loader=load_structure):
         self.path,self.loader=path,loader
         self.loaded_day=None
         self.snapshot=None
+        self.next_retry_ns=0
 
     def snapshot_for(self,wall_ns):
         now=datetime.fromtimestamp(wall_ns/1e9,IST)
         if now.date()!=self.loaded_day:
             self.snapshot=None
-            if now.time()>=time(9,0):
-                self.loaded_day=now.date()
-                self.snapshot=self.loader(self.path,self.loaded_day)
+            self.loaded_day=now.date()
+            self.next_retry_ns=0
+        if (now.time()>=time(9,0) and self.snapshot is None
+                and wall_ns>=self.next_retry_ns):
+            self.next_retry_ns=wall_ns+self.RETRY_NS
+            self.snapshot=self.loader(self.path,self.loaded_day)
         return self.snapshot
 
 

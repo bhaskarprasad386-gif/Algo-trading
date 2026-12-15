@@ -251,3 +251,19 @@ class ConfirmationManifestTests(TestCase):
         n=self.segment("n",seconds=5)
         with self.assertRaises(ValueError):
             self.paired(dict(n,structure_context={}))
+
+    def test_unified_research_observes_exact_roster_without_changing_admission(self):
+        n=self.segment("n",seconds=32,with_pair=True)
+        roster=[dict(key="NFO:NFO:9",symbol="CE",strike=100,side="CE"),
+                dict(key="NFO:NFO:10",symbol="PE",strike=100,side="PE")]
+        original=self.paired(n)["segments"][0]["candidate_replay"]
+        research=self.paired(dict(n,research_option_roster=roster))["segments"][0]["candidate_replay"]
+        self.assertEqual(original["counts"],research["counts"])
+        self.assertEqual(original["quality_audit"],research["quality_audit"])
+        self.assertFalse(research["unified_research"]["live_alert_authority"])
+        self.assertEqual(research["unified_research"]["native_iv_status"],"RECEIPTS_NOT_SUPPLIED")
+        self.assertGreater(research["unified_research"]["counts"]["option_records"],0)
+        with self.assertRaises(ValueError):
+            self.paired(dict(n,research_option_roster=roster[:1]))
+        with self.assertRaisesRegex(ValueError,"roster identity mismatch"):
+            self.paired(dict(n,research_option_roster=[dict(roster[0],symbol="wrong"),roster[1]]))

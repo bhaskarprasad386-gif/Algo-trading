@@ -141,16 +141,26 @@ if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
     early_impulse_alerts = DurableImpulseDelivery(
         _impulse_notifier, settings.TELEGRAM_CHAT_ID,
         path=environ.get("EARLY_IMPULSE_OUTBOX_PATH", ""),
-        confirmation_only=environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1",
+        confirmation_only=True,
         session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
     )
 else:
     early_impulse_alerts = EarlyImpulseAlerts(_impulse_notifier, settings.TELEGRAM_CHAT_ID,
-        confirmation_only=environ.get("EARLY_IMPULSE_CONFIRMATION_ONLY") == "1")
+        confirmation_only=True)
 early_impulse_health = EarlyImpulseHealth(early_impulse_alerts.offer_health)
+
+def _early_impulse_native_iv_values(stream_id, *, now_ns):
+    # Read existing immutable cache values only; do not start IV runtime or
+    # acquire the IV runtime lifecycle lock from an impulse snapshot.
+    runtime = iv_skew_flip_runtime
+    cache = runtime.broker_iv_cache if runtime is not None else None
+    return cache.research_values(stream_id,now_ns=now_ns) if cache is not None else ()
+
 early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
     shared_index_market_data_runner,
+    confirmation_only=True,
     on_signal=early_impulse_alerts.offer,
+    native_iv_reader=_early_impulse_native_iv_values,
     alert_status=lambda: {**early_impulse_alerts.snapshot(), "health": early_impulse_health.snapshot()},
     session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
 )

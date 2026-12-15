@@ -111,7 +111,7 @@ def restore_lifecycle_state(envelope,*,expected_identity,confirmation_only=False
     _fields(envelope,("contract","policy","state"))
     contract=CONFIRMATION_LIFECYCLE_CONTRACT if confirmation_only else LIFECYCLE_CONTRACT
     policy=CONFIRMATION_POLICY if confirmation_only else POLICY
-    reasons=REASONS | {"AWAITING_DISTINCT_FUTURES"} if confirmation_only else REASONS
+    reasons=REASONS | {"AWAITING_DISTINCT_FUTURES","RELEASE_EXTENDED_RESET"} if confirmation_only else REASONS
     if envelope["contract"]!=contract or envelope["policy"]!=policy:
         raise ValueError("lifecycle contract mismatch")
     state=_fields(deepcopy(envelope["state"]),LIFECYCLE_FIELDS)
