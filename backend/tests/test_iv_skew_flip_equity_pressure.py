@@ -68,15 +68,17 @@ def test_rejects_out_of_order_unknown_and_invalid_prices():
     assert not p.update(ComponentSample("B", 101, float("nan")))
 
 
-def test_stale_components_are_excluded():
+def test_last_known_components_are_not_excluded_by_tick_age():
     p = tracker(max_tick_age_seconds=3)
     base = 100_000_000_000
     for symbol, price in (("A", 100), ("B", 200), ("C", 300)):
         p.update(ComponentSample(symbol, base, price))
         p.update(ComponentSample(symbol, base + 30_000_000_000, price * 1.01))
     result = p.snapshot(now_ns=base + 34_000_000_001)
-    assert result["status"] == "STALE"
+    assert result["status"] == "PARTIAL"
     assert result["signals_allowed"] is False
+    assert result["available_components"] == 3
+    assert result["fresh_components"] == 0
 
 
 def test_rejects_non_finite_configuration_and_weight_total():

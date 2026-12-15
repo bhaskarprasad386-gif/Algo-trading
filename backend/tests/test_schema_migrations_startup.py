@@ -106,78 +106,73 @@ def test_legacy_schema_upgrade_is_repeatable(migration_engine, monkeypatch):
     schema_migrations.run_schema_migrations()
 
     assert "iv_option_observations" in inspect(migration_engine).get_table_names()
+    notice_pk = inspect(migration_engine).get_pk_constraint("iv_session_notices")
+    assert set(notice_pk["constrained_columns"]) == {"session_date", "stream"}
 
 
 
-def test_created_legacy_tables_generate_primary_keys(migration_engine, monkeypatch):
-    """Dialect-specific generated IDs must work on both supported test engines."""
-    monkeypatch.setattr(schema_migrations, "engine", migration_engine)
-    _seed_minimal_legacy_schema(migration_engine)
 
-    schema_migrations.run_schema_migrations()
-
-    with migration_engine.begin() as connection:
-        generated_id = connection.execute(
-            text(
-                """
-                INSERT INTO backtest_jobs (
-                    job_id, symbol, contract_month, requested_days
-                ) VALUES (
-                    'migration-id-check', 'NIFTY', '2026-11', 1
-                ) RETURNING id
-                """
-            )
-        ).scalar_one()
-
-    assert isinstance(generated_id, int)
-    assert generated_id > 0
-
-
-
-def test_box_snapshot_expiry_backfill_preserves_only_known_classifications(
+def test_existing_legacy_backtest_jobs_records_are_preserved_without_migration(
     migration_engine, monkeypatch
 ):
-    """Legacy JSON classifications are copied; unknown/malformed rows stay NULL."""
+    """Retirement must leave existing job history untouched and never recreate it."""
     monkeypatch.setattr(schema_migrations, "engine", migration_engine)
     _seed_minimal_legacy_schema(migration_engine)
     with migration_engine.begin() as connection:
-        connection.execute(
-            text(
-                """
-                CREATE TABLE live_box_spread_snapshots (
-                    id INTEGER PRIMARY KEY,
-                    symbol VARCHAR(32),
-                    payload_json TEXT,
-                    observed_at TIMESTAMP
-                )
-                """
-            )
-        )
-        connection.execute(
-            text(
-                """
-                INSERT INTO live_box_spread_snapshots (id, symbol, payload_json)
-                VALUES
-                    (1, 'NIFTY', '{"expiry_type":"weekly"}'),
-                    (2, 'NIFTY', '{"expiry_type":"MONTHLY"}'),
-                    (3, 'NIFTY', '{"expiry_type":"UNKNOWN"}'),
-                    (4, 'NIFTY', 'not-json')
-                """
-            )
-        )
+        connection.execute(text(
+            "CREATE TABLE backtest_jobs (id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, "
+            "status TEXT NOT NULL, legacy_payload TEXT NOT NULL)"
+        ))
+        connection.execute(text(
+            "INSERT INTO backtest_jobs (id, job_id, status, legacy_payload) "
+            "VALUES (7, 'legacy-job-7', 'complete', 'preserve-me')"
+        ))
+        before_columns = [item["name"] for item in inspect(connection).get_columns("backtest_jobs")]
 
     schema_migrations.run_schema_migrations()
 
     with migration_engine.connect() as connection:
+        after_columns = [item["name"] for item in inspect(connection).get_columns("backtest_jobs")]
+        row = connection.execute(
+            text("SELECT id, job_id, status, legacy_payload FROM backtest_jobs WHERE id=7")
+        ).one()
+    assert after_columns == before_columns
+    assert row == (7, "legacy-job-7", "complete", "preserve-me")
+
+
+def test_box_historical_snapshot_records_are_not_migrated_or_deleted(
+    migration_engine, monkeypatch
+):
+    """Box history remains byte-for-byte readable; runtime startup adds no Box schema."""
+    monkeypatch.setattr(schema_migrations, "engine", migration_engine)
+    _seed_minimal_legacy_schema(migration_engine)
+    original_rows = [
+        (1, "NIFTY", '{"expiry_type":"weekly"}'),
+        (2, "NIFTY", '{"expiry_type":"MONTHLY"}'),
+        (3, "NIFTY", '{"expiry_type":"UNKNOWN"}'),
+        (4, "NIFTY", "not-json"),
+    ]
+    with migration_engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE live_box_spread_snapshots ("
+            "id INTEGER PRIMARY KEY, symbol VARCHAR(32), payload_json TEXT, observed_at TIMESTAMP)"
+        ))
+        connection.execute(
+            text("INSERT INTO live_box_spread_snapshots (id, symbol, payload_json) "
+                 "VALUES (:id, :symbol, :payload)"),
+            [{"id": row[0], "symbol": row[1], "payload": row[2]} for row in original_rows],
+        )
+        before_columns = [item["name"] for item in inspect(connection).get_columns("live_box_spread_snapshots")]
+
+    schema_migrations.run_schema_migrations()
+
+    with migration_engine.connect() as connection:
+        after_columns = [item["name"] for item in inspect(connection).get_columns("live_box_spread_snapshots")]
         rows = connection.execute(
-            text(
-                "SELECT id, expiry_type FROM live_box_spread_snapshots ORDER BY id"
-            )
+            text("SELECT id, symbol, payload_json FROM live_box_spread_snapshots ORDER BY id")
         ).all()
-
-    assert rows == [(1, "WEEKLY"), (2, "MONTHLY"), (3, None), (4, None)]
-
-
+    assert after_columns == before_columns
+    assert rows == original_rows
 
 def test_order_fill_identity_index_prevents_duplicate_cash_mutations(
     migration_engine, monkeypatch
@@ -271,3 +266,183 @@ def test_postgres_migration_failure_rolls_back_and_restart_recovers(
         column["name"] for column in inspector.get_columns("users")
     }
     assert "alert_contacts" in inspector.get_table_names()
+
+
+def test_iv_observation_expiry_time_index_supports_bounded_restore(migration_engine, monkeypatch):
+    """The recent-history query can seek directly by underlying, expiry and time."""
+    if migration_engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query-plan assertion is dialect-specific")
+
+    monkeypatch.setattr(schema_migrations, "engine", migration_engine)
+    _seed_minimal_legacy_schema(migration_engine)
+    schema_migrations.run_schema_migrations()
+
+    with migration_engine.begin() as connection:
+        index = next(
+            item for item in inspect(connection).get_indexes("iv_option_observations")
+            if item["name"] == "ix_iv_option_observation_expiry_time"
+        )
+        assert index["column_names"] == ["underlying", "expiry", "source_timestamp_ns"]
+
+        # Seed enough rows across multiple expiries/underlyings for SQLite's
+        # planner to compare the contract-time and expiry-time indexes.
+        rows = []
+        base_ns = 1_800_000_000_000_000_000
+        for group, (underlying, expiry) in enumerate((
+            ("NIFTY", "2026-11-12"),
+            ("NIFTY", "2026-11-19"),
+            ("BANKNIFTY", "2026-11-12"),
+            ("BANKNIFTY", "2026-11-19"),
+        )):
+            for token_number in range(5):
+                for tick in range(100):
+                    timestamp_ns = base_ns + tick * 1_000_000_000
+                    rows.append({
+                        "token": f"{group}-{token_number}",
+                        "underlying": underlying,
+                        "expiry": expiry,
+                        "strike": 24000 + token_number * 100,
+                        "option_type": "CE",
+                        "source_timestamp_ns": timestamp_ns,
+                        "spot_timestamp_ns": timestamp_ns,
+                        "sampled_at_ns": timestamp_ns,
+                    })
+        connection.execute(
+            text(
+                "INSERT INTO iv_option_observations "
+                "(token, underlying, expiry, strike, option_type, "
+                "source_timestamp_ns, spot_timestamp_ns, sampled_at_ns) "
+                "VALUES (:token, :underlying, :expiry, :strike, :option_type, "
+                ":source_timestamp_ns, :spot_timestamp_ns, :sampled_at_ns)"
+            ),
+            rows,
+        )
+        connection.execute(text("ANALYZE iv_option_observations"))
+
+        # Do not force an index: assert that SQLite naturally chooses the new
+        # expiry/time index for the exact bounded restore predicate.
+        plan = connection.execute(
+            text(
+                "EXPLAIN QUERY PLAN "
+                "SELECT token, source_timestamp_ns FROM iv_option_observations "
+                "WHERE underlying = :underlying AND expiry = :expiry "
+                "AND source_timestamp_ns >= :cutoff "
+                "AND source_timestamp_ns <= :now "
+                "ORDER BY source_timestamp_ns ASC"
+            ),
+            {
+                "underlying": "NIFTY",
+                "expiry": "2026-11-12",
+                "cutoff": base_ns + 90_000_000_000,
+                "now": base_ns + 99_000_000_000,
+            },
+        ).all()
+
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "SEARCH" in details.upper()
+    assert "ix_iv_option_observation_expiry_time" in details
+    assert "TEMP B-TREE" not in details.upper()
+
+
+def test_iv_latest_per_contract_restore_uses_covering_contract_index(
+    migration_engine, monkeypatch
+):
+    """Latest-per-token aggregation should be index-only and avoid temp grouping."""
+    if migration_engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query-plan assertion is dialect-specific")
+
+    monkeypatch.setattr(schema_migrations, "engine", migration_engine)
+    _seed_minimal_legacy_schema(migration_engine)
+    schema_migrations.run_schema_migrations()
+
+    base_ns = 1_800_000_000_000_000_000
+    rows = []
+    for group, (underlying, expiry) in enumerate((
+        ("NIFTY", "2026-11-12"),
+        ("NIFTY", "2026-11-19"),
+        ("BANKNIFTY", "2026-11-12"),
+        ("BANKNIFTY", "2026-11-19"),
+    )):
+        for token_number in range(20):
+            for tick in range(30):
+                timestamp_ns = base_ns + tick * 1_000_000_000
+                rows.append({
+                    "token": f"{group}-{token_number}",
+                    "underlying": underlying,
+                    "expiry": expiry,
+                    "strike": 24000 + token_number * 100,
+                    "option_type": "CE",
+                    "source_timestamp_ns": timestamp_ns,
+                    "spot_timestamp_ns": timestamp_ns,
+                    "sampled_at_ns": timestamp_ns,
+                })
+
+    with migration_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO iv_option_observations "
+                "(token, underlying, expiry, strike, option_type, "
+                "source_timestamp_ns, spot_timestamp_ns, sampled_at_ns) "
+                "VALUES (:token, :underlying, :expiry, :strike, :option_type, "
+                ":source_timestamp_ns, :spot_timestamp_ns, :sampled_at_ns)"
+            ),
+            rows,
+        )
+        connection.execute(text("ANALYZE iv_option_observations"))
+        # Match the production restore shape: aggregate latest timestamp per
+        # token, then join those identities back to full observation rows.
+        plan = connection.execute(
+            text(
+                "EXPLAIN QUERY PLAN "
+                "SELECT iv_option_observations.* "
+                "FROM iv_option_observations "
+                "JOIN ("
+                " SELECT token AS token, "
+                " MAX(source_timestamp_ns) AS latest_source_timestamp_ns "
+                " FROM iv_option_observations "
+                " WHERE underlying = :underlying AND expiry = :expiry "
+                " AND source_timestamp_ns <= :now "
+                " GROUP BY token"
+                ") AS latest_source "
+                "ON iv_option_observations.token = latest_source.token "
+                "AND iv_option_observations.source_timestamp_ns = "
+                "latest_source.latest_source_timestamp_ns "
+                "WHERE iv_option_observations.underlying = :underlying "
+                "AND iv_option_observations.expiry = :expiry "
+                "AND iv_option_observations.source_timestamp_ns <= :now"
+            ),
+            {
+                "underlying": "NIFTY",
+                "expiry": "2026-11-12",
+                "now": base_ns + 29_000_000_000,
+            },
+        ).all()
+
+    details = [str(row[-1]).upper() for row in plan]
+    combined = " ".join(details)
+    assert any(
+        "COVERING INDEX IX_IV_OPTION_OBSERVATION_CONTRACT_TIME" in detail
+        for detail in details
+    ), combined
+    assert sum("INDEX IX_IV_OPTION_OBSERVATION_CONTRACT_TIME" in detail for detail in details) >= 2, combined
+    assert any("SEARCH" in detail for detail in details), combined
+    assert not any("TEMP B-TREE" in detail for detail in details), combined
+
+
+def test_iv_observation_kind_migration_is_nullable_and_idempotent(migration_engine, monkeypatch):
+    monkeypatch.setattr(schema_migrations, "engine", migration_engine)
+    _seed_minimal_legacy_schema(migration_engine)
+    schema_migrations.run_schema_migrations()
+    with migration_engine.begin() as connection:
+        connection.execute(text("ALTER TABLE iv_option_observations DROP COLUMN observation_kind"))
+        connection.execute(text(
+            "INSERT INTO iv_option_observations "
+            "(token, underlying, expiry, strike, option_type, source_timestamp_ns, spot_timestamp_ns, sampled_at_ns, iv, iv_source) "
+            "VALUES ('legacy', 'NIFTY', '2026-12-29', 25000, 'CE', 100, 99, 100, 15, 'ANGEL_ONE')"
+        ))
+    schema_migrations.run_schema_migrations()
+    schema_migrations.run_schema_migrations()
+    with migration_engine.begin() as connection:
+        assert connection.execute(text(
+            "SELECT observation_kind, iv, iv_timestamp_ns FROM iv_option_observations WHERE token='legacy'"
+        )).one() == (None, 15.0, None)
