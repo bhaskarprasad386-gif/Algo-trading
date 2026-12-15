@@ -186,3 +186,18 @@ snapshot, not each peripheral tick. Status explicitly reports no live
 alert authority. This is not a production decision gate and has no
 persistent checkpoint or offline full-window replay parity yet. CPU and
 coverage must be measured before default enablement or decision use.
+
+
+## Native IV structural diagnostics (opt-in breadth shadow)
+The existing Angel One IV cache exposes immutable values from the same
+accepted REST response, restricted to active identities. No new REST
+requests, model IV, polling thread or WebSocket is created. The adapter
+reads these only when producing enabled breadth-shadow status. IV skew is
+CE IV minus PE IV in percentage points; median and ATM changes are computed
+only for paired values with matching reported intervals in the same session.
+The cache clock is local REST response time, not exchange event time. Prior
+interval metadata is rounded and not an exact prior-response receipt.
+Capture age is informational. Mixed responses are rejected; missing or
+failed cache data does not become positive evidence. No live alert authority
+or causal futures/IV lead-lag claim. Recorded parity and performance
+qualification remain necessary. Strike migration is not yet integrated.
