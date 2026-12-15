@@ -38,6 +38,7 @@ class SpotRotationTrigger:
         self._inflight: set[str] = set()
         self._rejected = 0
         self._failed = 0
+        self._epoch = 0
 
     def on_spot(self, underlying: str, price: float) -> bool:
         symbol = str(underlying).strip().upper()
@@ -67,10 +68,17 @@ class SpotRotationTrigger:
             self._pending.discard(symbol)
             return True
 
-    def rotation_result(self, underlying: str, *, success: bool, spot: float | None = None) -> None:
+    def current_epoch(self) -> int:
+        with self._lock:
+            return self._epoch
+
+    def rotation_result(self, underlying: str, *, success: bool, spot: float | None = None, epoch: int | None = None) -> None:
         """Commit anchor on success; preserve/requeue it on failure."""
         symbol = str(underlying).strip().upper()
         with self._lock:
+            # Ignore late completion from an older OFF/ON epoch.
+            if epoch is not None and epoch != self._epoch:
+                return
             if symbol not in self._thresholds or symbol not in self._inflight:
                 return
             self._inflight.discard(symbol)
@@ -78,7 +86,13 @@ class SpotRotationTrigger:
                 price = spot if spot is not None else self._last_spot.get(symbol)
                 if price is not None and isinstance(price, (int, float)) and not isinstance(price, bool) and isfinite(float(price)) and price > 0:
                     self._anchor_spot[symbol] = float(price)
-                    self._pending.discard(symbol)
+                    # Keep a coalesced follow-up when spot moved again while
+                    # the current rotation was resolving/subscribing.
+                    latest = self._last_spot.get(symbol)
+                    if latest is not None and abs(float(latest) - float(price)) >= self._thresholds[symbol]:
+                        self._pending.add(symbol)
+                    else:
+                        self._pending.discard(symbol)
             else:
                 self._pending.add(symbol)
                 self._failed += 1
@@ -96,6 +110,16 @@ class SpotRotationTrigger:
                 self._pending.discard(symbol)
                 self._inflight.add(symbol)
             return due
+
+    def reset(self) -> None:
+        """Reset anchors/pending work at runner OFF/ON boundaries."""
+        with self._lock:
+            self._epoch += 1
+            self._last_spot.clear()
+            self._anchor_spot.clear()
+            self._last_request.clear()
+            self._pending.clear()
+            self._inflight.clear()
 
     def snapshot(self) -> dict:
         with self._lock:

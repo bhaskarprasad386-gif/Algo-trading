@@ -422,7 +422,7 @@ def test_websocket_close_waits_for_transport_and_reports_orphan(monkeypatch):
     monkeypatch.setattr(websocket_module, "SmartWebSocketV2", FakeSocket)
     client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
     release = Event()
-    transport = Thread(target=lambda: release.wait(timeout=2.0), daemon=True)
+    transport = Thread(target=lambda: release.wait(timeout=30.0), daemon=True)
     transport.start()
     client._transport_thread = transport
     client.websocket = FakeSocket.instances[-1] if FakeSocket.instances else FakeSocket("jwt", "api", "client", "feed")
@@ -728,3 +728,223 @@ def test_control_error_callback_is_observable_and_never_authenticates(monkeypatc
     assert observed[0]["errorCode"] == "E1001"
     assert client.health["subscription_response_state"] == "REJECTED"
     client.close()
+
+
+
+def test_sdk_transport_heartbeat_callbacks_are_observable_without_claiming_feed_health(monkeypatch):
+    calls = {"ping": 0, "pong": 0}
+
+    class FakeWebSocketApp:
+        def __init__(self, url, **kwargs):
+            self.callbacks = kwargs
+
+        def run_forever(self, **kwargs):
+            self.callbacks["on_open"](self)
+            self.callbacks["on_ping"](self, b"probe")
+            self.callbacks["on_pong"](self, b"probe")
+
+    monkeypatch.setattr(websocket_module.websocket_client, "WebSocketApp", FakeWebSocketApp)
+    sdk_socket = SimpleNamespace(
+        ROOT_URI="wss://smartapisocket.angelone.in/smart-stream",
+        auth_token="jwt",
+        api_key="api-key",
+        client_code="client",
+        feed_token="feed",
+        _on_open=lambda *args: None,
+        _on_error=lambda *args: None,
+        _on_close=lambda *args: None,
+        _on_data=lambda *args: None,
+        _on_ping=lambda *args: calls.__setitem__("ping", calls["ping"] + 1),
+        _on_pong=lambda *args: calls.__setitem__("pong", calls["pong"] + 1),
+    )
+
+    websocket_module._connect_sdk_socket_with_verified_tls(sdk_socket)
+
+    assert calls == {"ping": 1, "pong": 1}
+    assert sdk_socket._ping_count == 1
+    assert sdk_socket._pong_count == 1
+    assert sdk_socket._last_ping_at_monotonic_ns > 0
+    assert sdk_socket._last_pong_at_monotonic_ns > 0
+    # Heartbeat observations are deliberately not an authentication,
+    # subscription-acknowledgement, or consumer-delivery signal.
+
+
+def test_heartbeat_health_reports_observed_frames_without_inferred_timeout(monkeypatch):
+    from threading import Lock
+
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    client.websocket = SimpleNamespace(
+        _heartbeat_lock=Lock(),
+        _ping_count=0,
+        _pong_count=0,
+        _last_ping_at_monotonic_ns=None,
+        _last_pong_at_monotonic_ns=None,
+    )
+    now = {"ns": 1_000_000_000}
+    monkeypatch.setattr(websocket_module.time, "monotonic_ns", lambda: now["ns"])
+
+    health = client.health
+    assert health["heartbeat_state"] == "NO_HEARTBEAT_FRAMES_OBSERVED"
+    assert health["last_pong_age_seconds"] is None
+    assert health["client_ping_send_observed"] is False
+    assert health["ping_timeout_verifiable"] is False
+
+    client.websocket._ping_count = 1
+    assert client.health["heartbeat_state"] == "SERVER_PING_OBSERVED"
+
+    client.websocket._pong_count = 1
+    client.websocket._last_pong_at_monotonic_ns = 1_000_000_000
+    now["ns"] = 43_000_000_001
+    health = client.health
+    assert health["heartbeat_state"] == "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
+    assert abs(health["last_pong_age_seconds"] - 42.0) < 1e-6
+    assert health["ping_timeout_verifiable"] is False
+    assert health["ping_interval_seconds"] == 20
+    assert health["ping_timeout_seconds"] == 10
+
+    # These transport diagnostics must not promote an unopened subscription
+    # into broker-accepted or market-data-ready state.
+    assert health["connected"] is False
+    assert health["subscription_response_state"] == "NOT_SENT"
+
+
+def test_ping_pong_timeout_is_forwarded_as_transport_failure(monkeypatch):
+    forwarded = []
+
+    class TimedOutWebSocketApp:
+        def __init__(self, url, **kwargs):
+            self.callbacks = kwargs
+
+        def run_forever(self, **kwargs):
+            self.callbacks["on_error"](self, TimeoutError("ping/pong timed out"))
+
+    # The transport helper must surface websocket-client's configured heartbeat
+    # timeout through the SDK's original error callback and fail the handshake.
+    monkeypatch.setattr(websocket_module.websocket_client, "WebSocketApp", TimedOutWebSocketApp)
+    sdk_socket = SimpleNamespace(
+        ROOT_URI="wss://smartapisocket.angelone.in/smart-stream",
+        auth_token="jwt",
+        api_key="api-key",
+        client_code="client",
+        feed_token="feed",
+        _on_open=lambda *args: None,
+        _on_error=lambda wsapp, error: forwarded.append(str(error)),
+        _on_close=lambda *args: None,
+        _on_data=lambda *args: None,
+        _on_ping=lambda *args: None,
+        _on_pong=lambda *args: None,
+    )
+    try:
+        websocket_module._connect_sdk_socket_with_verified_tls(sdk_socket)
+    except ConnectionError as exc:
+        assert "ping/pong timed out" in str(exc)
+    else:
+        raise AssertionError("heartbeat timeout must fail the transport handshake")
+
+    assert forwarded == ["ping/pong timed out"]
+
+
+def test_sdk_transport_worker_start_failure_clears_unstarted_reference(monkeypatch):
+    class BrokenThread:
+        def __init__(self, *args, **kwargs):
+            self.name = kwargs.get("name")
+
+        def start(self):
+            raise RuntimeError("thread quota exhausted")
+
+    class FakeWebSocketApp:
+        def __init__(self, url, **kwargs):
+            self.callbacks = kwargs
+
+    monkeypatch.setattr(websocket_module.websocket_client, "WebSocketApp", FakeWebSocketApp)
+    monkeypatch.setattr(websocket_module, "Thread", BrokenThread)
+    sdk_socket = SimpleNamespace(
+        ROOT_URI="wss://smartapisocket.angelone.in/smart-stream",
+        auth_token="jwt", api_key="api-key", client_code="client", feed_token="feed",
+        _on_open=lambda *_: None, _on_error=lambda *_: None, _on_close=lambda *_: None,
+        _on_data=lambda *_: None, _on_ping=lambda *_: None, _on_pong=lambda *_: None,
+    )
+
+    try:
+        websocket_module._connect_sdk_socket_with_verified_tls(sdk_socket)
+    except RuntimeError as exc:
+        assert "thread quota exhausted" in str(exc)
+    else:
+        raise AssertionError("transport thread startup failure must propagate")
+
+    assert sdk_socket._transport_thread is None
+
+
+def test_initial_subscribe_worker_start_failure_fails_closed(monkeypatch):
+    monkeypatch.setattr(websocket_module, "SmartWebSocketV2", FakeSocket)
+
+    class BrokenThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread quota exhausted")
+
+    monkeypatch.setattr(websocket_module, "Thread", BrokenThread)
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    failures = []
+
+    # Build the SDK socket before replacing the worker constructor so the
+    # test isolates only the initial-subscribe worker admission path.
+    monkeypatch.setattr(websocket_module, "Thread", __import__("threading").Thread)
+    socket = client._build_socket()
+    client.websocket = socket
+    client.exchange_type = 1
+    client.tokens = ["101"]
+    client.on_failure = failures.append
+    monkeypatch.setattr(websocket_module, "Thread", BrokenThread)
+    # Keep this test scoped to subscribe-worker admission; close-worker
+    # startup failure has its own regression test in test_transport_abort.py.
+    monkeypatch.setattr(websocket_module, "_close_sdk_connection_bounded", lambda *args, **kwargs: True)
+
+    client._subscribe_initial_bounded(socket)
+
+    assert client.health["initial_subscribe_success"] is False
+    assert client.health["subscription_response_state"] == "SEND_FAILED"
+    assert failures and "thread quota exhausted" in failures[0]
+
+
+def test_heartbeat_health_does_not_misclassify_pong_as_missing_first_ping():
+    from threading import Lock
+
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    client.websocket = SimpleNamespace(
+        _heartbeat_lock=Lock(),
+        _ping_count=0,
+        _pong_count=67,
+        _last_ping_at_monotonic_ns=None,
+        _last_pong_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+    )
+
+    health = client._heartbeat_health_snapshot_locked()
+
+    assert health["heartbeat_state"] == "PONG_FRAME_OBSERVED_PING_SEND_UNOBSERVED"
+    assert health["server_ping_count"] == 0
+    assert health["pong_count"] == 67
+    assert health["client_ping_send_observed"] is False
+    assert health["ping_timeout_verifiable"] is False
+
+
+def test_heartbeat_health_reports_server_ping_and_pong_frames_without_timeout_claim():
+    from threading import Lock
+
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    client.websocket = SimpleNamespace(
+        _heartbeat_lock=Lock(),
+        _ping_count=3,
+        _pong_count=5,
+        _last_ping_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+        _last_pong_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+    )
+
+    health = client._heartbeat_health_snapshot_locked()
+
+    assert health["heartbeat_state"] == "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
+    assert health["server_ping_count"] == 3
+    assert health["pong_count"] == 5
+    assert health["ping_timeout_verifiable"] is False
