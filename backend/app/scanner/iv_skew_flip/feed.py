@@ -20,7 +20,7 @@ class IVSkewFlipFeedAdapter:
     """Subscribe the resolved option chain and retain the latest normalized quotes."""
 
     CONSUMER = "iv-skew-flip"
-    MAX_QUOTE_AGE_NS = 5_000_000_000
+    MAX_QUOTE_AGE_NS = 5_000_000_000  # diagnostic freshness classification only
     MAX_OI_AGE_NS = 300_000_000_000
 
     def __init__(
@@ -128,19 +128,16 @@ class IVSkewFlipFeedAdapter:
                 isinstance(incoming_oi, int) and not isinstance(incoming_oi, bool)
                 and incoming_oi >= 0
             )
-            # Fast price/depth frames may omit OI. Keep the last actual OI
-            # observation and its own timestamp rather than erasing it.
-            preserve_oi = universe.underlying.upper() == "NIFTY"
+            # Fast price/depth frames may omit OI for either supported index.
+            # Preserve the last actual broker OI observation and its own source
+            # timestamp; a newer price tick must not make old OI look fresh.
             oi_value = (
                 incoming_oi if valid_incoming_oi
-                else (previous.oi if preserve_oi and previous is not None else None)
+                else (previous.oi if previous is not None else None)
             )
             oi_timestamp_ns = (
                 timestamp_ns if valid_incoming_oi
-                else (
-                    previous.oi_timestamp_ns
-                    if preserve_oi and previous is not None else None
-                )
+                else (previous.oi_timestamp_ns if previous is not None else None)
             )
             quote = OptionQuote(
                 underlying=universe.underlying,
@@ -267,6 +264,7 @@ class IVSkewFlipFeedAdapter:
             if 0 <= now_ns - quote.timestamp_ns <= self.MAX_QUOTE_AGE_NS
         )
         stale = len(quotes) - fresh
+        available = sum(1 for quote in quotes if 0 < quote.timestamp_ns <= now_ns)
         expected = 0 if universe is None else len(universe.contracts)
         if not started:
             status = "STOPPED"
@@ -274,8 +272,10 @@ class IVSkewFlipFeedAdapter:
             status = "LIVE"
         elif fresh:
             status = "PARTIAL"
+        elif available == expected and expected:
+            status = "LAST_KNOWN"
         elif quotes:
-            status = "STALE"
+            status = "LAST_KNOWN"
         else:
             status = "WAITING_FOR_TICKS"
         contract_by_token = {} if universe is None else {
@@ -329,6 +329,7 @@ class IVSkewFlipFeedAdapter:
             "expected_contracts": expected,
             "received_contracts": len(quotes),
             "fresh_contracts": fresh,
+            "available_contracts": available,
             "stale_contracts": stale,
             "last_tick_timestamp_ns": last_tick,
             "rejected_records": rejected_records,
@@ -336,7 +337,7 @@ class IVSkewFlipFeedAdapter:
             "last_rejection_reason": last_rejection_reason,
             "subscribed_token_count": subscribed_token_count,
             "shared_feed_diagnostics": feed_diagnostics,
-            "signals_allowed": bool(expected and fresh == expected),
+            "signals_allowed": bool(expected and available == expected),
             "quotes": live_quotes,
         }
 
