@@ -39,6 +39,8 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
     # Preserve every distinct admissible observation for the durable journal;
     # state/history and the transport remain the only downstream owners.
     ALLOW_DELAYED_PROVIDER_TIMESTAMPS = True
+    # Only the locked production Shared Runner enables this reconnect policy.
+    RECONNECT_BACKOFF_ENABLED = True
 
     ALLOWED_CONSUMERS = frozenset({
         "shared-index-market-data:spot",

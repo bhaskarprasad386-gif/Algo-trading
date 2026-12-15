@@ -497,3 +497,26 @@ def test_noop_reclaim_still_validates_checkpoint_and_failure_state(tmp_path):
         with pytest.raises(SpoolCorruptionError, match="fenced"):
             spool.reclaim_committed_prefix(0)
         assert spool.snapshot()["reclaim_noop_fast_path_count"] == 1
+
+
+def test_segment_frame_scan_exact_offsets_with_short_reads_and_large_chunk(tmp_path, monkeypatch):
+    import os
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+    from app.market_data.shared_index_segmented_spool import SharedIndexSegmentedSpool
+    payloads = [{"id": n, "value": "x" * (n % 11)} for n in range(250)]
+    frames = [SharedIndexDurableSpool._frame(row) for row in payloads]
+    path = tmp_path / "raw-segment"
+    path.write_bytes(b"".join(frames))
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        expected = []
+        cursor = 0
+        for frame, payload in zip(frames, payloads):
+            expected.append((cursor, cursor+len(frame), payload))
+            cursor += len(frame)
+        assert list(SharedIndexSegmentedSpool._frames(fd, 0, cursor)) == expected
+        pread = os.pread
+        monkeypatch.setattr(os, "pread", lambda fd, size, offset: pread(fd, min(size, 17), offset))
+        assert list(SharedIndexSegmentedSpool._frames(fd, 0, cursor)) == expected
+    finally:
+        os.close(fd)

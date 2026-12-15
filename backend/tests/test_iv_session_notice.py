@@ -292,3 +292,89 @@ def test_operational_notice_obeys_shared_provider_pause_even_directly():
     rt._telegram_pause_until_ns=NS+60_000_000_000
     assert rt._process_session_notice(NS) is False
     assert calls==[]
+
+
+def test_idle_sender_wakeup_is_only_for_durable_accepted_alert():
+    rt = IVSkewFlipRuntime(instrument_master=None, clock_ns=lambda:NS, clock_datetime=lambda:NOW)
+    for evaluation in (None, {}, {"accepted_alerts":[{"accepted":False,"event_id":1}]},
+                       {"accepted_alerts":[{"accepted":True}]}):
+        rt._wake_telegram_for_accepted_alerts(evaluation)
+        assert not rt._telegram_wakeup.is_set()
+    rt._wake_telegram_for_accepted_alerts({"accepted_alerts":[{"accepted":True,"event_id":17}]})
+    assert rt._telegram_wakeup.is_set()
+
+
+def test_commit_racing_empty_outbox_query_wakes_without_full_poll_delay(monkeypatch):
+    rt = IVSkewFlipRuntime(instrument_master=None, clock_ns=lambda:NS, clock_datetime=lambda:NOW)
+    attempts, idle_waits, paced = [], [], []
+    wake = Event()
+    def idle_wait(seconds):
+        idle_waits.append((seconds,wake.is_set()))
+        # Deterministic race: commit already occurred during the empty query.
+        assert wake.is_set()
+        return True
+    rt._telegram_wakeup = SimpleNamespace(clear=wake.clear,set=wake.set,wait=idle_wait)
+    rt._stop = SimpleNamespace(is_set=lambda:bool(paced),wait=lambda seconds:paced.append(seconds))
+    def process(now):
+        attempts.append(now)
+        if len(attempts)==1:
+            rt._wake_telegram_for_accepted_alerts({"accepted_alerts":[{"accepted":True,"event_id":18}]})
+            return False
+        return True
+    monkeypatch.setattr(rt,"_process_telegram_outbox",process)
+    monkeypatch.setattr(rt,"_process_session_notice",lambda now:False)
+    rt._run_telegram_notifications()
+    assert len(attempts)==2 and idle_waits==[(1.0,True)] and paced==[1.0]
+
+
+def test_wakeup_does_not_bypass_provider_pause(monkeypatch):
+    rt = IVSkewFlipRuntime(instrument_master=None, clock_ns=lambda:NS, clock_datetime=lambda:NOW)
+    rt._telegram_pause_until_ns=NS+60_000_000_000
+    rt._telegram_wakeup.set()
+    waits=[]
+    rt._stop=SimpleNamespace(is_set=lambda:bool(waits),wait=lambda seconds:waits.append(seconds))
+    def forbidden(now):
+        pytest.fail("provider pause bypassed")
+    monkeypatch.setattr(rt,"_process_telegram_outbox",forbidden)
+    monkeypatch.setattr(rt,"_process_session_notice",forbidden)
+    rt._run_telegram_notifications()
+    assert waits==[1.0]
+
+
+def test_native_alert_latency_diagnostics_do_not_gate_old_observations():
+    rt=IVSkewFlipRuntime(instrument_master=None,clock_ns=lambda:NS,clock_datetime=lambda:NOW)
+    row=SimpleNamespace(iv_source="ANGEL_ONE",iv=12.0,iv_timestamp_ns=NS-90_000_000_000,
+                        source_timestamp_ns=NS-2_000_000_000)
+    rt._early_entry_alerts=SimpleNamespace(evaluate=lambda **kw:{"accepted_alerts":[{"accepted":True,"event_id":1}]})
+    result=rt._evaluate_native_alert(underlying="NIFTY",sampler_snapshot={"live_samples":[row]},
+        now_ns=NS,spot=SpotSnapshot(25000,NS-1_000_000_000),
+        futures_context={"market_flow":{"source_timestamp_ns":NS-3_000_000_000}})
+    timing=rt._native_alert_timing["NIFTY"]
+    assert result["accepted_alerts"][0]["accepted"]
+    assert timing["oldest_native_iv_capture_age_ms"]==90000
+    assert timing["futures_source_age_ms"]==3000
+    assert timing["accepted_alerts"]==1 and timing["age_authorization"]=="DIAGNOSTIC_ONLY"
+
+
+def test_native_alert_stage_timing_is_paired_and_preserves_unknown_clocks():
+    rt = IVSkewFlipRuntime(instrument_master=None,clock_ns=lambda:NS,clock_datetime=lambda:NOW)
+    rows = [
+        SimpleNamespace(iv_source="ANGEL_ONE",iv=12.0,
+                        iv_timestamp_ns=NS-90_000_000_000,
+                        source_timestamp_ns=NS-2_000_000_000,
+                        sampled_at_ns=NS-1_000_000_000),
+        SimpleNamespace(iv_source="ANGEL_ONE",iv=13.0,
+                        iv_timestamp_ns=NS-100_000_000,
+                        source_timestamp_ns=NS-200_000_000,
+                        sampled_at_ns=NS-300_000_000),
+        SimpleNamespace(iv_source=None,iv=None,iv_timestamp_ns=None,
+                        source_timestamp_ns=NS-100_000_000),
+    ]
+    rt._early_entry_alerts=SimpleNamespace(evaluate=lambda **kw:{"accepted_alerts":[{"accepted":True,"event_id":7}]})
+    result=rt._evaluate_native_alert(underlying="NIFTY",sampler_snapshot={"live_samples":rows},
+        now_ns=NS,spot=SpotSnapshot(25000,NS-1_000_000_000))
+    assert result["accepted_alerts"][0]["event_id"]==7
+    timing=rt._native_alert_timing["NIFTY"]["input_stage_timing"]
+    assert timing["native_iv_capture_to_sample"]=={"known":1,"unknown":2,"min_ms":89000,"max_ms":89000}
+    assert timing["option_source_to_sample"]=={"known":1,"unknown":2,"min_ms":1000,"max_ms":1000}
+    assert timing["sample_to_evaluation"]=={"known":2,"unknown":1,"min_ms":300,"max_ms":1000}
