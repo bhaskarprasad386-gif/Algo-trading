@@ -201,3 +201,23 @@ Capture age is informational. Mixed responses are rejected; missing or
 failed cache data does not become positive evidence. No live alert authority
 or causal futures/IV lead-lag claim. Recorded parity and performance
 qualification remain necessary. Strike migration is not yet integrated.
+
+
+## Event-sampled strike participation and options-to-futures response
+The opt-in breadth shadow now samples at most once per receive-clock second
+on option events; snapshot reads do not advance the tracker. Same-direction
+participation centroid changes require identical observed strike coverage,
+non-overlapping forward source intervals and the same trading session.
+This measures migration of complementary premium/volume participation,
+not position transfers or institutional identity. ATM/plan or provider
+session resets clear the tracker. For a directional options release, the
+last observed future price must have a source timestamp within the options
+interval and have been received before the sample. A later received future
+observation with source time after the options interval can resolve a
+10-point NIFTY or 20-point BANKNIFTY response (matched/opposite); the
+180-second research horizon classifies unresolved observations. This is a
+sampled options-to-futures response proxy, not exact move onset, delivery
+latency, proof of causality or a live time gate. No duplicate same-direction
+episode rearm without an observed change. Counts reset at fences and are
+not durable. Reverse futures-to-options lead and recorded replay parity
+remain pending. No default activation, network request or order routing.
