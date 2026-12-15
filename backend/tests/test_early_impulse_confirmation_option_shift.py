@@ -114,3 +114,31 @@ def test_banknifty_monthly_window():
                  strike=64000+2*(r["strike"]-25000))
     r=audit(data,underlying="BANKNIFTY",atm=64000)
     assert r["direction"]=="BUY" and r["expected_pairs"]==11
+
+
+def test_native_iv_structure_uses_exact_pairs_and_same_capture():
+    from app.scanner.early_impulse_iv_structure import native_iv_structure
+    from types import SimpleNamespace
+    identities=[]
+    values=[]
+    for strike in (24950,25000,25050):
+        for side in ("CE","PE"):
+            token=f"{strike}-{side}"
+            identities.append(("NFO:NFO:"+token,token,"option","NIFTY","2026-12-17",strike,side,"WEEKLY"))
+            values.append(SimpleNamespace(underlying="NIFTY",expiry="2026-12-17",
+                strike=strike,option_type=side,token=token,value=.20 if side=="CE" else .18,
+                captured_at_ns=SOURCE_NS+60_000_000_000,source="ANGEL_ONE",
+                change_points=.4 if side=="CE" else -.2,interval_seconds=30.))
+    wall=SOURCE_NS+120_000_000_000
+    def run():
+        return native_iv_structure(values,identities,underlying="NIFTY",
+                expiry="2026-12-17",atm=25000,wall_ns=wall)
+    r=run()
+    assert r["valid_pairs"]==3 and r["change_pairs"]==3
+    assert abs(r["atm_skew_change_points"]-.6)<1e-9
+    assert abs(r["skew_points_median"]-2)<1e-9
+    assert r["capture_age_seconds"]==60 and not r["live_alert_authority"]
+    values[0].token="wrong"
+    assert run()["valid_pairs"]==2
+    values[1].captured_at_ns+=1
+    assert run()["state"]=="MIXED_CAPTURE"
