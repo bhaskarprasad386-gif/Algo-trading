@@ -221,3 +221,22 @@ latency, proof of causality or a live time gate. No duplicate same-direction
 episode rearm without an observed change. Counts reset at fences and are
 not durable. Reverse futures-to-options lead and recorded replay parity
 remain pending. No default activation, network request or order routing.
+
+
+## Intraday structure shadow
+`EARLY_IMPULSE_INTRADAY_SHADOW=1` (default OFF) enables a bounded
+core observer on the existing confirmation-only hub adapter. It accumulates
+observed futures volume increments weighted by the latest reported futures
+price: this is an observed-segment VWAP proxy, not exchange execution VWAP
+or guaranteed full-session VWAP. Missing volume or resets reseed the
+baseline without counting the gap. The first observed minute and segment
+count are exposed. The spot path stores 21 completed observed one-minute
+bars, comparing consecutive 20-close population-standard-deviation
+Bollinger bands (two deviations); incomplete/gapped bars are never filled.
+The observed 09:15–09:30 opening range is exposed only after all 15
+opening minutes and a subsequent minute have been seen. Recent swing
+range uses five consecutive completed minute bars. These are quote
+observations, not certified exchange candles. Calculation is bounded;
+aggregation happens on status snapshot. Core generation/plan changes
+clear the observer. No live gate, persistence, backfill or replay parity
+is claimed. Benchmark and recorded-market qualification remain required.
