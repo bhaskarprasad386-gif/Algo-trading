@@ -16,7 +16,7 @@ import sqlite3
 
 from .early_impulse_recorded_sample import _copy_range, MAX_RANGE, IST
 from .early_impulse_acceptance import replay_manifest
-from .early_impulse_structure import validate_structure
+from app.scanner.early_impulse_structure import validate_structure
 
 MAX_SEGMENTS=8
 MAX_COPY_BYTES=512*1024**2
