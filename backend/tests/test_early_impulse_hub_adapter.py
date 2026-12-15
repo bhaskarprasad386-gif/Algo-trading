@@ -145,7 +145,7 @@ class HubAdapterTests(TestCase):
     def test_breadth_shadow_observes_only_active_pairs_without_core_rebind_on_peripheral_session_change(self):
         self.adapter.stop()
         with patch.dict("os.environ", {"EARLY_IMPULSE_OPTION_BREADTH_SHADOW":"1"}):
-            self.adapter=EarlyImpulseHubAdapter(self.owner,confirmation_only=True)
+            self.adapter=EarlyImpulseHubAdapter(self.owner,impulse_lifecycle=True,confirmation_only=True)
         expiry=self.owner.ce.expiry
         extra=tuple(descriptor(str(token),"option","NIFTY",expiry=expiry,
                                strike=strike,side=side,family="WEEKLY")
