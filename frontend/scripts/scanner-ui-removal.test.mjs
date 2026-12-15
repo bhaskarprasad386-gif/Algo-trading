@@ -1,0 +1,82 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile, access } from "node:fs/promises";
+import { resolve } from "node:path";
+
+const root = resolve(process.cwd());
+const read = (path) => readFile(resolve(root, path), "utf8");
+const exists = async (path) => { try { await access(resolve(root, path)); return true; } catch { return false; } };
+
+test("removed scanner routes are no longer present", async () => {
+  for (const route of [
+    "app/strategies/weekly-swing/page.tsx",
+    "app/strategies/custom-strategy/page.tsx",
+    "app/strategies/credit-butterfly-condor/weekly/page.tsx",
+  ]) assert.equal(await exists(route), false, route + " should be removed");
+});
+
+test("removed scanner pages are absent from app navigation", async () => {
+  const shell = await read("components/app-shell.tsx");
+  for (const href of [
+    "/strategies/weekly-swing",
+    "/strategies/custom-strategy",
+    "/strategies/credit-butterfly-condor/weekly",
+  ]) assert.equal(shell.includes(href), false, href + " should not be navigable");
+});
+
+test("dashboard no longer links to Custom Strategy", async () => {
+  const dashboard = await read("app/page.tsx");
+  assert.equal(dashboard.includes('name: "Custom Strategy"'), false);
+  assert.equal(dashboard.includes("/strategies/custom-strategy"), false);
+});
+
+test("Box Spread is fully removed from routes, navigation, and page push", async () => {
+  assert.equal(await exists("app/strategies/box-spread/page.tsx"), false);
+  const shell = await read("components/app-shell.tsx");
+  assert.equal(shell.includes("/strategies/box-spread"), false);
+  assert.equal(shell.includes('pathname.startsWith("/strategies/box-spread")'), false);
+});
+
+test("retired Synthetic, Calendar and Cash-Future scanner pages are deleted", async () => {
+  for (const path of [
+    "app/strategies/synthetic-arbitrage/page.tsx",
+    "app/strategies/calendar-spread/page.tsx",
+    "app/scanner/page.tsx",
+  ]) assert.equal(await exists(path), false, path + " must not be routable");
+  const shell = await read("components/app-shell.tsx");
+  for (const href of ["/scanner", "/strategies/synthetic-arbitrage", "/strategies/calendar-spread"]) {
+    assert.equal(shell.includes(href), false, href + " must not be navigable");
+  }
+});
+
+test("retired scanner workspace implementation is deleted", async () => {
+  assert.equal(await exists("components/strategy-workspace.tsx"), false);
+});
+
+
+test("Cash-Future scanner is fully removed from the web route and navigation", async () => {
+  assert.equal(await exists("app/scanner/page.tsx"), false);
+  const shell = await read("components/app-shell.tsx");
+  assert.equal(shell.includes('href: "/scanner"'), false);
+  const dashboard = await read("app/page.tsx");
+  assert.equal(dashboard.includes('name: "Cash Future"'), false);
+});
+
+
+
+
+test("IV runtime REMOVE clears both NIFTY and BANKNIFTY live/chart state", async () => {
+  const page = await read("app/strategies/iv-skew-flip/page.tsx");
+  const removeStart = page.indexOf('if(removedKeys.includes("runtime")){');
+  assert.notEqual(removeStart, -1, "IV runtime REMOVE handler must exist");
+  const removeEnd = page.indexOf("\n      }", removeStart);
+  assert.notEqual(removeEnd, -1, "IV runtime REMOVE handler must close");
+  const handler = page.slice(removeStart, removeEnd);
+  for (const setter of [
+    "setRuntime(null)",
+    "setChartHistory(null)",
+    "setBankChartHistory(null)",
+    "setEarlyAlertLive(null)",
+    "setBankEarlyAlertLive(null)",
+  ]) assert.ok(handler.includes(setter), setter + " must clear stale per-index runtime state");
+});

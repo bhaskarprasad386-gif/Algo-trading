@@ -1,0 +1,40 @@
+[Unit]
+Description=Optional one-time NSE index OHLC history bootstrap
+ConditionPathExists=/etc/algo-vptx-eod/config.json
+
+[Service]
+Type=oneshot
+User=algo-vptx-eod
+Group=algo-vptx-eod
+WorkingDirectory=/opt/Algo-Trading/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=config:/etc/algo-vptx-eod/config.json
+ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.scanner.vptx_eod_bootstrap --config %d/config
+StateDirectory=algo-vptx-eod
+StateDirectoryMode=0755
+UMask=0022
+TimeoutStartSec=600s
+TimeoutStopSec=3s
+Restart=no
+CPUAccounting=yes
+CPUQuota=5%
+MemoryAccounting=yes
+MemoryMax=64M
+TasksMax=4
+Nice=15
+IOWeight=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+CapabilityBoundingSet=
+InaccessiblePaths=-/opt/Algo-Trading/backend/.env -/run/algo-vptx-feed
