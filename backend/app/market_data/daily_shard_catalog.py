@@ -229,7 +229,8 @@ class DailyMarketDataShardCatalog:
                 known_catalogs = cached.get(record.instrument, ())
                 if not any(Path(catalog.path) == expected_path for catalog in known_catalogs):
                     self._instrument_shard_cache.pop(key, None)
-                    break
+                    # Continue: another source/timeframe in this batch may
+                    # independently need its presence map invalidated.
 
     @staticmethod
     def _group_by_day(records: Iterable[HistoricalRecord]) -> dict[date, list[HistoricalRecord]]:
@@ -298,14 +299,26 @@ class DailyMarketDataShardCatalog:
         results: list[bool] = []
         run: list[tuple[HistoricalRecord, int, str | None, int | None, int]] = []
         run_date = None
+        # Exact source timestamps can repeat across many instruments. Keep
+        # only per-call memoization; no cross-batch filesystem identity or
+        # rounding of source timestamps, and do not regroup noncontiguous runs.
+        dates = {}
+        paths = {}
+        def path_for(day):
+            if day not in paths:
+                paths[day] = shard_path(self.base_path, day)
+            return paths[day]
         for item in items:
             record = item[0]
             if not isinstance(record, HistoricalRecord):
                 raise TypeError("record must be a HistoricalRecord")
-            item_date = _record_date(record.timestamp_ns)
+            stamp = record.timestamp_ns
+            if stamp not in dates:
+                dates[stamp] = _record_date(stamp)
+            item_date = dates[stamp]
             if run and item_date != run_date:
                 results.extend(
-                    self._open(shard_path(self.base_path, run_date))
+                    self._open(path_for(run_date))
                     .ingest_observations_if_identity_absent_batch(run)
                 )
                 run = []
@@ -314,7 +327,7 @@ class DailyMarketDataShardCatalog:
             run.append(item)
         if run:
             results.extend(
-                self._open(shard_path(self.base_path, run_date))
+                self._open(path_for(run_date))
                 .ingest_observations_if_identity_absent_batch(run)
             )
         if any(results):
@@ -573,8 +586,17 @@ class DailyMarketDataShardCatalog:
                     gaps.append(Gap(instrument, timeframe, previous + interval_ns, current - interval_ns))
         return tuple(gaps)
 
-    def checkpoint(self, *, mode: str = "PASSIVE") -> tuple[int, int, int]:
-        rows = [catalog.checkpoint(mode=mode) for catalog in self._catalogs_for_read()]
+    def _opened_catalogs(self) -> tuple[HistoricalCatalog, ...]:
+        """Snapshot owned handles without discovering or opening disk shards."""
+        with self._catalog_lock:
+            catalogs = (() if self._legacy is None else (self._legacy,)) + tuple(self._catalogs.values())
+            return tuple({id(catalog): catalog for catalog in catalogs}.values())
+
+    def checkpoint(self, *, mode: str = "PASSIVE", opened_only: bool = False) -> tuple[int, int, int]:
+        # Explicit maintenance retains all-shard discovery. Shutdown of a
+        # drained owner has no reason to open untouched historical files.
+        catalogs = self._opened_catalogs() if opened_only else self._catalogs_for_read()
+        rows = [catalog.checkpoint(mode=mode) for catalog in catalogs]
         return rows[-1] if rows else (0, 0, 0)
 
     def _guard_shared_replay_retention(self, candidate: Path | None = None) -> None:
@@ -687,13 +709,18 @@ class DailyMarketDataShardCatalog:
         return tuple(sorted(self.base_path.parent.glob(f"{self.base_path.stem}_????_??_??{self.base_path.suffix or SHARD_SUFFIX}")))
 
     def close(self) -> None:
-        seen: set[int] = set()
-        for catalog in self._catalogs_for_read():
-            marker = id(catalog)
-            if marker in seen:
-                continue
-            seen.add(marker)
-            catalog.close()
+        # The caller drains/serializes writers before close. Do not discover
+        # unopened shards, create schemas, or trigger their WAL maintenance.
         with self._catalog_lock:
-            self._catalogs.clear()
-            self._legacy = None
+            for catalog in self._opened_catalogs():
+                catalog.close()
+                # Retire each successfully closed handle, so a later failure
+                # does not leave a closed connection in the retry inventory.
+                if self._legacy is catalog:
+                    self._legacy = None
+                for path in tuple(self._catalogs):
+                    if self._catalogs[path] is catalog:
+                        del self._catalogs[path]
+            self._instrument_cache.clear()
+            self._instrument_shard_cache.clear()
+            self._receipt_floors.clear()
