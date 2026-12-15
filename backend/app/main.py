@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import json
+from os import environ
 from pydantic import BaseModel
 import asyncio
 import queue
@@ -27,6 +28,9 @@ from app.core.exceptions import TradingAppException, trading_exception_handler, 
 from app.core.database import engine, Base, SessionLocal, check_database, check_database_bounded, DatabaseHealthProbeBusy, DatabaseHealthProbeTimeout, database_pool_snapshot
 from app.core.contention_telemetry import set_database_owner, reset_database_owner
 from app.core.event_loop_telemetry import EventLoopLagMonitor
+from app.core.snapshot_http_response import (
+    runtime_diagnostics_responses, feed_health_responses, dashboard_responses,
+)
 from app.core.dashboard_stream_telemetry import DashboardStreamTelemetry
 from app.core.schema_migrations import run_schema_migrations
 from app.core.iv_basket_guards import install_iv_basket_immutability_guards
@@ -55,7 +59,11 @@ from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
 from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
-from app.scanner.early_impulse_shoonya_observer import early_impulse_observer
+from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
+from app.scanner.early_impulse_alerts import EarlyImpulseAlerts
+from app.scanner.early_impulse_health import EarlyImpulseHealth
+from app.notifications.telegram import TelegramConfig, TelegramNotifier
+from app.scanner.early_impulse_recovery import run_universe_reconcile
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
 from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot, configure_shared_index_runner_spot_snapshot, dashboard_exchange_health, build_dashboard_market_overview, _nse_market_is_open
@@ -71,7 +79,7 @@ from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
 from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher, page_read_executor_snapshot
-from app.scanner.early_impulse_routes import router as early_impulse_router
+from app.scanner.early_impulse_routes import router as early_impulse_router, configure_shared_runner_adapter, page_snapshot as early_impulse_page_snapshot
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router, configure_live_generation as configure_vptx_live_generation
 from app.scanner.short_covering_long_unwinding.routes import router as positioning_router
 from app.scanner.short_covering_long_unwinding.option_projection import OptionProjectionPublisher
@@ -125,7 +133,39 @@ configure_shared_index_runner_health_snapshot(_shared_index_runner_health_snapsh
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
 provider_readiness_bridge = ProviderReadinessBridge()
-early_impulse_observer.configure_readiness(provider_readiness_bridge)
+_impulse_notifier = TelegramNotifier(TelegramConfig(
+    bot_token=settings.TELEGRAM_BOT_TOKEN, enabled=settings.TELEGRAM_ENABLED,
+))
+if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
+    from app.scanner.early_impulse_durable_delivery import DurableImpulseDelivery
+    early_impulse_alerts = DurableImpulseDelivery(
+        _impulse_notifier, settings.TELEGRAM_CHAT_ID,
+        path=environ.get("EARLY_IMPULSE_OUTBOX_PATH", ""),
+        confirmation_only=True,
+        session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
+    )
+else:
+    early_impulse_alerts = EarlyImpulseAlerts(_impulse_notifier, settings.TELEGRAM_CHAT_ID,
+        confirmation_only=True)
+early_impulse_health = EarlyImpulseHealth(early_impulse_alerts.offer_health)
+
+def _early_impulse_native_iv_values(stream_id, *, now_ns):
+    # Read existing immutable cache values only; do not start IV runtime or
+    # acquire the IV runtime lifecycle lock from an impulse snapshot.
+    runtime = iv_skew_flip_runtime
+    cache = runtime.broker_iv_cache if runtime is not None else None
+    return cache.research_values(stream_id,now_ns=now_ns) if cache is not None else ()
+
+early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
+    shared_index_market_data_runner,
+    confirmation_only=True,
+    on_signal=early_impulse_alerts.offer,
+    native_iv_reader=_early_impulse_native_iv_values,
+    alert_status=lambda: {**early_impulse_alerts.snapshot(), "health": early_impulse_health.snapshot()},
+    session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
+)
+configure_shared_runner_adapter(early_impulse_shared_adapter)
+configure_page_push_snapshot("early-impulse", early_impulse_page_snapshot)
 iv_skew_flip_runtime: IVSkewFlipRuntime | None = None
 _iv_default_on_migration_lock = threading.Lock()
 _iv_skew_flip_runtime_lock = threading.RLock()
@@ -235,6 +275,44 @@ async def _iv_scanner_recovery_loop() -> None:
             retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
 
 
+async def _early_impulse_recovery_loop() -> None:
+    """Auto-reconcile both isolated index consumers on the existing hub."""
+    delay = 1.0
+    while True:
+        try:
+            await run_universe_reconcile(early_impulse_shared_adapter)
+            delay = 1.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            app_logger.warning("Early Impulse hub recovery failed: {}", exc)
+            delay = min(60.0, max(5.0, delay * 2))
+        await asyncio.sleep(delay)
+
+
+async def _early_impulse_page_push_loop() -> None:
+    """Coalesce public snapshots off the market-data callback and event loop."""
+    previous = None
+    last_sent = 0.0
+    while True:
+        try:
+            payload = await asyncio.to_thread(early_impulse_page_snapshot)
+            early_impulse_health.observe(payload["status"].get("indices", {}),
+                market_open=_nse_market_is_open(datetime.now(timezone.utc)))
+            view = (payload["status"], payload["history"])
+            now = time_module.monotonic()
+            heartbeat = 2.0 if payload["status"]["scanner_active"] else 8.0
+            if view != previous or now - last_sent >= heartbeat:
+                if publish_page_update("early-impulse", "PATCH", payload):
+                    previous, last_sent = view, now
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            early_impulse_health.observe({}, market_open=_nse_market_is_open(datetime.now(timezone.utc)))
+            app_logger.warning("Early Impulse page push unavailable: {}", exc)
+        await asyncio.sleep(1.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.market_data.feed_owner_lease import acquire_feed_owner_lease
@@ -242,7 +320,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("shared feed snapshot export requires an exclusive owner lock")
     acquire_feed_owner_lease(settings.SHARED_INDEX_OWNER_LOCK)
     global _dashboard_snapshot_task, _event_loop_lag_task
-    global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
+    global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task, _early_impulse_recovery_task
     global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal
     app_logger.info(f"{settings.app_name} started successfully in {settings.environment} mode")
     if settings.PROVIDER_QUOTE_PARITY_ENABLED:
@@ -295,6 +373,11 @@ async def lifespan(app: FastAPI):
         _shared_index_runner_task = asyncio.create_task(_shared_index_market_data_recovery_loop())
     if _iv_scanner_recovery_task is None:
         _iv_scanner_recovery_task = asyncio.create_task(_iv_scanner_recovery_loop())
+    if _early_impulse_recovery_task is None:
+        early_impulse_alerts.start()
+        await asyncio.to_thread(early_impulse_shared_adapter.start)
+        _early_impulse_recovery_task = asyncio.create_task(_early_impulse_recovery_loop())
+    early_impulse_page_push_task = asyncio.create_task(_early_impulse_page_push_loop())
     if _weekly_swing_refresh_task is None:
         _weekly_swing_refresh_task = asyncio.create_task(weekly_swing_daily_refresh_loop())
     # IV market data is consumed exclusively from Shared Runner records; no
@@ -343,6 +426,18 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        early_impulse_page_push_task.cancel()
+        await asyncio.gather(early_impulse_page_push_task, return_exceptions=True)
+        if _early_impulse_recovery_task is not None:
+            _early_impulse_recovery_task.cancel()
+            await asyncio.gather(_early_impulse_recovery_task, return_exceptions=True)
+            _early_impulse_recovery_task = None
+        try:
+            await asyncio.to_thread(early_impulse_shared_adapter.stop)
+        except Exception:
+            app_logger.exception("Early Impulse hub consumer shutdown failed")
+        finally:
+            await asyncio.to_thread(early_impulse_alerts.stop)
         if feed_process_publisher is not None:
             if not await asyncio.to_thread(feed_process_publisher.stop):
                 app_logger.warning("Shared feed snapshot publisher did not retire within its shutdown budget")
@@ -452,7 +547,8 @@ async def lifespan(app: FastAPI):
         if universal_result_ledger is not None:
             universal_result_ledger.close()
 
-event_loop_lag_monitor = EventLoopLagMonitor(interval_seconds=1.0)
+# 10 Hz bounded sampling reveals sub-second loop stalls without a busy loop.
+event_loop_lag_monitor = EventLoopLagMonitor(interval_seconds=0.1)
 
 app = FastAPI(title=settings.app_name, version="0.1.0", debug=settings.debug, lifespan=lifespan)
 
@@ -539,8 +635,8 @@ _dashboard_clients: set[WebSocket] = set()
 _dashboard_stream_telemetry = DashboardStreamTelemetry()
 
 
-@app.get("/api/v1/dashboard/operations")
-@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=4.0)
+@dashboard_responses.route(app, "/api/v1/dashboard/operations")
+@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=4.0, encode_http=True)
 def dashboard_operations():
     """Single process-wide, bounded in-memory telemetry; no DB or broker I/O."""
     started_at = datetime.now(IST)
@@ -746,6 +842,7 @@ async def dashboard_websocket(websocket: WebSocket):
 
 _iv_scanner_recovery_task: asyncio.Task | None = None
 _shared_index_runner_task: asyncio.Task | None = None
+_early_impulse_recovery_task: asyncio.Task | None = None
 _weekly_swing_refresh_task: asyncio.Task | None = None
 _contract_master_sync_task: asyncio.Task | None = None
 IST = ZoneInfo("Asia/Kolkata")
@@ -868,8 +965,8 @@ def _summarize_primary_exchange_feed(common_feed: dict) -> dict:
     }
 
 
-@app.get("/api/v1/market-data/runtime/health")
-@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0)
+@runtime_diagnostics_responses.route(app, "/api/v1/market-data/runtime/health")
+@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0, encode_http=True)
 def market_data_runtime_health():
     """Expose only the Shared Runner's NIFTY/BANKNIFTY market-data feed."""
     runner_snapshot = shared_index_market_data_runner.snapshot()
@@ -1128,6 +1225,13 @@ def iv_early_entry_latest_alert(
         "next_cursor": next_cursor,
     }
 
+@app.get("/api/v1/scanner/common-daily-context")
+def scanner_common_daily_context():
+    """Read-only advisory context for any scanner; no live feed interaction."""
+    from app.scanner.common_daily_context import optional_status_context
+    return optional_status_context().get("daily_index_context",{"quality":"DISABLED"})
+
+
 @app.get("/api/v1/scanner/iv-skew-flip/status")
 def iv_skew_flip_status():
     enabled = _get_iv_scanner_enabled()
@@ -1171,7 +1275,12 @@ def iv_skew_flip_status():
     if runtime is not None:
         runtime = {**runtime, "spot_feed": {**(runtime.get("spot_feed") or {}), "transport": websocket}}
     sampled = datetime.now(timezone.utc)
-    return {"status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
+    from app.scanner.common_daily_context import optional_status_context, iv_status_evidence
+    now_ms=int(sampled.timestamp()*1000)
+    context=optional_status_context(now_ms)
+    if context:
+        context["daily_index_strategy_evidence"]=iv_status_evidence(runtime,now_ms)
+    return {**context, "status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
             "sampled_at_ms": int(sampled.timestamp() * 1000), "market_open": _nse_market_is_open(sampled),
             "page_push_publisher": page_push_publisher_snapshot(),
             "runner_status": runner_status, "runner_health": runner_health,
@@ -1759,6 +1868,9 @@ async def runtime_admission_health():
         "admission": runtime_admission.snapshot(),
         "read_executors": {"dashboard": _dashboard_read_executor.snapshot(),
                            "readiness": _health_read_executor.snapshot(),
+                           "runtime_diagnostics_http": runtime_diagnostics_responses.snapshot(),
+                           "feed_health_http": feed_health_responses.snapshot(),
+                           "dashboard_http": dashboard_responses.snapshot(),
                            "page": page_read_executor_snapshot()},
         "live_orders": "OFF",
     }

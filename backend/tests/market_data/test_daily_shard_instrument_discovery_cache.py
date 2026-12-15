@@ -182,3 +182,54 @@ def test_instrument_shard_cache_invalidates_when_existing_instrument_enters_new_
         )] == [1, 2]
     finally:
         catalog.close()
+
+
+def test_callback_batch_routes_coarse_timestamps_once_and_keeps_contiguous_order(tmp_path, monkeypatch):
+    from app.market_data import daily_shard_catalog as module
+
+    catalog = DailyMarketDataShardCatalog(tmp_path / "coarse.sqlite3", synchronous="FULL")
+    first = 1796100000000000000
+    second = first + 86400 * 10**9
+    stamps = (first, first, second, first, second)
+    records = [HistoricalRecord("shared", f"NFO:{n}", "tick", stamp, {"n": n}, n)
+               for n, stamp in enumerate(stamps, 1)]
+    calls = []
+    original = module._record_date
+    def counted(stamp):
+        calls.append(stamp)
+        return original(stamp)
+    monkeypatch.setattr(module, "_record_date", counted)
+    try:
+        assert catalog.ingest_observations_if_identity_absent_batch(
+            [(r, n, None, None, n) for n, r in enumerate(records, 1)]
+        ) == (True,) * len(records)
+        assert calls == [first, second]
+        assert [r.sequence for r in catalog.iter_all_records_by_sequence(
+            source="shared", timeframe="tick", limit=10
+        )] == [1, 2, 3, 4, 5]
+    finally:
+        catalog.close()
+
+
+def test_shard_presence_invalidation_covers_multiple_cached_streams(tmp_path):
+    catalog = DailyMarketDataShardCatalog(tmp_path / "multi-stream.sqlite3")
+    first = 1796100000000000000
+    second = first + 86400 * 10**9
+    sources = ("source-a", "source-b")
+    def record(source, stamp, seq):
+        return HistoricalRecord(source, "NFO:ROTATING", "tick", stamp, {"n": seq}, seq)
+    try:
+        catalog.ingest(tuple(record(source, first, 1) for source in sources))
+        for source in sources:
+            assert [r.sequence for r in catalog.iter_all_records_by_sequence(
+                source=source, timeframe="tick", limit=10
+            )] == [1]
+        assert catalog.ingest_observations_if_identity_absent_batch(
+            [(record(source, second, 2), n, None, None, n) for n, source in enumerate(sources, 1)]
+        ) == (True, True)
+        for source in sources:
+            assert [r.sequence for r in catalog.iter_all_records_by_sequence(
+                source=source, timeframe="tick", limit=10
+            )] == [1, 2]
+    finally:
+        catalog.close()

@@ -18,3 +18,10 @@ First CI run 48332248475: all 13 harness unit cases passed, but the benchmark ex
 Baseline artifact 16300353277: all six gates failed on the same candidate. 540,000 accepted observations, 36,628 spool fsync operations (14.74 observations per fsync weighted average). Individual counts: 3,259 / 6,438 / 3,157 / 7,281 / 7,626 / 8,867. Worst append fsync 662.15 ms and worst SQLite commit 755.844 ms. These are synthetic CI results, not production latency.
 
 Candidate changes only the isolated IPC recorder collection window from 1 to 4 ms and ready target from 16 to 32 records, still capped by configured capacity and the existing 64-record hard IPC frame limit. The absolute oldest enqueue and receipt deadlines are preserved, child adds no second wait, late fsync never authorizes live publication. No changes to spool fsync, FULL sync SQL, receipt proof, checkpoint durability, broker ownership or 250 ms gate. The intended extra deliberate wait is bounded by 3 ms compared with the old collection policy; actual scheduler delay and performance are not guaranteed. This is a candidate optimization, not a proven bottleneck fix. Qualification remains identical (3x60k+3x120k) and now emits compact comparative metrics directly to CI logs. Measure the effect before merging or enabling any qualification-only mode in production.
+
+## Recovery onto current main
+The old 4 ms / 32-record runtime experiment is not part of this recovery.
+Current main uses its newer 2 ms IPC collection implementation. The repeated
+qualification now tests the current checkout without changing recorder timing,
+capacity, durability or any threshold. Historic artifact results refer only to
+the source candidate. Fresh six-run evidence is mandatory.

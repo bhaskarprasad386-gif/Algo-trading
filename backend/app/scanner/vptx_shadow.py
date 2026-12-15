@@ -13,6 +13,20 @@ from math import isfinite
 
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, timestamp, valid_latest
+from app.scanner.vptx_daily_research import (
+    LABELS, label as classify_daily_context, GEOMETRY_LABELS, MONTH_LABELS,
+    frozen_geometry, outcome_summary,
+)
+from app.scanner.vptx_daily_context import DailyContextReader, IST
+from datetime import datetime
+from app.scanner.vptx_daily_rejection import DailyRejection
+from app.scanner.vptx_opportunity_shadow import OpportunityStudy
+from app.scanner.vptx_microstructure_shadow import features as microstructure_features
+from app.scanner.vptx_meta_shadow import multiscale
+from app.scanner.vptx_context_shadow import contexts as market_contexts
+from app.scanner.vptx_direct_shadow import DirectStudy
+from app.scanner.vptx_early_entry import early_candidates
+from app.scanner.vptx_live_worker import quote_valid, MIN_TICKS
 
 DEFAULT_HORIZONS = (16, 32, 64)
 MAX_HORIZON = 256
@@ -113,15 +127,21 @@ class Entry:
     risk: float
     horizons: set
     regime: str
+    daily_label: str = "UNKNOWN"
     samples: int = 0
     mfe_r: float = 0.0
     mae_r: float = 0.0
+    daily_geometry: str = "UNKNOWN"
+    month_geometry: str = "UNKNOWN"
 
 
 @dataclass
 class HorizonStats:
     counts: Counter = field(default_factory=Counter)
     regime_outcomes: dict = field(default_factory=lambda: {regime: Counter() for regime in REGIMES})
+    daily_outcomes: dict = field(default_factory=lambda: {name: Counter() for name in LABELS})
+    geometry_outcomes: dict = field(default_factory=lambda: {name: Counter() for name in GEOMETRY_LABELS})
+    month_outcomes: dict = field(default_factory=lambda: {name: Counter() for name in MONTH_LABELS})
     favorable_excursion: Metric = field(default_factory=lambda: Metric(PRICE_R_BOUNDS))
     adverse_excursion: Metric = field(default_factory=lambda: Metric(PRICE_R_BOUNDS))
     observations: Metric = field(default_factory=lambda: Metric(COUNT_BOUNDS))
@@ -134,6 +154,10 @@ class HorizonStats:
         return {"outcomes": dict(sorted(self.counts.items())), "first_touch_resolved": resolved,
                 "evaluable_count": evaluable,
                 "outcomes_by_frozen_regime": {k:dict(sorted(v.items())) for k,v in self.regime_outcomes.items()},
+                "outcomes_by_daily_context": {k:dict(sorted(v.items())) for k,v in self.daily_outcomes.items()},
+                "daily_context_comparison": {k:outcome_summary(v) for k,v in self.daily_outcomes.items()},
+                "daily_geometry_comparison": {k:outcome_summary(v) for k,v in self.geometry_outcomes.items()},
+                "monthly_geometry_comparison": {k:outcome_summary(v) for k,v in self.month_outcomes.items()},
                 "censored_count": sum(n for status,n in self.counts.items() if status.startswith("CENSORED")),
                 "target_first_fraction_of_evaluable": (
                     round(self.counts["TARGET_FIRST"]/evaluable, 6) if evaluable else None),
@@ -190,6 +214,8 @@ class AlertStudy:
         self.frontiers = Counter()
         self.quality = {s: Counter() for s in SYMBOLS}
         self.peak_pending_entries = 0
+        self.opportunity = OpportunityStudy(SYMBOLS, max(self.horizons))
+        self.direct = DirectStudy(SYMBOLS, PATTERNS, self.horizons)
 
     def _finish_arm(self, key, outcome):
         self.stats[key].prearm_outcomes[outcome] += 1
@@ -199,6 +225,9 @@ class AlertStudy:
         stats = self.stats[entry.cohort].horizons[horizon]
         stats.counts[outcome] += 1
         stats.regime_outcomes[entry.regime][outcome] += 1
+        stats.daily_outcomes[entry.daily_label][outcome] += 1
+        stats.geometry_outcomes[entry.daily_geometry][outcome] += 1
+        stats.month_outcomes[entry.month_geometry][outcome] += 1
         # Censored samples are never mixed into complete outcome excursions.
         if not outcome.startswith("CENSORED"):
             stats.favorable_excursion.add(entry.mfe_r)
@@ -207,6 +236,8 @@ class AlertStudy:
         entry.horizons.remove(horizon)
 
     def censor(self, symbol, reason):
+        self.opportunity.censor(symbol, reason)
+        self.direct.censor(symbol, reason)
         for key in tuple(self.arms):
             if key[0] == symbol:
                 self._finish_arm(key, "CENSORED_" + reason)
@@ -215,7 +246,8 @@ class AlertStudy:
                 self._finish_entry(entry, horizon, "CENSORED_" + reason)
         self.entries[symbol].clear()
 
-    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None):
+    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None, daily_view=None,
+                microstructure=None, direct_candidates=(), quote_ok=False):
         """One newly seen forward futures observation, never a spot/revision.
 
         Advance existing outcome paths BEFORE creating alerts at this tick.
@@ -244,6 +276,10 @@ class AlertStudy:
                     active.append(entry)
             self.entries[symbol] = active
 
+        self.opportunity.observe(symbol, price, source_ms, candidates, alerts, uncertain, microstructure)
+        self.direct.observe(symbol, price, direct_candidates, alerts,
+                            self.opportunity.context[symbol].memory, quote_ok, uncertain,
+                            daily_view=daily_view, microstructure=microstructure)
         by_key = {(symbol,c["pattern"],c["direction"]): c for c in candidates}
         alert_by_key = {(symbol,e["pattern"],e["direction"]): e for e in alerts}
         if not uncertain:
@@ -252,6 +288,10 @@ class AlertStudy:
                 q["observations"]+=1
                 for reason in set(c.get("arm_blockers",())):
                     q["arm:"+reason]+=1
+                for reason in set(c.get("entry_blockers",())):
+                    q["entry:"+reason]+=1
+                if c.get("warning_delivery_reason"):
+                    q["warning:"+c["warning_delivery_reason"]]+=1
                 q["direct_ready"]+=int(bool(c.get("direct_entry_ready")))
                 q["pattern_direct_ready"]+=int(bool(c.get("pattern_direct_ready")))
                 if c.get("direct_entry_ready") and c["status"]!="TRIGGERED":
@@ -319,14 +359,19 @@ class AlertStudy:
                 stats.counts["ENTRY_WITHOUT_OBSERVED_PREARM"] += 1
             invalidation = anchor["invalidation_price"]
             risk = side*(price-invalidation)
+            prior_geometry,month_geometry=frozen_geometry(None if uncertain else daily_view,key[2])
             if uncertain or not isfinite(risk) or risk <= 0:
                 reason = uncertain or "INVALID_RISK_UNIT"
                 for h in self.horizons:
                     stats.horizons[h].counts["CENSORED_" + reason] += 1
                     stats.horizons[h].regime_outcomes[frozen_regime(c)]["CENSORED_" + reason] += 1
+                    stats.horizons[h].daily_outcomes["UNKNOWN" if uncertain else classify_daily_context(daily_view,key[2])]["CENSORED_" + reason] += 1
+                    stats.horizons[h].geometry_outcomes[prior_geometry]["CENSORED_" + reason] += 1
+                    stats.horizons[h].month_outcomes[month_geometry]["CENSORED_" + reason] += 1
             else:
                 self.entries[symbol].append(Entry(key, price, invalidation, side, risk,
-                                                  set(self.horizons), frozen_regime(c)))
+                                                  set(self.horizons), frozen_regime(c), classify_daily_context(daily_view,key[2]),
+                                                  daily_geometry=prior_geometry,month_geometry=month_geometry))
         self.peak_pending_entries = max(self.peak_pending_entries, sum(map(len, self.entries.values())))
         # At most six entry transitions per symbol/observation, regardless of
         # corpus length. Multiple overlapping outcomes are independent.
@@ -342,6 +387,15 @@ class AlertStudy:
                 raise ValueError("shadow PRE-ARM outcome accounting mismatch")
             if any(sum(v.counts.values()) != stats.counts["TRIGGERED"] for v in stats.horizons.values()):
                 raise ValueError("shadow EARLY ENTRY outcome accounting mismatch")
+            if any(sum(sum(c.values()) for c in v.daily_outcomes.values()) != stats.counts["TRIGGERED"] for v in stats.horizons.values()):
+                raise ValueError("daily context outcome accounting mismatch")
+            for horizon in stats.horizons.values():
+                for group in (horizon.geometry_outcomes,horizon.month_outcomes):
+                    combined=Counter()
+                    for counts in group.values():
+                        combined.update(counts)
+                    if combined!=horizon.counts:
+                        raise ValueError("daily geometry outcome accounting mismatch")
         return {"research_only": True, "target_first_definition": "first subsequent forward futures price at +1 frozen invalidation-distance unit",
                 "horizons_forward_observations": list(self.horizons),
                 "timing_clock": "mailbox published_at_ms, not actual VPS worker/Telegram delivery time",
@@ -349,6 +403,8 @@ class AlertStudy:
                 "qualification_definition": "Forward observation counts, not distinct signals or missed trade outcomes.",
                 "correlated_pattern_alerts_not_independent_samples": True,
                 "peak_pending_entry_paths": self.peak_pending_entries,
+                "anticipatory_opportunity_study": self.opportunity.report(),
+                "direct_entry_study": self.direct.report(),
                 "quality": {s: dict(self.quality[s]) for s in SYMBOLS},
                 "cohorts": [{"underlying": s, "pattern": p, "direction": d, **self.stats[(s,p,d)].report()}
                             for s,p,d in COHORTS]}
@@ -362,9 +418,13 @@ class ShadowScanner(LiveScanner):
     The observer records actual new transition events before the 128-event
     result ring can evict them; this is not proof of Telegram delivery.
     """
-    def __init__(self, horizons=DEFAULT_HORIZONS):
+    def __init__(self, horizons=DEFAULT_HORIZONS, *, daily_snapshot=None):
         super().__init__()
         self.study = AlertStudy(horizons)
+        self.daily_reader = DailyContextReader(loader=lambda path,day: daily_snapshot if daily_snapshot and daily_snapshot["for_session"]==day.isoformat() else None) if daily_snapshot else None
+        self.daily_rejection = DailyRejection()
+        self.daily_previous = {}
+        self.daily_date = None
         self._batch = {s: [] for s in SYMBOLS}
 
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
@@ -386,12 +446,33 @@ class ShadowScanner(LiveScanner):
                                               "regime": (anchor.get("calibration") or {}).get("regime")}
                                    if anchor else None,
                                    "pressure": {k:evidence.get(k) for k in PRESSURE_FIELDS} if evidence else None,
+                                   "opportunity_pressure": {k:(c.get("pressure") or {}).get(k, False)
+                                       for k in ("absorption","failed_continuation","micro_flow_coverage",
+                                                 "micro_signed_share","latest_favorable_volume","latest_adverse_volume")},
+                                   "opportunity_components": {k:(c.get("components") or {}).get(k,0)
+                                       for k in ("pattern_geometry","adverse_impulse")},
+                                   "opportunity_anchor": {k:(anchor if c["status"]=="ARMED" and anchor else c).get(k)
+                                       for k in ("invalidation_price","entry_limit","micro_pivot","unit","pivot_margin")},
                                    "arm_blockers": c.get("arm_blockers", []),
+                                   "entry_blockers": c.get("entry_blockers", []),
+                                   "warning_delivery_reason": c.get("warning_delivery_reason"),
                                    "direct_entry_ready": c.get("direct_entry_ready",False),
                                    "pattern_direct_ready": (c.get("pattern_geometry_shadow") or {}).get("direct_entry_ready",False),
                                    "lifecycle_reason":c.get("lifecycle_reason")})
+            microstructure = microstructure_features(fut_tape.rows, fut_tape.intervals)
+            structure = multiscale(fut_tape.rows)
+            context = market_contexts(fut_tape.rows, spot_tape.rows if spot_tape is not None else (), fut_tape.intervals)
+            for direction, evidence in microstructure.items():
+                evidence["structure"] = structure.get(direction)
+                evidence["market_context"] = context.get(direction)
             self._batch[symbol].append({"price": last["price"], "source_ms": timestamp(last),
-                                        "frame_ms": now_ms, "candidates": candidates, "alerts": alerts})
+                                        "frame_ms": now_ms, "candidates": candidates, "alerts": alerts,
+                                        "microstructure": microstructure,
+                                        # Detached only: recalculate raw geometry before live
+                                        # lifecycle substitution of frozen PRE-ARM boundaries.
+                                        "direct_candidates": (early_candidates(fut_tape.intervals)
+                                                              if len(fut_tape.intervals) >= MIN_TICKS else []),
+                                        "quote_ok": quote_valid(last)})
         elif notify:
             self.study.quality[symbol]["historical_revisions_not_outcome_samples"] += 1
         return result
@@ -402,7 +483,23 @@ class ShadowScanner(LiveScanner):
         old_generation = self.recovery.generation
         prior_cursors = set(self.recovery.cursors)
         partial = {s: self.recovery.stats[(s,"future")]["partial_price"] for s in SYMBOLS}
+        spot_partial = {s: self.recovery.stats[(s,"index")]["partial_price"] for s in SYMBOLS}
+        local_day = datetime.fromtimestamp(now_ms/1000,IST).date()
+        if local_day != self.daily_date:
+            self.daily_previous.clear()
+            self.daily_rejection = DailyRejection()
+            self.daily_date = local_day
         result = super().step(frame, now_ms)
+        if self.daily_reader is not None:
+            for item in result["symbols"]:
+                symbol = item["underlying"]
+                if (old_generation != self.recovery.generation or epochs.get(symbol) != self.epoch.get(symbol)
+                    or item["status"] not in {"LIVE","WARMING_UP"} or self.input_status != "OK"
+                    or (symbol,"index") in self.recovery.gap_lanes
+                    or self.recovery.stats[(symbol,"index")]["partial_price"] > spot_partial[symbol]
+                    or not frame.get("arrivals",{}).get(symbol,{}).get("index")):
+                    self.daily_previous.pop(symbol,None)
+                    self.daily_rejection.reset(symbol)
         for item in result["symbols"]:
             symbol = item["underlying"]
             quality = self.study.quality[symbol]
@@ -436,7 +533,37 @@ class ShadowScanner(LiveScanner):
                 uncertain = "UNTRACKED_FUTURE_FRAME"
             if uncertain:
                 self.study.censor(symbol, uncertain)
+            # A spot gap is not a futures outcome gap. It merely removes
+            # cross-market evidence for the affected batch, preserving all
+            # price/volume/OI research and forward outcome accounting.
+            spot_arrivals = self.arrival_events.get((symbol,"index"))
+            spot_uncertain = ((symbol,"index") in self.recovery.gap_lanes
+                or self.recovery.stats[(symbol,"index")]["partial_price"] > spot_partial[symbol]
+                or any(not valid_latest(r) for r in spot_arrivals or ())
+                or not frame.get("arrivals", {}).get(symbol, {}).get("index"))
             for observation in self._batch[symbol]:
-                self.study.observe(symbol, **observation, uncertain=uncertain)
+                if spot_uncertain:
+                    for evidence in observation["microstructure"].values():
+                        context = evidence.get("market_context")
+                        if context:
+                            context["cross"] = {"quality":"UNVERIFIED_SPOT_ARRIVAL_COVERAGE"}
+                            context["relation"] = "UNKNOWN"
+                self.study.observe(symbol, **observation, uncertain=uncertain,
+                                   daily_view=None if spot_uncertain else self.daily_previous.get(symbol))
+        # Use only prior completed frame context for entry labels: never
+        # borrow a spot observation from later in the current frame.
+        if self.daily_reader is not None:
+            for item in result["symbols"]:
+                symbol=item["underlying"]
+                tapes=self.seen.get(symbol)
+                spot=tapes[1].rows[-1] if tapes and tapes[1] and tapes[1].rows else None
+                continuous=(item.get("feed_connected") and self.input_status=="OK" and
+                            (symbol,"index") not in self.recovery.gap_lanes and
+                            self.recovery.stats[(symbol,"index")]["partial_price"] == spot_partial[symbol] and
+                            bool(frame.get("arrivals",{}).get(symbol,{}).get("index")) and
+                            item["status"] in {"LIVE","WARMING_UP"})
+                view=self.daily_reader.view(now_ms,symbol,spot if continuous else None)
+                rejection=self.daily_rejection.observe(symbol,view,spot,generation=self.recovery.generation,continuous=continuous)
+                self.daily_previous[symbol]={**view,"rejection":rejection}
         self._batch = {s: [] for s in SYMBOLS}
         return result
