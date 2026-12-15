@@ -6,7 +6,7 @@ and never borrows Box Spread's tracker or subscription lifecycle.
 from __future__ import annotations
 
 from math import isfinite
-from threading import RLock
+from threading import Event, RLock, Thread
 from time import time_ns
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -52,6 +52,21 @@ class IVSpotFeedAdapter:
         self._last_source_timestamp_fields: dict[str, Any] = {}
         self._last_normalized_timestamp_ns: int | None = None
         self._started = False
+        # Shared-feed callbacks must never perform database I/O. Keep only the
+        # newest bounded spot observations and persist them on an IV-owned worker.
+        self._persist_pending: dict[str, SpotSnapshot] = {}
+        # Preserve every accepted source tick for restart reconstruction.
+        # The separate latest-value map above is only for the LAST-price row.
+        self._persist_observations_pending: dict[tuple[str, int], SpotSnapshot] = {}
+        self._persist_observations_dropped = 0
+        self._max_pending_observations = 50000
+        self._persist_wakeup = Event()
+        self._persist_batches = 0
+        self._persisted_rows = 0
+        self._persist_errors = 0
+        self._last_persist_error: str | None = None
+        self._persist_stop = Event()
+        self._persist_thread: Thread | None = None
         if self._persist_last_price:
             self._restore_last_prices()
 
@@ -107,7 +122,13 @@ class IVSpotFeedAdapter:
                 str(item.underlying).upper(): item.key
                 for item in descriptors
             }
-        keys = self.feed.start(descriptors, self._on_record)
+        if self._persist_last_price:
+            self._ensure_persistence_worker()
+        try:
+            keys = self.feed.start(descriptors, self._on_record)
+        except Exception:
+            self._stop_persistence_worker()
+            raise
         self._started = True
         return {
             "status": "SUBSCRIBED",
@@ -194,24 +215,178 @@ class IVSpotFeedAdapter:
             snapshot = SpotSnapshot(float(price), timestamp_ns, received_at_ns)
             self._latest[symbol] = snapshot
             self._accepted_records += 1
-        if not self._persist_last_price:
-            return
-        try:
-            with SessionLocal() as db:
-                db.merge(IVSpotLastPrice(symbol=symbol, price=snapshot.price, timestamp_ns=snapshot.timestamp_ns))
-                db.merge(IVSpotObservation(
-                    underlying=symbol,
-                    source_timestamp_ns=snapshot.timestamp_ns,
-                    price=snapshot.price,
-                    received_at_ns=received_at_ns,
-                ))
-                db.commit()
-        except Exception:
-            # Keep the in-memory live quote even if durable storage is unavailable.
-            return
+        if self._persist_last_price:
+            self._enqueue_persistence(symbol, snapshot)
+
+    def _ensure_persistence_worker(self) -> None:
+        with self._lock:
+            worker = self._persist_thread
+            if worker is not None and worker.is_alive():
+                if self._persist_stop.is_set():
+                    raise RuntimeError("IV spot persistence worker is still stopping")
+                return
+            self._persist_stop.clear()
+            worker = Thread(
+                target=self._run_persistence,
+                name="iv-spot-persistence",
+                daemon=True,
+            )
+            self._persist_thread = worker
+            # A previous worker may have exited after a failed shutdown drain.
+            # Wake the replacement immediately so its bounded pending values
+            # are retried without waiting for a new market tick.
+            if self._persist_pending:
+                self._persist_wakeup.set()
+            worker.start()
+
+    def _enqueue_persistence(self, symbol: str, snapshot: SpotSnapshot) -> None:
+        # Keep latest-price persistence coalesced, but retain each unique source
+        # tick separately for the durable 390-minute history journal.
+        with self._lock:
+            latest = self._persist_pending.get(symbol)
+            if latest is None or snapshot.timestamp_ns >= latest.timestamp_ns:
+                self._persist_pending[symbol] = snapshot
+            key = (symbol, snapshot.timestamp_ns)
+            self._persist_observations_pending.setdefault(key, snapshot)
+            overflow = len(self._persist_observations_pending) - self._max_pending_observations
+            if overflow > 0:
+                for oldest in list(self._persist_observations_pending)[:overflow]:
+                    self._persist_observations_pending.pop(oldest, None)
+                self._persist_observations_dropped += overflow
+            self._persist_wakeup.set()
+
+    def _run_persistence(self) -> None:
+        while True:
+            self._persist_wakeup.wait(timeout=0.1)
+            with self._lock:
+                pending = tuple(self._persist_pending.items())
+                observation_pending = tuple(self._persist_observations_pending.items())
+                self._persist_pending.clear()
+                self._persist_observations_pending.clear()
+                self._persist_wakeup.clear()
+                stopping = self._persist_stop.is_set()
+            if not pending and not observation_pending:
+                if stopping:
+                    break
+                # An idle persistence worker must not open a DB session or
+                # commit an empty transaction on every wakeup timeout.
+                continue
+            # Both index snapshots are one tiny, bounded batch. One SQLAlchemy
+            # checkout and one SQLite transaction per wakeup avoids competing
+            # commits when NIFTY and BANKNIFTY ticks arrive together.
+            try:
+                observation_rows = [
+                    {
+                        "underlying": symbol,
+                        "source_timestamp_ns": snapshot.timestamp_ns,
+                        "price": snapshot.price,
+                        "received_at_ns": snapshot.received_at_ns or snapshot.timestamp_ns,
+                    }
+                    for (symbol, _), snapshot in observation_pending
+                ]
+                latest_by_symbol: dict[str, SpotSnapshot] = {}
+                for symbol, snapshot in pending:
+                    previous = latest_by_symbol.get(symbol)
+                    if previous is None or snapshot.timestamp_ns > previous.timestamp_ns:
+                        latest_by_symbol[symbol] = snapshot
+                last_price_rows = [
+                    {
+                        "symbol": symbol,
+                        "price": snapshot.price,
+                        "timestamp_ns": snapshot.timestamp_ns,
+                    }
+                    for symbol, snapshot in latest_by_symbol.items()
+                ]
+                with SessionLocal() as db:
+                    get_bind = getattr(db, "get_bind", None)
+                    dialect_name = get_bind().dialect.name if callable(get_bind) else None
+                    if dialect_name in {"sqlite", "postgresql"}:
+                        if dialect_name == "sqlite":
+                            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+                        else:
+                            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+
+                        last_insert = dialect_insert(IVSpotLastPrice)
+                        last_statement = last_insert.on_conflict_do_update(
+                            index_elements=["symbol"],
+                            set_={
+                                "price": last_insert.excluded.price,
+                                "timestamp_ns": last_insert.excluded.timestamp_ns,
+                            },
+                            # A delayed retry must never roll the durable LAST
+                            # price backwards over a newer exchange observation.
+                            where=last_insert.excluded.timestamp_ns >= IVSpotLastPrice.timestamp_ns,
+                        )
+                        observation_statement = dialect_insert(IVSpotObservation).on_conflict_do_nothing(
+                            index_elements=["underlying", "source_timestamp_ns"],
+                        )
+                        connection = db.connection()
+                        connection.execute(
+                            last_statement,
+                            last_price_rows,
+                            execution_options={"preserve_rowcount": True},
+                        )
+                        observation_result = connection.execute(
+                            observation_statement,
+                            observation_rows,
+                            execution_options={"preserve_rowcount": True},
+                        )
+                        persisted_observations = max(0, int(observation_result.rowcount or 0))
+                    else:
+                        # Portable fallback for test doubles and unsupported
+                        # dialects. Production SQLite/PostgreSQL use two
+                        # conflict-safe executemany statements with no SELECTs.
+                        for row in last_price_rows:
+                            db.merge(IVSpotLastPrice(**row))
+                        for row in observation_rows:
+                            db.merge(IVSpotObservation(**row))
+                        persisted_observations = len(observation_pending)
+                    db.commit()
+                with self._lock:
+                    self._persist_batches += 1
+                    self._persisted_rows += persisted_observations
+                    self._last_persist_error = None
+            except Exception as exc:
+                # Keep the newest failed value per symbol for a bounded retry.
+                # A newer tick already queued for that symbol always wins.
+                # If shutdown is already in progress, preserve the queue and
+                # let the next start create a fresh worker instead of spinning
+                # forever against an unavailable database.
+                with self._lock:
+                    for symbol, snapshot in pending:
+                        newer = self._persist_pending.get(symbol)
+                        if newer is None or newer.timestamp_ns < snapshot.timestamp_ns:
+                            self._persist_pending[symbol] = snapshot
+                    for key, snapshot in observation_pending:
+                        self._persist_observations_pending.setdefault(key, snapshot)
+                    overflow = len(self._persist_observations_pending) - self._max_pending_observations
+                    if overflow > 0:
+                        for oldest in list(self._persist_observations_pending)[:overflow]:
+                            self._persist_observations_pending.pop(oldest, None)
+                        self._persist_observations_dropped += overflow
+                    self._persist_errors += 1
+                    # Driver messages may expose connection/SQL details in API telemetry.
+                    self._last_persist_error = type(exc).__name__
+                    self._persist_wakeup.clear()
+                if stopping:
+                    break
+                self._persist_wakeup.wait(timeout=1.0)
+
+    def _stop_persistence_worker(self) -> None:
+        with self._lock:
+            worker = self._persist_thread
+            if worker is None:
+                return
+            self._persist_stop.set()
+            self._persist_wakeup.set()
+        worker.join(timeout=2.0)
+        with self._lock:
+            if not worker.is_alive():
+                self._persist_thread = None
+                self._persist_stop.clear()
 
     def last_spot_snapshot(self, symbol: str) -> SpotSnapshot | None:
-        """Return the last broker observation even when stale; never use it for signals."""
+        """Return the latest valid broker observation; age is diagnostic, not an eligibility gate."""
         with self._lock:
             return self._latest.get(str(symbol or "").strip().upper())
 
@@ -223,11 +398,12 @@ class IVSpotFeedAdapter:
             return None
         receive_age = current - (snapshot.received_at_ns or snapshot.timestamp_ns)
         source_age = current - snapshot.timestamp_ns
-        # A fresh transport frame cannot make an old market observation fresh.
-        # Equal exchange timestamps remain acceptable only inside the same
-        # strict source-age window (e.g. provider timestamp granularity).
-        if (receive_age < 0 or receive_age > self.max_spot_age_ns
-                or source_age < 0 or source_age > self.max_spot_age_ns):
+        # A fresh transport frame cannot rewrite an old market observation.
+        # Equal exchange timestamps are handled at admission; source/receive
+        # age is telemetry, not a signal-eligibility cutoff.
+        # Keep rejecting impossible future timestamps and preserve monotonic
+        # source-time admission in the callback path.
+        if receive_age < 0 or source_age < 0:
             return None
         return snapshot
 
@@ -250,6 +426,17 @@ class IVSpotFeedAdapter:
                 "rejected_records": sum(self._rejected_records.values()),
                 "rejected_by_reason": dict(self._rejected_records),
                 "duplicate_source_timestamps": self._duplicate_source_timestamps,
+                "persistence": {
+                    "enabled": self._persist_last_price,
+                    "batches_committed": self._persist_batches,
+                    "observations_committed": self._persisted_rows,
+                    "failed_batches": self._persist_errors,
+                    "last_error": self._last_persist_error,
+                    "pending_symbols": len(self._persist_pending),
+                    "pending_observations": len(self._persist_observations_pending),
+                    "dropped_observations": self._persist_observations_dropped,
+                    "worker_alive": bool(self._persist_thread and self._persist_thread.is_alive()),
+                },
                 "last_source_timestamp_fields": dict(self._last_source_timestamp_fields),
                 "last_normalized_timestamp_ns": self._last_normalized_timestamp_ns,
                 "last_source_timestamp_age_seconds": (
@@ -262,15 +449,18 @@ class IVSpotFeedAdapter:
             if 0 <= current - (value.received_at_ns or value.timestamp_ns) <= self.max_spot_age_ns
             and 0 <= current - value.timestamp_ns <= self.max_spot_age_ns
         }
-        missing = sorted(set(expected) - set(fresh))
+        missing = sorted(set(expected) - set(latest))
+        missing_fresh = sorted(set(expected) - set(fresh))
         if not started:
             status = "STOPPED"
-        elif not missing:
+        elif not missing_fresh:
             status = "LIVE"
         elif fresh:
             status = "PARTIAL"
+        elif not missing:
+            status = "LAST_KNOWN"
         elif latest:
-            status = "STALE"
+            status = "PARTIAL_LAST_KNOWN"
         else:
             status = "WAITING_FOR_TICKS"
         # Keep transport/routing health separate from per-symbol market freshness.
@@ -320,9 +510,8 @@ class IVSpotFeedAdapter:
                     "scope": "manager_instance",
                     "diagnostics_error": f"{type(exc).__name__}: {exc}",
                 }
-        # Keep the last broker-traded spot visible after the freshness window
-        # expires (including after market close). Signal eligibility continues
-        # to depend exclusively on fresh_symbols / spot_snapshot().
+        # Keep the last broker-traded spot visible after quote silence and
+        # after market close. Freshness fields are diagnostics only.
         return {
             "status": status,
             "consumer": self.CONSUMER,
@@ -339,6 +528,7 @@ class IVSpotFeedAdapter:
             "record_validation": record_validation,
             "fresh_symbols": sorted(fresh),
             "missing_symbols": missing,
+            "missing_fresh_symbols": missing_fresh,
             "spot": {
                 symbol: {
                     "price": item.price,
@@ -351,7 +541,7 @@ class IVSpotFeedAdapter:
                     "source_age_ms": round((current - item.timestamp_ns) / 1_000_000, 2),
                     "received_at_ns": item.received_at_ns or item.timestamp_ns,
                     "fresh": symbol in fresh,
-                    "quote_status": "LIVE" if symbol in fresh else "LAST_KNOWN_STALE",
+                    "quote_status": "LIVE" if symbol in fresh else "LAST_KNOWN",
                 }
                 for symbol, item in latest.items()
             },
@@ -359,11 +549,14 @@ class IVSpotFeedAdapter:
         }
 
     def stop(self) -> None:
+        # Stop delivery first; the persistence worker then drains its bounded
+        # queue without holding up the shared market-data callback thread.
         self.feed.stop()
         with self._lock:
             self._started = False
             # Last prices are intentionally retained across runner OFF/ON cycles.
             self._keys.clear()
+        self._stop_persistence_worker()
 
 
 __all__ = ["IVSpotFeedAdapter"]

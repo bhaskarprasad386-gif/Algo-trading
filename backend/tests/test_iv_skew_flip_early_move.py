@@ -1,15 +1,37 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
 
 
-def test_early_move_detector_fails_closed_without_fresh_new_ticks():
+def test_early_move_detector_waits_when_no_option_observations_exist():
     detector = IVEarlyMoveDetector()
     result = detector.update(
         quotes=(), metrics=(), spot_price=24000.0, now_ns=100_000_000_000,
     )
     assert result["state"] == "WATCH"
     assert result["signals_allowed"] is False
+
+
+def test_early_move_detector_keeps_old_valid_source_observations_eligible():
+    detector = IVEarlyMoveDetector()
+    now = 200_000_000_000
+    old = now - 10_000_000_000
+    quote = SimpleNamespace(
+        token="old-ce", timestamp_ns=old, volume=100,
+        option_type="CE", mark=20.0, bid=19.9, ask=20.1,
+    )
+    metric = {
+        "token": "old-ce", "iv": 18.0, "iv_input": "BID_ASK_MIDPOINT",
+        "source_timestamp_ns": old, "spot_timestamp_ns": old,
+    }
+    result = detector.update(
+        quotes=(quote,), metrics=(metric,), spot_price=24000.0,
+        now_ns=now, spot_timestamp_ns=old,
+    )
+    assert "old-ce" in detector._last
+    assert result["reason"] != "fresh spot tick required"
 
 
 def test_early_move_detector_does_not_double_count_repeated_volume_ticks():
@@ -25,7 +47,10 @@ def test_early_move_detector_does_not_double_count_repeated_volume_ticks():
     assert first["volume_ratio"] is None
 
 
-def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
+@pytest.mark.parametrize("native", [False, True])
+def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence(native):
+    def provenance(rows):
+        return tuple({**row, "iv_input":"BROKER_NATIVE","iv_source":"ANGEL_ONE", "iv_timestamp_ns":row["source_timestamp_ns"]-2_000_000_000} for row in rows) if native else rows
     detector = IVEarlyMoveDetector()
     base = 100_000_000_000
     # Warm the rolling buckets with modest cumulative volume.
@@ -39,7 +64,7 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
             {"token": "ce1", "iv": 18.0 + i * .01, "iv_input": "BID_ASK_MIDPOINT", "source_timestamp_ns": ts, "spot_timestamp_ns": ts},
             {"token": "ce2", "iv": 19.0 + i * .01, "iv_input": "BID_ASK_MIDPOINT", "source_timestamp_ns": ts, "spot_timestamp_ns": ts},
         )
-        detector.update(quotes=quotes, metrics=metrics, spot_price=24000 + i * .01, now_ns=ts)
+        detector.update(quotes=quotes, metrics=provenance(metrics), spot_price=24000 + i * .01, now_ns=ts)
     # A sharp new burst across two contracts.
     ts = base + 250_000_000_000
     quotes = (
@@ -47,17 +72,17 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
         SimpleNamespace(token="ce2", timestamp_ns=ts, volume=1100, option_type="CE", mark=27.0, bid=26.9, ask=27.1),
     )
     metrics = ({"token": "ce1", "iv": 20.0, "iv_input": "BID_ASK_MIDPOINT", "source_timestamp_ns": ts, "spot_timestamp_ns": ts}, {"token": "ce2", "iv": 21.0, "iv_input": "BID_ASK_MIDPOINT", "source_timestamp_ns": ts, "spot_timestamp_ns": ts})
-    result = detector.update(quotes=quotes, metrics=metrics, spot_price=24010, now_ns=ts)
+    result = detector.update(quotes=quotes, metrics=provenance(metrics), spot_price=24010, now_ns=ts)
     assert result["direction"] == "BULLISH"
     assert result["volume_ratio"] >= 4
     assert result["signals_allowed"] is True
     assert result["state"] in {"PRE_MOVE", "CONFIRMED"}
 
-    # Repeated runtime refreshes must not erase a valid alert while the
-    # original source quotes are still within the five-second freshness gate.
+    # Repeated runtime refreshes must not erase a valid alert merely because
+    # the last source quote is older than the former freshness gate.
     held = detector.update(
         quotes=quotes,
-        metrics=metrics,
+        metrics=provenance(metrics),
         spot_price=24010,
         now_ns=ts + 1_000_000_000,
         spot_timestamp_ns=ts,
@@ -65,7 +90,7 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
     assert held["state"] == result["state"]
     assert held["direction"] == result["direction"]
     assert held["signals_allowed"] is True
-    assert "holding recent alert" in held["reason"]
+    assert "holding last valid alert" in held["reason"]
 
 
 
