@@ -1,0 +1,11 @@
+[Unit]
+Description=Aggregate Early Impulse shadow calculation resource budget
+
+[Slice]
+CPUAccounting=yes
+CPUQuota=25%
+MemoryAccounting=yes
+MemoryMax=256M
+TasksAccounting=yes
+TasksMax=8
+IOWeight=10

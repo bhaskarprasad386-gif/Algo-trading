@@ -1,0 +1,46 @@
+name: Early Impulse Confirmation Qualification
+on:
+  pull_request:
+    paths:
+      - 'backend/app/scanner/early_impulse*'
+      - 'backend/app/backtesting/early_impulse*'
+      - 'backend/tests/test_early_impulse*'
+      - 'backend/impulse_test_support.py'
+      - 'backend/benchmarks/early_impulse_confirmation_benchmark.py'
+      - '.github/workflows/early-impulse-confirmation-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest
+      - name: Exact-head confirmation regression
+        run: |
+          mkdir -p benchmark-results
+          git rev-parse HEAD > benchmark-results/confirmation-identity.txt
+          python -m pytest --import-mode=importlib -q tests/test_early_impulse_confirmation*.py tests/test_early_impulse_policy_boundaries.py tests/test_early_impulse_quality.py tests/test_early_impulse_structure.py tests/test_early_impulse_acceptance.py tests/test_early_impulse_hub_adapter.py
+      - name: Paired offline runner benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          python benchmarks/early_impulse_confirmation_benchmark.py --frames 512 --repeats 3 | tee benchmark-results/confirmation-benchmark.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: early-impulse-confirmation-evidence
+          path: backend/benchmark-results/
+          retention-days: 7

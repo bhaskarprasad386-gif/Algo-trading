@@ -66,3 +66,29 @@ def test_legacy_sqlite_rowcount_fallback(tmp_path, monkeypatch):
             [item(1, 1), item(2, 1), item(3, 3)]) == (True, False, True)
     finally:
         catalog.close()
+
+
+def test_watermark_upserts_are_bounded_and_monotone_with_duplicate_receipts(tmp_path):
+    catalog = HistoricalCatalog(str(tmp_path / "watermarks.db"), synchronous="FULL")
+    try:
+        statements = []
+        catalog._db.set_trace_callback(statements.append)
+        observations = [
+            (HistoricalRecord("shared", f"NFO:{n}", "tick", 200+n, {"n": n}, n),
+             n, None, None, 1000+n)
+            for n in range(1, 129)
+        ]
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 128
+        writes = [s for s in statements if s.lstrip().upper().startswith("INSERT INTO SOURCE_WATERMARKS")]
+        assert len(writes) == 2
+        earlier = (HistoricalRecord("shared", "NFO:1", "tick", 100, {"n": 129}, 129),
+                   129, "session", 129, 1129)
+        duplicate = (HistoricalRecord("shared", "NFO:1", "tick", 500, {"n": 130}, 130),
+                     130, "session", 129, 1130)
+        assert catalog.ingest_observations_if_identity_absent_batch([earlier, duplicate]) == (True, False)
+        assert catalog._db.execute(
+            "SELECT max_timestamp_ns FROM source_watermarks WHERE source='shared' AND instrument='NFO:1' AND timeframe='tick'"
+        ).fetchone() == (201,)
+        assert catalog._db.execute("SELECT count(*) FROM source_watermarks").fetchone() == (128,)
+    finally:
+        catalog.close()
