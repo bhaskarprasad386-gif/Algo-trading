@@ -6,6 +6,8 @@ def test_cache_is_hard_bounded_and_latest_snapshot_wins():
     cache.put("A", {"ltp": 1})
     cache.put("A", {"ltp": 2})
     cache.put("B", {"ltp": 3})
+    # A read refreshes A's LRU position; otherwise inserting C evicts A.
+    assert cache.get("A")["ltp"] == 2
     cache.put("C", {"ltp": 4})
     assert cache.get("A")["ltp"] == 2
     assert cache.get("B") is None
@@ -61,3 +63,29 @@ def test_normalized_record_publishes_canonical_instrument_key():
     key = put_market_data_record(record, cache=cache)
     assert key == "NSE:EQ:101"
     assert cache.get(key) == {"ltp": 101}
+
+
+def test_flat_snapshot_optimization_preserves_isolation_and_subclass_fallback(monkeypatch):
+    from app.market_data import shared_cache as module
+    original = module.deepcopy
+    copies = []
+    def spy(value):
+        copies.append(value)
+        return original(value)
+    monkeypatch.setattr(module, "deepcopy", spy)
+    cache = BoundedMarketDataCache(max_entries=5, ttl_seconds=60)
+    flat = {"ltp": 1.0, "token": "A", "oi": 100, "bid": None}
+    cache.put("flat", flat)
+    flat["ltp"] = 3.0
+    fetched = cache.get("flat")
+    fetched["ltp"] = 4.0
+    assert cache.get("flat")["ltp"] == 1.0
+    assert not copies
+    class MutableInt(int):
+        pass
+    value = MutableInt(5)
+    value.metadata = [1]
+    cache.put("custom", {"oi": value})
+    value.metadata.append(2)
+    assert cache.get("custom")["oi"].metadata == [1]
+    assert len(copies) == 2

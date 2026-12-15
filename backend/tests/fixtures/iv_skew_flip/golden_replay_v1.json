@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "fixture_id": "iv-skew-flip-gamma-baseline-v1",
+  "provenance": "Deterministic synthetic contract-level baseline; not represented as captured market data.",
+  "clock": {
+    "now_ist": "2026-11-06T10:00:00+05:30",
+    "now_ns": 1800000000000000000
+  },
+  "scenarios": [
+    {
+      "symbol": "NIFTY",
+      "expiry": "12NOV2026",
+      "spot": 22000,
+      "expiry_type": "WEEKLY",
+      "strikes": [
+        21700,
+        21750,
+        21800,
+        21850,
+        21900,
+        21950,
+        22000,
+        22050,
+        22100,
+        22150,
+        22200,
+        22250,
+        22300
+      ],
+      "call_iv": 0.24,
+      "put_iv": 0.2,
+      "previous_atm_diff": -0.2,
+      "gamma": {
+        "strike": 22000,
+        "option_type": "CE",
+        "prior_timestamp_ns": 1799999700000000000,
+        "current_timestamp_ns": 1800000000000000000,
+        "prior_ltp": 100,
+        "current_ltp": 112,
+        "prior_oi": 100000,
+        "current_oi": 90000,
+        "token": "NIFTY-22000-CE"
+      },
+      "expected": {
+        "skew": {
+          "strategy": "IV_SKEW",
+          "direction": "BULLISH",
+          "value": 4,
+          "threshold": 0.8,
+          "status": "SIGNAL",
+          "reason": "mean matched CE-IV minus PE-IV across 3 strike pairs"
+        },
+        "flip": {
+          "strategy": "IV_FLIP",
+          "direction": "BULLISH",
+          "value": 4,
+          "threshold": 0.15,
+          "status": "SIGNAL",
+          "reason": "confirmed ATM IV crossover"
+        },
+        "gamma": {
+          "strategy": "GAMMA_BLAST",
+          "direction": "BULLISH",
+          "value": 10,
+          "threshold": 5,
+          "status": "SIGNAL",
+          "reason": "OI down 10.00% while premium up 12.00%"
+        },
+        "confluence": {
+          "strategy": "CONFLUENCE",
+          "direction": "BULLISH",
+          "value": 2,
+          "threshold": 2,
+          "status": "SIGNAL",
+          "reason": "2 independent signal families agree"
+        }
+      }
+    },
+    {
+      "symbol": "BANKNIFTY",
+      "expiry": "26NOV2026",
+      "spot": 48000,
+      "expiry_type": "MONTHLY",
+      "strikes": [
+        47500,
+        47600,
+        47700,
+        47800,
+        47900,
+        48000,
+        48100,
+        48200,
+        48300,
+        48400,
+        48500
+      ],
+      "call_iv": 0.26,
+      "put_iv": 0.22,
+      "previous_atm_diff": -0.2,
+      "gamma": {
+        "strike": 48000,
+        "option_type": "PE",
+        "prior_timestamp_ns": 1799999700000000000,
+        "current_timestamp_ns": 1800000000000000000,
+        "prior_ltp": 100,
+        "current_ltp": 112,
+        "prior_oi": 100000,
+        "current_oi": 90000,
+        "token": "BANKNIFTY-48000-PE"
+      },
+      "expected": {
+        "skew": {
+          "strategy": "IV_SKEW",
+          "direction": "BULLISH",
+          "value": 4,
+          "threshold": 1.2,
+          "status": "SIGNAL",
+          "reason": "mean matched CE-IV minus PE-IV across 3 strike pairs"
+        },
+        "flip": {
+          "strategy": "IV_FLIP",
+          "direction": "BULLISH",
+          "value": 4,
+          "threshold": 0.15,
+          "status": "SIGNAL",
+          "reason": "confirmed ATM IV crossover"
+        },
+        "gamma": {
+          "strategy": "GAMMA_BLAST",
+          "direction": "BEARISH",
+          "value": 10,
+          "threshold": 5,
+          "status": "SIGNAL",
+          "reason": "OI down 10.00% while premium up 12.00%"
+        },
+        "confluence": {
+          "strategy": "CONFLUENCE",
+          "direction": null,
+          "value": 1,
+          "threshold": 2,
+          "status": "NEUTRAL",
+          "reason": "insufficient agreement across independent signal families"
+        }
+      }
+    }
+  ]
+}

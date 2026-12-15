@@ -1,91 +1,139 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Activity, Bell, Clock3, Database, Gauge, Radio, TriangleAlert, TrendingDown, TrendingUp, Zap, LayoutDashboard } from "lucide-react";
+import { Activity, Bell, Clock3, Database, Gauge, Radio, TriangleAlert, TrendingDown, TrendingUp, LayoutDashboard } from "lucide-react";
 import Link from "next/link";
 import { Card, PageTitle } from "@/components/ui";
 import { appConfig, getDashboardWsUrl } from "@/lib/config";
 
-const markets = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"];
-const strategies = [
-  { name: "Cash Future", detail: "Live Scanner • F&O •", href: "/scanner", icon: Radio },
-  { name: "Calendar Spread", detail: "Time spread • NIFTY •", href: "/strategies/calendar-spread", icon: Activity },
-  { name: "Synthetic Arbitrage", detail: "Cash-Synth • Arbitrage •", href: "/strategies/synthetic-arbitrage", icon: Zap },
-  { name: "Box Spread", detail: "Options • Box •", href: "/strategies/box-spread", icon: Gauge },
-  { name: "Custom Strategy", detail: "Independent • User-defined •", href: "/strategies/custom-strategy", icon: Activity },
-  { name: "Strategy Scanner", detail: "Dedicated workspaces •", href: "/scanner", icon: Radio },
-];
+import { sampleAge, expired, validNumber, quoteHealth, groupHealth, socketHealth, dashboardSampleTime, acceptDashboardSample, canApplyRecovery, commonSocketStatus } from "@/lib/dashboard-health";
+
+const markets = ["NIFTY", "BANKNIFTY"];
 
 export default function HomePage() {
   const [apiStatus, setApiStatus] = useState<"checking" | "connected" | "degraded" | "error">("checking");
   const [apiDetail, setApiDetail] = useState("Waiting for health response");
   const [wsStatus, setWsStatus] = useState<"connecting" | "connected" | "error">("connecting");
-  const [snapshot, setSnapshot] = useState({ calendar: 0, synthetic: 0, box: 0, opportunities: 0, timestamp: null as string | null, cashFutureObservedAt: null as string | null });
-  const [indexLtps, setIndexLtps] = useState<Record<string, { ltp: number | null; previousClose: number | null; changePercent: number | null; status: string }>>({});
+  const [indexLtps, setIndexLtps] = useState<Record<string, { ltp: number | null; previousClose: number | null; changePercent: number | null; status: string; age: number | null }>>({});
   const [marketSession, setMarketSession] = useState<"OPEN" | "CLOSED" | "UNKNOWN">("UNKNOWN");
   const [feedMarketSession, setFeedMarketSession] = useState<"OPEN" | "CLOSED" | "UNKNOWN">("UNKNOWN");
   const [feedHealthCheckedAt, setFeedHealthCheckedAt] = useState<string | null>(null);
-  const [mcxSession, setMcxSession] = useState<"OPEN" | "CLOSED" | "UNKNOWN">("UNKNOWN");
   const [marketCheckedAt, setMarketCheckedAt] = useState<string | null>(null);
   const [marketOverviewError, setMarketOverviewError] = useState(false);
+  const [ivHealth, setIvHealth] = useState<any>(null);
+  const [runtimeFetchFailed, setRuntimeFetchFailed] = useState(false);
   const [runtimeLastSuccessAt, setRuntimeLastSuccessAt] = useState<number | null>(null);
   const [lastDashboardMessageAt, setLastDashboardMessageAt] = useState<number | null>(null);
+  const [operationsSource, setOperationsSource] = useState<"push" | "rest" | null>(null);
   const [feedStatus, setFeedStatus] = useState<"checking" | "live" | "stale" | "no-data" | "closed" | "error">("checking");
   const [feedAge, setFeedAge] = useState<number | null>(null);
+  const [feedClockNow, setFeedClockNow] = useState(() => Date.now());
+  const [exchangeTickSamples, setExchangeTickSamples] = useState<Record<string, { timestampNs: number | null; ageSeconds: number | null; sampledAtMs: number }>>({});
   const [runtime, setRuntime] = useState<{ticks: number; runtimeStartedAt: number | null; activeInstruments: number; socketGroups: number; connectedGroups: number; connectedGroupNames: string[]; requiredSocketGroups: string[]; requiredSocketGroupCount: number | null; missingSocketGroups: string[]; disconnectedGroups: string[]; maxSocketSessions: number; lastConnectFailure: any; lastSocketFailure: any; retiredTransportCount: number; brokerCooldownRemaining: number; failureRecoveryGroups: string[]; transportCloseTimedOutGroups: string[]; socketHealthByGroup: Record<string, any>; consumers: string[]; deliveryErrors: number; normalizerErrors: number; runners: Record<string, {running: boolean; detail: string; updates: number; payloads: number; instruments: number}>}>({ticks: 0, runtimeStartedAt: null, activeInstruments: 0, socketGroups: 0, connectedGroups: 0, connectedGroupNames: [], requiredSocketGroups: [], requiredSocketGroupCount: null, missingSocketGroups: [], disconnectedGroups: [], maxSocketSessions: 3, lastConnectFailure: null, lastSocketFailure: null, retiredTransportCount: 0, brokerCooldownRemaining: 0, failureRecoveryGroups: [], transportCloseTimedOutGroups: [], socketHealthByGroup: {}, consumers: [], deliveryErrors: 0, normalizerErrors: 0, runners: {}});
   const healthFailureCountRef = useRef(0);
-  const runnerCountersRef = useRef<Record<string, number> | null>(null);
-  const runnerCounterSampleAtRef = useRef<number | null>(null);
-  const [runnerTps, setRunnerTps] = useState<Record<string, number>>({});
+  const lastReadinessCheckAtRef = useRef(0);
+  const lastDashboardServerSnapshotTimeRef = useRef<number | null>(null);
+  const sharedRunnerTickSampleRef = useRef<{ accepted: number; sampledAt: number } | null>(null);
+  const [sharedRunnerTickActivity, setSharedRunnerTickActivity] = useState<{ total: number; delta: number | null; perSecond: number | null }>({ total: 0, delta: null, perSecond: null });
   const [runtimeServerTimestamp, setRuntimeServerTimestamp] = useState<string | null>(null);
-  const [runtimeServerTimestampReceivedAt, setRuntimeServerTimestampReceivedAt] = useState<number | null>(null);
-  const [runnerLastActivity, setRunnerLastActivity] = useState<Record<string, number>>({});
-  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [sharedRunner, setSharedRunner] = useState<any>(null);
+  const [sharedRunnerLastSuccessAt, setSharedRunnerLastSuccessAt] = useState<number | null>(null);
+  const [sharedRunnerFetchFailed, setSharedRunnerFetchFailed] = useState(false);
   const [diagnosticErrors, setDiagnosticErrors] = useState<any[]>([]);
   const [diagnosticCount, setDiagnosticCount] = useState(0);
   const [diagnosticsLastSuccessAt, setDiagnosticsLastSuccessAt] = useState<number | null>(null);
   const [diagnosticsFetchFailed, setDiagnosticsFetchFailed] = useState(false);
+  const [diagnosticsApiReachable, setDiagnosticsApiReachable] = useState<boolean | null>(null);
   const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
 
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
+    const base = appConfig.apiBaseUrl.replace(/\/$/, "");
     const checkServer = async () => {
+      // Liveness and database readiness are different signals. A busy database
+      // must not make a running API process look offline in the dashboard.
+      let processReachable = false;
       try {
-        const response = await fetch(appConfig.apiBaseUrl.replace(/\/$/, "") + "/health", {
+        const liveResponse = await fetch(base + "/health/live", {
           cache: "no-store",
-          signal: AbortSignal.timeout(4000),
+          signal: AbortSignal.timeout(2500),
         });
-        if (!response.ok) throw new Error("health HTTP " + response.status);
-        const body = await response.json();
-        const healthy = body?.status === "ok" && String(body?.database ?? "").toLowerCase() === "connected";
+        if (!liveResponse.ok) throw new Error("liveness HTTP " + liveResponse.status);
+        const liveBody = await liveResponse.json();
+        if (liveBody?.status !== "ok") throw new Error("invalid liveness response");
+        processReachable = true;
+        // If liveness recovered after the UI declared the API unreachable,
+        // force a fresh readiness sample now. Otherwise the 30-second
+        // readiness throttle can leave the red UNREACHABLE state stuck even
+        // though /health/live is responding again.
+        const recoveredAfterFailures = healthFailureCountRef.current > 0;
         healthFailureCountRef.current = 0;
-        if (!cancelled) {
-          setApiStatus(healthy ? "connected" : "degraded");
-          setApiDetail(healthy
-            ? "API and database healthy"
-            : "API responding; database/status degraded (" + String(body?.database ?? body?.status ?? "unknown") + ")");
+        if (recoveredAfterFailures) {
+          lastReadinessCheckAtRef.current = 0;
         }
       } catch (error) {
         healthFailureCountRef.current += 1;
         if (!cancelled) {
           const failures = healthFailureCountRef.current;
-          // A failed browser probe does not prove the VPS process is down.
-          // Keep the last known status for two misses; only then report API unreachable.
           if (failures >= 3) {
             setApiStatus("error");
-            setApiDetail("API health endpoint unreachable after 3 consecutive probes: " +
+            setApiDetail("API process liveness probe failed after 3 consecutive attempts: " +
               (error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError")
-                ? "Health check timed out after 4 seconds"
-                : "Network/HTTP health check failed"));
+                ? "process probe timed out after 2.5 seconds"
+                : "network/HTTP failure"));
           } else {
-            setApiDetail("API health probe missed (" + failures + "/3); retrying before changing connectivity status");
+            setApiStatus("degraded");
+            setApiDetail("API process probe missed (" + failures + "/3); retrying");
           }
         }
-      } finally {
-        // Schedule the next probe only after this one settles; never overlap requests.
-        if (!cancelled) timer = window.setTimeout(() => { void checkServer(); }, 5000);
       }
+
+      // Readiness performs a real database checkout/SELECT 1. Keep the
+      // process liveness signal frequent, but do not turn the dashboard into
+      // a five-second database load generator. The last readiness result stays
+      // visible between samples; a new DB probe runs at most every 30 seconds.
+      if (processReachable && Date.now() - lastReadinessCheckAtRef.current >= 30000) {
+        lastReadinessCheckAtRef.current = Date.now();
+        try {
+          const readyResponse = await fetch(base + "/health", {
+            cache: "no-store",
+            signal: AbortSignal.timeout(2000),
+          });
+          let readyBody: any = {};
+          try { readyBody = await readyResponse.json(); } catch { /* retain HTTP status as diagnostic */ }
+          const ready = readyResponse.ok &&
+            readyBody?.status === "ok" &&
+            String(readyBody?.database ?? "").toLowerCase() === "connected";
+          const pool = readyBody?.database_pool;
+          const poolSummary = pool && typeof pool === "object"
+            ? " • DB pool " +
+              (Number.isFinite(pool.checkedout) ? String(pool.checkedout) : "?") + "/" +
+              (Number.isFinite(pool.capacity) ? String(pool.capacity) : "unbounded/unknown") +
+              " checked out • long-held " +
+              (Number.isFinite(pool.long_checkout_count) ? String(pool.long_checkout_count) : "?") +
+              " • oldest " +
+              (Number.isFinite(pool.oldest_checkout_seconds) ? Number(pool.oldest_checkout_seconds).toFixed(1) + "s" : "—")
+            : "";
+          if (!cancelled) {
+            setApiStatus(ready ? "connected" : "degraded");
+            setApiDetail(ready
+              ? "API process and database readiness healthy" + poolSummary
+              : "API process reachable; database readiness degraded (" +
+                String(readyBody?.database_error_class ?? readyBody?.database ?? ("HTTP " + readyResponse.status)) + ")" + poolSummary);
+          }
+        } catch (error) {
+          if (!cancelled) {
+            setApiStatus("degraded");
+            setApiDetail("API process reachable; database readiness probe " +
+              (error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError")
+                ? "timed out after 2 seconds"
+                : "could not be confirmed"));
+          }
+        }
+      }
+      // Schedule after both probes settle; never overlap health requests.
+      if (!cancelled) timer = window.setTimeout(() => { void checkServer(); }, 5000);
     };
     void checkServer();
     return () => {
@@ -95,222 +143,64 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    const timer = window.setInterval(() => setFeedClockNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     let socket: WebSocket | null = null;
-    let retryTimer: number | null = null;
+    let retryTimer: number | undefined;
+    let connectionTimer: number | undefined;
+    let watchdog: number | undefined;
+    let recoveryTimer: number | undefined;
+    let recoveryDelayMs = 2500;
     let retryMs = 1000;
+    let lastFrameAt = 0;
+    let lastUsablePushAt = 0;
+    let lastOperationsAt: number | null = null;
+    let pushLive = false;
+    let epoch = 0;
+    let recoveryAbort: AbortController | null = null;
 
-    const connect = () => {
-      if (cancelled) return;
-      setWsStatus("connecting");
-      socket = new WebSocket(getDashboardWsUrl() + "/ws/dashboard");
-      socket.onopen = () => {
-        retryMs = 1000;
-        setWsStatus("connected");
-      };
-      socket.onmessage = (event) => {
-        try {
-          const message = JSON.parse(event.data);
-          if (message?.type !== "dashboard_snapshot") return;
-          const serverSnapshotTime = message?.timestamp == null ? NaN : new Date(message.timestamp).getTime();
-          // A future-dated server snapshot must not be rendered as age-zero/live.
-          if (!Number.isFinite(serverSnapshotTime) || serverSnapshotTime > Date.now() + 5_000) return;
-          setLastDashboardMessageAt(Date.now());
-          const observedAt = message?.scanner?.health?.last_observation_at;
-          const observedTime = observedAt == null ? NaN : new Date(observedAt).getTime();
-          const validObservedAt = Number.isFinite(observedTime) && observedTime <= Date.now() + 5_000 ? observedAt : null;
-          setSnapshot({
-            calendar: Number(message?.integration?.calendar_spread?.count ?? 0),
-            synthetic: Number(message?.integration?.synthetic_arbitrage?.count ?? 0),
-            box: Number(message?.integration?.box_spread?.count ?? 0),
-            opportunities: Number(message?.scanner?.opportunity_count ?? 0),
-            timestamp: message?.timestamp ?? null,
-            cashFutureObservedAt: validObservedAt,
-          });
-        } catch {
-          // Ignore malformed dashboard messages without losing the last valid snapshot.
-        }
-      };
-      socket.onerror = () => setWsStatus("error");
-      socket.onclose = () => {
-        if (cancelled) return;
-        setWsStatus("error");
-        retryTimer = window.setTimeout(connect, retryMs);
-        retryMs = Math.min(retryMs * 2, 10000);
-      };
+    const markUnconfirmed = () => {
+      setRuntimeFetchFailed(true);
+      setSharedRunnerFetchFailed(true);
+      setMarketOverviewError(true);
+      setFeedStatus("error");
     };
-
-    connect();
-    return () => {
-      cancelled = true;
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-      socket?.close();
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const loadMarketOverview = async () => {
-      try {
-        const response = await fetch(appConfig.apiBaseUrl.replace(/\/$/, "") + "/api/v1/market-data/overview", { cache: "no-store", signal: AbortSignal.timeout(4500) });
-        if (!response.ok) throw new Error("market overview");
-        const body = await response.json();
-        const next: Record<string, { ltp: number | null; previousClose: number | null; changePercent: number | null; status: string }> = {};
-        const sessionValue = body?.nse_market_session ?? body?.market_session;
-        const session = sessionValue === "OPEN" ? "OPEN" : sessionValue === "CLOSED" ? "CLOSED" : "UNKNOWN";
-        const mcxValue = body?.mcx_market_session;
-        const mcx = mcxValue === "OPEN" ? "OPEN" : mcxValue === "CLOSED" ? "CLOSED" : "UNKNOWN";
-        for (const row of Array.isArray(body?.indices) ? body.indices : []) {
-          if (row?.symbol) {
-            const ltp = row?.ltp == null ? null : Number(row.ltp);
-            const previousClose = row?.close == null ? null : Number(row.close);
-            const changePercent = ltp != null && previousClose != null && previousClose !== 0 ? ((ltp - previousClose) / previousClose) * 100 : null;
-            next[String(row.symbol).toUpperCase()] = { ltp, previousClose, changePercent, status: String(row?.status ?? "NO_QUOTE").toUpperCase() };
-          }
-        }
-        if (!cancelled) {
-          setMarketSession(session);
-          setMcxSession(mcx);
-          setMarketCheckedAt(new Date().toISOString());
-          setMarketOverviewError(false);
-          setIndexLtps(next);
-        }
-      } catch {
-        if (!cancelled) setMarketOverviewError(true);
-        // Keep last values visible, but mark the source unavailable/stale.
+    const applyOperations = (body: any, sampledAt: number, source: "push" | "rest") => {
+      setOperationsSource(source);
+      const overview = body.overview;
+      const shared = body.shared_runner;
+      const feed = shared?.lifecycle?.shared_websocket ?? {};
+      const session = overview.market_session;
+      setMarketSession(session);
+      setFeedMarketSession(session);
+      setMarketCheckedAt(body.checked_at);
+      setFeedHealthCheckedAt(body.checked_at);
+      setMarketOverviewError(false);
+      const next: Record<string, {ltp: number | null; previousClose: number | null; changePercent: number | null; status: string; age: number | null}> = {};
+      for (const row of overview.indices) {
+        if (!markets.includes(row?.symbol)) continue;
+        const ltp = validNumber(row.ltp);
+        const previousClose = validNumber(row.close);
+        next[row.symbol] = {ltp, previousClose, changePercent: ltp != null && previousClose != null && previousClose > 0 ? (ltp - previousClose) / previousClose * 100 : null, status: String(row.status ?? "NO_DATA"), age: validNumber(row.quote_cache_age_seconds)};
       }
-    };
-    loadMarketOverview();
-    const timer = window.setInterval(loadMarketOverview, 5000);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const loadFeedHealth = async () => {
-      try {
-        const base = appConfig.apiBaseUrl.replace(/\/$/, "");
-        const response = await fetch(`${base}/api/v1/market-data/live-health`, { cache: "no-store", signal: AbortSignal.timeout(4500) });
-        if (!response.ok) throw new Error("feed health");
-        const body = await response.json();
-        if (cancelled) return;
-        // The dashboard's feed badge represents live runtime ticks, not persisted history.
-        // Only the runtime tick signal can prove the live feed is receiving fresh ticks.
-        // Older backends without this field are UNKNOWN, never implicitly LIVE via persisted rows.
-        const status = String(body?.runtime_feed?.status ?? "NO_DATA").toUpperCase();
-        const session = String(body?.market_session ?? "").toUpperCase();
-        setFeedMarketSession(session === "OPEN" ? "OPEN" : session === "CLOSED" ? "CLOSED" : "UNKNOWN");
-        setFeedHealthCheckedAt(new Date().toISOString());
-        const age = body?.runtime_feed?.age_seconds;
-        setFeedAge(age == null || !Number.isFinite(Number(age)) ? null : Number(age));
-        if (session === "CLOSED") setFeedStatus("closed");
-        else if (session !== "OPEN") setFeedStatus("no-data");
-        else if (status === "LIVE" && age != null && Number.isFinite(Number(age)) && Number(age) >= 0 && Number(age) <= 5) setFeedStatus("live");
-        else if (status === "STALE" || (age != null && Number.isFinite(Number(age)) && Number(age) > 5)) setFeedStatus("stale");
-        else setFeedStatus("no-data");
-      } catch {
-        if (!cancelled) setFeedStatus("error");
+      setIndexLtps(next);
+      const runtimeFeed = body.runtime_feed;
+      setFeedAge(validNumber(runtimeFeed.age_seconds));
+      setFeedStatus(session === "CLOSED" ? "closed" : runtimeFeed.status === "LIVE" ? "live" : runtimeFeed.status === "STALE" ? "stale" : "no-data");
+      const samples: Record<string, { timestampNs: number | null; ageSeconds: number | null; sampledAtMs: number }> = {};
+      for (const exchange of ["NSE", "NFO"]) {
+        const item = runtimeFeed.exchange_freshness?.[exchange];
+        samples[exchange] = {timestampNs: validNumber(item?.latest_tick_timestamp_ns), ageSeconds: validNumber(item?.age_seconds), sampledAtMs: sampledAt};
       }
-    };
-    void loadFeedHealth();
-    const timer = window.setInterval(loadFeedHealth, 5000);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const loadRuntimeHealth = async () => {
-      try {
-        const base = appConfig.apiBaseUrl.replace(/\/$/, "");
-        const response = await fetch(base + "/api/v1/market-data/runtime/health", { cache: "no-store", signal: AbortSignal.timeout(5000) });
-        if (!response.ok) throw new Error("runtime health");
-        const body = await response.json();
-        if (cancelled) return;
-        if (!body || typeof body !== "object" || !body.common_feed || typeof body.common_feed !== "object" || !Array.isArray(body.common_feed.connected_groups) || !Array.isArray(body.common_feed.required_socket_groups) || !Number.isFinite(Number(body.common_feed.required_socket_group_count)) || !Number.isFinite(Number(body.common_feed.active_instruments))) throw new Error("runtime health schema incomplete");
-        const feed = body.common_feed;
-        const receivedAt = Date.now();
-        setRuntimeLastSuccessAt(receivedAt);
-        if (typeof body.server_timestamp === "string" && Number.isFinite(new Date(body.server_timestamp).getTime())) {
-          setRuntimeServerTimestamp(body.server_timestamp);
-          setRuntimeServerTimestampReceivedAt(receivedAt);
-        }
-        const runners = body?.runners ?? {};
-        const currentCounters = {
-          commonTicks: Number(feed.ticks_received ?? 0),
-          cashPayloads: Number(runners.cash_future?.records_received ?? runners.cash_future?.payload_callbacks ?? runners.cash_future?.callbacks ?? 0),
-          cashUpdates: Number(runners.cash_future?.scanner_updates ?? runners.cash_future?.scanner_results ?? runners.cash_future?.observations ?? 0),
-          syntheticPayloads: Number(runners.synthetic_arbitrage?.records_received ?? runners.synthetic_arbitrage?.payload_callbacks ?? runners.synthetic_arbitrage?.callbacks ?? 0),
-          syntheticUpdates: Number(runners.synthetic_arbitrage?.scanner_updates ?? runners.synthetic_arbitrage?.scanner_results ?? runners.synthetic_arbitrage?.observations ?? 0),
-          boxPayloads: Number(runners.box_spread?.records_received ?? runners.box_spread?.payload_callbacks ?? runners.box_spread?.callbacks ?? 0),
-          boxUpdates: Number(runners.box_spread?.scanner_updates ?? runners.box_spread?.scanner_results ?? runners.box_spread?.observations ?? 0),
-          calendarPayloads: Number(runners.calendar_spread?.records_received ?? runners.calendar_spread?.payload_callbacks ?? runners.calendar_spread?.callbacks ?? 0),
-          calendarUpdates: Number(runners.calendar_spread?.scanner_updates ?? runners.calendar_spread?.scanner_results ?? runners.calendar_spread?.observations ?? 0),
-        };
-        const previousCounters = runnerCountersRef.current;
-        const previousSampleAt = runnerCounterSampleAtRef.current;
-        if (previousCounters && previousSampleAt != null && receivedAt > previousSampleAt) {
-          const elapsedSeconds = (receivedAt - previousSampleAt) / 1000;
-          const rate = (key: string) => { const current = currentCounters[key as keyof typeof currentCounters]; const previous = previousCounters[key]; return !Number.isFinite(current) || !Number.isFinite(previous) || current < previous ? Number.NaN : (current - previous) / elapsedSeconds; };
-          setRunnerTps({ commonTicks: rate("commonTicks"), cashPayloads: rate("cashPayloads"), syntheticPayloads: rate("syntheticPayloads"), boxPayloads: rate("boxPayloads"), calendarPayloads: rate("calendarPayloads") });
-        }
-        runnerCounterSampleAtRef.current = receivedAt;
-        if (previousCounters) {
-          const keys = Object.keys(currentCounters);
-          const increased = keys.filter((key) => {
-            const current = currentCounters[key as keyof typeof currentCounters];
-            const previous = previousCounters[key] ?? 0;
-            return Number.isFinite(current) && current > previous;
-          });
-          // Process restarts reset cumulative counters. Clear old activity timestamps
-          // for those counters so a restarted runner cannot inherit a false "recent" age.
-          const reset = keys.filter((key) => {
-            const current = currentCounters[key as keyof typeof currentCounters];
-            const previous = previousCounters[key] ?? 0;
-            return Number.isFinite(current) && Number.isFinite(previous) && current < previous;
-          });
-          if (increased.length || reset.length) setRunnerLastActivity((previous) => {
-            const next = { ...previous };
-            const now = Date.now();
-            increased.forEach((key) => { next[key] = now; });
-            reset.forEach((key) => { delete next[key]; });
-            return next;
-          });
-        }
-        // Prefer server-observed timestamps over when this browser first noticed
-        // a cumulative counter. This preserves the true stale age across page reloads.
-        const serverActivitySamples: Array<[string, unknown]> = [
-          ["cashPayloads", runners.cash_future?.last_payload_at_ns],
-          ["cashUpdates", runners.cash_future?.last_scanner_update_at_ns],
-        ];
-        const nowMs = Date.now();
-        const validServerActivity = serverActivitySamples.flatMap(([key, raw]) => {
-          const ns = Number(raw);
-          const ms = ns / 1_000_000;
-          return Number.isFinite(ns) && ns > 0 && Number.isFinite(ms) && ms <= nowMs + 5000
-            ? [[key, ms] as [string, number]]
-            : [];
-        });
-        if (validServerActivity.length) setRunnerLastActivity((previous) => {
-          const next = { ...previous };
-          validServerActivity.forEach(([key, ms]) => { next[key] = ms; });
-          return next;
-        });
-        runnerCountersRef.current = currentCounters;
-        const runnerDetail = (value: any) => {
-          if (!value) return { running: false, detail: "UNAVAILABLE", updates: 0, payloads: 0, instruments: 0 };
-          const running = Boolean(value.running);
-          const nestedFeed = value.underlying_feed ?? value.feed ?? null;
-          const instruments = Number(value.registered_instruments ?? value.active_instruments ?? nestedFeed?.active_instruments ?? nestedFeed?.subscriptions ?? 0);
-          const payloads = Number(value.records_received ?? value.payload_callbacks ?? value.callbacks ?? 0);
-          const updates = Number(value.scanner_updates ?? value.scanner_results ?? value.observations ?? value.signals ?? 0);
-          const connected = nestedFeed?.connected_groups?.length ?? 0;
-          const parts = [running ? "RUNNING" : "STOPPED"];
-          if (Number.isFinite(instruments) && instruments > 0) parts.push(instruments.toLocaleString("en-IN") + " instruments");
-          if (Number.isFinite(payloads) && payloads > 0) parts.push(payloads.toLocaleString("en-IN") + " payloads");
-          if (Number.isFinite(updates) && updates > 0) parts.push(updates.toLocaleString("en-IN") + " scanner updates");
-          if (connected > 0) parts.push(connected + " feed socket" + (connected === 1 ? "" : "s"));
-          return { running, detail: parts.join(" • "), updates: Number.isFinite(updates) ? updates : 0, payloads: Number.isFinite(payloads) ? payloads : 0, instruments: Number.isFinite(instruments) ? instruments : 0 };
-        };
+      setExchangeTickSamples(samples);
+      setRuntimeServerTimestamp(body.checked_at);
+      setRuntimeLastSuccessAt(sampledAt);
+      setRuntimeFetchFailed(false);
+      setIvHealth(body.iv_runner);
         setRuntime({
           ticks: Number(feed.ticks_received ?? 0),
           runtimeStartedAt: feed.runtime_started_at == null ? null : Number(feed.runtime_started_at),
@@ -333,75 +223,205 @@ export default function HomePage() {
           consumers: Array.isArray(feed.consumers) ? feed.consumers : [],
           deliveryErrors: Number(feed.delivery_errors ?? 0),
           normalizerErrors: Number(feed.normalizer_errors ?? 0),
-          runners: {
-            cash_future: runnerDetail(runners.cash_future),
-            synthetic_arbitrage: runnerDetail(runners.synthetic_arbitrage),
-            box_spread: runnerDetail(runners.box_spread),
-            calendar_spread: runnerDetail(runners.calendar_spread),
-          },
+          runners: {},
         });
+      const accepted = validNumber(shared?.state?.accepted_ticks);
+      const previous = sharedRunnerTickSampleRef.current;
+      if (accepted != null) {
+        const elapsed = previous && sampledAt > previous.sampledAt ? (sampledAt - previous.sampledAt) / 1000 : null;
+        const delta = previous && elapsed != null && accepted >= previous.accepted ? accepted - previous.accepted : null;
+        setSharedRunnerTickActivity({total: accepted, delta, perSecond: delta != null && elapsed != null ? delta / elapsed : null});
+        sharedRunnerTickSampleRef.current = {accepted, sampledAt};
+      }
+      setSharedRunner(shared);
+      setSharedRunnerLastSuccessAt(sampledAt);
+      setSharedRunnerFetchFailed(false);
+      lastOperationsAt = sampledAt;
+    };
+
+    // Keep one lightweight consolidated fallback active until valid push resumes.
+    // Never overlap REST requests; failures back off and never extend source age.
+    const scheduleRecovery = (delay: number) => {
+      if (cancelled || pushLive || recoveryAbort || recoveryTimer !== undefined) return;
+      recoveryTimer = window.setTimeout(() => {
+        recoveryTimer = undefined;
+        void recover();
+      }, delay);
+    };
+    const recover = async () => {
+      if (cancelled || pushLive || recoveryAbort) return;
+      const startedEpoch = epoch;
+      const controller = new AbortController();
+      recoveryAbort = controller;
+      let usable = false;
+      const timeout = window.setTimeout(() => controller.abort(), 4500);
+      try {
+        const response = await fetch(appConfig.apiBaseUrl.replace(/\/$/, "") + "/api/v1/dashboard/operations", {cache:"no-store", signal:controller.signal});
+        if (!response.ok) throw new Error("Recovery unavailable");
+        const body = await response.json();
+        if (cancelled || !canApplyRecovery(startedEpoch, epoch, pushLive)) return;
+        const sampledAt = dashboardSampleTime(body, Date.now());
+        if (sampledAt == null || (lastOperationsAt != null && sampledAt < lastOperationsAt)) throw new Error("Recovery sample invalid or older");
+        usable = true;
+        if (acceptDashboardSample(sampledAt, lastOperationsAt)) applyOperations(body, sampledAt, "rest");
+        else setOperationsSource("rest"); // Same cached sample never renews source time or counters.
       } catch {
-        // Keep last values for context; UI separately marks telemetry stale/unavailable.
+        if (!cancelled && canApplyRecovery(startedEpoch, epoch, pushLive) && expired(sampleAge(Date.now(), lastOperationsAt), 6)) markUnconfirmed();
+      } finally {
+        window.clearTimeout(timeout);
+        if (recoveryAbort === controller) recoveryAbort = null;
+        if (!cancelled && !pushLive) {
+          // A new outage may start while the previous recovery is aborting.
+          // Fence that old result but still arrange the new outage's retry.
+          if (startedEpoch !== epoch) recoveryDelayMs = 2500;
+          else recoveryDelayMs = usable ? 2500 : Math.min(15000, recoveryDelayMs * 2);
+          scheduleRecovery(recoveryDelayMs);
+        }
       }
     };
-    void loadRuntimeHealth();
-    const timer = window.setInterval(loadRuntimeHealth, 5000);
-    return () => { cancelled = true; window.clearInterval(timer); };
+    const outage = () => {
+      if (pushLive) {
+        pushLive = false;
+        epoch++;
+        recoveryDelayMs = 2500;
+      }
+      if (expired(sampleAge(Date.now(), lastOperationsAt), 6)) markUnconfirmed();
+      scheduleRecovery(0);
+    };
+    const connect = () => {
+      if (cancelled) return;
+      setWsStatus("connecting");
+      try {
+        socket = new WebSocket(getDashboardWsUrl() + "/ws/dashboard");
+      } catch {
+        setWsStatus("error");
+        outage();
+        retryTimer = window.setTimeout(connect, retryMs);
+        retryMs = Math.min(15000, retryMs * 2);
+        return;
+      }
+      const current = socket;
+      connectionTimer = window.setTimeout(() => current.close(), 12000);
+      current.onopen = () => {
+        if (cancelled || current !== socket) return;
+        window.clearTimeout(connectionTimer);
+        lastFrameAt = Date.now();
+        lastDashboardServerSnapshotTimeRef.current = null;
+        watchdog = window.setInterval(() => {
+          if (cancelled || current !== socket) return;
+          if (pushLive && Date.now() - lastUsablePushAt > 4000) {
+            setWsStatus("error");
+            outage();
+          }
+          if (Date.now() - lastFrameAt > 15000) current.close();
+        }, 1000);
+      };
+      current.onmessage = event => {
+        if (cancelled || current !== socket) return;
+        try {
+          const message = JSON.parse(event.data);
+          if (message?.type !== "dashboard_snapshot") return;
+          const now = Date.now();
+          const frameTime = Date.parse(message.timestamp);
+          if (!Number.isFinite(frameTime) || frameTime > now + 5000 || now - frameTime > 15000 ||
+              (lastDashboardServerSnapshotTimeRef.current != null && frameTime <= lastDashboardServerSnapshotTimeRef.current)) return;
+          lastDashboardServerSnapshotTimeRef.current = frameTime;
+          lastFrameAt = now;
+          const sampleTime = dashboardSampleTime(message.operations, now);
+          if (sampleTime == null) {
+            setWsStatus("error");
+            outage();
+            return;
+          }
+          if (lastOperationsAt != null && sampleTime < lastOperationsAt) return;
+          // Same cached sample can acknowledge transport but cannot reset quote age or counters.
+          pushLive = true;
+          lastUsablePushAt = now;
+          setLastDashboardMessageAt(now);
+          epoch++;
+          recoveryDelayMs = 2500;
+          window.clearTimeout(recoveryTimer);
+          recoveryTimer = undefined;
+          recoveryAbort?.abort();
+          retryMs = 1000;
+          setWsStatus("connected");
+          if (acceptDashboardSample(sampleTime, lastOperationsAt)) applyOperations(message.operations, sampleTime, "push");
+          else setOperationsSource("push");
+        } catch { /* malformed frames do not refresh the watchdog */ }
+      };
+      current.onerror = () => { if (!cancelled && socket === current) current.close(); };
+      current.onclose = () => {
+        if (current !== socket) return;
+        window.clearTimeout(connectionTimer);
+        window.clearInterval(watchdog);
+        if (cancelled) return;
+        setWsStatus("error");
+        outage();
+        retryTimer = window.setTimeout(connect, retryMs);
+        retryMs = Math.min(15000, retryMs * 2);
+      };
+    };
+    connect();
+    scheduleRecovery(2500);
+    return () => {
+      cancelled = true;
+      epoch++;
+      recoveryAbort?.abort();
+      window.clearTimeout(recoveryTimer);
+      window.clearTimeout(retryTimer);
+      window.clearTimeout(connectionTimer);
+      window.clearInterval(watchdog);
+      socket?.close();
+    };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
+    let timer: number | undefined;
     const loadDiagnosticErrors = async () => {
       try {
-        const base = appConfig.apiBaseUrl.replace(/\/$/, "");
-        const response = await fetch(base + "/api/v1/diagnostics/errors?limit=50", { cache: "no-store", signal: AbortSignal.timeout(1600) });
-        if (!response.ok) throw new Error("diagnostics");
+        const response = await fetch("/server-diagnostics/api/errors?limit=100", {
+          cache: "no-store",
+          signal: AbortSignal.timeout(2500),
+          headers: { Accept: "application/json" },
+        });
+        if (!response.ok) throw new Error("independent diagnostics collector unavailable");
         const body = await response.json();
         if (!body || typeof body !== "object" || !Array.isArray(body.errors)) throw new Error("diagnostics schema incomplete");
         if (!cancelled) {
           setDiagnosticsLastSuccessAt(Date.now());
           setDiagnosticsFetchFailed(false);
-          setDiagnosticErrors(Array.isArray(body?.errors) ? body.errors : []);
-          setDiagnosticCount(Number.isFinite(Number(body?.count)) ? Number(body.count) : (Array.isArray(body?.errors) ? body.errors.length : 0));
+          setDiagnosticsApiReachable(body.api_process_reachable === true);
+          setDiagnosticErrors(body.errors);
+          setDiagnosticCount(Number.isFinite(Number(body.count)) ? Number(body.count) : body.errors.length);
         }
       } catch {
         if (!cancelled) setDiagnosticsFetchFailed(true);
-        // Do not manufacture a fake runtime error when the diagnostic endpoint is unavailable.
+        // Keep last successful server events when either the API or collector route is unavailable.
+      } finally {
+        if (!cancelled) timer = window.setTimeout(() => { void loadDiagnosticErrors(); }, 15000);
       }
     };
     void loadDiagnosticErrors();
-    const timer = window.setInterval(loadDiagnosticErrors, 2000);
-    return () => { cancelled = true; window.clearInterval(timer); };
+    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
   }, []);
 
-
-  const apiLabel = apiStatus === "connected" ? "CONNECTED" : apiStatus === "degraded" ? "DEGRADED" : apiStatus === "error" ? "ERROR" : "CONNECTING";
-  const wsLabel = wsStatus === "connected" && lastDashboardMessageAt != null && Date.now() - lastDashboardMessageAt <= 15_000 ? "CONNECTED" : wsStatus === "error" ? "ERROR" : wsStatus === "connected" ? "STALE (NO RECENT SNAPSHOT)" : "CONNECTING";
-  const tickRuntimeLabel = runtime.runtimeStartedAt ? new Date(runtime.runtimeStartedAt * 1000).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
-  const feedSampleAgeSeconds = feedHealthCheckedAt == null ? null : (Date.now() - new Date(feedHealthCheckedAt).getTime()) / 1000;
+  const feedSampleAgeSeconds = sampleAge(Date.now(), feedHealthCheckedAt == null ? null : Date.parse(feedHealthCheckedAt));
   const calculatedFeedAge = feedAge == null || feedSampleAgeSeconds == null || !Number.isFinite(feedSampleAgeSeconds) || feedSampleAgeSeconds < 0 || !Number.isFinite(feedAge) || feedAge < 0 ? null : feedAge + feedSampleAgeSeconds;
   const effectiveFeedAge = calculatedFeedAge != null && Number.isFinite(calculatedFeedAge) ? calculatedFeedAge : null;
   // Age the last feed-health sample between polls; invalid/future sample times are never considered fresh.
-  const effectiveFeedStatus = feedStatus === "live" && (effectiveFeedAge == null || effectiveFeedAge > 5) ? "stale" : feedStatus;
-  const feedLabel = effectiveFeedStatus === "live" ? "LIVE" : effectiveFeedStatus === "stale" ? "STALE" : effectiveFeedStatus === "no-data" ? "NO DATA" : effectiveFeedStatus === "closed" ? "CLOSED" : effectiveFeedStatus === "error" ? "ERROR" : "CHECKING";
+  const effectiveFeedStatus = expired(feedSampleAgeSeconds, 6) ? "error" : feedStatus === "live" && (effectiveFeedAge == null || effectiveFeedAge > 5) ? "stale" : feedStatus;
+  const feedLabel = effectiveFeedStatus === "live" ? "LIVE" : effectiveFeedStatus === "stale" ? "STALE" : effectiveFeedStatus === "no-data" ? "NO DATA" : effectiveFeedStatus === "closed" ? "MARKET CLOSED" : effectiveFeedStatus === "error" ? "HEALTH UNAVAILABLE" : "CHECKING";
   const feedAgeLabel = effectiveFeedAge == null ? "Not available" : effectiveFeedAge >= 3600 ? `${Math.floor(effectiveFeedAge / 3600)}h ${Math.floor((effectiveFeedAge % 3600) / 60)}m` : effectiveFeedAge >= 60 ? `${Math.floor(effectiveFeedAge / 60)}m ${Math.floor(effectiveFeedAge % 60)}s` : `${effectiveFeedAge.toFixed(1)}s`;
-  const snapshotTime = snapshot.timestamp == null ? NaN : new Date(snapshot.timestamp).getTime();
-  // Do not clamp a future timestamp to age zero; that would falsely look like a fresh heartbeat.
-  const snapshotAge = Number.isFinite(snapshotTime) && snapshotTime <= Date.now() ? (Date.now() - snapshotTime) / 1000 : null;
   const dashboardMessageAge = lastDashboardMessageAt == null ? null : Math.max(0, (Date.now() - lastDashboardMessageAt) / 1000);
-  const runtimeTelemetryAge = runtimeLastSuccessAt == null ? null : Math.max(0, (Date.now() - runtimeLastSuccessAt) / 1000);
-  const runtimeTelemetryStale = runtimeTelemetryAge == null || runtimeTelemetryAge > 8;
-  const dashboardStreamStale = wsStatus !== "connected" || dashboardMessageAge == null || dashboardMessageAge > 15;
-  const commonSocketState = runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : runtime.requiredSocketGroupCount == null ? "UNKNOWN" : runtime.requiredSocketGroupCount === 0 ? "DISCONNECTED" : runtime.requiredSocketGroups.length === runtime.requiredSocketGroupCount && runtime.requiredSocketGroups.every((group) => runtime.connectedGroupNames.includes(group)) && runtime.socketGroups === runtime.requiredSocketGroupCount && runtime.disconnectedGroups.length === 0 ? "CONNECTED" : runtime.connectedGroups > 0 ? "DEGRADED" : "DISCONNECTED";
+  const runtimeUnknown = runtimeFetchFailed || expired(sampleAge(Date.now(), runtimeLastSuccessAt), 6);
+  const browserStreamLabel = wsStatus === "connected" && operationsSource === "push" && !runtimeUnknown && dashboardMessageAge != null && dashboardMessageAge <= 6 ? "PUSH LIVE" : operationsSource === "rest" && !runtimeUnknown ? "REST FALLBACK" : !runtimeUnknown ? "RECONNECTING • LAST SAMPLE" : wsStatus === "connecting" ? "CONNECTING" : "UNCONFIRMED";
+  const commonSocketState = runtimeUnknown ? "UNKNOWN" : commonSocketStatus(sharedRunner?.lifecycle?.shared_websocket);
   const connectedRequiredGroupCount = runtime.requiredSocketGroups.filter((group) => runtime.connectedGroupNames.includes(group)).length;
-  const observationTime = snapshot.cashFutureObservedAt == null ? NaN : new Date(snapshot.cashFutureObservedAt).getTime();
-  // Future observation timestamps are unknown, not age-zero/fresh observations.
-  const observationAge = Number.isFinite(observationTime) && observationTime <= Date.now() ? (Date.now() - observationTime) / 1000 : null;
-  const observationAgeLabel = observationAge == null ? (snapshot.cashFutureObservedAt ? "Cash-Future observation timestamp unavailable" : "No Cash-Future observation time") : observationAge < 60 ? `Cash-Future observation ${Math.round(observationAge)}s ago` : `Cash-Future observation stale • ${Math.round(observationAge / 60)}m ago`;
-  const marketDataAge = marketCheckedAt ? Math.max(0, (Date.now() - new Date(marketCheckedAt).getTime()) / 1000) : null;
-  const feedHealthAge = feedHealthCheckedAt ? Math.max(0, (Date.now() - new Date(feedHealthCheckedAt).getTime()) / 1000) : null;
-  const effectiveMarketSession = marketDataAge != null && marketDataAge <= 15 && marketSession !== "UNKNOWN" ? marketSession : feedHealthAge != null && feedHealthAge <= 10 ? feedMarketSession : "UNKNOWN";
-  const effectiveMcxSession = marketDataAge != null && marketDataAge <= 15 ? mcxSession : "UNKNOWN";
+  const overviewAge = sampleAge(Date.now(), marketCheckedAt == null ? null : Date.parse(marketCheckedAt));
+  const overviewCurrent = !marketOverviewError && !expired(overviewAge, 6);
+  const feedSessionCurrent = feedStatus !== "error" && !expired(feedSampleAgeSeconds, 6);
+  const effectiveMarketSession = overviewCurrent && marketSession !== "UNKNOWN" ? marketSession : feedSessionCurrent ? feedMarketSession : "UNKNOWN";
   const liveFeedAlerts = diagnosticErrors.filter((e) => {
     const eventTime = new Date(e.time).getTime();
     const id = String(e.id ?? "");
@@ -415,26 +435,135 @@ export default function HomePage() {
     return () => window.clearTimeout(timer);
   }, [liveFeedAlertKey]);
 
-  const scannerStatus = [
-    { label: "Positive Net-Gap Signals (max 50)", value: snapshot.opportunities.toLocaleString("en-IN") },
-    { label: "Calendar Rows", value: snapshot.calendar.toLocaleString("en-IN") },
-    { label: "Synthetic Rows", value: snapshot.synthetic.toLocaleString("en-IN") },
-    { label: "Box Rows", value: snapshot.box.toLocaleString("en-IN") },
+  const sharedLifecycle = sharedRunner?.lifecycle ?? {};
+  const sharedWebSocket = sharedLifecycle?.shared_websocket ?? {};
+  const socketHealthByGroup = sharedWebSocket?.socket_health_by_group ?? {};
+  const socketRoster = Array.isArray(sharedWebSocket?.subscription_roster) ? sharedWebSocket.subscription_roster : [];
+  const requiredSocketIds: string[] = Array.isArray(sharedWebSocket?.required_socket_groups) ? sharedWebSocket.required_socket_groups.map(String) : [];
+  const actualSocketIds = Object.keys(socketHealthByGroup);
+  const sharedSocketIds = Array.from(new Set([...requiredSocketIds, ...actualSocketIds])).sort().slice(0, 3);
+  const sharedSocketCards = Array.from({ length: 3 }, (_, index) => {
+    const group = sharedSocketIds[index] ?? null;
+    const health = group ? socketHealthByGroup[group] ?? null : null;
+    const subscriptions = group ? socketRoster.filter((item: any) => String(item.socket_group) === group) : [];
+    const consumers: string[] = group && Array.isArray(sharedWebSocket?.subscription_consumers_by_group?.[group]) ? sharedWebSocket.subscription_consumers_by_group[group] : Array.from(new Set<string>(subscriptions.flatMap((item: any) => Array.isArray(item.consumer) ? item.consumer : [])));
+    const connected = health?.connected === true && health?.stopping !== true;
+    const heartbeat = health?.heartbeat_state ? String(health.heartbeat_state).toUpperCase() : "UNKNOWN";
+    const subscriptionRejections = Number(health?.subscription_rejection_count ?? 0);
+    const subscriptionResponse = health?.subscription_response_state ? String(health.subscription_response_state).toUpperCase() : "UNKNOWN";
+    const transportThreadAlive = health?.transport_thread_alive == null ? null : health.transport_thread_alive === true;
+    const heartbeatDegraded = /STALE|TIMEOUT|FAILED|ERROR|DEGRADED|UNHEALTHY|NO_PONG/.test(heartbeat) || health?.transport_close_timed_out === true;
+    const subscriptionDegraded = subscriptionRejections > 0 || health?.initial_subscribe_success === false || subscriptionResponse === "REJECTED";
+    const status = sharedRunnerFetchFailed || expired(sampleAge(Date.now(), sharedRunnerLastSuccessAt), 6) ? "HEALTH UNKNOWN" : !group ? "NOT ASSIGNED" : socketHealth(health);
+    return { label: "SOCKET " + (index + 1), group: group ?? "No required group", status, heartbeat, subscriptionResponse, transportThreadAlive, pongAge: health?.last_pong_age_seconds != null && Number.isFinite(Number(health.last_pong_age_seconds)) ? Number(health.last_pong_age_seconds) : null, reconnects: Number(health?.reconnect_count ?? 0), errors: Number(health?.error_count ?? 0), subscriptionRejections, subscriptions: group ? validNumber(sharedWebSocket?.subscription_counts_by_group?.[group]) : null, consumers: consumers.slice(0, 3).join(" • ") || "No active consumer roster" };
+  });
+  const sharedRunnerEnabled = sharedRunner?.enabled === true;
+  const sharedRunnerReady = sharedRunner?.live_data_ready === true;
+  const sharedRunnerReadiness = sharedRunner?.readiness ?? {};
+  const coreMarketDataReady = sharedRunner?.core_market_data_ready === true || sharedRunnerReadiness?.core_market_data_ready === true;
+  const optionQuoteCoverage = sharedRunner?.option_quote_coverage ?? sharedRunnerReadiness?.option_quote_coverage ?? null;
+  const optionQuoteTotal = optionQuoteCoverage?.total != null && Number.isFinite(Number(optionQuoteCoverage.total)) ? Number(optionQuoteCoverage.total) : null;
+  const optionCoverageKnown = optionQuoteTotal != null;
+  const readinessReason = String(sharedRunner?.readiness_reason ?? sharedRunnerReadiness?.readiness_reason ?? "UNKNOWN");
+  const optionCoverageLabel = optionCoverageKnown && !runtimeUnknown
+    ? String(optionQuoteCoverage?.fresh ?? "?") + "/" + optionQuoteTotal!.toLocaleString("en-IN") + " fresh at sample"
+    : "option universe count unavailable";
+  const sharedRunnerUnavailable = !sharedRunner || sharedRunner.state === "UNAVAILABLE" || sharedRunner.state === "NOT_INITIALIZED";
+  const sharedRunnerSampleAge = sampleAge(Date.now(), sharedRunnerLastSuccessAt);
+  const sharedRunnerSampleUnavailable = sharedRunnerFetchFailed || expired(sharedRunnerSampleAge, 6);
+  const coreFreshNow = ["NIFTY:index", "BANKNIFTY:index", "NIFTY:future", "BANKNIFTY:future"].every(key => {
+    const age = validNumber(sharedRunner?.feed_health_by_group?.[key]?.max_age_seconds);
+    return age != null && sharedRunnerSampleAge != null && age + sharedRunnerSampleAge <= (validNumber(sharedRunner?.state?.max_age_seconds) ?? 5);
+  });
+  const feedOperational = !sharedRunnerSampleUnavailable && sharedRunnerEnabled && coreFreshNow && sharedRunnerReadiness?.core_market_data_fresh === true && commonSocketState === "CONNECTED";
+  const ivStatus = runtimeUnknown ? "HEALTH UNKNOWN" : String(ivHealth?.health?.status ?? "UNKNOWN");
+  const operationStatus = apiStatus === "error" ? "API UNREACHABLE" : apiStatus !== "connected" || runtimeUnknown || sharedRunnerSampleUnavailable ? "HEALTH UNCONFIRMED" : commonSocketState !== "CONNECTED" || !sharedRunnerEnabled || sharedRunner?.last_error || !sharedRunner?.initial_option_bootstrap_done || sharedRunner?.pipeline_observability?.status === "DEGRADED" || ivStatus !== "RUNNING" ? "DEGRADED" : effectiveMarketSession === "CLOSED" ? "MARKET CLOSED • SYSTEM AVAILABLE" : effectiveMarketSession !== "OPEN" ? "SESSION UNKNOWN" : feedOperational ? "CORE FEED LIVE" : "FEED NOT FRESH";
+  const sharedRunnerTickDeltaLabel = sharedRunnerSampleUnavailable || effectiveMarketSession === "UNKNOWN" ? "Unknown" : effectiveMarketSession === "CLOSED" ? "Market closed" : sharedRunnerTickActivity.delta == null
+    ? "Waiting for next sample"
+    : "+" + sharedRunnerTickActivity.delta.toLocaleString("en-IN") + " since last sample";
+  const sharedRunnerTickRateLabel = sharedRunnerSampleUnavailable || effectiveMarketSession !== "OPEN" || sharedRunnerTickActivity.perSecond == null
+    ? "—" : sharedRunnerTickActivity.perSecond.toFixed(1) + " ticks/s";
+  const sharedRunnerStatus = !sharedRunner && !sharedRunnerFetchFailed ? "CHECKING" : sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN" : !sharedRunner ? "CHECKING" : sharedRunner.state === "UNAVAILABLE" ? "UNAVAILABLE" : sharedRunner.state === "NOT_INITIALIZED" ? "NOT INITIALIZED" : !sharedRunnerEnabled ? "STOPPED" : sharedRunner.last_error ? "RUNNING • ERROR REPORTED" : effectiveMarketSession === "CLOSED" ? "RUNNING • MARKET CLOSED" : sharedRunner.initial_option_bootstrap_done ? "RUNNING" : "RUNNING • BOOTSTRAPPING";
+  const sharedFeedGroups = sharedRunner?.feed_health_by_group ?? {};
+  const getRecordFeed = (underlying: string, kind: string) => {
+    const group = sharedFeedGroups[underlying + ":" + kind] ?? null;
+    const rows = Number(group?.count ?? 0);
+    const rawAge = validNumber(group?.max_age_seconds);
+    const lastTickAge = rawAge == null || sharedRunnerSampleAge == null ? null : rawAge + sharedRunnerSampleAge;
+    const expected = kind === "future" ? 1 : Number(sharedRunnerReadiness?.option_side_freshness?.[underlying]?.CE?.total ?? 0) + Number(sharedRunnerReadiness?.option_side_freshness?.[underlying]?.PE?.total ?? 0);
+    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : groupHealth(effectiveMarketSession, rows, validNumber(group?.fresh_count), expected, lastTickAge, validNumber(sharedRunner?.state?.max_age_seconds) ?? 5);
+    const status = sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN • LAST SAMPLE" : baseStatus;
+    return { rows, lastTickAge, status, expected, fresh: validNumber(group?.fresh_count), ce: validNumber(group?.ce_count), pe: validNumber(group?.pe_count) };
+  };
+  const getSpotFeed = (underlying: string) => {
+    const spot = sharedRunner?.latest_spots?.[underlying];
+    const age = Number(spot?.age_seconds);
+    const validAge = validNumber(spot?.age_seconds) == null || sharedRunnerSampleAge == null || validNumber(spot?.timestamp_ns) == null || spot.timestamp_ns / 1e6 > Date.now() ? null : age + sharedRunnerSampleAge;
+    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : quoteHealth(effectiveMarketSession, validAge, typeof spot?.price === "number" && Number.isFinite(spot.price) && spot.price > 0);
+    const status = sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN • LAST SAMPLE" : baseStatus;
+    return { status, age: validAge, price: spot?.price != null && Number.isFinite(Number(spot.price)) ? Number(spot.price) : null };
+  };
+  const sharedFeedCards = [
+    { label: "NIFTY SPOT", detail: "NSE index spot", ...getSpotFeed("NIFTY") },
+    { label: "BANKNIFTY SPOT", detail: "NSE index spot", ...getSpotFeed("BANKNIFTY") },
+    { label: "NIFTY WEEKLY OPTIONS", detail: "NFO • CE + PE chain", ...getRecordFeed("NIFTY", "option") },
+    { label: "BANKNIFTY MONTHLY OPTIONS", detail: "NFO • CE + PE chain", ...getRecordFeed("BANKNIFTY", "option") },
+    { label: "NIFTY FUTURES", detail: "NFO • index futures", ...getRecordFeed("NIFTY", "future") },
+    { label: "BANKNIFTY FUTURES", detail: "NFO • index futures", ...getRecordFeed("BANKNIFTY", "future") },
   ];
 
   return (
     <div className="dashboard-page space-y-3">
-      <div className="mb-2 flex flex-col gap-1.5 rounded-xl border theme-border theme-surface-2 px-2.5 py-2 sm:flex-row sm:items-center sm:justify-between"><div className="flex min-w-0 items-center gap-2"><span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg theme-accent-bg theme-accent"><LayoutDashboard size={16} /></span><div className="min-w-0"><div className="text-[9px] font-bold uppercase tracking-[0.16em] theme-accent">ALGO TRADING · LIVE MARKET OPERATIONS</div><h1 className="text-base font-bold leading-tight sm:text-lg">Trading Dashboard</h1><p className="mt-0.5 text-[10px] leading-4 theme-subtle">Connectivity does not confirm valid quotes or a trade opportunity.</p></div></div><div className="flex items-center gap-1.5 self-start rounded-full border theme-border px-2.5 py-1.5 text-[9px] font-bold sm:self-auto"><span className={"h-2 w-2 rounded-full "+(apiStatus === "error" ? "theme-danger-bg" : apiStatus === "connected" && !runtimeTelemetryStale && !dashboardStreamStale && commonSocketState === "CONNECTED" && effectiveFeedStatus === "live" ? "theme-success-bg" : "theme-warning-bg")}></span>{apiStatus === "error" ? "API UNREACHABLE" : apiStatus === "degraded" ? "SERVER DEGRADED" : apiStatus !== "connected" ? "CHECKING SERVER" : runtimeTelemetryStale ? "RUNTIME TELEMETRY STALE" : dashboardStreamStale ? "DASHBOARD STREAM STALE" : commonSocketState === "DISCONNECTED" ? "WEBSOCKET DISCONNECTED" : commonSocketState === "DEGRADED" ? "WEBSOCKET DEGRADED" : commonSocketState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : effectiveFeedStatus === "stale" ? "MARKET DATA STALE" : effectiveFeedStatus === "live" && commonSocketState === "CONNECTED" ? "FEED CONNECTED • SIGNAL NOT CONFIRMED" : "NO LIVE MARKET DATA"}</div></div>
+      <div className="mb-2 flex flex-col gap-1.5 rounded-xl border theme-border theme-surface-2 px-2.5 py-2 sm:flex-row sm:items-center sm:justify-between"><div className="flex min-w-0 items-center gap-2"><span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg theme-accent-bg theme-accent"><LayoutDashboard size={16} /></span><div className="min-w-0"><div className="text-[9px] font-bold uppercase tracking-[0.16em] theme-accent">ALGO TRADING · LIVE MARKET OPERATIONS</div><h1 className="text-base font-bold leading-tight sm:text-lg">Trading Dashboard</h1><p className="mt-0.5 text-[10px] leading-4 theme-subtle">Connectivity does not confirm valid quotes or a trade opportunity.</p></div></div><div className="flex items-center gap-1.5 self-start rounded-full border theme-border px-2.5 py-1.5 text-[9px] font-bold sm:self-auto"><span className={"h-2 w-2 rounded-full "+(apiStatus === "error" ? "theme-danger-bg" : apiStatus === "connected" && commonSocketState === "CONNECTED" && effectiveMarketSession === "OPEN" && feedLabel === "LIVE" ? "theme-success-bg" : "theme-warning-bg")}></span>{apiStatus === "error" ? "API UNREACHABLE" : apiStatus === "degraded" ? "SERVER DEGRADED" : apiStatus !== "connected" ? "CHECKING SERVER" : commonSocketState === "DISCONNECTED" ? "WEBSOCKET DISCONNECTED" : commonSocketState === "DEGRADED" ? "WEBSOCKET DEGRADED" : commonSocketState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : commonSocketState === "CONNECTED" ? "WEBSOCKET CONNECTED • LAST TICK AGE " + feedAgeLabel : "WEBSOCKET STATUS UNKNOWN • LAST TICK AGE " + feedAgeLabel}</div></div>
+      <section aria-label="Operations summary" className="rounded-2xl border theme-border theme-surface-2 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div><div className="text-[10px] font-bold uppercase tracking-widest theme-subtle">Operations control</div><h2 className="mt-1 text-lg font-bold">{operationStatus}</h2></div>
+          <span className="rounded-full border theme-border px-3 py-1 text-xs font-bold">LIVE ORDERS OFF</span>
+        </div>
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">Browser dashboard stream</div><div className="mt-1 font-bold">{browserStreamLabel}</div><div className="text-xs theme-subtle">{browserStreamLabel === "REST FALLBACK" ? "Browser push unavailable; refreshing via API" : "Separate from broker sockets"}</div></div>
+          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">IV scanner worker</div><div className="mt-1 font-bold">{ivStatus}</div><div className="break-words text-xs theme-subtle">{runtimeUnknown ? "Runtime sample unavailable" : ivHealth?.health?.reason ?? "No worker report"}</div></div>
+          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">Option freshness coverage</div><div className="mt-1 text-lg font-bold tabular-nums">{sharedRunnerSampleUnavailable ? "—" : optionCoverageLabel}</div><div className="text-xs theme-subtle">{effectiveMarketSession === "CLOSED" ? "Market closed; fresh quotes not expected" : "Diagnostic only; does not gate signals"}</div></div>
+        </div>
+        <div className="mt-3 grid gap-2 sm:grid-cols-2">
+          {["NIFTY", "BANKNIFTY"].map(symbol => {
+            const key = symbol === "NIFTY" ? "NIFTY_WEEKLY" : "BANKNIFTY_MONTHLY";
+            const chain = ivHealth?.broker_iv?.chains?.[key] ?? ivHealth?.broker_iv?.chains?.[symbol];
+            const chainHealth = ivHealth?.chain_health?.[key];
+            const expiry = sharedRunner?.option_expiry_selection?.[symbol];
+            const errorCategory = chain?.error_category ?? chain?.failure_class ?? chain?.error;
+            const brokerStatus = chain?.status ?? chainHealth?.status ?? "NOT REPORTED";
+            const displayStatus = effectiveMarketSession === "CLOSED" && errorCategory === "BROKER_NO_DATA" && ["ERROR", "DEGRADED"].includes(brokerStatus)
+              ? "BROKER NO DATA • MARKET CLOSED" : brokerStatus;
+            const expected = chain?.expected_contracts ?? chainHealth?.universe_contracts;
+            return <div key={symbol} className="rounded-xl border theme-border p-3">
+              <div className="text-xs font-bold">{symbol} • Broker IV</div>
+              <div className="mt-1 text-sm">{runtimeUnknown ? "HEALTH UNKNOWN" : displayStatus} • {runtimeUnknown ? "—" : chain?.fresh_contracts ?? "—"}/{runtimeUnknown ? "—" : expected ?? "—"} fresh</div>
+              <div className="break-words text-xs theme-subtle">{runtimeUnknown ? "Last sample unconfirmed" : errorCategory ? `Broker: ${String(errorCategory)}${chain?.broker_error_code ? " • " + chain.broker_error_code : ""}` : "Broker IV is separate from Model IV"}</div>
+              {!runtimeUnknown && chainHealth && <div className="break-words text-xs theme-subtle">Universe: {chainHealth.status}{chainHealth.error_code ? " • " + chainHealth.error_code : ""}</div>}
+              {!runtimeUnknown && chain?.request_in_flight && <div className="text-xs theme-subtle">Broker refresh in progress</div>}
+              {!runtimeUnknown && validNumber(chain?.consecutive_failures) !== null && chain.consecutive_failures > 0 && <div className="text-xs theme-subtle">Consecutive broker failures: {chain.consecutive_failures}</div>}
+              {!sharedRunnerSampleUnavailable && expiry ? <div className="text-xs theme-subtle">Expiry: {String(expiry.selected_expiry ?? expiry.expiry ?? "unconfirmed")}</div> : null}
+            </div>;
+          })}
+        </div>
+        <div className="mt-3 rounded-xl border theme-border p-3">
+          <div className="flex flex-wrap justify-between gap-2"><h3 className="text-xs font-bold">Event transport and consumer isolation</h3><span className="text-xs font-bold">{sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN" : sharedRunner?.pipeline_observability?.status ?? "NOT REPORTED"}</span></div>
+          <div className="mt-2 grid gap-2 sm:grid-cols-3">
+          {["spot", "options", "futures"].map(lane => {const data = sharedRunner?.event_transport?.lanes?.[lane]; return <div key={lane} className="rounded-lg border theme-border p-2"><div className="text-xs font-bold uppercase">{lane}</div><div className="text-xs theme-subtle">{sharedRunnerSampleUnavailable ? "Unknown" : data?.status ?? "Not reported"}</div><div className="text-xs theme-subtle">Queue: {sharedRunnerSampleUnavailable ? "—" : data?.queue_depth ?? "—"} • Handler errors: {sharedRunnerSampleUnavailable ? "—" : data?.handler_errors ?? "—"}</div></div>;})}
+          </div><div className="mt-2 text-xs theme-subtle">Durable admissions: {sharedRunnerSampleUnavailable ? "—" : sharedRunner?.pipeline_observability?.state_admission?.durable_admitted_ticks ?? "—"} • Admission errors: {sharedRunnerSampleUnavailable ? "—" : sharedRunner?.pipeline_observability?.state_admission?.admission_errors ?? "—"} • Cumulative counters are not drop-rate estimates.</div>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs theme-subtle"> <span>Recovery groups: {runtimeUnknown ? "—" : runtime.failureRecoveryGroups.length}</span><span>Retired transports: {runtimeUnknown ? "—" : runtime.retiredTransportCount}</span><span>Delivery errors (total): {runtimeUnknown ? "—" : runtime.deliveryErrors}</span><span>Normalizer errors (total): {runtimeUnknown ? "—" : runtime.normalizerErrors}</span></div>
+      </section>
       <section aria-label="Market and connection status">
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
           {[
             { label: "NSE EQUITY", value: effectiveMarketSession, detail: "09:15–15:30 IST", Icon: Activity },
-            { label: "MCX COMMODITIES", value: effectiveMcxSession, detail: "Session from market API", Icon: Activity },
             { label: "API SERVER", value: apiStatus === "connected" ? "ONLINE" : apiStatus === "degraded" ? "DEGRADED" : apiStatus === "error" ? "UNREACHABLE" : "CHECKING", detail: apiDetail, Icon: Database },
             { label: "COMMON WEBSOCKET", value: commonSocketState, detail: `${connectedRequiredGroupCount}/${runtime.requiredSocketGroupCount == null ? "?" : runtime.requiredSocketGroupCount} required groups connected • ${runtime.socketGroups} active sockets • cap ${runtime.maxSocketSessions}`, Icon: Radio },
           ].map((item) => {
             const Icon = item.Icon;
-            const positive = item.label === "API SERVER" ? apiStatus === "connected" : item.label === "COMMON WEBSOCKET" ? commonSocketState === "CONNECTED" : item.label === "NSE EQUITY" || item.label === "MCX COMMODITIES" ? item.value === "OPEN" : false;
+            const positive = item.label === "API SERVER" ? apiStatus === "connected" : item.label === "COMMON WEBSOCKET" ? commonSocketState === "CONNECTED" : item.label === "NSE EQUITY" ? item.value === "OPEN" : false;
             const warning = item.value === "CLOSED" || item.value === "UNKNOWN" || item.value === "DEGRADED" || item.value === "UNKNOWN" || item.value === "NO SUBSCRIPTIONS" || item.value === "CHECKING";
             return <Card key={item.label} className="flex min-h-[62px] items-center gap-2 rounded-lg border theme-border theme-surface-2 px-2.5 py-2">
               <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-full ${positive ? "theme-success-bg theme-success" : warning ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger"}`}><Icon size={15} /></span>
@@ -447,21 +576,22 @@ export default function HomePage() {
           })}
         </div>
         <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border theme-border theme-surface-2 px-2.5 py-1.5">
-          <div className="text-[9px] leading-4 theme-subtle">Exchange session is schedule-based. API response time is not the same as exchange tick time. Cash-Future freshness uses its server observation timestamp; other scanner ages reflect browser-observed counter movement.</div>
-          <div className={`inline-flex shrink-0 items-center gap-2 rounded-full px-2.5 py-1 text-[10px] font-semibold ${feedLabel === "LIVE" ? "theme-success-bg theme-success" : feedLabel === "CLOSED" ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger"}`}><Radio size={12} /> {feedLabel === "LIVE" ? "Market feed LIVE" : feedLabel === "CLOSED" ? "NSE MARKET CLOSED" : `Market feed ${feedLabel.toLowerCase()}`}</div>
+          <div className="text-[9px] leading-4 theme-subtle">Market Overview uses only the Shared Runner NIFTY/BANKNIFTY spot feed. Quote age is measured from the source tick.</div>
+          <div className={`inline-flex shrink-0 items-center gap-2 rounded-full px-2.5 py-1 text-[10px] font-semibold ${feedLabel === "LIVE" ? "theme-success-bg theme-success" : feedLabel === "MARKET CLOSED" ? "theme-warning-bg theme-warning" : feedLabel === "NO DATA" ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger"}`}><Radio size={12} /> {commonSocketState === "CONNECTED" ? "COMMON NSE/NFO WEBSOCKET CONNECTED" : "COMMON NSE/NFO WEBSOCKET " + commonSocketState} • {feedLabel} • LAST TICK {feedAgeLabel}</div>
         </div>
       </section>
 
       <section aria-label="Market overview">
         <div className="mb-1.5 flex items-center gap-1.5"><Activity size={13} className="theme-accent" /><h2 className="text-xs font-semibold">Market Overview</h2></div>
-        <div className="grid max-w-full grid-cols-2 gap-1.5 sm:grid-cols-3 xl:grid-cols-6">
+        <div className="grid max-w-full grid-cols-2 gap-1.5 sm:grid-cols-2 xl:grid-cols-2">
           {markets.map((symbol) => {
             const quote = indexLtps[symbol];
-            const quoteAvailable = !marketOverviewError && marketDataAge != null && marketDataAge <= 15 && (effectiveMarketSession === "OPEN" ? quote?.status === "LIVE" : effectiveMarketSession === "CLOSED" ? quote?.status === "CLOSED_LAST_CLOSE" : false);
-            const quoteUnavailableReason = marketOverviewError ? "Market API unavailable" : marketDataAge == null || marketDataAge > 15 ? "Market data stale" : effectiveMarketSession === "UNKNOWN" ? "Market session unknown" : effectiveMarketSession === "CLOSED" ? "Last close unavailable" : "No broker quote";
+            const quoteAvailable = quote?.ltp != null && Number.isFinite(quote.ltp) && quote.ltp > 0;
+            const quoteLabel = !overviewCurrent ? "LAST SAMPLE • HEALTH UNKNOWN" : effectiveMarketSession === "OPEN" && quote?.status !== "LIVE" && quoteAvailable ? "LAST KNOWN • NOT LIVE" : quoteHealth(effectiveMarketSession, quote?.age == null || overviewAge == null ? null : quote.age + overviewAge, quoteAvailable);
+            const quoteUnavailableReason = marketOverviewError ? "Market API unavailable" : "No broker quote received";
             const change = quoteAvailable ? quote?.changePercent : null;
-            const positive = change != null && change > 0;
-            const negative = change != null && change < 0;
+            const positive = quoteLabel === "LIVE" && change != null && change > 0;
+            const negative = quoteLabel === "LIVE" && change != null && change < 0;
             return (
                 <Card key={symbol} className="relative min-w-0 overflow-hidden rounded-md p-1 sm:p-1.5">
                   <span className="absolute inset-y-0 left-0 w-1 theme-accent-bg" />
@@ -474,7 +604,7 @@ export default function HomePage() {
                     <div className={"mt-0.5 text-[10px] font-bold sm:text-[11px] " + (positive ? "theme-success" : negative ? "theme-danger" : "theme-muted")}>{change == null ? "No live change" : (change > 0 ? "+" : "") + change.toFixed(2) + "%"}</div>
                     <div className="mt-0.5 break-words text-[9px] theme-subtle">{!quoteAvailable || quote?.previousClose == null ? (quoteAvailable ? "Previous close unavailable" : quoteUnavailableReason) : effectiveMarketSession === "CLOSED" ? "Previous session close (not live): " + quote.previousClose.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "Prev close: " + quote.previousClose.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                     <div className="mt-0.5 flex items-center justify-between gap-1 border-t theme-border pt-0.5 text-[8px] font-semibold theme-muted">
-                      <span>{quoteAvailable ? (effectiveMarketSession === "CLOSED" ? "LAST SESSION CLOSE • NOT LIVE" : "Broker quote returned") : quoteUnavailableReason}</span><span>{quoteAvailable ? (effectiveMarketSession === "CLOSED" ? "NOT LIVE • LAST CLOSE" : "QUOTE RESPONSE") : marketOverviewError ? "API ERROR" : marketDataAge == null || marketDataAge > 15 ? "STALE" : "NO DATA"}</span>
+                      <span>{quoteAvailable ? (quoteLabel) : quoteUnavailableReason}</span><span>{quoteAvailable ? (quoteLabel === "LIVE" && quote?.status === "LIVE" ? "SOURCE VERIFIED" : "NOT LIVE") : marketOverviewError ? "API ERROR" : "NO DATA"}</span>
                     </div>
                   </div>
                 </Card>
@@ -485,95 +615,98 @@ export default function HomePage() {
 
       <div className="mt-4 grid gap-3 xl:grid-cols-[minmax(0,1.35fr)_minmax(280px,0.85fr)]">
         <div className="min-w-0">
-        <section aria-label="System health">
-          <div className="mb-3 rounded-2xl border theme-border theme-surface-2 p-3">
-            <div className="mb-2 text-[10px] font-bold uppercase tracking-wide theme-subtle">Health chain • each stage is independent</div>
-            <div className="grid grid-cols-2 gap-2 xl:grid-cols-4">
-              {[
-                {label:"1. API SERVER",value:apiStatus === "connected" ? "ONLINE" : apiStatus === "degraded" ? "DEGRADED" : apiStatus === "error" ? "UNREACHABLE" : "CHECKING",detail:"HTTP health response",ok:apiStatus === "connected",warn:apiStatus === "degraded"},
-                {label:"2. WEBSOCKET",value:commonSocketState,detail:connectedRequiredGroupCount+"/"+(runtime.requiredSocketGroupCount == null ? "?" : runtime.requiredSocketGroupCount)+" required groups",ok:commonSocketState === "CONNECTED",warn:commonSocketState === "DEGRADED" || commonSocketState === "UNKNOWN"},
-                {label:"3. FEED HEALTH",value:feedLabel,detail:"Sample age: "+feedAgeLabel,ok:effectiveFeedStatus === "live" && !runtimeTelemetryStale,warn:effectiveFeedStatus === "stale" || effectiveFeedStatus === "no-data"},
-                {label:"4. SCANNER OBSERVATION",value:observationAge == null ? "NO DATA" : observationAge <= 5 ? "RECENT" : observationAge <= 10 ? "STALE" : "STALLED",detail:observationAge == null ? "No observation timestamp" : observationAge < 60 ? Math.round(observationAge)+"s ago" : Math.round(observationAge/60)+"m ago",ok:observationAge != null && observationAge <= 5,warn:observationAge != null && observationAge > 5 && observationAge <= 10}
-              ].map((stage) => <div key={stage.label} className="min-w-0 rounded-xl border theme-border px-3 py-2">
-                <div className="text-[9px] font-bold tracking-wide theme-subtle">{stage.label}</div>
-                <div className={"mt-1 break-words text-[11px] font-extrabold "+(stage.ok ? "theme-success" : stage.warn ? "theme-warning" : "theme-danger")}>{stage.value}</div>
-                <div className="mt-1 break-words text-[9px] leading-4 theme-subtle">{stage.detail}</div>
-              </div>)}
-            </div>
-            <p className="mt-2 text-[10px] leading-4 theme-subtle">These stages are not interchangeable. Feed health does not prove executable bid/ask quotes; scanner activity does not prove a profitable signal or order execution.</p>
+        <section aria-label="System health" className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2"><Gauge size={16} className="theme-accent" /><h2 className="text-[15px] font-semibold">System Health</h2></div>
+            <div className="text-right text-[10px] theme-subtle">{operationsSource === "push" ? "Push" : operationsSource === "rest" ? "REST fallback" : "No sample"} • Source sample: {runtimeServerTimestamp ? new Date(runtimeServerTimestamp).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" }) : "unavailable"}</div>
           </div>
-          <div className="mb-3 flex items-center justify-between gap-3"><div className="flex items-center gap-2"><Gauge size={16} className="theme-accent" /><h2 className="text-[15px] font-semibold">System Health</h2></div><div className="text-right text-[10px] theme-subtle">Auto-refreshing • Server sample: {runtimeServerTimestamp ? new Date(runtimeServerTimestamp).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" }) + (runtimeServerTimestampReceivedAt == null ? "" : " • received " + Math.max(0, (Date.now() - runtimeServerTimestampReceivedAt) / 1000).toFixed(1) + "s ago") : "unavailable"}</div></div>
-          <Card className="overflow-hidden rounded-2xl border theme-border theme-surface-2 p-0 shadow-sm">
-            <div className="overflow-x-auto"><table className="w-full border-collapse text-left md:min-w-[1080px]">
-              <thead className="hidden theme-surface md:table-header-group"><tr className="border-b theme-border text-[9px] uppercase tracking-[0.12em] theme-subtle">
-                <th className="px-3 py-3 font-bold">Feed / Scanner</th><th className="px-3 py-3 font-bold">WebSocket / State</th><th className="px-3 py-3 font-bold">Live ticks / updates</th><th className="px-3 py-3 font-bold">TPS</th><th className="px-3 py-3 font-bold">Tick / update age</th><th className="px-3 py-3 font-bold">Data flow</th><th className="px-3 py-3 font-bold">Scanner position</th>
-              </tr></thead><tbody className="block md:table-row-group">
-                {(() => {
-                  const now = Date.now();
-                  const activityAge = (key: string) => runnerLastActivity[key] == null ? null : Math.max(0, (now - runnerLastActivity[key]) / 1000);
-                  const ageText = (age: number | null) => age == null ? "No recent sample" : age < 60 ? Math.round(age) + "s" : Math.round(age / 60) + "m";
-                  const freshness = (age: number | null) => age != null && age <= 10 ? "RECEIVING" : age != null && age <= 15 ? "STALE" : age == null ? "NO DATA" : "STALLED";
-                  const serverDown = apiStatus === "error";
-                  const wsState = commonSocketState;
-                  const overallFlow = serverDown ? "SERVER UNREACHABLE" : runtimeTelemetryStale ? "RUNTIME TELEMETRY UNAVAILABLE" : wsState === "DISCONNECTED" ? "WEBSOCKET DISCONNECTED" : wsState === "DEGRADED" ? "WEBSOCKET DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : wsState === "NO SUBSCRIPTIONS" ? "NO COMMON-FEED SUBSCRIPTIONS" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED • NSE TICKS NOT EXPECTED" : effectiveFeedStatus === "live" ? "LIVE TICKS" : effectiveFeedStatus === "stale" ? "STALE MARKET DATA" : effectiveFeedStatus === "error" ? "FEED HEALTH ERROR" : "NO MARKET DATA";
-                  const runnerState = (running: boolean, age: number | null) => serverDown ? "API UNREACHABLE" : runtimeTelemetryStale ? "TELEMETRY STALE" : wsState === "DISCONNECTED" ? "WEBSOCKET DOWN" : wsState === "DEGRADED" ? "FEED DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET STATUS UNKNOWN" : wsState === "NO SUBSCRIPTIONS" ? "NO FEED SUBSCRIPTIONS" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : !running ? "STOPPED" : age == null ? "NO DATA" : age <= 10 ? "RECEIVING" : age <= 15 ? "STALE" : "STALLED";
-                  const cashAge = activityAge("cashPayloads");
-                  const syntheticAge = activityAge("syntheticPayloads");
-                  const boxAge = activityAge("boxPayloads");
-                  const calendarAge = activityAge("calendarPayloads");
-                  const optionsAge = boxAge != null && calendarAge != null ? Math.min(boxAge, calendarAge) : boxAge ?? calendarAge;
-                  const cashScannerAge = observationAge;
-                  const rows = [
-                    {name:"API SERVER", state:serverDown ? "UNREACHABLE" : apiStatus === "degraded" ? "DEGRADED" : apiStatus === "connected" ? "ONLINE" : "CHECKING", updates:0, age:apiStatus === "connected" || apiStatus === "degraded" ? "Health endpoint responding" : "No response", flow:serverDown ? "SERVER UNREACHABLE" : apiStatus === "degraded" ? "DATABASE / SERVER DEGRADED" : apiStatus === "connected" ? "API + DATABASE HEALTHY" : "CHECKING", position:apiDetail},
-                    {name:"OVERALL COMMON FEED", state:serverDown ? "API UNREACHABLE" : wsState, updates:runtime.ticks, age:feedAgeLabel, flow:overallFlow, position:runtime.activeInstruments.toLocaleString("en-IN")+" active instruments • "+connectedRequiredGroupCount+"/"+(runtime.requiredSocketGroupCount == null ? "?" : runtime.requiredSocketGroupCount)+" required groups • "+runtime.socketGroups+" active sockets • cap "+runtime.maxSocketSessions},
-                    {name:"CASH-FUTURE PAYLOADS", state:serverDown ? "API UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DOWN" : wsState === "DEGRADED" ? "FEED DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET STATUS UNKNOWN" : runtimeTelemetryStale ? "TELEMETRY STALE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : freshness(cashAge), updates:runtime.runners.cash_future?.payloads ?? 0, age:ageText(cashAge), flow:serverDown ? "SERVER UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DISCONNECTED" : wsState === "DEGRADED" ? "WEBSOCKET DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : runtimeTelemetryStale ? "RUNTIME TELEMETRY UNAVAILABLE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED • NSE TICKS NOT EXPECTED" : freshness(cashAge), position:runtime.runners.cash_future?.instruments ? runtime.runners.cash_future.instruments.toLocaleString("en-IN")+" instruments • "+(runtime.runners.cash_future?.payloads ?? 0).toLocaleString("en-IN")+" cumulative payloads" : "No instrument count"},
-                    {name:"OPTIONS DATA", state:serverDown ? "API UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DOWN" : wsState === "DEGRADED" ? "FEED DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET STATUS UNKNOWN" : runtimeTelemetryStale ? "TELEMETRY STALE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : runnerState(Boolean(runtime.runners.box_spread?.running || runtime.runners.calendar_spread?.running), optionsAge), updates:(runtime.runners.box_spread?.payloads ?? 0)+(runtime.runners.calendar_spread?.payloads ?? 0), age:ageText(optionsAge), flow:serverDown ? "SERVER UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DISCONNECTED" : wsState === "DEGRADED" ? "WEBSOCKET DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : runtimeTelemetryStale ? "RUNTIME TELEMETRY UNAVAILABLE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED • NSE TICKS NOT EXPECTED" : freshness(optionsAge), position:"Box + Calendar • cumulative counters alone do not prove fresh data"},
-                    {name:"FUTURES DATA", state:serverDown ? "API UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DOWN" : wsState === "DEGRADED" ? "FEED DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET STATUS UNKNOWN" : runtimeTelemetryStale ? "TELEMETRY STALE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : runnerState(Boolean(runtime.runners.synthetic_arbitrage?.running), syntheticAge), updates:runtime.runners.synthetic_arbitrage?.payloads ?? 0, age:ageText(syntheticAge), flow:serverDown ? "SERVER UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DISCONNECTED" : wsState === "DEGRADED" ? "WEBSOCKET DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : runtimeTelemetryStale ? "RUNTIME TELEMETRY UNAVAILABLE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED • NSE TICKS NOT EXPECTED" : freshness(syntheticAge), position:"Synthetic feed • cumulative counter "+(runtime.runners.synthetic_arbitrage?.payloads ?? 0).toLocaleString("en-IN")},
-                    {name:"CASH-FUTURE SCANNER", state:serverDown ? "API UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DOWN" : wsState === "DEGRADED" ? "FEED DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET STATUS UNKNOWN" : runtimeTelemetryStale ? "TELEMETRY STALE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : !runtime.runners.cash_future?.running ? "STOPPED" : cashScannerAge != null && cashScannerAge <= 5 ? "RECEIVING" : cashScannerAge != null && cashScannerAge <= 10 ? "STALE" : cashScannerAge != null ? "STALLED" : "NO DATA", updates:runtime.runners.cash_future?.updates ?? 0, age:cashScannerAge == null ? "No observation" : ageText(cashScannerAge), flow:serverDown ? "SERVER UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DISCONNECTED" : wsState === "DEGRADED" ? "WEBSOCKET DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : runtimeTelemetryStale ? "RUNTIME TELEMETRY UNAVAILABLE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED • NSE TICKS NOT EXPECTED" : cashScannerAge != null && cashScannerAge <= 5 ? "RECENT SCANNER OBSERVATION" : cashScannerAge != null && cashScannerAge <= 10 ? "STALE SCANNER OBSERVATION" : cashScannerAge != null ? "SCANNER OBSERVATION STALLED" : "NO SCANNER OBSERVATION TIME", position:runtime.runners.cash_future?.detail ?? "UNAVAILABLE"},
-                    {name:"SYNTHETIC ARBITRAGE", state:serverDown ? "API UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DOWN" : wsState === "DEGRADED" ? "FEED DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET STATUS UNKNOWN" : runtimeTelemetryStale ? "TELEMETRY STALE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : runnerState(Boolean(runtime.runners.synthetic_arbitrage?.running), syntheticAge), updates:runtime.runners.synthetic_arbitrage?.updates ?? 0, age:ageText(syntheticAge), flow:serverDown ? "SERVER UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DISCONNECTED" : wsState === "DEGRADED" ? "WEBSOCKET DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : runtimeTelemetryStale ? "RUNTIME TELEMETRY UNAVAILABLE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED • NSE TICKS NOT EXPECTED" : freshness(syntheticAge), position:runtime.runners.synthetic_arbitrage?.detail ?? "UNAVAILABLE"},
-                    {name:"BOX SPREAD SCANNER", state:serverDown ? "API UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DOWN" : wsState === "DEGRADED" ? "FEED DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET STATUS UNKNOWN" : runtimeTelemetryStale ? "TELEMETRY STALE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : runnerState(Boolean(runtime.runners.box_spread?.running), boxAge), updates:runtime.runners.box_spread?.updates ?? 0, age:ageText(boxAge), flow:serverDown ? "SERVER UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DISCONNECTED" : wsState === "DEGRADED" ? "WEBSOCKET DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : runtimeTelemetryStale ? "RUNTIME TELEMETRY UNAVAILABLE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED • NSE TICKS NOT EXPECTED" : freshness(boxAge), position:runtime.runners.box_spread?.detail ?? "UNAVAILABLE"},
-                    {name:"CALENDAR SPREAD SCANNER", state:serverDown ? "API UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DOWN" : wsState === "DEGRADED" ? "FEED DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET STATUS UNKNOWN" : runtimeTelemetryStale ? "TELEMETRY STALE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED" : runnerState(Boolean(runtime.runners.calendar_spread?.running), calendarAge), updates:runtime.runners.calendar_spread?.updates ?? 0, age:ageText(calendarAge), flow:serverDown ? "SERVER UNREACHABLE" : runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : connectedRequiredGroupCount === 0 ? "WEBSOCKET DISCONNECTED" : wsState === "DEGRADED" ? "WEBSOCKET DEGRADED" : wsState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : runtimeTelemetryStale ? "RUNTIME TELEMETRY UNAVAILABLE" : effectiveMarketSession === "UNKNOWN" ? "MARKET SESSION UNKNOWN" : effectiveMarketSession === "CLOSED" ? "NSE MARKET CLOSED • NSE TICKS NOT EXPECTED" : freshness(calendarAge), position:runtime.runners.calendar_spread?.detail ?? "UNAVAILABLE"},
-                  ];
-                  return rows.map((row) => {
-                    const healthy = ["ONLINE","CONNECTED","RECEIVING"].includes(row.state) && ["HTTP HEALTH OK","LIVE TICKS","LIVE OBSERVATION","RECEIVING"].includes(row.flow);
-                    const danger = ["OFFLINE","API UNREACHABLE","WEBSOCKET DOWN","DISCONNECTED","NO DATA","NO RECENT UPDATES","NO RECENT OBSERVATION"].includes(row.state) || /UNREACHABLE|DISCONNECTED|NO DATA|NO RECENT/.test(row.flow);
-                    const tpsKey = row.name === "OVERALL COMMON FEED" ? "commonTicks" : row.name === "CASH MARKET DATA" || row.name === "CASH-FUTURE PAYLOADS" || row.name === "CASH-FUTURE SCANNER" ? "cashPayloads" : row.name === "OPTIONS DATA" ? "boxPayloads" : row.name === "FUTURES DATA" || row.name === "SYNTHETIC ARBITRAGE" ? "syntheticPayloads" : row.name === "CALENDAR SPREAD" ? "calendarPayloads" : null;
-                    const rowTps = tpsKey && Number.isFinite(runnerTps[tpsKey]) ? runnerTps[tpsKey] : null;
-                    const heartbeatKey = tpsKey;
-                    const heartbeatAge = heartbeatKey ? activityAge(heartbeatKey) : null;
-                    const heartbeatActive = heartbeatAge != null && heartbeatAge <= 10;
-                    return <tr key={row.name} className="mb-2 block rounded-xl border theme-border p-2 last:mb-0 md:mb-0 md:table-row md:border-0 md:border-b md:p-0">
-                      <td className="block px-3 py-2 text-[10px] font-bold md:table-cell md:py-3"><span className="mb-1 block text-[9px] font-medium uppercase tracking-wide theme-subtle md:hidden">Feed / Scanner</span>{row.name}{heartbeatKey ? <span title={heartbeatActive ? "Recent payload progress" : "No recent payload progress"} className={"ml-2 inline-block h-2 w-2 rounded-full align-middle " + (heartbeatActive ? "theme-success-bg animate-pulse" : "theme-warning-bg")} /> : null}</td><td className="block px-3 py-2 md:table-cell md:py-3"><span className="mb-1 block text-[9px] font-medium uppercase tracking-wide theme-subtle md:hidden">WebSocket / State</span><span className={"inline-block rounded-full px-2 py-1 text-[9px] font-bold "+(healthy ? "theme-success-bg theme-success" : danger ? "theme-danger-bg theme-danger" : "theme-warning-bg theme-warning")}>{row.state}</span></td>
-                      <td className="block px-3 py-2 text-[11px] font-bold tabular-nums md:table-cell md:py-3"><span className="mb-1 block text-[9px] font-medium uppercase tracking-wide theme-subtle md:hidden">Live ticks / updates</span>{Number(row.updates).toLocaleString("en-IN")}</td><td className="block px-3 py-2 text-[10px] font-bold tabular-nums theme-accent md:table-cell md:py-3"><span className="mb-1 block text-[9px] font-medium uppercase tracking-wide theme-subtle md:hidden">Ticks per second</span>{rowTps == null ? "—" : rowTps.toFixed(1)}</td><td className="block px-3 py-2 text-[10px] font-semibold theme-muted md:table-cell md:py-3"><span className="mb-1 block text-[9px] font-medium uppercase tracking-wide theme-subtle md:hidden">Tick / update age</span>{row.age}</td>
-                      <td className="block px-3 py-2 text-[9px] font-bold md:table-cell md:py-3"><span className="mb-1 block text-[9px] font-medium uppercase tracking-wide theme-subtle md:hidden">Data flow</span><span className={healthy ? "theme-success" : danger ? "theme-danger" : "theme-warning"}>{row.flow}</span></td><td className="block max-w-[360px] px-3 py-2 text-[10px] theme-muted md:table-cell md:py-3"><span className="mb-1 block text-[9px] font-medium uppercase tracking-wide theme-subtle md:hidden">Scanner position</span>{row.position}</td>
-                    </tr>;
-                  });
-                })()}
-              </tbody></table></div>
-          </Card>
-          <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">{[
-            ["Overall live ticks", runtime.ticks.toLocaleString("en-IN")],["Active instruments", runtime.activeInstruments.toLocaleString("en-IN")],
-            ["Connected groups", connectedRequiredGroupCount+"/"+(runtime.requiredSocketGroupCount == null ? "?" : runtime.requiredSocketGroupCount)],["Delivery / normalizer errors", runtime.deliveryErrors+" / "+runtime.normalizerErrors],
-          ].map(([label,value]) => <div key={label} className="rounded-xl border theme-border theme-surface-2 px-3 py-2"><div className="text-[9px] uppercase tracking-wide theme-subtle">{label}</div><div className="mt-1 text-[11px] font-bold">{value}</div></div>)}</div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+            <Card className="min-w-0 rounded-xl border theme-border theme-surface-2 p-3">
+              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">API SERVER</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (apiStatus === "connected" ? "theme-success-bg theme-success" : apiStatus === "error" ? "theme-danger-bg theme-danger" : "theme-warning-bg theme-warning")}>{apiStatus === "connected" ? "ONLINE" : apiStatus === "degraded" ? "DEGRADED" : apiStatus === "error" ? "UNREACHABLE" : "CHECKING"}</span></div>
+              <div className="mt-2 break-words text-[11px] theme-muted">{apiDetail}</div>
+            </Card>
+            <Card className="min-w-0 rounded-xl border theme-border theme-surface-2 p-3">
+              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">SHARED INDEX RUNNER</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (sharedRunnerReady && !sharedRunnerSampleUnavailable && effectiveMarketSession === "OPEN" && feedOperational ? "theme-success-bg theme-success" : sharedRunnerEnabled || sharedRunnerUnavailable || sharedRunnerFetchFailed ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{sharedRunnerStatus}</span></div>
+              <div className="mt-2 break-words text-[11px] theme-muted">{sharedRunner?.runner || "shared-index-market-data"} • {sharedRunner?.initial_option_bootstrap_done ? "Option bootstrap complete" : "Option bootstrap pending"}</div>
+              <div className="mt-1 break-words text-[10px] theme-muted">Core spot + futures: {sharedRunnerSampleUnavailable ? "unknown" : coreMarketDataReady ? "observed (not necessarily fresh)" : "not confirmed"} • {optionCoverageLabel}</div>
+              <div className="mt-1 break-words text-[9px] theme-subtle">Readiness gate: {readinessReason.replace(/_/g, " ")}</div>
+              <div className="mt-1 text-[9px] theme-subtle">Last health sample: {sharedRunnerSampleAge == null ? "Not received" : sharedRunnerSampleAge.toFixed(1) + "s ago"}{sharedRunner?.last_error ? " • Start error: " + String(sharedRunner.last_error).slice(0, 140) : ""}</div>
+            </Card>
+            <Card className="min-w-0 rounded-xl border theme-border theme-surface-2 p-3">
+              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">LIVE TICK ACTIVITY</div><span className="rounded-full px-2 py-1 text-[9px] font-extrabold theme-warning-bg theme-warning">RUNNER COUNTER</span></div>
+              <div className="mt-2 grid grid-cols-3 gap-2">
+                <div><div className="text-[9px] theme-subtle">Accepted total</div><div className="mt-0.5 text-base font-extrabold tabular-nums">{sharedRunnerTickActivity.total.toLocaleString("en-IN")}</div></div>
+                <div><div className="text-[9px] theme-subtle">New ticks</div><div className="mt-0.5 text-base font-extrabold tabular-nums theme-success">{sharedRunnerTickDeltaLabel}</div></div>
+                <div><div className="text-[9px] theme-subtle">Average rate</div><div className="mt-0.5 text-base font-extrabold tabular-nums">{sharedRunnerTickRateLabel}</div></div>
+              </div>
+              <div className="mt-1 text-[9px] theme-subtle">Accepted normalized runner ticks • sampled on dashboard stream • not raw broker frames</div>
+            </Card>
+          </div>
+
+          <div className="rounded-2xl border theme-border theme-surface-2 p-3">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">Three WebSocket Sessions • Individual Transport Health</div><div className="text-[9px] theme-subtle">{sharedSocketIds.length}/3 required groups reported</div></div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {sharedSocketCards.map((socket) => {
+                const good = socket.status === "CONNECTED";
+                const warning = socket.status === "UNKNOWN" || socket.status === "HEALTH UNKNOWN" || socket.status === "STOPPING" || socket.status === "CONNECTING" || socket.status === "NOT ASSIGNED" || socket.status === "DEGRADED";
+                return <div key={socket.label} className="min-w-0 rounded-xl border theme-border p-3">
+                  <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold">{socket.label}</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (good ? "theme-success-bg theme-success" : warning ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{socket.status}</span></div>
+                  <div className="mt-1 text-[9px] theme-subtle">Group: {socket.group}</div>
+                  <div className="mt-2 grid grid-cols-1 gap-2 break-words text-[10px] lg:grid-cols-2"><div><span className="theme-subtle">Heartbeat</span><div className="mt-0.5 font-bold">{socket.heartbeat}</div><span className="theme-subtle">Transport thread</span><div className="mt-0.5 font-bold">{socket.transportThreadAlive == null ? "UNKNOWN" : socket.transportThreadAlive ? "ALIVE" : "DOWN"}</div><span className="theme-subtle">Subscribe response</span><div className="mt-0.5 font-bold">{socket.subscriptionResponse}</div></div><div><span className="theme-subtle">Last pong age</span><div className="mt-0.5 font-bold tabular-nums">{socket.pongAge == null ? "—" : socket.pongAge.toFixed(1) + "s"}</div></div><div><span className="theme-subtle">Subscriptions</span><div className="mt-0.5 font-bold tabular-nums">{socket.subscriptions ?? "—"}</div></div><div><span className="theme-subtle">Reconnects / errors</span><div className="mt-0.5 font-bold tabular-nums">{socket.reconnects} / {socket.errors}</div><span className="theme-subtle">Subscription rejects</span><div className="mt-0.5 font-bold tabular-nums">{socket.subscriptionRejections}</div></div></div>
+                  <div className="mt-2 break-words text-[9px] leading-4 theme-subtle">{socket.consumers}</div>
+                </div>;
+              })}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border theme-border theme-surface-2 p-3">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">Shared Runner Feed Health • Source Identified</div><div className="text-[9px] theme-subtle">Freshness threshold: 5 seconds</div></div>
+            <div className="mb-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {(["NSE", "NFO"] as const).map((exchange) => {
+                const sample = exchangeTickSamples[exchange];
+                const elapsed = sampleAge(Date.now(), sample?.sampledAtMs ?? null);
+                const age = sample?.ageSeconds == null || elapsed == null ? null : sample.ageSeconds + elapsed;
+                const tickMs = sample?.timestampNs == null ? null : sample.timestampNs / 1_000_000;
+                const validTime = tickMs != null && Number.isFinite(tickMs) && tickMs > 0 && tickMs <= Date.now();
+                const status = !feedSessionCurrent ? "HEALTH UNKNOWN" : quoteHealth(effectiveMarketSession, validNumber(age), validTime && age != null);
+                return <div key={exchange} className="min-w-0 rounded-xl border theme-border p-3">
+                  <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold">{exchange} • LAST SOURCE TICK</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (status === "LIVE" ? "theme-success-bg theme-success" : "theme-warning-bg theme-warning")}>{status}</span></div>
+                  <div className="mt-1 text-[10px] tabular-nums theme-muted">{validTime ? new Date(tickMs!).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" }) + " IST" : "Timestamp unavailable"} • age {age == null ? "—" : age.toFixed(1) + "s"}</div>
+                </div>;
+              })}
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+              {sharedFeedCards.map((feed) => {
+                const good = feed.status === "LIVE";
+                const closed = feed.status.includes("CLOSED") || /UNKNOWN|WAITING|PARTIAL/.test(feed.status);
+                const lastSample = feed.status.startsWith("LAST SAMPLE");
+                const detail = "rows" in feed ? feed.rows + "/" + (feed.expected || "?") + " observed • " + (feed.fresh ?? "?") + " fresh at sample • oldest quote age " + (feed.lastTickAge == null ? "—" : feed.lastTickAge.toFixed(1) + "s") : ("price" in feed && feed.price != null ? "LTP " + feed.price.toLocaleString("en-IN", { maximumFractionDigits: 2 }) + " • " : "") + "last tick age " + (feed.age == null ? "—" : feed.age.toFixed(1) + "s");
+                return <div key={feed.label} className="min-w-0 rounded-xl border theme-border p-3">
+                  <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="break-words text-[10px] font-bold">{feed.label}</div><div className="mt-0.5 text-[9px] theme-subtle">{feed.detail}</div></div><span className={"max-w-[55%] break-words rounded-full px-2 py-1 text-[9px] font-extrabold " + (good ? "theme-success-bg theme-success" : closed || lastSample ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{feed.status}</span></div>
+                  <div className="mt-2 text-[10px] font-semibold tabular-nums theme-muted">{detail}</div>{ "ce" in feed && feed.label.includes("OPTIONS") ? <div className="mt-1 text-xs theme-subtle">CE {feed.ce ?? "—"} • PE {feed.pe ?? "—"}</div> : null }
+
+                </div>;
+              })}
+            </div>
+          </div>
+          <p className="px-1 text-[9px] leading-4 theme-subtle">Socket status reports transport and heartbeat only; it does not prove broker authentication or fresh market quotes. Each feed above is labelled by its actual source and contract family. Market-closed periods are not incorrectly treated as expected live ticks.</p>
         </section>
         </div>
-        <aside className="min-w-0 space-y-4" aria-label="Live scanner panel">
-          <section aria-label="Scanner status" className="rounded-2xl border theme-border theme-surface-2 p-4"><div className="mb-3 flex items-center justify-between gap-2"><div className="flex items-center gap-2"><Radio size={16} className="theme-accent" /><h2 className="text-[15px] font-semibold">Scanner Status</h2></div><div className="text-[10px] theme-subtle">{snapshotAge == null ? (snapshot.timestamp ? "Heartbeat timestamp unavailable" : "No dashboard heartbeat yet") : snapshotAge < 10 ? `Heartbeat ${Math.round(snapshotAge)}s ago` : `Heartbeat stale • ${Math.round(snapshotAge)}s ago`} • {observationAgeLabel}</div></div><div className="grid grid-cols-2 gap-2">{scannerStatus.map((item) => <Card key={item.label} className="rounded-xl p-2.5"><div className="text-[10px] font-medium theme-subtle">{item.label}</div><div className="mt-1 text-[11px] font-semibold">{item.value}</div></Card>)}</div></section>
-        <Card className="rounded-2xl border theme-border theme-surface-2 p-4"><div className="mb-3 flex items-center gap-2"><Database size={16} className="theme-accent" /><h2 className="text-[15px] font-semibold">Feed Snapshot</h2></div><div className="grid grid-cols-2 gap-2">{[["Live ticks",runtime.ticks.toLocaleString("en-IN")],["Active instruments",runtime.activeInstruments.toLocaleString("en-IN")],["Socket groups",connectedRequiredGroupCount+"/"+(runtime.requiredSocketGroupCount == null ? "?" : runtime.requiredSocketGroupCount)],["Feed age",feedAgeLabel]].map(([label,value])=><div key={label} className="rounded-xl border theme-border px-3 py-2"><div className="text-[9px] theme-subtle">{label}</div><div className="mt-1 text-[11px] font-bold">{value}</div></div>)}</div></Card>
-        </aside>
+
       </div>
 
       <section aria-label="Error Diagnostics" className="mt-4">
         <Card className="rounded-2xl border theme-border theme-surface-2 p-3">
           <div className="grid grid-cols-[1fr_auto] items-center gap-3">
             <div className="flex min-w-0 items-center gap-3">
-              <span className={diagnosticErrors.length ? "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-danger-bg theme-danger" : "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-success-bg theme-success"}>
+              <span className={diagnosticsFetchFailed || expired(sampleAge(Date.now(), diagnosticsLastSuccessAt), 30) ? "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-warning-bg theme-warning" : diagnosticErrors.length ? "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-danger-bg theme-danger" : "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-success-bg theme-success"}>
                 <TriangleAlert size={18} />
               </span>
               <div className="min-w-0">
                 <div className="text-[13px] font-bold">Error Diagnostics</div>
                 <div className="mt-0.5 text-[10px] theme-subtle">
-                  {diagnosticCount ? `${diagnosticCount.toLocaleString("en-IN")} runtime errors recorded since API process start (not an active-error count)` : "No errors recorded by this endpoint since API process start"}
+                  {diagnosticsLastSuccessAt == null ? "No verified diagnostic sample" : diagnosticCount ? `${diagnosticCount.toLocaleString("en-IN")} latest persisted VPS events • journal + API runtime` : "No persisted VPS error events in the current sample"}{diagnosticsFetchFailed ? " • Collector route unreachable; retaining last sample" : diagnosticsApiReachable === false ? " • API unreachable; VPS log history remains available" : diagnosticsApiReachable === true ? " • API process reachable" : ""}
                 </div>
               </div>
             </div>
@@ -581,96 +714,6 @@ export default function HomePage() {
               View Errors
             </Link>
           </div>
-        </Card>
-      </section>
-      <div className="mt-3 grid gap-3 xl:grid-cols-[1.6fr_1fr]">
-        <section aria-label="Operations" className="rounded-xl border theme-border theme-surface-2 p-3">
-          <div className="mb-3 flex items-center gap-2"><Zap size={15} className="theme-accent" /><h2 className="text-[13px] font-semibold">Operations</h2></div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <Link href="/scanner"><Card className="rounded-lg p-3 transition hover:-translate-y-0.5"><div className="flex gap-2"><Radio size={16} className="theme-success" /><div><div className="text-[11px] font-semibold">Cash Future</div><div className="text-[9px] theme-subtle">Open Cash Future scanner</div></div></div></Card></Link>
-            <Link href="/custom-alert"><Card className="rounded-lg p-3 transition hover:-translate-y-0.5"><div className="flex gap-2"><Bell size={16} className="theme-warning" /><div><div className="text-[11px] font-semibold">Custom Alerts</div><div className="text-[9px] theme-subtle">Manage alerts</div></div></div></Card></Link>
-            <Link href="/history"><Card className="rounded-lg p-3 transition hover:-translate-y-0.5"><div className="flex gap-2"><Clock3 size={16} className="theme-accent" /><div><div className="text-[11px] font-semibold">History</div><div className="text-[9px] theme-subtle">Trade history & logs</div></div></div></Card></Link>
-          </div>
-        </section>
-        <Card className="flex flex-col justify-between gap-3 rounded-xl border theme-border theme-surface-2 p-3 sm:flex-row sm:items-center xl:flex-col xl:items-start">
-          <div className="flex min-w-0 items-start gap-3"><Database size={16} className="mt-0.5 shrink-0 theme-accent" /><div><div className="text-[12px] font-semibold">Market Data Architecture</div><div className="mt-1 text-[10px] leading-4 theme-subtle">Shared live market data feeds the independent scanners. This dashboard displays API-reported feed and scanner health.</div></div></div>
-          <button type="button" onClick={() => setConnectionsOpen(true)} className="shrink-0 rounded-lg theme-accent-bg px-3 py-2 text-[10px] font-bold theme-accent">View Connections →</button>
-        </Card>
-      </div>
-      {connectionsOpen ? (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="connections-title" onMouseDown={(event) => { if (event.target === event.currentTarget) setConnectionsOpen(false); }}>
-          <Card className="w-full max-w-xl rounded-2xl border theme-border theme-surface-2 p-5 shadow-2xl">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <div id="connections-title" className="text-[14px] font-bold">Connections</div>
-                <div className="mt-1 text-[10px] theme-subtle">Current frontend connection state</div>
-              </div>
-              <button type="button" onClick={() => setConnectionsOpen(false)} className="rounded-lg px-2 py-1 text-xs theme-muted" aria-label="Close connections">✕</button>
-            </div>
-            <div className="mt-4 grid gap-2 sm:grid-cols-2">
-              {[
-                ["FastAPI", apiLabel + " • " + apiDetail],
-                ["Dashboard WebSocket", wsLabel],
-                ["Common Market Data Feed", feedLabel],
-                ["Ticks Received (session)", runtime.ticks.toLocaleString("en-IN")],
-                ["Tick Counter", runtime.runtimeStartedAt ? `Session • ${tickRuntimeLabel}` : "—"],
-                ["Cash Future Runner", runtime.runners.cash_future?.detail ?? "UNAVAILABLE"],
-                ["Synthetic Future Runner", runtime.runners.synthetic_arbitrage?.detail ?? "UNAVAILABLE"],
-                ["Box Spread Runner", runtime.runners.box_spread?.detail ?? "UNAVAILABLE"],
-                ["Calendar Spread Runner", runtime.runners.calendar_spread?.detail ?? "UNAVAILABLE"],
-                ["Broker Orders", "OFF"],
-                ["Common Feed Instruments", runtime.activeInstruments.toLocaleString("en-IN")],
-                ["Socket Groups", connectedRequiredGroupCount + "/" + (runtime.requiredSocketGroupCount == null ? "?" : runtime.requiredSocketGroupCount) + " required • " + runtime.socketGroups + " active • cap " + runtime.maxSocketSessions],
-                ["Runtime Telemetry", runtimeTelemetryStale ? "STALE / UNAVAILABLE" : "FRESH"],
-                ["Diagnostics Endpoint", diagnosticsFetchFailed ? "REQUEST FAILED" : diagnosticsLastSuccessAt == null ? "NOT CHECKED" : Date.now() - diagnosticsLastSuccessAt > 8000 ? "STALE" : "RESPONDING"],
-                ["Disconnected Groups", [...runtime.disconnectedGroups, ...runtime.missingSocketGroups].filter((value, index, values) => values.indexOf(value) === index).join(", ") || "None reported"],
-                ["Last Connect Failure", runtime.lastConnectFailure ? String(runtime.lastConnectFailure.error ?? runtime.lastConnectFailure.error_type ?? JSON.stringify(runtime.lastConnectFailure)) : "None reported"],
-                ["Last Socket Failure", runtime.lastSocketFailure ? String(runtime.lastSocketFailure.reason ?? JSON.stringify(runtime.lastSocketFailure)) : "None reported"],
-                ["Retired Transports", String(runtime.retiredTransportCount)],
-                ["Broker Cooldown", `${Math.ceil(runtime.brokerCooldownRemaining)}s remaining`],
-                ["Recovery Pending Groups", runtime.failureRecoveryGroups.join(", ") || "None"],
-                ["Transport Close Timeout Groups", runtime.transportCloseTimedOutGroups.join(", ") || "None"],
-                ["Socket Health by Group", Object.entries(runtime.socketHealthByGroup).map(([group, health]) => `${group}: ${health.connected ? "connected" : health.connecting ? "connecting" : "disconnected"}${health.last_error ? " • " + health.last_error : ""}`).join(" | ") || "No socket details returned"],
-                ["Dashboard Snapshot Age", dashboardMessageAge == null ? "No snapshot received" : Math.round(dashboardMessageAge) + "s"],
-                ["Last Feed Tick Age", feedAgeLabel],
-                ["Delivery / Normalizer Errors", runtime.deliveryErrors + " / " + runtime.normalizerErrors],
-                ["NSE Session", effectiveMarketSession],
-                ["MCX Session", effectiveMcxSession],
-              ].map(([name, value]) => (
-                <div key={name} className="flex items-center justify-between rounded-xl border theme-border theme-surface-2 px-3 py-2.5">
-                  <span className="text-[11px] theme-muted">{name}</span>
-                  <span className="text-[10px] font-bold theme-accent">{value}</span>
-                </div>
-              ))}
-            </div>
-            <div className="mt-4 rounded-xl border theme-border theme-surface-2 p-3">
-              <div className="text-[10px] font-bold uppercase tracking-wide">Runtime Errors Recorded Since API Process Start</div>
-              {diagnosticsLastSuccessAt == null ? <div className="mt-2 text-[10px] theme-warning">Diagnostics have not returned a successful sample yet.</div> : diagnosticsFetchFailed && Date.now() - diagnosticsLastSuccessAt > 8000 ? <div className="mt-2 text-[10px] theme-danger">Diagnostics endpoint unavailable. Previous error records are retained and may be stale.</div> : diagnosticErrors.length === 0 ? <div className="mt-2 text-[10px] theme-muted">No error records in the latest successful sample. This does not prove zero active faults.</div> : (
-                <div className="mt-2 max-h-48 space-y-2 overflow-auto">
-                  {diagnosticErrors.map((error) => (
-                    <div key={error.id} className="rounded-lg border theme-border px-2.5 py-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[10px] font-bold">{error.component} • {error.severity}</span>
-                        <span className="text-[9px] theme-subtle">{new Date(error.time).toLocaleString("en-IN")}</span>
-                      </div>
-                      <div className="mt-1 text-[10px]">{error.message}</div>
-                      <div className="mt-1 text-[9px] theme-subtle">{[error.error_type && "Type: " + error.error_type, error.endpoint && "Endpoint: " + error.endpoint, error.status_code && "HTTP: " + error.status_code].filter(Boolean).join(" • ")}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-            <div className="mt-4 rounded-xl border theme-border theme-accent-bg p-3"><div className="text-[10px] font-bold uppercase tracking-wide theme-accent">Common Feed Diagnostics • Session Counters</div><div className="mt-2 grid grid-cols-2 gap-2 text-[10px] sm:grid-cols-4"><span>Consumers: <b>{runtime.consumers.length}</b></span><span>Delivery errors: <b>{runtime.deliveryErrors}</b></span><span>Normalizer errors: <b>{runtime.normalizerErrors}</b></span><span>Market: <b>{effectiveMarketSession}</b></span></div></div><div className="mt-4 flex justify-end">
-              <Link href="/scanner" onClick={() => setConnectionsOpen(false)} className="rounded-xl theme-accent-bg px-3 py-2 text-[11px] font-bold theme-accent">Open Scanner</Link>
-            </div>
-          </Card>
-        </div>
-      ) : null}
-      <section aria-label="Order pipeline" className="mt-5">
-        <Card className="rounded-2xl border theme-border theme-surface-2 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><Activity size={16} className="theme-accent" /><h2 className="text-[15px] font-semibold">Order Pipeline</h2></div><span className="rounded-full px-2 py-1 text-[9px] font-bold theme-warning-bg theme-warning">LIVE ORDERS OFF</span></div>
-          <div className="mt-3 grid gap-3 sm:grid-cols-3"><div className="rounded-xl border theme-border p-3"><div className="text-[9px] uppercase tracking-wide theme-subtle">Broker connection</div><div className="mt-1 text-sm font-bold">{apiStatus === "error" ? "API UNAVAILABLE" : "NOT VERIFIED HERE"}</div></div><div className="rounded-xl border theme-border p-3"><div className="text-[9px] uppercase tracking-wide theme-subtle">Available margin</div><div className="mt-1 text-sm font-bold">NOT EXPOSED</div><div className="mt-1 text-[10px] theme-muted">No verified dashboard margin endpoint</div></div><div className="rounded-xl border theme-border p-3"><div className="text-[9px] uppercase tracking-wide theme-subtle">Last 3 orders</div><div className="mt-1 text-sm font-bold">UNAVAILABLE</div><div className="mt-1 text-[10px] theme-muted">No verified order-history endpoint</div></div></div>
-          <div className="mt-3 text-[10px] theme-muted">Order states and margin are intentionally not fabricated. Connect verified broker order/funds APIs before showing FILLED, REJECTED, PENDING or margin values.</div>
         </Card>
       </section>
       {liveFeedAlerts.length ? <div role="status" aria-live="polite" className="fixed bottom-[calc(env(safe-area-inset-bottom)+6rem)] right-3 z-50 max-h-[calc(100dvh-8rem-env(safe-area-inset-bottom))] w-[min(92vw,360px)] overflow-y-auto overscroll-contain rounded-xl border theme-warning-bg p-3 shadow-xl sm:bottom-[calc(env(safe-area-inset-bottom)+1rem)] sm:right-4 sm:max-h-[calc(100dvh-2rem-env(safe-area-inset-bottom))]"><div className="mb-2 flex items-center justify-between gap-2 text-[10px] font-bold uppercase"><span><TriangleAlert size={13} className="mr-1 inline" />Live feed alerts</span><div className="flex items-center gap-2"><span>{liveFeedAlerts.length} recent • auto-hide 8s</span><button type="button" aria-label="Dismiss live feed alerts" title="Close alerts" onClick={() => setDismissedAlertIds((current) => Array.from(new Set([...current, ...liveFeedAlerts.map((e) => String(e.id))])).slice(-100))} className="inline-flex h-9 w-9 shrink-0 touch-manipulation items-center justify-center rounded-full border theme-border text-xl font-bold leading-none theme-text hover:theme-surface active:scale-95" style={{ WebkitTapHighlightColor: "transparent" }}>×</button></div></div>{liveFeedAlerts.map((e) => <div key={e.id} className="border-t theme-border py-2"><div className="text-[10px] font-bold">{e.component} • {e.severity}</div><div className="mt-1 text-[11px]">{e.message}</div><div className="mt-1 text-[9px] theme-subtle">{e.time ? new Date(e.time).toLocaleTimeString("en-IN") : "Time unavailable"}</div></div>)}</div> : null}

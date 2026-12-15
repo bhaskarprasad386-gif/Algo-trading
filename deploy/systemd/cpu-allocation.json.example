@@ -1,0 +1,8 @@
+{
+  "total_bps": 5000,
+  "workers": {
+    "replay-a": {"floor_bps": 1000, "ceiling_bps": 2500, "weight": 1},
+    "replay-b": {"floor_bps": 1000, "ceiling_bps": 2500, "weight": 1},
+    "api": {"floor_bps": 1000, "ceiling_bps": 2000, "weight": 1}
+  }
+}
