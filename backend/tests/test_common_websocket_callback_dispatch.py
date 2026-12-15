@@ -25,7 +25,7 @@ def test_callback_dispatch_is_synchronous_by_default():
     socket = _Socket()
     _install_current(manager, group, socket)
     seen = []
-    manager._on_data = lambda got_group, payload, generation: seen.append(
+    manager._on_data = lambda got_group, payload, generation, _ingress: seen.append(
         (got_group, payload, generation)
     )
 
@@ -46,7 +46,7 @@ def test_opt_in_callback_dispatch_runs_manager_delivery_on_shard_worker():
     caller_thread = get_ident()
     seen = []
 
-    def on_data(got_group, payload, generation):
+    def on_data(got_group, payload, generation, _ingress):
         seen.append((got_group, payload, generation, get_ident()))
         delivered.set()
 
@@ -73,7 +73,7 @@ def test_callback_queue_overflow_requests_only_current_shard_recovery_off_transp
     recovery_called = Event()
     recovery_threads = []
 
-    def blocked_on_data(_group, _payload, _generation):
+    def blocked_on_data(_group, _payload, _generation, _ingress):
         entered.set()
         release.wait(2.0)
 
@@ -116,19 +116,27 @@ def test_retiring_adapter_does_not_join_worker_while_manager_lock_is_held():
     socket = _Socket()
     _install_current(manager, group, socket)
     manager._install_callback_adapter(group, 1)
-    adapter = manager._callback_adapters[group][1]
 
-    started = monotonic()
+    stop_started = Event()
+    allow_stop_to_finish = Event()
+    stop_finished = Event()
+
+    def blocked_stop(_adapter, _group, _generation):
+        stop_started.set()
+        allow_stop_to_finish.wait(2.0)
+        stop_finished.set()
+
+    manager._stop_retired_callback_adapter = blocked_stop
     with manager._lock:
         manager._retire_callback_adapter_locked(group)
-    elapsed = monotonic() - started
+        assert stop_started.wait(1.0)
+        # The retirement worker is deliberately blocked. If retirement joined
+        # it while holding the manager lock, this assertion would never pass.
+        assert not stop_finished.is_set()
 
-    assert elapsed < 0.2
     assert group not in manager._callback_adapters
-    deadline = monotonic() + 1.0
-    while not adapter.snapshot()["closed"] and monotonic() < deadline:
-        sleep(0.01)
-    assert adapter.snapshot()["closed"] is True
+    allow_stop_to_finish.set()
+    assert stop_finished.wait(1.0)
     manager.close()
 
 def test_callback_dispatch_configuration_rejects_truthy_non_boolean_values():
@@ -239,7 +247,7 @@ def test_manager_shutdown_uses_tracked_close_and_preserves_socket_group():
             "group": group,
             "generation": None,
             "reason": "manager_shutdown",
-            "timeout": 2.0,
+            "timeout": 0.1,
         },
     )]
 
@@ -389,19 +397,35 @@ def test_coalesced_callback_reconcile_failure_keeps_pending_group_for_supervisor
 
 class _StopAfterRecovery:
     def __init__(self):
-        self.calls = 0
         self.stopped = False
     def set(self):
         self.stopped = True
     def is_set(self):
         return self.stopped
+
+
+class _WakeAfterOneSupervisorPass:
+    def __init__(self, stop_event):
+        self.calls = 0
+        self.stop_event = stop_event
+    def set(self):
+        # Closing the manager must also release the supervisor test loop.
+        self.stop_event.set()
+    def clear(self):
+        # The supervisor clears its wakeup signal before each wait.
+        pass
     def wait(self, _timeout):
         self.calls += 1
-        return self.stopped or self.calls > 1
+        # First wait permits one complete pass; second wait stops the loop.
+        if self.calls > 1:
+            self.stop_event.set()
+        return False
 
 
 def _run_one_recovery_supervisor_iteration(manager):
-    manager._recovery_stop = _StopAfterRecovery()
+    stop_after_pass = _StopAfterRecovery()
+    manager._recovery_stop = stop_after_pass
+    manager._recovery_wakeup = _WakeAfterOneSupervisorPass(stop_after_pass)
     manager._recovery_interval_seconds = 0.01
     manager._recovery_backoff_max_seconds = 0.05
     manager.registry.subscriptions = lambda: [object()]
@@ -414,6 +438,7 @@ def test_supervisor_reconciles_pending_coalesced_failures_before_clearing():
     manager = CommonWebSocketManager()
     group = SocketGroup(mode=1, shard=2)
     manager._failure_recovery_pending_groups.add(group)
+    manager._failure_recovery_pending_versions[group] = 1
     reconciles = []
     manager._reconcile = lambda: reconciles.append("full-registry")
     _run_one_recovery_supervisor_iteration(manager)
@@ -426,9 +451,171 @@ def test_supervisor_keeps_pending_failures_when_reconcile_raises():
     manager = CommonWebSocketManager()
     group = SocketGroup(mode=1, shard=3)
     manager._failure_recovery_pending_groups.add(group)
+    manager._failure_recovery_pending_versions[group] = 1
     manager._reconcile = lambda: (_ for _ in ()).throw(RuntimeError("reconcile failed"))
     _run_one_recovery_supervisor_iteration(manager)
     state = manager.snapshot()
     assert state["failure_recovery_pending_groups"] == ["1:3"]
     assert state["recovery_backoff_errors"] == 1
     manager.close()
+
+
+
+def test_supervisor_does_not_acknowledge_same_group_failure_arriving_during_reconcile():
+    manager = CommonWebSocketManager()
+    group = SocketGroup(mode=1, shard=4)
+    manager._failure_recovery_pending_groups.add(group)
+    manager._failure_recovery_pending_versions[group] = 1
+    reconciles = []
+
+    def reconcile_with_new_failure():
+        reconciles.append(1)
+        if len(reconciles) == 1:
+            # A second transport generation fails while this pass is reconciling.
+            # The snapshot from the beginning of the pass must not acknowledge it.
+            with manager._lock:
+                manager._failure_recovery_pending_versions[group] = 2
+                manager._failure_recovery_pending_groups.add(group)
+
+    manager._reconcile = reconcile_with_new_failure
+    _run_one_recovery_supervisor_iteration(manager)
+
+    state = manager.snapshot()
+    assert reconciles == [1]
+    assert state["failure_recovery_pending_groups"] == ["1:4"]
+    assert manager._failure_recovery_pending_versions[group] == 2
+    manager.close()
+
+
+
+def test_coalesced_reconcile_does_not_acknowledge_newer_same_group_failure():
+    manager = CommonWebSocketManager(socket_factory=lambda: _Socket())
+    primary = SocketGroup(mode=1, shard=0)
+    failed = SocketGroup(mode=1, shard=1)
+    primary_socket, failed_socket = _Socket(), _Socket()
+    _install_current(manager, primary, primary_socket, generation=61)
+    _install_current(manager, failed, failed_socket, generation=62)
+
+    close_callbacks = []
+    manager._close_socket_tracked = lambda _socket, **kwargs: close_callbacks.append(kwargs["on_finished"])
+    manager.recover_disconnected = lambda **_kwargs: 0
+    reconcile_calls = []
+
+    def reconcile():
+        reconcile_calls.append(True)
+        if len(reconcile_calls) == 2:
+            # A new socket generation fails on the same shard while this
+            # coalesced completion is reconciling. Its newer version must live.
+            with manager._lock:
+                manager._failure_recovery_pending_versions[failed] = 2
+                manager._failure_recovery_pending_groups.add(failed)
+
+    manager._reconcile = reconcile
+    manager._schedule_socket_failure_recovery(primary, primary_socket, 61, "primary")
+    deadline = monotonic() + 1.0
+    while len(close_callbacks) < 1 and monotonic() < deadline:
+        sleep(0.005)
+    assert len(close_callbacks) == 1
+
+    manager._schedule_socket_failure_recovery(failed, failed_socket, 62, "coalesced")
+    assert len(close_callbacks) == 2
+    assert manager._failure_recovery_pending_versions[failed] == 1
+
+    close_callbacks[0]()
+    close_callbacks[1]()
+
+    state = manager.snapshot()
+    assert reconcile_calls == [True, True]
+    assert state["failure_recovery_pending_groups"] == ["1:1"]
+    assert manager._failure_recovery_pending_versions[failed] == 2
+    manager.close()
+
+
+def test_async_sdk_arrival_is_visible_while_callback_is_blocked():
+    manager = CommonWebSocketManager(async_callback_dispatch=True, callback_dispatch_capacity=8)
+    group = SocketGroup(mode=3, shard=0)
+    peer = SocketGroup(mode=3, shard=1)
+    socket, peer_socket = _Socket(), _Socket()
+    _install_current(manager, group, socket, generation=7)
+    _install_current(manager, peer, peer_socket, generation=9)
+    manager._socket_tokens[group] = {(1, "123"), (2, "456")}
+    manager._socket_tokens[peer] = {(1, "789")}
+    entered, release, peer_delivered = Event(), Event(), Event()
+
+    def blocked_delivery(got_group, _payload, _generation, _ingress):
+        if got_group == group:
+            entered.set()
+            release.wait(5.0)
+        else:
+            peer_delivered.set()
+
+    manager._on_data = blocked_delivery
+    manager._install_callback_adapter(group, 7)
+    manager._install_callback_adapter(peer, 9)
+    try:
+        before = monotonic()
+        manager._dispatch_transport_data(group, socket, {"token": "123", "exchange_type": 1}, 7)
+        assert entered.wait(1.0)
+        # Second exchange arrives while the callback worker is still occupied.
+        manager._dispatch_transport_data(group, socket, {"token": "456", "exchangeType": 2}, 7)
+        manager._dispatch_transport_data(peer, peer_socket, {"token": "789", "exchange_type": 1}, 9)
+        assert peer_delivered.wait(1.0)
+        with manager._lock:
+            assert manager._transport_activity_locked(group, 1, 0.0) >= before
+            assert manager._transport_activity_locked(group, 2, 0.0) >= before
+            assert manager._transport_activity_locked(peer, 1, 0.0) >= before
+            assert group not in manager._last_raw_frame_at_by_group
+            previous = manager._transport_activity_locked(group, 1, 0.0)
+        # Invalid and foreign tokens cannot refresh a required exchange.
+        manager._dispatch_transport_data(group, socket, {"token": "unknown", "exchange_type": 1}, 7)
+        manager._dispatch_transport_data(group, socket, {"token": "123", "exchange_type": True}, 7)
+        manager._dispatch_transport_data(group, _Socket(), {"token": "123", "exchange_type": 1}, 7)
+        with manager._lock:
+            assert manager._transport_activity_locked(group, 1, 0.0) == previous
+            # Generation rollover cannot inherit ingress from the old socket.
+            manager._socket_generation[group] = 8
+            assert manager._transport_activity_locked(group, 1, 123.0) == 123.0
+            assert manager._transport_activity_locked(group, None, 123.0) == 123.0
+            assert manager._transport_activity_locked(peer, 1, 0.0) >= before
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_coalesced_close_scheduling_failure_retains_owned_transport_for_retry():
+    manager = CommonWebSocketManager(socket_factory=lambda: _Socket())
+    first, second = SocketGroup(mode=1, shard=0), SocketGroup(mode=1, shard=1)
+    first_socket, second_socket = _Socket(), _Socket()
+    _install_current(manager, first, first_socket, generation=91)
+    _install_current(manager, second, second_socket, generation=92)
+    callbacks = {}
+    manager._reconcile = lambda: None
+    manager.recover_disconnected = lambda **_kwargs: 0
+
+    def schedule_close(_socket, **kwargs):
+        if kwargs["group"] == second and kwargs["reason"] == "coalesced_failure_callback":
+            raise RuntimeError("injected close scheduler failure")
+        callbacks[kwargs["group"]] = kwargs["on_finished"]
+
+    manager._close_socket_tracked = schedule_close
+    try:
+        manager._schedule_socket_failure_recovery(first, first_socket, 91, "primary")
+        deadline = monotonic() + 1.0
+        while first not in callbacks and monotonic() < deadline:
+            sleep(.01)
+        assert first in callbacks
+        manager._schedule_socket_failure_recovery(second, second_socket, 92, "coalesced")
+        with manager._lock:
+            pending = manager._failure_recovery_pending_transports[second]
+            assert pending["socket"] is second_socket
+            assert pending["close_scheduled"] is False
+            assert manager._broker_session_occupancy_locked() == 2
+        manager._retry_pending_failure_transport_closes()
+        assert second in callbacks
+        callbacks[first]()
+        assert second in manager._failure_recovery_pending_groups
+        callbacks[second]()
+        assert not manager._failure_recovery_pending_transports
+        assert not manager._failure_recovery_pending_groups
+    finally:
+        manager.close()

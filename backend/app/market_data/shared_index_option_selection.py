@@ -6,18 +6,50 @@ windows. It is data-only and deliberately does not create broker connections.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
+from functools import lru_cache
 from typing import Any, Iterable
+
+
+_MONTH_NUMBERS = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
+
+@lru_cache(maxsize=512)
+def _parse_expiry_text(text: str) -> date:
+    """Parse normalized master expiries without the process-global _strptime lock."""
+    if len(text) == 10 and text[4] == "-":
+        return date.fromisoformat(text)
+
+    for year_width in (4, 2):
+        if len(text) < year_width + 4:
+            continue
+        day_text = text[: -(year_width + 3)]
+        month_text = text[-(year_width + 3) : -year_width]
+        year_text = text[-year_width:]
+        if (
+            len(day_text) in {1, 2}
+            and day_text.isdigit()
+            and month_text in _MONTH_NUMBERS
+            and year_text.isdigit()
+        ):
+            year = int(year_text)
+            if year_width == 2:
+                # Match datetime.strptime("%y")'s documented 1969/2068 pivot.
+                year += 2000 if year <= 68 else 1900
+            return date(year, _MONTH_NUMBERS[month_text], int(day_text))
+
+    raise ValueError("unsupported expiry format")
 
 
 def _parse_expiry(value: object) -> date:
     text = str(value or "").strip().upper()
-    for fmt in ("%d%b%Y", "%d%b%y", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).date()
-        except ValueError:
-            continue
-    raise ValueError(f"invalid expiry: {value!r}")
+    try:
+        return _parse_expiry_text(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid expiry: {value!r}") from exc
 
 
 def _strike(value: object) -> float:
@@ -57,9 +89,12 @@ class IndexOptionSelection:
         return tuple(sorted({c.strike for c in self.contracts}))
 
 
+LOCKED_OPTION_STRIKE_COUNTS = {"NIFTY": 13, "BANKNIFTY": 11}
+LOCKED_OPTION_CONTRACT_COUNTS = {name: count * 2 for name, count in LOCKED_OPTION_STRIKE_COUNTS.items()}
+
 _LOCKED_UNIVERSE = {
-    "NIFTY": {"expiry_type": "WEEKLY", "radius": 6},
-    "BANKNIFTY": {"expiry_type": "MONTHLY", "radius": 5},
+    "NIFTY": {"expiry_type": "WEEKLY", "radius": (LOCKED_OPTION_STRIKE_COUNTS["NIFTY"] - 1) // 2},
+    "BANKNIFTY": {"expiry_type": "MONTHLY", "radius": (LOCKED_OPTION_STRIKE_COUNTS["BANKNIFTY"] - 1) // 2},
 }
 
 
@@ -73,7 +108,7 @@ def select_locked_index_options(
     """Select a complete symmetric strike window; reject partial chains.
 
     Caller supplies the already-classified expiry. Expiry matching is by calendar
-    date. ATM is the closest *listed* strike; ties resolve to the lower strike.
+    date. ATM is the closest *listed* strike; ties resolve to the upper strike, matching the IV scanner.
     """
     symbol = str(underlying).strip().upper()
     if symbol not in _LOCKED_UNIVERSE:
@@ -123,7 +158,7 @@ def select_locked_index_options(
         raise LookupError(
             f"{symbol} {target_expiry}: insufficient listed strikes for ATM +/-{radius}"
         )
-    atm_index = min(range(len(strikes)), key=lambda index: (abs(strikes[index] - price), strikes[index]))
+    atm_index = min(range(len(strikes)), key=lambda index: (abs(strikes[index] - price), -strikes[index]))
     start, stop = atm_index - radius, atm_index + radius + 1
     if start < 0 or stop > len(strikes):
         raise LookupError(f"{symbol} {target_expiry}: complete symmetric ATM window unavailable")
@@ -169,6 +204,8 @@ def select_locked_index_options(
 
 
 __all__ = [
+    "LOCKED_OPTION_STRIKE_COUNTS",
+    "LOCKED_OPTION_CONTRACT_COUNTS",
     "IndexOptionContract",
     "IndexOptionSelection",
     "select_locked_index_options",

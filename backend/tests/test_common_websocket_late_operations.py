@@ -56,8 +56,12 @@ def test_late_broker_operation_completion_triggers_registry_reconcile():
         assert manager._has_pending_socket_operation_locked(group)
         assert not manager._has_pending_socket_operation_locked(SocketGroup(mode=1, shard=1))
 
+    # Production subscribe starts the supervisor. This isolated helper test
+    # installs sockets directly, so explicitly start the real supervisor.
+    manager._broker_cooldown_remaining = lambda: 0.0
+    manager._ensure_recovery_supervisor()
     release_operation.set()
-    assert reconciled.wait(1.0), "late worker completion should promptly trigger reconciliation"
+    assert reconciled.wait(2.0), "late worker completion should promptly trigger supervisor reconciliation"
     deadline = monotonic() + 1.0
     while manager.snapshot()["socket_operation_worker_count"] and monotonic() < deadline:
         sleep(0.01)
@@ -110,8 +114,16 @@ def test_timeout_wait_completion_race_still_reconciles(monkeypatch):
             operation_name="subscribe",
         )
 
-    assert reconcile_called.is_set(), "timeout/completion race must not miss reconcile"
+    # The boundary caller must invalidate the socket before handing off
+    # recovery; a recursive reconcile inside the operation is unsafe.
+    assert not reconcile_called.is_set()
+    assert group not in manager._sockets
     assert manager.snapshot()["socket_operation_worker_count"] == 0
+    with manager._lock:
+        assert group in manager._late_operation_reconcile_pending
+    manager._broker_cooldown_remaining = lambda: 0.0
+    manager._ensure_recovery_supervisor()
+    assert reconcile_called.wait(2.0), "timeout/completion race must reach the supervisor"
     manager.close()
 
 
@@ -273,15 +285,27 @@ def test_timeout_completion_race_does_not_reconcile_if_shutdown_wins(monkeypatch
 
 class _StopAfterOneSupervisorPass:
     def __init__(self):
-        self.calls = 0
         self.stopped = False
     def set(self):
         self.stopped = True
     def is_set(self):
         return self.stopped
+
+
+class _WakeAfterOneSupervisorPass:
+    def __init__(self, stop_event):
+        self.calls = 0
+        self.stop_event = stop_event
+    def set(self):
+        # Closing the manager must also release the supervisor test loop.
+        self.stop_event.set()
+    def clear(self):
+        pass
     def wait(self, _timeout):
         self.calls += 1
-        return self.stopped or self.calls > 1
+        if self.calls > 1:
+            self.stop_event.set()
+        return False
 
 
 
@@ -291,6 +315,7 @@ def test_supervisor_acknowledges_only_pending_groups_from_reconcile_snapshot():
     concurrent_failure_group = SocketGroup(mode=1, shard=1)
     with manager._lock:
         manager._failure_recovery_pending_groups.add(reconciled_group)
+        manager._failure_recovery_pending_versions[reconciled_group] = 1
 
 
 
@@ -303,11 +328,14 @@ def test_supervisor_acknowledges_only_pending_groups_from_reconcile_snapshot():
         reconcile_entered.set()
         with manager._lock:
             manager._failure_recovery_pending_groups.add(concurrent_failure_group)
+            manager._failure_recovery_pending_versions[concurrent_failure_group] = 1
         concurrent_failure_added.set()
 
 
 
-    manager._recovery_stop = _StopAfterOneSupervisorPass()
+    stop_after_pass = _StopAfterOneSupervisorPass()
+    manager._recovery_stop = stop_after_pass
+    manager._recovery_wakeup = _WakeAfterOneSupervisorPass(stop_after_pass)
     manager._recovery_interval_seconds = 0.01
     manager._recovery_backoff_max_seconds = 0.05
     manager.registry.subscriptions = lambda: [object()]
@@ -326,3 +354,91 @@ def test_supervisor_acknowledges_only_pending_groups_from_reconcile_snapshot():
         )
     finally:
         manager.close()
+
+def test_late_connect_success_after_retirement_watcher_cleanup_does_not_close_twice():
+    manager = CommonWebSocketManager(socket_factory=lambda: _Socket())
+    group = SocketGroup(mode=1, shard=0)
+    socket = _Socket()
+    socket.close_calls = 0
+    original_close = socket.close
+
+    def counted_close():
+        socket.close_calls += 1
+        original_close()
+
+    socket.close = counted_close
+    generation = 9
+    with manager._lock:
+        manager._connect_pending_generation[group] = generation
+
+    first_completion = Event()
+    manager._close_socket_tracked(
+        socket, group=group, generation=generation,
+        reason="recovery_retirement", on_finished=first_completion.set, timeout=0.1,
+    )
+    deadline = monotonic() + 1.0
+    while manager.snapshot()["retired_transport_count"] and monotonic() < deadline:
+        sleep(0.01)
+    assert first_completion.wait(0.5)
+    assert manager.snapshot()["retired_transport_count"] == 0
+    assert socket.close_calls == 1
+
+    second_completion = Event()
+    duplicate_worker = manager._close_socket_tracked(
+        socket, group=group, generation=generation,
+        reason="late_connect_success", on_finished=second_completion.set, timeout=0.1,
+    )
+    assert not duplicate_worker.is_alive()
+    assert socket.close_calls == 1
+    assert not second_completion.is_set()
+    with manager._lock:
+        manager._connect_pending_generation.pop(group, None)
+        manager._connect_retirement_claims.discard((group, generation))
+    manager.close()
+
+
+def test_concurrent_retirement_claims_close_pending_connect_generation_once():
+    manager = CommonWebSocketManager(socket_factory=lambda: _Socket())
+    group = SocketGroup(mode=1, shard=0)
+    socket = _Socket()
+    socket.close_calls = 0
+    original_close = socket.close
+
+    def counted_close():
+        socket.close_calls += 1
+        original_close()
+
+    socket.close = counted_close
+    generation = 10
+    with manager._lock:
+        manager._connect_pending_generation[group] = generation
+
+    start = Event()
+    completed = [Event(), Event()]
+    from threading import Thread
+
+    def retire(index):
+        assert start.wait(1.0)
+        manager._close_socket_tracked(
+            socket, group=group, generation=generation,
+            reason=f"concurrent_retirement_{index}",
+            on_finished=completed[index].set, timeout=0.1,
+        )
+
+    workers = [Thread(target=retire, args=(index,)) for index in range(2)]
+    for worker in workers:
+        worker.start()
+    start.set()
+    for worker in workers:
+        worker.join(1.0)
+
+    deadline = monotonic() + 1.0
+    while manager.snapshot()["retired_transport_count"] and monotonic() < deadline:
+        sleep(0.01)
+    assert sum(event.is_set() for event in completed) == 1
+    assert socket.close_calls == 1
+    with manager._lock:
+        manager._connect_pending_generation.pop(group, None)
+        manager._connect_retirement_claims.discard((group, generation))
+    manager.close()
+

@@ -24,6 +24,16 @@ die() { printf '\n[algo-vps] ERROR: %s\n' "$*" >&2; exit 1; }
 
 cd "$APP_DIR"
 
+log "Removing retired independent IV master recovery timer and credential"
+systemctl disable --now algo-trading-master-recovery.timer 2>/dev/null || true
+systemctl stop algo-trading-master-recovery.service 2>/dev/null || true
+rm -f /etc/systemd/system/algo-trading-master-recovery.service
+rm -f /etc/systemd/system/algo-trading-master-recovery.timer
+rm -f /etc/algo-trading/master-recovery.env
+rmdir /etc/algo-trading 2>/dev/null || true
+systemctl daemon-reload
+systemctl reset-failed algo-trading-master-recovery.service 2>/dev/null || true
+
 log "Checking repository state"
 git diff --quiet || die "Working tree has uncommitted changes; refusing to overwrite them."
 git diff --cached --quiet || die "Index has staged changes; refusing to continue."
@@ -34,7 +44,6 @@ git merge --ff-only origin/main
 
 log "Installing OS prerequisites"
 export DEBIAN_FRONTEND=noninteractive
-
 # Another unattended-upgrades or apt process may temporarily own the package locks.
 # Wait boundedly; never kill the lock owner or delete lock files.
 wait_for_apt_locks() {
@@ -93,6 +102,82 @@ install -m 0644 "$SERVICE_SRC" "$SERVICE_DST"
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
+
+# Optional VPT-X is independently supervised; a failed start must not
+# roll back or restart the healthy market-data backend.
+log "Installing isolated VPT-X scanner"
+if install -m 0644 "$APP_DIR/deploy/algo-vptx.service" /etc/systemd/system/algo-vptx.service &&
+   systemctl daemon-reload && systemctl enable algo-vptx.service &&
+   systemctl restart --no-block algo-vptx.service; then
+  log "VPT-X worker scheduled; its own heartbeat reports readiness"
+else
+  log "VPT-X worker unavailable; Shared Runner remains independent"
+fi
+
+# Positioning consumes the existing Shared Runner tape. No new exporter,
+# broker session, or start dependency for the market-data backend.
+log "Installing isolated positioning scanner"
+if install -m 0644 "$APP_DIR/deploy/algo-positioning.service" /etc/systemd/system/algo-positioning.service &&
+   systemctl daemon-reload && systemctl enable algo-positioning.service &&
+   systemctl restart --no-block algo-positioning.service; then
+  log "Positioning worker scheduled"
+else
+  log "Positioning worker unavailable; Shared Runner remains independent"
+fi
+
+# Optional sender receives only allowlisted Telegram credentials. Its own
+# SQLite outbox and network timeouts cannot block the scanner or feed.
+log "Installing isolated VPT-X Telegram sender"
+if "$VENV_DIR/bin/python" "$APP_DIR/deploy/configure-vptx-telegram.py" "$BACKEND_DIR/.env" /etc/algo-trading/vptx-telegram.json &&
+   install -m 0644 "$APP_DIR/deploy/algo-vptx-telegram.service" /etc/systemd/system/algo-vptx-telegram.service &&
+   systemctl daemon-reload && systemctl enable algo-vptx-telegram.service &&
+   systemctl restart --no-block algo-vptx-telegram.service; then
+  log "VPT-X Telegram sender scheduled; configuration and delivery status are independent"
+else
+  systemctl stop algo-vptx-telegram.service 2>/dev/null || true
+  log "VPT-X Telegram sender unavailable; scanner and Shared Runner remain independent"
+fi
+
+# Positioning delivery is independent of both scanner workers and VPT-X.
+log "Installing isolated positioning Telegram sender"
+if "$VENV_DIR/bin/python" "$APP_DIR/deploy/configure-positioning-telegram.py" "$BACKEND_DIR/.env" /etc/algo-trading/positioning-telegram.json &&
+   install -m 0644 "$APP_DIR/deploy/algo-positioning-telegram.service" /etc/systemd/system/algo-positioning-telegram.service &&
+   systemctl daemon-reload && systemctl enable algo-positioning-telegram.service &&
+   systemctl restart --no-block algo-positioning-telegram.service; then
+  log "Positioning Telegram sender scheduled; independent outbox"
+else
+  systemctl stop algo-positioning-telegram.service 2>/dev/null || true
+  log "Positioning Telegram sender unavailable; scanner and feed remain independent"
+fi
+
+log "Installing independent VPS diagnostics collector"
+DIAGNOSTICS_SERVICE_SRC="$APP_DIR/deploy/algo-diagnostics.service"
+DIAGNOSTICS_SERVICE_DST="/etc/systemd/system/algo-diagnostics.service"
+DIAGNOSTICS_AGENT="$APP_DIR/deploy/server_diagnostics_agent.py"
+[[ -f "$DIAGNOSTICS_SERVICE_SRC" ]] || die "$DIAGNOSTICS_SERVICE_SRC not found."
+[[ -f "$DIAGNOSTICS_AGENT" ]] || die "$DIAGNOSTICS_AGENT not found."
+install -m 0644 "$DIAGNOSTICS_SERVICE_SRC" "$DIAGNOSTICS_SERVICE_DST"
+chmod 0644 "$DIAGNOSTICS_AGENT"
+systemctl daemon-reload
+systemctl enable algo-diagnostics.service
+systemctl restart algo-diagnostics.service
+
+diagnostics_healthy=0
+for attempt in {1..15}; do
+  if curl --fail --silent --show-error --connect-timeout 1 --max-time 2 http://127.0.0.1:8765/health >/tmp/algo-diagnostics-health.json 2>/dev/null; then
+    diagnostics_healthy=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$diagnostics_healthy" -ne 1 ]]; then
+  log "Independent diagnostics collector failed health verification:"
+  systemctl --no-pager --full status algo-diagnostics.service || true
+  journalctl -u algo-diagnostics.service -n 40 --no-pager || true
+  rm -f /tmp/algo-diagnostics-health.json
+  die "Independent VPS diagnostics collector did not become healthy."
+fi
+rm -f /tmp/algo-diagnostics-health.json
 
 # Optional Telegram control bot: install/start only when credentials are already configured.
 TELEGRAM_INSTALLER="$APP_DIR/deploy/install-telegram-control-bot.sh"

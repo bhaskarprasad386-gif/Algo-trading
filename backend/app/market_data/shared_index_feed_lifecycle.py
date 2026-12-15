@@ -12,6 +12,7 @@ from typing import Callable, Iterable
 from .common_strategy_feed import CommonStrategyMarketFeed
 from .contracts import InstrumentKey
 from .registry import InstrumentDescriptor
+from .shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 
 
 
@@ -26,9 +27,9 @@ class SharedIndexFeedLifecycle:
 
     def __init__(self, *, manager=None, record_callback: Callable | None = None):
         self._lock = RLock()
-        self._spot_feed = CommonStrategyMarketFeed(self.SPOT_CONSUMER, manager=manager, warm_start=True)
-        self._options_feed = CommonStrategyMarketFeed(self.OPTIONS_CONSUMER, manager=self._spot_feed.manager, warm_start=True)
-        self._futures_feed = CommonStrategyMarketFeed(self.FUTURES_CONSUMER, manager=self._spot_feed.manager, warm_start=True)
+        self._spot_feed = CommonStrategyMarketFeed(self.SPOT_CONSUMER, manager=manager, warm_start=True, preserve_delayed_observations=True)
+        self._options_feed = CommonStrategyMarketFeed(self.OPTIONS_CONSUMER, manager=self._spot_feed.manager, warm_start=True, preserve_delayed_observations=True)
+        self._futures_feed = CommonStrategyMarketFeed(self.FUTURES_CONSUMER, manager=self._spot_feed.manager, warm_start=True, preserve_delayed_observations=True)
         self._callback = record_callback or (lambda _record: None)
         self._spot_keys: tuple[InstrumentKey, ...] = ()
         self._option_keys: tuple[InstrumentKey, ...] = ()
@@ -67,7 +68,7 @@ class SharedIndexFeedLifecycle:
     @staticmethod
     def _validate_locked_options(items: tuple[InstrumentDescriptor, ...]) -> None:
         """Fail closed unless the exact locked symmetric CE/PE strike grids exist."""
-        expected = {"NIFTY": 13, "BANKNIFTY": 11}
+        expected = LOCKED_OPTION_STRIKE_COUNTS
         by_underlying: dict[str, list[InstrumentDescriptor]] = {name: [] for name in expected}
         for descriptor in items:
             if descriptor.underlying not in expected:
@@ -84,6 +85,11 @@ class SharedIndexFeedLifecycle:
                 raise ValueError("option strike must be finite and positive")
             if not descriptor.expiry or not str(descriptor.expiry).strip():
                 raise ValueError("option expiry is required")
+            required_expiry_type = "WEEKLY" if descriptor.underlying == "NIFTY" else "MONTHLY"
+            if str(descriptor.expiry_type or "").strip().upper() != required_expiry_type:
+                raise ValueError(
+                    f"{descriptor.underlying} options must use {required_expiry_type} expiry"
+                )
             if not descriptor.symbol or not str(descriptor.symbol).strip():
                 raise ValueError("option symbol is required")
             by_underlying[descriptor.underlying].append(descriptor)
@@ -152,6 +158,32 @@ class SharedIndexFeedLifecycle:
         items = self._validated_descriptors(descriptors)
         if len(items) != 2 or {d.underlying for d in items} != {"NIFTY", "BANKNIFTY"}:
             raise ValueError("spot subscription must be exactly NIFTY and BANKNIFTY")
+        invalid = []
+        for descriptor in items:
+            fields = {
+                "instrument_type": str(descriptor.instrument_type).strip().lower(),
+                "exchange": str(descriptor.exchange).strip().upper(),
+                "segment": str(descriptor.segment).strip().upper(),
+                "key_exchange": str(descriptor.key.exchange).strip().upper(),
+                "key_segment": str(descriptor.key.segment).strip().upper(),
+                "symbol": str(descriptor.symbol).strip().upper(),
+                "underlying": str(descriptor.underlying or "").strip().upper(),
+            }
+            if (
+                fields["instrument_type"] != "index"
+                or fields["exchange"] != "NSE"
+                or fields["segment"] != "NSE"
+                or fields["key_exchange"] != "NSE"
+                or fields["key_segment"] != "NSE"
+                or not fields["underlying"]
+                or fields["symbol"] != fields["underlying"]
+            ):
+                invalid.append(fields)
+        if invalid:
+            raise ValueError(
+                "spot descriptors must be NSE index instruments; "
+                f"invalid descriptor identities={invalid!r}"
+            )
         with self._lock:
             if self._spot_started:
                 raise RuntimeError("spot subscription owner is already active")
@@ -207,7 +239,15 @@ class SharedIndexFeedLifecycle:
         items = self._validated_descriptors(descriptors)
         if len(items) != 2 or {d.underlying for d in items} != {"NIFTY", "BANKNIFTY"}:
             raise ValueError("futures subscription must be exactly NIFTY and BANKNIFTY")
-        if any(d.instrument_type != "future" or d.exchange.strip().upper() != "NFO" or d.segment.strip().upper() != "NFO" or not d.expiry for d in items):
+        if any(
+            d.instrument_type != "future"
+            or d.exchange.strip().upper() != "NFO"
+            or d.segment.strip().upper() != "NFO"
+            or d.key.exchange.strip().upper() != "NFO"
+            or d.key.segment.strip().upper() != "NFO"
+            or not d.expiry
+            for d in items
+        ):
             raise ValueError("futures descriptors must be valid NFO index futures with expiry")
         with self._lock:
             if self._futures_started:
@@ -233,8 +273,15 @@ class SharedIndexFeedLifecycle:
         items = self._validated_descriptors(descriptors)
         if len(items) != 2 or {d.underlying for d in items} != {"NIFTY", "BANKNIFTY"}:
             raise ValueError("futures subscription must be exactly NIFTY and BANKNIFTY")
-        if any(d.instrument_type != "future" or d.exchange.strip().upper() != "NFO"
-               or d.segment.strip().upper() != "NFO" or not d.expiry for d in items):
+        if any(
+            d.instrument_type != "future"
+            or d.exchange.strip().upper() != "NFO"
+            or d.segment.strip().upper() != "NFO"
+            or d.key.exchange.strip().upper() != "NFO"
+            or d.key.segment.strip().upper() != "NFO"
+            or not d.expiry
+            for d in items
+        ):
             raise ValueError("futures descriptors must be valid NFO index futures with expiry")
         new_keys = tuple(d.key for d in items)
         with self._lock:
@@ -316,6 +363,16 @@ class SharedIndexFeedLifecycle:
             return tuple(dict.fromkeys(self._spot_keys + self._option_keys + self._futures_keys))
 
 
+    def active_descriptor_roster(self) -> tuple[InstrumentDescriptor, ...]:
+        """One lifecycle capture; no independently sampled membership/metadata."""
+        with self._lock:
+            keys = tuple(dict.fromkeys(self._spot_keys + self._option_keys + self._futures_keys))
+            registry = self._spot_feed.manager.registry
+            descriptors = tuple(registry.get(key) for key in keys)
+            if any(item is None for item in descriptors):
+                raise RuntimeError("active roster descriptor missing")
+            return descriptors
+
     def option_descriptors(self) -> tuple[InstrumentDescriptor, ...]:
         """Return current descriptors owned by the option consumer."""
         with self._lock:
@@ -325,6 +382,73 @@ class SharedIndexFeedLifecycle:
                 if (descriptor := manager.registry.get(key)) is not None
             )
 
+
+    def future_descriptors(self) -> tuple[InstrumentDescriptor, ...]:
+        """Return current descriptors owned by the existing shared futures consumer."""
+        with self._lock:
+            manager = self._futures_feed.manager
+            return tuple(
+                descriptor for key in self._futures_keys
+                if (descriptor := manager.registry.get(key)) is not None
+            )
+
+
+    def descriptor_for_key(self, key: InstrumentKey) -> InstrumentDescriptor | None:
+        """Return the currently registered canonical descriptor for a runner key."""
+        with self._lock:
+            return self._spot_feed.manager.registry.get(key)
+
+    def resubscribe_instrument(self, key: InstrumentKey) -> dict:
+        """Refresh one currently-owned token through its existing socket owner.
+
+        This deliberately refuses shared registry ownership: removing one owner
+        must not be mistaken for a physical token unsubscribe when another owner
+        still depends on that subscription. No socket is created or replaced.
+        """
+        with self._lock:
+            owners = (
+                (self._spot_feed, self._spot_keys, self._spot_started),
+                (self._options_feed, self._option_keys, self._options_started),
+                (self._futures_feed, self._futures_keys, self._futures_started),
+            )
+            selected = [
+                (feed, keys) for feed, keys, started in owners
+                if started and key in keys
+            ]
+            if len(selected) != 1:
+                raise RuntimeError(
+                    f"instrument is not owned by exactly one active Shared Runner lane: {key.value}"
+                )
+            feed, _keys = selected[0]
+            manager = feed.manager
+            subscription = next(
+                (item for item in manager.registry.subscriptions() if item.key == key),
+                None,
+            )
+            if subscription is None or feed.consumer not in subscription.consumers:
+                raise RuntimeError(f"active subscription ownership is missing for {key.value}")
+            if subscription.consumers != frozenset({feed.consumer}):
+                raise RuntimeError(
+                    f"cannot safely force token resubscribe with shared owners for {key.value}"
+                )
+            descriptor = manager.registry.get(key)
+            if descriptor is None:
+                raise RuntimeError(f"canonical descriptor is missing for {key.value}")
+            wire_results = manager.resubscribe(feed.consumer, [key], mode=feed.mode)
+            wire_metadata = (
+                wire_results[0]
+                if isinstance(wire_results, (list, tuple)) and wire_results
+                and isinstance(wire_results[0], dict) else {}
+            )
+            return {
+                **wire_metadata,
+                "instrument_key": key.value,
+                "consumer": feed.consumer,
+                "mode": feed.mode,
+                "subscription_request_sent": True,
+                "broker_acknowledgement_observed": False,
+                "socket_owner_unchanged": True,
+            }
 
     def stop_futures(self) -> None:
         with self._lock:
@@ -370,7 +494,7 @@ class SharedIndexFeedLifecycle:
 
 
 
-    def snapshot(self) -> dict:
+    def snapshot(self, *, lightweight_transport: bool = False) -> dict:
         with self._lock:
             return {
                 "spot_active": self._spot_started,
@@ -382,5 +506,5 @@ class SharedIndexFeedLifecycle:
                 "futures_consumer": self.FUTURES_CONSUMER,
                 "spot_consumer": self.SPOT_CONSUMER,
                 "options_consumer": self.OPTIONS_CONSUMER,
-                "shared_websocket": self._spot_feed.snapshot(),
+                "shared_websocket": self._spot_feed.health_snapshot() if lightweight_transport else self._spot_feed.snapshot(),
             }
