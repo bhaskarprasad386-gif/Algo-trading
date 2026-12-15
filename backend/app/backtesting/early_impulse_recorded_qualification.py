@@ -14,7 +14,7 @@ import json
 import shutil
 import sqlite3
 
-from .early_impulse_recorded_sample import _copy_range, MAX_RANGE, MAX_ROWS, IST
+from .early_impulse_recorded_sample import _copy_range, MAX_RANGE, IST
 from .early_impulse_acceptance import replay_manifest
 from .early_impulse_structure import validate_structure
 
@@ -69,7 +69,7 @@ def qualify(spec, *, source_root, work):
         for segment,src,lo,hi in plans:
             key=(src,lo,hi)
             if key not in copies:
-                if shutil.disk_usage(directory).free<MIN_FREE_BYTES+MAX_COPY_BYTES-total:
+                if shutil.disk_usage(directory).free<MIN_FREE_BYTES+MAX_COPY_BYTES:
                     raise ValueError("insufficient disk headroom for qualification")
                 dest=directory/f"range-{len(copies)}.sqlite"
                 with closing(sqlite3.connect(src.as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
