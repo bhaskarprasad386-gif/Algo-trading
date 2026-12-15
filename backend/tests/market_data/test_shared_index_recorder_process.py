@@ -530,7 +530,7 @@ def test_status_copy_never_holds_ack_lock_or_revives_fenced_manifest(tmp_path, m
             assert metrics[f"ipc_{phase}_cpu_total_ns"] > 0
             assert metrics[f"ipc_{phase}_cpu_max_ns"] > 0
         if method == "try_external_replay_manifest":
-            with proxy._condition:
+            with proxy._receipt_guard():
                 proxy._fence_locked("test fence during copy")
         release.set()
         thread.join(3)
@@ -745,7 +745,11 @@ def test_post_ack_status_cannot_block_confirmed_receipt_or_bypass_fence(tmp_path
         temporary.replace(release)
         if valid_status:
             assert second.result(3) == (True, None)
-            assert proxy.recorder_snapshot()["ipc_acked"] == 2
+            state = proxy.recorder_snapshot()
+            assert state["ipc_acked"] == 2
+            assert state["ipc_post_ack_status_wait_count"] >= 1
+            assert state["ipc_post_ack_status_wait_total_ns"] > 0
+            assert state["ipc_post_ack_status_wait_cpu_total_ns"] >= 0
         else:
             with pytest.raises(SpoolRecorderError):
                 second.result(3)
@@ -753,6 +757,8 @@ def test_post_ack_status_cannot_block_confirmed_receipt_or_bypass_fence(tmp_path
             assert state["ipc_acked"] == 1
             assert state["ipc_cancelled_before_send"] == 1
             assert state["ipc_uncertain"] == 0
+            assert state["ipc_post_ack_status_wait_count"] == 1
+            assert state["ipc_post_ack_status_wait_total_ns"] > 0
     finally:
         if not release.exists():
             temporary = release.with_suffix(".tmp")
@@ -763,3 +769,207 @@ def test_post_ack_status_cannot_block_confirmed_receipt_or_bypass_fence(tmp_path
         else:
             with pytest.raises(SpoolRecorderError):
                 proxy.close()
+
+
+def test_ipc_single_pass_claim_preserves_whole_groups_fifo_and_record_weighted_wait(tmp_path, monkeypatch):
+    import app.market_data.shared_index_recorder_process as module
+
+    proxy = _new(tmp_path)
+    groups = [tuple(_record(i) for i in range(50)),
+              tuple(_record(i) for i in range(50, 64)),
+              tuple(_record(i) for i in range(64, 66))]
+    clock = [100]
+    monkeypatch.setattr(module, "monotonic_ns", lambda: clock[0])
+    try:
+        with proxy._condition:
+            requests = [{"records": group, "enqueued_ns": stamp}
+                        for group, stamp in zip(groups, (70, 80, 90))]
+            proxy._pending.extend(requests)
+            proxy._pending_records = 66
+            batch, frame = proxy._claim_ipc_batch_locked()
+            assert batch == requests[:2]
+            assert frame == groups[0] + groups[1]
+            assert list(proxy._pending) == requests[2:]
+            assert proxy._pending_records == 2 and proxy._active_records == 64
+            assert proxy._metrics["ipc_queue_wait_count"] == 64
+            assert proxy._metrics["ipc_queue_wait_total_ns"] == 50*30 + 14*20
+            assert proxy._metrics["ipc_queue_wait_max_ns"] == 30
+            # Emulate terminal ACK before claiming the next FIFO prefix.
+            proxy._active = []
+            proxy._active_records = 0
+            clock[0] = 120
+            batch, frame = proxy._claim_ipc_batch_locked()
+            assert batch == requests[2:] and frame == groups[2]
+            assert proxy._pending_records == 0 and proxy._active_records == 2
+            assert proxy._metrics["ipc_queue_wait_count"] == 66
+            assert proxy._metrics["ipc_queue_wait_total_ns"] == 50*30 + 14*20 + 2*30
+            proxy._active = []
+            proxy._active_records = 0
+    finally:
+        proxy.close()
+
+
+@pytest.mark.parametrize("age_ms,budget_ms,pending,closing,expected", [
+    (0., 100., 1, False, None),
+    (0., 100., 16, False, "ready"),
+    (0., 100., 1, True, "closing"),
+    (2.5, 100., 1, False, "window_elapsed"),
+    (0.5, 1., 1, False, "deadline_headroom"),
+    (4., 0., 1, False, "deadline_headroom"),
+])
+def test_ipc_collection_exit_preserves_fixed_ack_headroom(age_ms,budget_ms,pending,closing,expected):
+    from app.market_data.shared_index_recorder_process import (
+        _ipc_collection_deadline, _ipc_dispatch_deadline, _ipc_collection_exit,
+        IPC_APPEND_COLLECTION_SECONDS,
+    )
+    now = 100.
+    oldest = {"enqueued_ns": int((now-age_ms/1000)*1e9), "deadline": now+budget_ms/1000}
+    assert _ipc_collection_exit(pending,16,closing,now,oldest) == expected
+    deadline = _ipc_dispatch_deadline(oldest)
+    assert deadline <= _ipc_collection_deadline(oldest)
+    assert deadline <= oldest["deadline"] - IPC_APPEND_COLLECTION_SECONDS
+    assert deadline <= oldest["enqueued_ns"]/1e9 + IPC_APPEND_COLLECTION_SECONDS
+    if expected in ("window_elapsed","deadline_headroom"):
+        assert deadline <= now
+
+
+def test_ipc_scheduler_accounting_and_capacity_after_real_drain(tmp_path):
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        receipts = [proxy.submit_batch_admission(tuple(_record(i) for i in range(start,start+8)))
+                    for start in (1,9,17,25)]
+        assert all(ticket.result(5)==(True,None) for ticket in receipts)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_acked"] == 32
+        assert snapshot["ipc_available_capacity"] == snapshot["ipc_capacity"]
+        assert snapshot["ipc_oldest_outstanding_age_ms"] is None
+        assert snapshot["ipc_oldest_ack_budget_remaining_ms"] is None
+        exits = sum(snapshot["ipc_collection_exit_"+reason] for reason in
+                    ("ready","closing","deadline_headroom","window_elapsed"))
+        assert exits == snapshot["ipc_batches"]
+        assert snapshot["ipc_group_capacity_unused_records"] == 64*exits - 32
+    finally:
+        proxy.close()
+
+
+def test_fault_settlement_precedes_slow_and_broken_scheduler_wakeups(tmp_path):
+    """A real timeout must terminalize all tickets before any callback."""
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=100,
+                 ack_timeout_seconds=.5, ipc_capacity=4)
+    proxy.start()
+    entered, release, peer_notified = Event(), Event(), Event()
+    calls = []
+
+    def blocked_then_fail():
+        calls.append("first")
+        entered.set()
+        assert release.wait(4)
+        raise RuntimeError("synthetic scheduler fault")
+
+    try:
+        first = proxy.submit_admission(_record(1))
+        first._notify_when_done(blocked_then_fail)
+        _wait(lambda: proxy.recorder_snapshot()["ipc_in_flight"] == 1)
+        second = proxy.submit_admission(_record(2))
+        second._notify_when_done(lambda: (calls.append("second"), peer_notified.set()))
+        assert entered.wait(3)
+        # Check from a separate thread so a regression cannot hang the test.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(proxy.recorder_snapshot)
+            try:
+                state = future.result(timeout=1)
+                assert state["failed"] and state["ipc_fault_notifications_in_flight"] == 1
+                assert state["ipc_uncertain"] == 1 and state["ipc_cancelled_before_send"] == 1
+                assert state["ipc_pending"] == state["ipc_in_flight"] == 0
+                for ticket in (first, second):
+                    assert ticket.done()
+                    with pytest.raises(SpoolRecorderError, match="deadline"):
+                        ticket.result(0)
+                assert not peer_notified.is_set()
+            finally:
+                release.set()
+        assert peer_notified.wait(3)
+        _wait(lambda: proxy.recorder_snapshot()["ipc_fault_wakeup_batches"] == 1)
+        assert calls == ["first", "second"]
+        state = proxy.recorder_snapshot()
+        assert state["ipc_fault_wakeup_callbacks"] == 2
+        assert state["ipc_fault_wakeup_errors"] == 1
+        assert state["ipc_fault_notifications_in_flight"] == 0
+        assert state["ipc_ack_timeouts"] == 1 and state["ipc_acked"] == 0
+        assert proxy.try_external_replay_manifest() is None
+    finally:
+        release.set()
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+
+
+def test_recovery_cannot_overlap_fault_notification_on_non_owner_thread(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=100,
+                 ack_timeout_seconds=5., startup_timeout_seconds=1.5)
+    proxy.start()
+    entered, release = Event(), Event()
+    first = proxy.submit_admission(_record(1))
+    first._notify_when_done(lambda: (entered.set(), release.wait(8)))
+    _wait(lambda: proxy.recorder_snapshot()["ipc_in_flight"] == 1)
+
+    def external_fault():
+        with proxy._receipt_guard():
+            proxy._fence_locked("synthetic external health fence")
+
+    thread = Thread(target=external_fault)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        assert first.done()
+        generation = proxy.recorder_snapshot()["process_generation"]
+        with pytest.raises(TimeoutError, match="fault notifications have not retired"):
+            proxy.retry_spool_recorder()
+        state = proxy.recorder_snapshot()
+        assert state["process_generation"] == generation
+        assert state["ipc_recovery_attempts"] == state["ipc_recovery_failures"] == 1
+        release.set()
+        thread.join(2)
+        assert not thread.is_alive()
+        proxy._checkpoint_delay_ms = 0
+        assert proxy.retry_spool_recorder()
+        assert proxy.admit(_record(2))
+        state = proxy.recorder_snapshot()
+        assert state["process_generation"] == generation + 1
+        assert state["ipc_recovery_attempts"] == 2
+        assert state["ipc_recovery_successes"] == state["ipc_recovery_failures"] == 1
+        assert state["ipc_fault_notifications_in_flight"] == 0
+        assert state["ipc_worker_alive"] and state["ipc_deadline_watchdog_alive"]
+    finally:
+        release.set()
+        thread.join(2)
+        proxy.close()
+
+
+def test_recorder_status_age_distinguishes_ack_and_validated_status(tmp_path, monkeypatch):
+    import app.market_data.shared_index_recorder_process as module
+    proxy = _new(tmp_path)
+    clock = [100.]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    try:
+        assert proxy.recorder_snapshot()["status_age_seconds"] is None
+        with proxy._condition:
+            proxy._apply_status_locked(({"recorder": {"running": True, "failed": False}}, None))
+            proxy._last_reply = 104.
+        clock[0] = 105.
+        state = proxy.recorder_snapshot()
+        assert state["status_age_seconds"] == 5.
+        assert state["ipc_last_reply_age_seconds"] == 1.
+        assert state["ipc_worker_alive"] is False
+        assert state["ipc_deadline_watchdog_alive"] is False
+        with proxy._condition:
+            with pytest.raises(RuntimeError, match="invalid durable recorder status"):
+                proxy._apply_status_locked(({}, None))
+        assert proxy.recorder_snapshot()["status_age_seconds"] == 5.
+        with proxy._condition:
+            proxy._apply_status_locked(({"recorder": {"running": True, "failed": False}}, None))
+        assert proxy.recorder_snapshot()["status_age_seconds"] == 0.
+    finally:
+        # No child was spawned; avoid manufacturing a live deadline.
+        proxy._last_reply = 0.
+        proxy.close()

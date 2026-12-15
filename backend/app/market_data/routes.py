@@ -6,6 +6,7 @@ from fastapi import APIRouter, Query, HTTPException
 
 from app.core.exceptions import TradingAppException
 from app.core.logger import app_logger
+from app.core.snapshot_http_response import feed_health_responses, dashboard_responses
 from .dashboard_snapshot_cache import cached_snapshot
 from .persisted_summary_cache import BoundedPersistedSummaryCache
 
@@ -228,8 +229,8 @@ def dashboard_exchange_health(common, now: datetime, market_open: bool) -> dict:
     return {"status": runtime_status, "age_seconds": runtime_age, "exchange_freshness": exchange_freshness}
 
 
-@router.get("/live-health")
-@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0)
+@feed_health_responses.route(router, "/live-health")
+@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0, encode_http=True)
 def get_live_data_health():
     """Return live tick freshness plus separately aged persisted coverage metadata."""
     from datetime import datetime
@@ -345,8 +346,8 @@ def get_live_data_health():
     }
 
 
-@router.get("/common-feed-health")
-@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0)
+@feed_health_responses.route(router, "/common-feed-health")
+@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0, encode_http=True)
 def get_common_feed_health():
     """Return process-local Angel common WebSocket telemetry; raw ticks are never persisted."""
     from app.core.config import settings
@@ -477,8 +478,8 @@ def _overview_quote_batch(client, exchange: str, instruments: list[dict[str, str
         raise
 
 
-@router.get("/overview")
-@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=5.0)
+@dashboard_responses.route(router, "/overview")
+@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=5.0, encode_http=True)
 def get_market_overview():
     """Return NIFTY/BANKNIFTY spot quotes from the sole Shared Runner; never poll broker REST."""
     provider = _shared_index_runner_spot_provider or _shared_index_runner_snapshot_provider
