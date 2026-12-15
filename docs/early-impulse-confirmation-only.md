@@ -169,3 +169,20 @@ bounded state serialization, replay parity, provider session fencing,
 and measured CPU cost must be implemented and qualified before using
 breadth in live decisions. IV skew and actual strike migration are not
 implemented in this component.
+
+
+## Full-window live research shadow (opt-in)
+`EARLY_IMPULSE_OPTION_BREADTH_SHADOW=1` enables a bounded diagnostic
+observer for confirmation-only adapters. Default is OFF. The existing hub
+registration, physical subscriptions, ATM pair and live entry path remain
+unchanged. Selection uses complete active canonical pairs from the ATM
+expiry family and configured strike spacing. Peripheral records pass
+identity, owner-epoch, active-membership and independent provider-session
+fences. A peripheral session change clears only shadow rows and advances
+its receive floor; it does not restart the core lane. Core generation
+changes clear the shadow; plan retirement removes it. At most 26 NIFTY or
+22 BANKNIFTY rows are held, and breadth aggregation runs on status
+snapshot, not each peripheral tick. Status explicitly reports no live
+alert authority. This is not a production decision gate and has no
+persistent checkpoint or offline full-window replay parity yet. CPU and
+coverage must be measured before default enablement or decision use.
