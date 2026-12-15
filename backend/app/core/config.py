@@ -13,14 +13,16 @@ class Settings(BaseSettings):
     environment: str = "development"
     debug: bool = False
     SECRET_KEY: str = ""
-    # Dedicated single-owner password for the isolated Box Spread paper ledger.
-    # Empty means paper-trading authentication is disabled (fail closed).
-    BOX_SPREAD_PAPER_PASSWORD: str = ""
-    # Only trust X-Forwarded-For when the socket peer is in this explicit CIDR allowlist.
-    BOX_SPREAD_PAPER_TRUSTED_PROXY_CIDRS: str = ""
-    # Exact browser origins allowed to open Box Paper WebSocket channels (comma-separated).
-    BOX_SPREAD_PAPER_WS_ALLOWED_ORIGINS: str = ""
     DATABASE_URL: str = "sqlite:///./algo_trading.db"
+
+    # Process-local browser/API bulkheads. No broker socket or tick admission
+    # is affected; readiness and liveness have separately reserved slots.
+    API_HTTP_MAX_INFLIGHT: int = 24
+    API_READINESS_MAX_INFLIGHT: int = 4
+    API_LIVENESS_MAX_INFLIGHT: int = 8
+    API_DASHBOARD_WS_MAX_CLIENTS: int = 16
+    API_PAGE_WS_MAX_CLIENTS: int = 24
+    API_OTHER_WS_MAX_CLIENTS: int = 24
 
     # Trading safety limits
     MAX_ORDERS_PER_DAY: int = 20
@@ -34,6 +36,9 @@ class Settings(BaseSettings):
     SHOONYA_UID: str = ""
     SHOONYA_ACTID: str = ""
     SHOONYA_ACCESS_TOKEN: str = ""
+    # OAuth credentials for owner-authenticated Shoonya login; secrets supplied via deployment environment.
+    SHOONYA_OAUTH_CLIENT_ID: str = ""
+    SHOONYA_OAUTH_SECRET_CODE: str = ""
     SHOONYA_MARKET_DATA_MAX_TOKENS: int = 500
     SHOONYA_MARKET_DATA_DISPATCH_QUEUE_MAX: int = 10000
     SHOONYA_MARKET_DATA_RECONNECT_MIN_SECONDS: float = 1.0
@@ -55,19 +60,38 @@ class Settings(BaseSettings):
     # Refresh Angel authentication before a long-running WebSocket can reuse an expired session.
     ANGEL_SESSION_REFRESH_INTERVAL_SECONDS: float = 21600.0
 
-    # Cash-Future history collector
-    CASH_FUTURE_HISTORY_ENABLED: bool = False
-    CASH_FUTURE_HISTORY_SYMBOLS: str = ""
-    CASH_FUTURE_HISTORY_INTERVAL_SECONDS: int = 60
+    # Live Model IV is an independent, read-only signal lane. Request it by
+    # default, but no IPC is opened until a dedicated non-root service UID is
+    # explicitly configured after target-host isolation certification.
+    IV_MODEL_IV_ENABLED: bool = True
+    IV_MODEL_IV_SERVER_UID: int | None = None
+    IV_MODEL_IV_SOCKET_PATH: str = "/run/algo-analytics/ingress.sock"
 
-    # Continuous live Cash-Future feed; broker/WebSocket scanning stays live even when persistence is disabled.
-    LIVE_CASH_FUTURE_DATA_ENABLED: bool = False
-    # Keep live market data in memory only; alert history uses the normal trading DB.
+    # Legacy generic live-recorder persistence remains opt-in; Shared Runner tick journaling has its own setting.
     LIVE_MARKET_DATA_PERSISTENCE_ENABLED: bool = False
+    # Durable, strategy-neutral journal for every accepted Shared Index Runner tick.
+    # Production systemd sets an OS-level exclusive feed ownership lease.
+    SHARED_INDEX_OWNER_LOCK: str = ""
+    # Optional shadow mailbox for qualification of the external read-only
+    # interface. Disabled by default; never changes broker ownership.
+    SHARED_INDEX_EXPORT_SNAPSHOT_PATH: str = ""
+    # Shadow-only: child owns the sole spool and SQLite writer.
+    SHARED_INDEX_RECORDER_PROCESS_ENABLED: bool = False
+    # Qualification-only nonblocking durable receipts; requires isolated recorder.
+    SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED: bool = False
+    # Qualification-only ordered per-key batches; requires both modes above.
+    SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED: bool = False
+    # New on-disk format: qualification only; cannot implicitly migrate.
+    SHARED_INDEX_SEGMENTED_SPOOL_ENABLED: bool = False
+    SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
+    SHARED_INDEX_OBSERVATION_JOURNAL_DB: str = "./shared_index_observations.sqlite3"
+    SHARED_INDEX_OBSERVATION_QUEUE_MAX: int = 10000
+    SHARED_INDEX_OBSERVATION_BATCH_SIZE: int = 250
+    SHARED_INDEX_OBSERVATION_FLUSH_SECONDS: float = 0.25
+    SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS: float = 2.0
+
     # Historical download/replay/backtesting subsystem is currently unavailable by default.
     BACKTESTING_ENABLED: bool = False
-    # New live records are partitioned by IST trading day; legacy base data remains readable.
-    LIVE_CASH_FUTURE_DAILY_SHARDS_ENABLED: bool = True
     LIVE_MARKET_DATA_RETENTION_DAYS: int = 1
     # Shared latest-snapshot cache; bounded in-process now, Redis-ready interface later.
     MARKET_DATA_CACHE_MAX_ENTRIES: int = 2000
@@ -76,58 +100,19 @@ class Settings(BaseSettings):
     MARKET_DATA_INGEST_BATCH_SIZE: int = 100
     MARKET_DATA_INGEST_FLUSH_SECONDS: float = 5.0
     MARKET_DATA_INGEST_PUT_TIMEOUT_SECONDS: float = 2.0
-    LIVE_CALENDAR_SPREAD_DATA_ENABLED: bool = False
-    LIVE_CALENDAR_SPREAD_MIN_GAP_POINTS: float = 0.0
-    LIVE_CALENDAR_SPREAD_MIN_GROSS_PROFIT: float = 0.0
-    # Separate display-capacity budget; never inherit Cash-Future sizing implicitly.
-    LIVE_CALENDAR_SPREAD_CAPITAL: float = 10_000_000.0
-    LIVE_CALENDAR_SPREAD_RESULT_RETENTION_DAYS: int = 90
-    LIVE_SYNTHETIC_DATA_ENABLED: bool = False
-    LIVE_SYNTHETIC_MIN_ARBITRAGE_POINTS: float = 0.0
-    # Explicit assumptions; override with broker/strategy-calibrated environment values.
-    LIVE_SYNTHETIC_CARRY_RATE: float = 0.055
-    LIVE_SYNTHETIC_FEES_PER_UNIT: float = 1.0
-    LIVE_SYNTHETIC_RESULT_RETENTION_DAYS: int = 90
-    LIVE_BOX_SPREAD_DATA_ENABLED: bool = False
-    # Dedicated Box Spread five-level depth feed is required for executable live paper opportunities.
-    LIVE_BOX_SPREAD_DEPTH_SHADOW_ENABLED: bool = True
-    # Require at least two common whole lots across all four option legs.
-    LIVE_BOX_SPREAD_MIN_EXECUTABLE_LOTS: int = 2
-    LIVE_BOX_SPREAD_MIN_ARBITRAGE_POINTS: float = 0.0
-    LIVE_BOX_SPREAD_RESULT_RETENTION_DAYS: int = 90
-    LIVE_CASH_FUTURE_ALERT_MIN_GAP_PCT: float = 0.0
-    # Restrict the 1-second Cash-Future feed to a configured universe; empty means all active F&O stock futures.
-    LIVE_CASH_FUTURE_SYMBOLS: str = ""
-    LIVE_CASH_FUTURE_PAIR_TOLERANCE_SECONDS: float = 1.0
-    LIVE_CASH_FUTURE_MAX_QUOTE_AGE_SECONDS: float = 3.0
-    LIVE_CASH_FUTURE_ALERT_COOLDOWN_SECONDS: float = 60.0
-    LIVE_CASH_FUTURE_COST_BPS: float = 10.0
-    LIVE_CASH_FUTURE_SLIPPAGE_BPS: float = 5.0
-    LIVE_CASH_FUTURE_ESTIMATED_COST_PER_LOT: float = 0.0
-    LIVE_CASH_FUTURE_SLIPPAGE_PER_LOT: float = 0.0
-    LIVE_CASH_FUTURE_MIN_STABLE_OBSERVATIONS: int = 1
-    LIVE_CASH_FUTURE_CAPITAL: float = 10_000_000.0
-    LIVE_CASH_FUTURE_MIN_LIQUIDITY_QTY: int = 0
-    LIVE_CASH_FUTURE_RESULT_RETENTION_DAYS: int = 90
-    LIVE_CASH_FUTURE_ALERT_MIN_GROSS_PROFIT: float = 0.0
-    LIVE_CASH_FUTURE_ALERT_MIN_NET_PROFIT: float = 0.0
-    LIVE_CASH_FUTURE_ALERT_MIN_ANNUALIZED_GAP_PCT: float = 0.0
-    LIVE_CASH_FUTURE_ALERT_LOTS: int = 1
-    LIVE_CASH_FUTURE_RANK_GAP_WEIGHT: float = 0.30
-    LIVE_CASH_FUTURE_RANK_NET_WEIGHT: float = 0.25
-    LIVE_CASH_FUTURE_RANK_ANNUALIZED_WEIGHT: float = 0.20
-    LIVE_CASH_FUTURE_RANK_STABILITY_WEIGHT: float = 0.10
-    LIVE_CASH_FUTURE_RANK_LIQUIDITY_WEIGHT: float = 0.15
 
     # WhatsApp Cloud API alerts; disabled until deployment credentials are supplied.
     WHATSAPP_ENABLED: bool = False
     WHATSAPP_ACCESS_TOKEN: str = ""
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_GRAPH_API_VERSION: str = "v23.0"
-    # Telegram Bot API alerts; disabled until deployment credentials are supplied.
-    TELEGRAM_ENABLED: bool = False
+    # Telegram is permanently enabled for IV alerts; credentials determine delivery readiness.
+    # Retained for compatibility with other integrations; IV runtime does not use this as a toggle.
+    TELEGRAM_ENABLED: bool = True
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
+    # Existing Telegram control-bot deployments use this allowlisted admin chat list.
+    TELEGRAM_ADMIN_CHAT_IDS: str = ""
     # SMTP email alerts; disabled until deployment SMTP credentials are supplied.
     EMAIL_ENABLED: bool = False
     EMAIL_SMTP_HOST: str = ""
@@ -187,6 +172,12 @@ class Settings(BaseSettings):
             raise ValueError("SHOONYA_MARKET_DATA_AUTH_TIMEOUT_SECONDS must be positive")
         if self.SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS <= 3.0:
             raise ValueError("SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS must be greater than the 3-second heartbeat interval")
+        for name in (
+            "API_HTTP_MAX_INFLIGHT", "API_READINESS_MAX_INFLIGHT", "API_LIVENESS_MAX_INFLIGHT",
+            "API_DASHBOARD_WS_MAX_CLIENTS", "API_PAGE_WS_MAX_CLIENTS", "API_OTHER_WS_MAX_CLIENTS",
+        ):
+            if not 1 <= getattr(self, name) <= 256:
+                raise ValueError(f"{name} must be between 1 and 256")
         return self
 
     model_config = ConfigDict(
