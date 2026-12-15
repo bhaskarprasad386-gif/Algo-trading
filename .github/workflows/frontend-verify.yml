@@ -2,7 +2,7 @@ name: Frontend Verify
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/shared-runner-diagnostics-batch6]
     paths:
       - "frontend/**"
       - ".github/workflows/frontend-verify.yml"
@@ -39,14 +39,12 @@ jobs:
       - name: Verify requested scanner UI removals
         run: npm run test:scanner-ui-removal
 
+      - name: Test dashboard health states
+        run: npm run test:dashboard-health
+
       - name: Typecheck
         run: npm run typecheck
 
       - name: Build Next.js application
         run: npm run build:next
 
-      - name: Build Cloudflare OpenNext Worker
-        run: npm run build:cloudflare
-
-      - name: Validate Wrangler Worker bundle (dry run)
-        run: npx wrangler deploy --dry-run

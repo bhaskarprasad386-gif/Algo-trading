@@ -1,0 +1,339 @@
+"""Same-key microbatch safety, parity and receipt ownership regressions."""
+from collections import defaultdict
+from dataclasses import replace
+from random import Random
+from threading import Event, current_thread
+from time import monotonic, sleep, time_ns
+
+import pytest
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.shared_index_admission_continuation import AdmissionTicket, DeferredBatchAdmission
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport
+from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+
+def _wait(predicate, timeout=3):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if predicate():
+            return
+        sleep(.005)
+    assert predicate(), "condition did not become true"
+
+
+def _record(key, seq, *, stamp=None, session="process:3:0:1", kind=InstrumentType.FUTURE):
+    return MarketDataRecord(
+        InstrumentKey("NFO", "NFO", key), key, kind,
+        time_ns() - 600_000_000_000 if stamp is None else stamp,
+        ltp=100 + seq, underlying="NIFTY", volume=seq, oi=seq,
+        provider_session_id=session, provider_sequence_number=seq,
+    )
+
+
+def _forbidden(_):
+    raise AssertionError("microbatch fell back to a blocking/single admission")
+
+
+def test_private_preflight_matches_sequential_state_with_eviction_and_delayed_coarse_timestamps():
+    rng = Random(6138)
+    durable_single, durable_batch, observed_single, observed_batch = [], [], [], []
+    pending = []
+
+    def submit(group):
+        ticket = AdmissionTicket()
+        pending.append((group, ticket))
+        return ticket
+
+    single = SharedIndexMarketDataState(admit=lambda record: (durable_single.append(record) or True, None),
+                                        observe=observed_single.append)
+    batch = SharedIndexMarketDataState(admit=_forbidden, submit_admission=_forbidden,
+                                       submit_batch_admission=submit, observe=observed_batch.append)
+    for state in (single, batch):
+        state.MAX_TICK_HISTORY = 5
+        state.MAX_OI_HISTORY = 3
+        state.MAX_VOLUME_HISTORY = 3
+
+    old = time_ns() - 600_000_000_000
+    # Repeated quotes, equal-timestamp A->B->A, missing provider identity,
+    # changing session, eviction, very delayed frames and invalid timestamps.
+    for group_index in range(100):
+        group = []
+        for i in range(rng.randint(1, 8)):
+            seq = rng.randint(1, 12)
+            record = _record("PARITY", seq, stamp=old + rng.randint(-3, 14))
+            if rng.randrange(3) == 0:
+                record = replace(record, provider_session_id=None, provider_sequence_number=None)
+            elif rng.randrange(3) == 0:
+                record = replace(record, provider_session_id="process:3:0:2")
+            if rng.randrange(4) == 0:
+                record = replace(record, oi=None, volume=None)
+            if rng.randrange(20) == 0:
+                record = replace(record, timestamp_ns=0)
+            group.append(record)
+        records = tuple(group)
+        expected = tuple(single.on_record(record) for record in records)
+        previous_ticks = batch.snapshot()["accepted_ticks"]
+        previous_durable = batch.snapshot()["durable_admitted_ticks"]
+        previous_observations = tuple(observed_batch)
+        result = batch.begin_batch(records)
+        assert batch.snapshot()["accepted_ticks"] == previous_ticks
+        assert batch.snapshot()["durable_admitted_ticks"] == previous_durable
+        assert tuple(observed_batch) == previous_observations
+        if any(expected):
+            assert isinstance(result, DeferredBatchAdmission)
+            assert result.admitted == expected
+            submitted, ticket = pending.pop()
+            assert submitted == tuple(record for record, keep in zip(records, expected) if keep)
+            durable_batch.extend(submitted)
+            ticket._resolve()
+            actual = tuple(result.resume_one(i, None) for i in range(len(records)))
+        else:
+            actual = result
+        assert actual == expected, group_index
+        assert durable_batch == durable_single
+        assert observed_batch == observed_single
+        key = records[0].instrument.value
+        assert batch.latest(key) == single.latest(key)
+        for attr in ("_observation_history", "_tick_history", "_oi_history", "_volume_history", "_vptx_arrivals"):
+            assert getattr(batch, attr) == getattr(single, attr), (group_index, attr)
+        assert batch.snapshot()["accepted_ticks"] == single.snapshot()["accepted_ticks"]
+        assert batch.snapshot()["delayed_ticks_processed"] == single.snapshot()["delayed_ticks_processed"]
+    assert not pending
+
+
+def test_retired_and_capacity_preflight_no_durable_submission_and_ack_revalidation():
+    groups = []
+    def submit(records):
+        ticket = AdmissionTicket()
+        groups.append((records, ticket))
+        return ticket
+
+    state = SharedIndexMarketDataState(admit=_forbidden, submit_admission=_forbidden, submit_batch_admission=submit)
+    state.MAX_INSTRUMENTS = 1
+    a = _record("A", 1)
+    records = (a, replace(a, ltp=102, provider_sequence_number=2))
+    state.retain_instruments([a.instrument])
+    assert state.begin_batch((_record("B", 1),)) == (False,)
+    assert not groups
+    admission = state.begin_batch(records)
+    assert isinstance(admission, DeferredBatchAdmission)
+    assert state.latest(a.instrument.value) is None
+    state.retain_instruments([])
+    groups[0][1]._resolve()
+    assert [admission.resume_one(i, None) for i in range(2)] == [False, False]
+    snapshot = state.snapshot()
+    assert snapshot["durable_admitted_ticks"] == 2
+    assert snapshot["journaled_not_live_published_by_reason"]["retired_instrument"] == 2
+    assert state.latest(a.instrument.value) is None
+    with pytest.raises(RuntimeError, match="FIFO"):
+        admission.resume_one(1, None)
+
+
+def _pipeline(*, callback=None, stall=15., limit=4):
+    groups = defaultdict(list)
+    seen, observations = [], []
+
+    def submit(records):
+        ticket = AdmissionTicket()
+        groups[records[0].symbol].append((records, ticket))
+        return ticket
+
+    state = SharedIndexMarketDataState(admit=_forbidden, submit_admission=_forbidden, submit_batch_admission=submit,
+                                       observe=lambda record: seen.append((record.symbol, record.ltp, current_thread().name)))
+
+    def handle(events):
+        result = state.begin_batch(tuple(event.record for event in events))
+        if not isinstance(result, DeferredBatchAdmission):
+            if state.durable_admission_failed():
+                raise RuntimeError("durable submission failed")
+            return result
+
+        def resume_one(index, fence):
+            accepted = result.resume_one(index, fence)
+            if result.admitted[index] and not accepted and state.durable_admission_failed():
+                raise RuntimeError("durable receipt failed")
+            if accepted and callback is not None:
+                callback(events[index])
+            return accepted
+
+        return DeferredBatchAdmission(result.ticket, result.admitted, resume_one)
+
+    transport = SharedIndexEventTransport(
+        _forbidden, capacity_per_lane=32, partitions_per_lane=1, keyed_dispatch=True,
+        continuation_limits={"spot": 1, "options": 2, "futures": 2},
+        batch_handler=handle, microbatch_limits={"spot": limit, "options": limit, "futures": limit},
+        handler_stall_seconds=stall,
+        on_sequence_observation=lambda key, _session, seq, *_: observations.append((key.token, seq)),
+    )
+    return state, transport, groups, seen, observations
+
+
+def _cleanup(transport, groups):
+    # Retire queued work without allowing additional unresolved submissions.
+    with transport._lock:
+        for lane in ("spot", "options", "futures"):
+            transport._discard_lane_locked(lane, "shutdown_discarded")
+    for group in list(groups.values()):
+        for _, ticket in list(group):
+            if not ticket.done():
+                ticket._resolve()
+    assert transport.stop(timeout=3, drain=False)
+
+
+def test_bounded_claim_groups_and_independent_keys_no_coalescing():
+    state, transport, groups, seen, observations = _pipeline()
+    transport.start()
+    try:
+        old = time_ns() - 100_000_000_000
+        assert transport.enqueue(_record("A", 1, stamp=old+1))
+        _wait(lambda: groups["A"])
+        for i in range(2, 12):
+            assert transport.enqueue(_record("A", i, stamp=old+i))
+        assert transport.enqueue(_record("B", 1, stamp=old+1))
+        _wait(lambda: groups["B"])
+        assert len(groups["A"]) == 1 and not seen
+        groups["B"][0][1]._resolve()
+        _wait(lambda: ("B", 1) in observations)
+        groups["A"][0][1]._resolve()
+        for index, size in ((1, 4), (2, 4), (3, 2)):
+            _wait(lambda: len(groups["A"]) > index)
+            records, ticket = groups["A"][index]
+            assert len(records) == size
+            assert not ticket.done()
+            lane = transport.snapshot()["lanes"]["futures"]
+            assert lane["active_events"] <= lane["active_event_capacity"] == 8
+            ticket._resolve()
+        _wait(lambda: len(observations) == 12)
+        assert [seq for key, seq in observations if key == "A"] == list(range(1, 12))
+        assert all(name.startswith("shared-index-events-futures-") for _, _, name in seen)
+        _wait(lambda: transport.snapshot()["lanes"]["futures"]["in_flight"] == 0)
+        lane = transport.snapshot()["lanes"]["futures"]
+        assert lane["microbatch_claims"] == 5
+        assert lane["microbatch_events"] == lane["deferred_admissions"] == lane["deferred_resumed"] == 12
+        assert lane["microbatch_multi_claims"] == 3 and lane["microbatch_max_size"] == 4
+        assert state.snapshot()["durable_admitted_ticks"] == 12
+    finally:
+        _cleanup(transport, groups)
+
+
+def test_epoch_change_mid_completion_suppresses_rest_of_durable_group():
+    entered, release = Event(), Event()
+    def callback(event):
+        if event.record.ltp == 102:
+            entered.set()
+            assert release.wait(3)
+
+    state, transport, groups, seen, observations = _pipeline(callback=callback)
+    transport.start()
+    try:
+        old = time_ns() - 100_000_000_000
+        assert transport.enqueue(_record("A", 1, stamp=old+1))
+        _wait(lambda: groups["A"])
+        for i in range(2, 6):
+            assert transport.enqueue(_record("A", i, stamp=old+i))
+        groups["A"][0][1]._resolve()
+        _wait(lambda: len(groups["A"]) == 2)
+        assert len(groups["A"][1][0]) == 4
+        groups["A"][1][1]._resolve()
+        assert entered.wait(2)
+        assert transport.enqueue(_record("A", 6, stamp=old+6, session="process:3:0:2"))
+        assert len(groups["A"]) == 2
+        release.set()
+        _wait(lambda: len(groups["A"]) == 3)
+        assert len(groups["A"][2][0]) == 1
+        assert [ltp for _, ltp, _ in seen] == [101, 102]
+        assert state.snapshot()["journaled_not_live_published_by_reason"]["provider_epoch_retired"] == 3
+        groups["A"][2][1]._resolve()
+        _wait(lambda: ("A", 6) in observations)
+        assert [seq for _, seq in observations] == [1, 2, 6]
+        assert state.snapshot()["durable_admitted_ticks"] == 6
+        assert transport.snapshot()["lanes"]["futures"]["deferred_fenced"] == 3
+    finally:
+        release.set()
+        _cleanup(transport, groups)
+
+
+def test_callback_error_reconciles_remaining_receipts_and_fences_lane():
+    def callback(event):
+        if event.record.ltp == 102:
+            raise RuntimeError("synthetic callback fault")
+
+    state, transport, groups, seen, observations = _pipeline(callback=callback)
+    transport.start()
+    try:
+        old = time_ns() - 100_000_000_000
+        assert transport.enqueue(_record("A", 1, stamp=old+1))
+        _wait(lambda: groups["A"])
+        for i in range(2, 6):
+            assert transport.enqueue(_record("A", i, stamp=old+i))
+        groups["A"][0][1]._resolve()
+        _wait(lambda: len(groups["A"]) == 2)
+        groups["A"][1][1]._resolve()
+        _wait(lambda: transport.snapshot()["lanes"]["futures"]["in_flight"] == 0)
+        assert state.snapshot()["durable_admitted_ticks"] == 5
+        assert state.snapshot()["journaled_not_live_published_by_reason"]["lane_handler_failed"] == 3
+        lane = transport.snapshot()["lanes"]["futures"]
+        assert lane["status"] == "DEGRADED_HANDLER"
+        assert lane["handler_errors"] == 1 and lane["handler_failure_discarded"] == 3
+        assert lane["local_delivery_loss_events"] == 4
+        assert [ltp for _, ltp, _ in seen] == [101, 102]
+    finally:
+        _cleanup(transport, groups)
+
+
+def test_recovery_retains_entire_group_until_terminal_ack():
+    state, transport, groups, _, _ = _pipeline(stall=.03)
+    transport.start()
+    try:
+        old = time_ns() - 100_000_000_000
+        assert transport.enqueue(_record("A", 1, stamp=old+1))
+        _wait(lambda: groups["A"])
+        for i in range(2, 6):
+            assert transport.enqueue(_record("A", i, stamp=old+i))
+        groups["A"][0][1]._resolve()
+        _wait(lambda: len(groups["A"]) == 2)
+        _wait(lambda: transport.snapshot()["lanes"]["futures"]["status"] == "DEGRADED_HANDLER_STALL")
+        assert transport.recover_lane("futures", timeout=.02)["status"] == "PENDING_OLD_WORKERS"
+        assert transport.snapshot()["lanes"]["futures"]["active_events"] == 4
+        groups["A"][1][1]._resolve()
+        _wait(lambda: transport.snapshot()["lanes"]["futures"]["in_flight"] == 0)
+        assert transport.recover_lane("futures", timeout=1)["status"] == "RECOVERED"
+        assert state.snapshot()["journaled_not_live_published_by_reason"]["lane_recovering"] == 4
+        assert state.snapshot()["durable_admitted_ticks"] == 5
+        assert transport.snapshot()["lanes"]["futures"]["lane_generation"] == 2
+    finally:
+        _cleanup(transport, groups)
+
+
+def test_microbatch_config_requires_bounded_continuation():
+    limits = {"spot": 2, "options": 2, "futures": 2}
+    with pytest.raises(ValueError, match="continuation"):
+        SharedIndexEventTransport(_forbidden, batch_handler=_forbidden, microbatch_limits=limits)
+    with pytest.raises(ValueError, match="between 2 and 8"):
+        SharedIndexEventTransport(_forbidden, keyed_dispatch=True, continuation_limits={"spot":4,"options":4,"futures":4},
+                                  batch_handler=_forbidden, microbatch_limits={**limits,"options":9})
+
+
+def test_common_coarse_timestamp_advancing_sequence_never_copies_history(monkeypatch):
+    groups = []
+    def submit(records):
+        receipt = AdmissionTicket()
+        groups.append((records, receipt))
+        return receipt
+
+    state = SharedIndexMarketDataState(admit=_forbidden, submit_admission=_forbidden, submit_batch_admission=submit)
+    stamp = time_ns() - 600_000_000_000
+    records = tuple(_record("COARSE", seq, stamp=stamp) for seq in range(1, 9))
+    # Any invocation of the history-copy class constructor during preflight
+    # would fail. Applying the real state after ACK can allocate histories.
+    import app.market_data.shared_index_market_data_state as module
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "deque", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unneeded shadow copy")))
+        result = state.begin_batch(records)
+    assert isinstance(result, DeferredBatchAdmission)
+    assert result.admitted == (True,) * 8
+    assert groups[0][0] == records
+    result.ticket._resolve()
+    assert all(result.resume_one(i, None) for i in range(8))
+    assert state.snapshot()["accepted_ticks"] == 8

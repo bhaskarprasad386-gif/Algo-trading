@@ -1,0 +1,17 @@
+# Shadow qualification only. Install this slice before opting into shadow services.
+# CPUQuota is aggregate fraction of ONE core, not percentage of all host CPUs.
+# Additional independent workers must join this slice or use an explicitly
+# reviewed resource allocation; individual quotas alone do not bound their sum.
+[Unit]
+Description=Shared market-data background shadow and projection resource budget
+
+[Slice]
+CPUAccounting=yes
+CPUQuota=60%
+CPUWeight=20
+IOAccounting=yes
+IOWeight=20
+MemoryAccounting=yes
+MemoryMax=768M
+TasksAccounting=yes
+TasksMax=64

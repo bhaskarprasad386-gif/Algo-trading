@@ -1,0 +1,5 @@
+# Sustained-load storage attribution
+
+Prior exact HEAD 1aa5b6d benchmark run 48321633311 failed five paced scenarios; Backend, Integration and Off-Market passed. The 120k case committed every observation with zero rejects/ACK timeouts, but lane P99 was 292.928/295.588/391.845 ms against 250 ms. Append fsync max 354.796 ms and SQLite commit max 383.422 ms are not proof of a particular WAL checkpoint cause.
+
+Add recorder-thread CPU totals/maxima for replay reads, commit operation and durable spool checkpoint; existing wall timings remain. The difference includes scheduler delay, locks and I/O, not pure disk time. Benchmark reports P50/P99.9, allocator/admission phase counters, drain-time journal WAL lengths and explicit JSON latency failure evidence. WAL file lengths are not peak sizes or checkpoint timings. No additional SQL checkpoint or sampling thread; no changes to durability, P99 threshold, workload, or WAL policy. One injected-wait regression. CI and matched repeated performance evidence still required. No deployment.

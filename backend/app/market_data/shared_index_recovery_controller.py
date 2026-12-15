@@ -1,0 +1,242 @@
+"""Single recovery policy for embedded and dedicated Shared Index feed owners.
+
+This module never constructs a broker manager or imports the ASGI application.
+The caller supplies its sole runner, recorder, and serialized lifecycle owner.
+"""
+from __future__ import annotations
+
+import asyncio
+from app.core.daemon_worker import run_blocking_daemon
+from .shared_index_recovery_health import degraded_event_transport_lanes, lane_local_recovery_eligible
+
+
+def recover_shared_index_recorder(journal) -> tuple[bool, bool]:
+    # Do not block the serialized recovery owner on full journal diagnostics.
+    reader = getattr(journal, "recorder_snapshot", None)
+    if not callable(reader):
+        reader = lambda: journal.snapshot().get("recorder", {})
+    recorder_state = reader()
+    failed = isinstance(recorder_state, dict) and recorder_state.get("failed") is True
+    restarted = False
+    if failed:
+        restarted = journal.retry_spool_recorder()
+        if not restarted:
+            failed = bool(reader().get("failed"))
+    return failed, restarted
+
+
+async def run_shared_index_recovery_loop(
+    shared_index_market_data_runner,
+    shared_index_lifecycle_worker,
+    shared_index_observation_journal,
+    *,
+    app_logger,
+    owned_recovery_step,
+    run_blocking_daemon=run_blocking_daemon,
+    sleep=asyncio.sleep,
+    classify_lanes=degraded_event_transport_lanes,
+    strict_shutdown: bool = False,
+    shutdown_timeout: float = 5.0,
+) -> None:
+    """Start the data-only shared index runner and retry transient master/feed failures."""
+    retry_delay = 5.0
+    max_retry_delay = 60.0
+    # A failed OFF can fence the runner before every subordinate owner has
+    # drained. Retry that OFF through the same FIFO owner, not merely ON.
+    teardown_pending = False
+    storage_recovery_rows = None
+    try:
+        while True:
+            # A live runner is healthy only while all three bounded event lanes
+            # retain their workers. Queue overflow, a state/journal handler
+            # exception, or an unexpected worker exit fences that lane. Recover
+            # through the same serialized runner lifecycle owner; never create
+            # another broker manager/socket or mutate subscriptions directly.
+            try:
+                health = await run_blocking_daemon(
+                    shared_index_market_data_runner.health_snapshot,
+                    thread_name="shared-index-recovery-health",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                app_logger.warning("Shared index recovery health read failed: {}", exc)
+                await sleep(retry_delay)
+                retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                continue
+            # A stop/start crossing the diagnostic sample invalidates its
+            # ownership view; resample before initiating another transition.
+            if health.get("readiness", {}).get("snapshot_consistent") is False:
+                await sleep(5.0)
+                continue
+            recorder_failed = False
+            recorder_restarted = False
+            journal = shared_index_observation_journal
+            if journal is not None:
+                try:
+                    recorder_failed, recorder_restarted = await owned_recovery_step(
+                        recover_shared_index_recorder, journal,
+                    )
+                    if recorder_restarted:
+                        app_logger.warning(
+                            "Shared index durable recorder restarted from its last committed checkpoint"
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    recorder_failed = True
+                    app_logger.error("Shared index durable recorder recovery failed: {}", exc)
+
+            lifecycle = health.get("lifecycle", {})
+            hub = health.get("consumer_hub", {})
+            transport = health.get("event_transport", {})
+            recovery = health.get("instrument_recovery", {})
+            # Also reconcile retained ownership after incomplete startup
+            # cleanup (or a prior failed stop), even without a local flag.
+            retained_off = not health.get("enabled") and (
+                any(lifecycle.get(key) is True for key in ("spot_active", "options_active", "futures_active"))
+                or hub.get("enabled") is True
+                or transport.get("enabled") is True
+                or bool(transport.get("total_worker_count"))
+                or recovery.get("enabled") is True
+                or recovery.get("worker_alive") is True
+                or any(consumer.get("worker_alive") for consumer in hub.get("consumers", {}).values())
+            )
+            if recorder_failed and not recorder_restarted:
+                # The durable spool is a shared mandatory admission boundary.
+                # Do not churn all three broker sessions by restarting feeds
+                # while the underlying writer is still fenced or blocked.
+                try:
+                    if health.get("enabled") or teardown_pending or retained_off:
+                        if storage_recovery_rows is None:
+                            storage_recovery_rows = await run_blocking_daemon(
+                                shared_index_market_data_runner.instrument_rows_snapshot,
+                                thread_name="shared-index-storage-recovery-rows",
+                            )
+                        teardown_pending = True
+                        await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
+                        teardown_pending = False
+                    app_logger.warning("Shared index admission remains fenced; waiting for durable recorder recovery")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    app_logger.error("Shared index storage-fault teardown failed: {}", exc)
+                await sleep(retry_delay)
+                retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                continue
+            if health.get("enabled") or teardown_pending or retained_off:
+                degraded = classify_lanes(transport) if health.get("enabled") else {}
+                if teardown_pending or retained_off:
+                    degraded["lifecycle"] = "INCOMPLETE_OFF_RETRY_REQUIRED"
+                # A recovered recorder still requires a runner lifecycle reset:
+                # the lane may have been fenced by the admission error that
+                # originally exposed the recorder failure.
+                if recorder_restarted:
+                    degraded["durable_recorder"] = "RECOVERED_RUNNER_RESET_REQUIRED"
+                elif recorder_failed:
+                    degraded["durable_recorder"] = "FAILED"
+                if health.get("state", {}).get("durable_admission_failed") is True:
+                    degraded["durable_admission"] = "SHARED_STATE_FENCED"
+                if not degraded:
+                    retry_delay = 5.0
+                    await sleep(5.0)
+                    continue
+                if lane_local_recovery_eligible(degraded):
+                    # An isolated worker fault does not justify tearing down
+                    # any broker socket or resetting another lane's state.
+                    # Stalled old threads are retained and retried in place.
+                    local_recovered = False
+                    try:
+                        local = await shared_index_lifecycle_worker.run(
+                            shared_index_market_data_runner.recover_event_transport_lanes,
+                            lanes=tuple(sorted(degraded)),
+                        )
+                        if local.get("status") == "RECOVERED":
+                            app_logger.warning("Shared index lane-local event recovery completed: {}", local)
+                            retry_delay = 5.0
+                            local_recovered = True
+                        elif local.get("status") == "SHARED_ADMISSION_FAILED":
+                            # Race with a newly failed durable writer; re-read
+                            # recorder and runner health before global recovery.
+                            app_logger.warning("Shared admission fenced during lane recovery; resampling")
+                        else:
+                            app_logger.warning("Shared index lane-local recovery pending: {}", local)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        app_logger.error("Shared index lane-local recovery failed: {}", exc)
+                    await sleep(retry_delay)
+                    if not local_recovered:
+                        retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                    continue
+                app_logger.error(
+                    "Shared index event transport degraded; restarting existing runner owners only: {}",
+                    degraded,
+                )
+                try:
+                    rows = await run_blocking_daemon(
+                        shared_index_market_data_runner.instrument_rows_snapshot,
+                        thread_name="shared-index-recovery-instrument-rows",
+                    )
+                    teardown_pending = True
+                    await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
+                    teardown_pending = False
+                    if not rows:
+                        raise RuntimeError("cannot recover shared runner without its last good instrument master")
+                    recovered = await shared_index_lifecycle_worker.run(
+                        shared_index_market_data_runner.start,
+                        instrument_rows=rows,
+                    )
+                    if not recovered.get("enabled"):
+                        raise RuntimeError(
+                            f"shared runner recovery did not start: {recovered.get('last_error')}"
+                        )
+                    app_logger.warning(
+                        "Shared index runner recovered after event transport fault; broker ownership remains unchanged"
+                    )
+                    storage_recovery_rows = None
+                    retry_delay = 10.0
+                    await sleep(5.0)
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    app_logger.error("Shared index event transport recovery failed: {}", exc)
+                    await sleep(retry_delay)
+                    retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                    continue
+            try:
+                rows = storage_recovery_rows
+                if not rows:
+                    rows = await run_blocking_daemon(
+                        shared_index_market_data_runner.instrument_master.download,
+                        thread_name="shared-index-instrument-master-fetch",
+                    )
+                if not rows:
+                    raise RuntimeError("Angel One instrument master returned no rows")
+                snapshot = await shared_index_lifecycle_worker.run(
+                    shared_index_market_data_runner.start, instrument_rows=rows
+                )
+                if snapshot.get("enabled"):
+                    storage_recovery_rows = None
+                    retry_delay = 10.0
+                    await sleep(15.0)
+                    continue
+                app_logger.warning("Shared index data runner did not start: {}", snapshot.get("last_error"))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                app_logger.warning("Shared index data runner startup/recovery failed: {}", exc)
+            await sleep(retry_delay)
+            retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+    finally:
+        try:
+            # FIFO lifecycle ownership: if startup is still inside the broker SDK,
+            # this stop is queued behind it and cannot be overtaken by a late ON.
+            await shared_index_lifecycle_worker.close(
+                shared_index_market_data_runner.stop, timeout=shutdown_timeout
+            )
+        except Exception:
+            app_logger.exception("Shared index data runner shutdown failed")
+            if strict_shutdown:
+                raise
