@@ -194,8 +194,10 @@ def live():
             raise ValueError("notification worker unavailable")
         result["telegram"] = {"status": status, "configured": delivery.get("configured") is True,
                               "stream_attached": delivery.get("stream_attached") is True,
-                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts")
+                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts","suppressed_prearm","cancelled_prearm")
                                  if type(delivery.get(k)) is int and delivery[k] >= 0}}
+        if delivery.get("alert_policy") == "EARLY_ENTRY_ONLY":
+            result["telegram"]["alert_policy"] = "EARLY_ENTRY_ONLY"
     except (OSError, ValueError, TypeError):
         result["telegram"] = {"status": "UNAVAILABLE", "configured": False}
     from app.scanner.common_daily_context import optional_status_context

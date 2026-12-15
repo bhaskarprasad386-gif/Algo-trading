@@ -61,6 +61,16 @@ def test_worker_restart_failure_is_contained_and_ingress_stays_reject_only(tmp_p
         server, supervisor, shutdown_timeout_seconds=0.2, recovery_poll_seconds=0.02
     )
     stop_event = threading.Event()
+    listener_ready = threading.Event()
+    original_open = server.open
+
+    def open_and_signal(*args, **kwargs):
+        original_open(*args, **kwargs)
+        # bind() creates the filesystem entry before listen(). Only the
+        # completed open() proves the nonblocking client can connect.
+        listener_ready.set()
+
+    monkeypatch.setattr(server, "open", open_and_signal)
     errors = []
 
     def run_service():
@@ -72,7 +82,8 @@ def test_worker_restart_failure_is_contained_and_ingress_stays_reject_only(tmp_p
     thread = threading.Thread(target=run_service, daemon=True)
     thread.start()
     try:
-        assert _wait_for(socket_path.exists)
+        assert listener_ready.wait(timeout=5), "analytics listener did not finish opening"
+        assert socket_path.exists()
         client = UnixAnalyticsClient(
             str(socket_path), expected_server_uid=os.getuid(), max_message_bytes=4096
         )
@@ -84,10 +95,6 @@ def test_worker_restart_failure_is_contained_and_ingress_stays_reject_only(tmp_p
 
         worker = supervisor._process
         assert worker is not None
-        worker.terminate()
-        worker.join(timeout=2)
-        assert not worker.is_alive()
-
         def fail_worker_cgroup_placement(*args, **kwargs):
             raise RuntimeError("injected cgroup placement failure")
 
@@ -97,6 +104,10 @@ def test_worker_restart_failure_is_contained_and_ingress_stays_reject_only(tmp_p
         # Force only the recovery start through the injected failure. Initial
         # service startup ran without a cgroup path.
         supervisor.cgroup_path = str(tmp_path / "worker")
+        # Install the fault before the worker exits. The service's recovery
+        # poll can otherwise win the race and start a replacement first.
+        worker.terminate()
+        assert _wait_for(lambda: not worker.is_alive())
 
         assert _wait_for(lambda: service.snapshot()["recovery_errors"] == 1)
         assert thread.is_alive(), "isolated restart failure must not kill ingress service"

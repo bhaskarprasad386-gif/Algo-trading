@@ -124,3 +124,43 @@ test("IV entry is backend-authorized, exact expiry and not rejected by source ag
     assert.equal(isActiveIvEntryAlert(row,alert,{...chain,option_feed:{...chain.option_feed,available_contracts:expected-1}},underlying),false);
   }
 });
+
+
+import { validEarlyImpulsePage, isFreshEarlyImpulsePage, acceptEarlyImpulsePage, canShowEarlyImpulseLive } from "../lib/early-impulse-page-state.mjs";
+const early = (at, active = true) => ({
+  schema: "early-impulse-page-v1", generated_at_ms: at,
+  status: { strategy: "EARLY_IMPULSE_PRO", scanner_active: active, feed_connected: active, order_routing_enabled: false },
+  history: { signals: [], order_routing_enabled: false },
+});
+
+test("early impulse rejects malformed, wrong-channel and stale journal snapshots", () => {
+  assert.equal(validEarlyImpulsePage(early(10000)), true);
+  assert.equal(validEarlyImpulsePage({ ...early(10000), schema: "iv" }), false);
+  assert.equal(validEarlyImpulsePage({ ...early(10000), history: {} }), false);
+  assert.equal(isFreshEarlyImpulsePage(early(10000), 14000), true);
+  assert.equal(isFreshEarlyImpulsePage(early(10000), 14001), false);
+  assert.equal(isFreshEarlyImpulsePage(early(10000), 6999), false);
+  assert.equal(isFreshEarlyImpulsePage(early(10000, false), 22000), true);
+  assert.equal(isFreshEarlyImpulsePage(early(10000, false), 22001), false);
+});
+
+test("early impulse does not rewind authoritative push with stale REST or vice versa", () => {
+  const model = { value: early(10000), source: "push" };
+  assert.equal(acceptEarlyImpulsePage(model, early(9999), "rest", 10001), false);
+  assert.equal(acceptEarlyImpulsePage(model, early(10000), "rest", 10001), false);
+  assert.equal(acceptEarlyImpulsePage(model, early(10001), "rest", 10001), true);
+  const rest = { value: early(10001), source: "rest" };
+  assert.equal(acceptEarlyImpulsePage(rest, early(9999), "push", 10001), false);
+  assert.equal(acceptEarlyImpulsePage(rest, early(10001), "push", 10001), true);
+  assert.equal(acceptEarlyImpulsePage(rest, early(10001), "rest", 20001), false);
+});
+
+test("early impulse disconnect immediately retires pushed live state; REST may recover it", () => {
+  const push = { value: early(10000), source: "push" };
+  assert.equal(canShowEarlyImpulseLive(push, "LIVE", 10001), true);
+  assert.equal(canShowEarlyImpulseLive(push, "RECONNECTING", 10001), false);
+  assert.equal(canShowEarlyImpulseLive(push, "LIVE", 14001), false);
+  const rest = { value: early(10000), source: "rest" };
+  assert.equal(canShowEarlyImpulseLive(rest, "RECONNECTING", 10001), true);
+  assert.equal(canShowEarlyImpulseLive(rest, "LIVE", 14001), false);
+});

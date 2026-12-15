@@ -1669,3 +1669,24 @@ def test_projection_commit_before_lost_ack_survives_sampler_recreation(tmp_path,
             assert [r.ltp for r in rows] == [100.0, 101.0, 102.0]
     finally:
         engine.dispose()
+
+
+def test_signal_change_notification_ignores_resample_clock_and_detects_native_updates():
+    from dataclasses import replace
+    source=QuoteSource()
+    sampler=_sampler(source,lambda:100)
+    calls=[]
+    sampler._on_signal_change=lambda owner:calls.append(owner)
+    row=OptionMetricSample(token="ce",underlying="NIFTY",expiry="2026-11-12",
+        strike=21950,option_type="CE",sampled_at_ns=100,source_timestamp_ns=90,
+        spot_timestamp_ns=80,spot_price=21950,oi=100,mark=10,ltp=10,iv=12,
+        iv_input="BROKER_NATIVE",bid=9,ask=11,volume=10,
+        oi_timestamp_ns=90,iv_source="ANGEL_ONE",iv_timestamp_ns=90)
+    sampler._latest={"ce":row}
+    sampler._notify_signal_change()
+    sampler._latest={"ce":replace(row,sampled_at_ns=101)}
+    sampler._notify_signal_change()
+    assert calls==[sampler]
+    sampler._latest={"ce":replace(row,iv_timestamp_ns=99)}
+    sampler._notify_signal_change()
+    assert calls==[sampler,sampler]

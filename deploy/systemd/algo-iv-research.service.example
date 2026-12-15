@@ -1,0 +1,51 @@
+# Example only. Never installed/enabled by ordinary deployment.
+[Unit]
+Description=Isolated IV research tape receiver
+After=local-fs.target
+StartLimitIntervalSec=120
+StartLimitBurst=2
+
+[Service]
+Type=simple
+User=algo-iv-research
+Group=algo-iv-research-ipc
+WorkingDirectory=/opt/algo-trading/backend
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/algo-iv-research/recorder.env
+ExecStart=/opt/algo-trading/venv/bin/python -m app.analytics.iv_research_recorder
+RuntimeDirectory=algo-iv-research
+RuntimeDirectoryMode=0750
+StateDirectory=algo-iv-research
+StateDirectoryMode=0750
+UMask=0007
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+KillMode=control-group
+Nice=15
+CPUAccounting=yes
+CPUQuota=15%
+CPUWeight=10
+MemoryAccounting=yes
+MemoryMax=128M
+TasksMax=8
+IOAccounting=yes
+IOWeight=10
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/run/algo-iv-research /var/lib/algo-iv-research
+
+[Install]
+WantedBy=multi-user.target
