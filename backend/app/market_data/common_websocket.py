@@ -13,20 +13,25 @@ from math import isfinite
 from threading import Event, Lock, RLock, Thread, current_thread
 import sys
 import time
+from uuid import uuid4
 import traceback
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from app.core.contention_telemetry import InstrumentedRLock
 
-from .contracts import InstrumentKey
+from .contracts import InstrumentKey, NormalizedCallbackDisposition
 from .registry import InstrumentDescriptor, InstrumentRegistry, Subscription
 from .shared_cache import put_market_data_record
 from .normalizer import AngelOneTickNormalizer
 from .angel_callback_dispatch import AngelShardCallbackAdapter, CallbackInvocation
 from .websocket import MarketDataWebSocket
+from .socket_reconnect_backoff import SocketReconnectBackoff
 from app.core.logger import app_logger
 from app.core.diagnostics import runtime_diagnostics
+
+# Stable runtime type: tests and recovery fault injection may temporarily replace Thread.
+_THREAD_TYPE = Thread
 
 
 @dataclass(frozen=True)
@@ -136,6 +141,15 @@ def _is_regular_trading_window(now: datetime | None = None) -> bool:
 
 
 class CommonWebSocketManager:
+    # The production Shared Index manager delegates cache publication to its
+    # durable-admission state owner. General-purpose managers retain ingress cache writes.
+    PUBLISH_SHARED_CACHE_ON_INGRESS = True
+    # Generic immediate-cache consumers retain their legacy source ordering.
+    # The durable shared owner explicitly delegates delayed observations to
+    # provider-sequence fencing and source-time-ordered state/history.
+    ALLOW_DELAYED_PROVIDER_TIMESTAMPS = False
+    RECONNECT_BACKOFF_ENABLED = False
+
     """Maintain at most three shared Angel sessions and fan out ticks."""
 
     def __init__(
@@ -160,6 +174,15 @@ class CommonWebSocketManager:
         # A callback worker can outlive its bounded stop wait when a consumer
         # callback blocks. Retain only lifecycle metadata until that worker exits.
         self._retired_callback_workers: dict[str, dict[str, Any]] = {}
+        # Failed callback-retirement worker/watcher starts remain queued for the
+        # shared recovery supervisor; never lose ownership on Thread.start failure.
+        self._callback_retirement_start_pending: dict[str, dict[str, Any]] = {}
+        # Ownership is published before a stop thread starts and is retained
+        # until it either exits or hands off the still-live callback to the reaper.
+        self._callback_retirement_inflight: dict[str, dict[str, Any]] = {}
+        # One manager-owned nonblocking reaper replaces a daemon join thread
+        # per timed-out callback generation. Retain actual worker ownership.
+        self._callback_retirement_watch_pending: dict[str, dict[str, Any]] = {}
         self._resolve_exchange_type = exchange_type_resolver or self._default_exchange_type
         self._sockets: dict[SocketGroup, Any] = {}
         self._socket_tokens: dict[SocketGroup, set[tuple[int, str]]] = {}
@@ -169,6 +192,10 @@ class CommonWebSocketManager:
         self._shard_assignments: dict[int, dict[tuple[int, str], int]] = {}
         self._max_tokens_per_socket = 1000
         self._max_sockets = 3
+        self._shutdown_reconcile_lock_timeout_seconds = 2.0
+        # One process-wide budget for the complete manager close path. Keep
+        # this below systemd's stop deadline so ASGI can finish its lifespan.
+        self._shutdown_total_timeout_seconds = 18.0
         self._callbacks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._record_callbacks: dict[str, Callable[[Any], None]] = {}
         self._record_observers: dict[str, Callable[..., None]] = {}
@@ -176,6 +203,9 @@ class CommonWebSocketManager:
         # Serialize observer delivery with the final shutdown barrier.
         self._transport_observer_dispatch_lock = RLock()
         self._normalizer = AngelOneTickNormalizer()
+        # Process-unique namespace prevents provider sequence resets after restart
+        # from colliding with identities written by a previous manager process.
+        self._provider_process_session_id = uuid4().hex
         self._lock = InstrumentedRLock("common-websocket-manager")
         self._reconcile_lock = RLock()
         # State and admission are shared across all Angel WebSocket components.
@@ -184,6 +214,7 @@ class CommonWebSocketManager:
         self._missing_callback_routes = 0
         self._missing_descriptor_records = 0
         self._normalized_records_emitted = 0
+        self._normalized_delayed_source_records = 0
         # Distinguish successful normalization from a record actually accepted by its consumer.
         self._normalized_records_delivered = 0
         self._raw_callback_attempts = 0
@@ -194,6 +225,8 @@ class CommonWebSocketManager:
         self._missing_exchange_type_frames = 0
         self._ambiguous_token_frames = 0
         self._normalized_delivery_errors = 0
+        self._normalized_exact_duplicate_rejections = 0
+        self._normalized_lane_fenced_rejections = 0
         self._last_delivery_error: str | None = None
         self._normalizer_errors = 0
         self._last_normalizer_error: str | None = None
@@ -205,6 +238,8 @@ class CommonWebSocketManager:
         # Token-level telemetry is read-only: it does not alter routing,
         # subscription cadence, or socket recovery behavior.
         self._raw_frames_by_instrument: dict[str, int] = defaultdict(int)
+        # Explicit socket-group attribution; the legacy map above is mode:exchange_type:token.
+        self._raw_frames_by_socket_instrument: dict[str, int] = defaultdict(int)
         self._invalid_frame_types = 0
         self._missing_token_frames = 0
         self._invalid_exchange_type_frames = 0
@@ -230,6 +265,11 @@ class CommonWebSocketManager:
         # Keep transport activity, successful routing, and consumer delivery as
         # separate clocks; a mapping/callback issue must not masquerade as a dead socket.
         self._last_raw_frame_at_by_group: dict[SocketGroup, float] = {}
+        # SDK ingress is independent of asynchronous routing/delivery. Store
+        # generation alongside the clock so retired data cannot keep a new
+        # connection alive. One entry per group/exchange, not per generation.
+        self._async_ingress_by_group: dict[SocketGroup, tuple[int, float]] = {}
+        self._async_ingress_by_exchange: dict[tuple[SocketGroup, int], tuple[int, float]] = {}
         self._last_successful_route_at: dict[SocketGroup, float] = {}
         self._last_data_at: dict[SocketGroup, float] = {}
         # None means this socket generation has not delivered a tick to any consumer yet.
@@ -247,6 +287,7 @@ class CommonWebSocketManager:
         self._connect_pending_generation: dict[SocketGroup, int] = {}
         # Preserve an exact generation retirement claim until its connect worker exits.
         self._connect_retirement_claims: set[tuple[SocketGroup, int]] = set()
+        self._retirement_reconciled_generation_by_group: dict[SocketGroup, int] = {}
         self._silent_feed_timeout_seconds = 30.0
         # A broker handshake can fail without firing on_error/on_close, leaving
         # MarketDataWebSocket.connecting stuck True forever. Bound that state.
@@ -262,6 +303,7 @@ class CommonWebSocketManager:
             SocketGroup, dict[tuple[int, str], list[tuple[str, InstrumentKey]]]
         ] = {}
         self._recovery_stop = Event()
+        self._recovery_wakeup = Event()
         self._recovery_thread: Thread | None = None
         self._closed = False
         self._recovery_interval_seconds = 5.0
@@ -278,21 +320,42 @@ class CommonWebSocketManager:
         self._failure_recovery_worker_active = False
         self._failure_recovery_pending_groups: set[SocketGroup] = set()
         self._failure_recovery_pending_versions: dict[SocketGroup, int] = {}
+        # Keep ownership of invalidated sockets until their close is actually
+        # scheduled. If the callback recovery worker cannot start, the periodic
+        # supervisor can retire these transports instead of orphaning them.
+        self._failure_recovery_pending_transports: dict[SocketGroup, dict[str, Any]] = {}
+        # All SDK transport failure callbacks hand off to the shared supervisor.
+        self._callback_integrity_fault_pending: dict[SocketGroup, tuple[Any, int]] = {}
+        self._socket_failure_callback_pending: dict[SocketGroup, tuple[Any, int, str]] = {}
         self._failure_recovery_admission_rejections = 0
         # Retired transports remain visible until their close worker actually exits.
         # Store metadata only; never retain broker frames or authentication payloads.
         self._retired_transports: dict[str, dict[str, Any]] = {}
+        # Socket invalidation and tracked-retirement publication are separate
+        # lock acquisitions. Keep that short hand-off visible to the global
+        # broker-session budget, including established sockets with no connect
+        # worker bookkeeping left.
+        self._retirement_handoff_pending: set[tuple[str, int]] = set()
+        # If the bounded close worker itself cannot start, retain its exact task
+        # and keep the retired-session admission fence until a worker is started.
+        self._retired_transport_close_pending: dict[str, dict[str, Any]] = {}
+        # Watchers are required to release retired-session admission after the
+        # close worker exits. Retain watcher targets when thread creation fails.
+        self._retired_transport_watch_pending: dict[str, dict[str, Any]] = {}
         # Subscribe/unsubscribe SDK workers may outlive the bounded caller wait.
         # Track active workers only (bounded by operations in flight), and keep
         # aggregate counters so late completion remains observable without leaks.
         self._socket_operation_workers: dict[str, dict[str, Any]] = {}
         self._socket_operation_events: dict[str, Event] = {}
         self._socket_operation_worker_sequence = 0
+        # Coalesce late completion handoffs by shard and monotonic operation ID.
+        self._late_operation_reconcile_pending: dict[SocketGroup, int] = {}
         self._socket_operation_worker_late_completions = 0
         self._socket_operation_worker_late_failures = 0
         self._socket_operation_worker_admission_rejections = 0
         self._socket_operation_worker_timeouts = 0
         self._socket_operation_worker_failures = 0
+        self._group_reconnect = SocketReconnectBackoff(self.RECONNECT_BACKOFF_ENABLED)
         self._recovery_attempts = 0
         self._last_recovery_at = None
         self._recovery_backoff_max_seconds = 60.0
@@ -357,11 +420,16 @@ class CommonWebSocketManager:
         Shared raw callback objects remain deduplicated and are attributed to the
         sorted set of consumers that registered that exact callable.
         """
-        owner = "|".join(sorted(set(consumers))) or "unknown"
+        owner = (consumers[0] if len(consumers) == 1 else "|".join(sorted(set(consumers)))) or "unknown"
         started_ns = time.monotonic_ns()
         outcome = "success"
         try:
-            return callback(*args)
+            result = callback(*args)
+            if callback_kind == "normalized" and result is NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED:
+                outcome = "duplicate_rejected"
+            elif callback_kind == "normalized" and result is NormalizedCallbackDisposition.LANE_FENCED_REJECTED:
+                outcome = "lane_fenced_rejected"
+            return result
         except Exception:
             outcome = "error"
             raise
@@ -371,10 +439,16 @@ class CommonWebSocketManager:
                 by_kind = self._consumer_callback_metrics.setdefault(owner, {})
                 metrics = by_kind.setdefault(callback_kind, {
                     "attempts": 0, "successes": 0, "errors": 0, "slow": 0,
+                    "exact_duplicate_rejections": 0, "lane_fenced_rejections": 0,
                     "duration_total_ns": 0, "duration_max_ns": 0,
                 })
                 metrics["attempts"] += 1
-                metrics["successes" if outcome == "success" else "errors"] += 1
+                metric_key = {
+                    "success": "successes", "error": "errors",
+                    "duplicate_rejected": "exact_duplicate_rejections",
+                    "lane_fenced_rejected": "lane_fenced_rejections",
+                }[outcome]
+                metrics[metric_key] += 1
                 metrics["duration_total_ns"] += duration_ns
                 metrics["duration_max_ns"] = max(metrics["duration_max_ns"], duration_ns)
                 if duration_ns >= self._slow_consumer_callback_ns:
@@ -548,6 +622,89 @@ class CommonWebSocketManager:
                 )
         self._reconcile()
 
+    def resubscribe(self, consumer: str, keys: list[InstrumentKey], mode: int = 1) -> tuple[dict[str, Any], ...]:
+        """Refresh selected tokens on their current socket without changing ownership.
+
+        The operation is intentionally wire-only: registry routes and the
+        existing WebSocket remain authoritative. It refuses shared ownership
+        and disconnected/stale socket generations rather than silently creating
+        another socket or removing a peer's subscription.
+        """
+        normalized = tuple(dict.fromkeys(keys))
+        if not normalized:
+            raise ValueError("at least one instrument is required")
+        consumer = self._consumer_name(consumer)
+        if not isinstance(mode, int) or isinstance(mode, bool) or mode not in (1, 2, 3, 4):
+            raise ValueError("mode must be one of Angel One WebSocket modes 1, 2, 3, or 4")
+        results: list[dict[str, Any]] = []
+        with self._reconcile_lock:
+            targets = []
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("CommonWebSocketManager is closed")
+                for key in normalized:
+                    subscription = next(
+                        (item for item in self.registry.subscriptions() if item.key == key),
+                        None,
+                    )
+                    if subscription is None or consumer not in subscription.consumers:
+                        raise KeyError(f"consumer does not currently own {key.value}")
+                    if subscription.consumers != frozenset({consumer}):
+                        raise RuntimeError(f"cannot resubscribe shared token ownership for {key.value}")
+                    if subscription.mode != mode:
+                        raise RuntimeError(
+                            f"requested mode {mode} does not match active mode {subscription.mode} for {key.value}"
+                        )
+                    pair = (self._resolve_exchange_type(key), key.token.strip())
+                    route = next(
+                        (
+                            (group, routes[pair])
+                            for group, routes in self._route_index.items()
+                            if group.mode == mode and pair in routes
+                        ),
+                        None,
+                    )
+                    if route is None or not any(owner == consumer for owner, _route_key in route[1]):
+                        raise RuntimeError(f"active socket route is missing for {key.value}")
+                    group = route[0]
+                    socket = self._sockets.get(group)
+                    generation = self._socket_generation.get(group)
+                    if socket is None or not bool(getattr(socket, "connected", False)):
+                        raise RuntimeError(f"current socket is not connected for {key.value}; defer to lane recovery")
+                    if pair not in self._socket_tokens.get(group, set()):
+                        raise RuntimeError(f"current socket does not own token pair for {key.value}")
+                    targets.append((key, pair, group, socket, generation))
+
+            for key, pair, group, socket, generation in targets:
+                # Keep network writes outside the manager state lock while the
+                # reconcile lock prevents concurrent registry/socket rehomes.
+                try:
+                    self._unsubscribe_pairs(socket, mode, {pair})
+                    self._subscribe_pairs(socket, mode, {pair})
+                except Exception:
+                    # If the unsubscribe reached the socket but the subscribe
+                    # send failed, make one best-effort restore attempt before
+                    # surfacing the recovery failure to the supervisor.
+                    try:
+                        self._subscribe_pairs(socket, mode, {pair})
+                    except Exception:
+                        pass
+                    raise
+                with self._lock:
+                    if self._sockets.get(group) is not socket or self._socket_generation.get(group) != generation:
+                        raise RuntimeError(f"socket generation changed during token resubscribe for {key.value}")
+                results.append({
+                    "instrument_key": key.value,
+                    "consumer": consumer,
+                    "mode": mode,
+                    "socket_group": f"{group.mode}:{group.shard}",
+                    "socket_generation": generation,
+                    "subscription_request_sent": True,
+                    "broker_acknowledgement_observed": False,
+                    "socket_owner_unchanged": True,
+                })
+        return tuple(results)
+
     def clear_consumer(self, consumer: str) -> None:
         with self._reconcile_lock:
             self._clear_consumer_serialized(consumer)
@@ -684,6 +841,28 @@ class CommonWebSocketManager:
             result[mode] = assignments
         return result
 
+    def _reconcile_after_obsolete_close(self, obsolete_group: SocketGroup) -> None:
+        """Resume reconciliation after an obsolete socket is fully retired.
+
+        A close worker can finish concurrently with application shutdown. In
+        that case the shutdown fence must win: do not turn expected teardown
+        into a failed reconciliation attempt.
+        """
+        with self._lock:
+            if self._closed:
+                return
+        try:
+            with self._reconcile_lock:
+                with self._lock:
+                    if self._closed:
+                        return
+                self._reconcile()
+        except Exception as exc:
+            app_logger.warning(
+                "Common feed reconcile after obsolete close failed group={} error={}",
+                f"{obsolete_group.mode}:{obsolete_group.shard}", exc,
+            )
+
     def _reconcile(self) -> None:
         """Pack subscriptions while keeping broker I/O outside the state lock."""
         with self._reconcile_lock:
@@ -739,6 +918,7 @@ class CommonWebSocketManager:
                 # Commit the placement only after validating the global socket
                 # budget, so a rejected addition cannot corrupt existing routing.
                 self._shard_assignments = next_assignments
+                self._group_reconnect.retain(set(desired_tokens))
 
                 for sub in self.registry.subscriptions():
                     exchange_type = self._resolve_exchange_type(sub.key)
@@ -773,6 +953,12 @@ class CommonWebSocketManager:
                         f"subscriptions={len(self.registry.subscriptions())} "
                         f"consumer_counts={dict(sorted(consumer_counts.items()))}"
                     )
+                for group in stale_groups:
+                    generation = self._socket_generation_counter.get(group)
+                    if generation is not None:
+                        self._retirement_handoff_pending.add(
+                            (f"{group.mode}:{group.shard}", generation)
+                        )
                 stale_sockets = [self._sockets.pop(group) for group in stale_groups]
                 for group in stale_groups:
                     self._socket_tokens.pop(group, None)
@@ -786,21 +972,14 @@ class CommonWebSocketManager:
 
             for group, socket in zip(stale_groups, stale_sockets):
                 def _reconcile_after_obsolete_close(obsolete_group=group):
-                    try:
-                        with self._reconcile_lock:
-                            self._reconcile()
-                    except Exception as exc:
-                        app_logger.warning(
-                            "Common feed reconcile after obsolete close failed group=%s: %s",
-                            f"{obsolete_group.mode}:{obsolete_group.shard}", exc,
-                        )
+                    self._reconcile_after_obsolete_close(obsolete_group)
                 self._close_socket_tracked(
                     socket, group=group,
                     generation=self._socket_generation_counter.get(group),
                     reason="obsolete_group", on_finished=_reconcile_after_obsolete_close,
                 )
 
-            connect_errors: list[Exception] = []
+            reconcile_errors: list[Exception] = []
             for group, pairs in desired_tokens.items():
                 socket = existing.get(group)
                 if socket is None:
@@ -841,6 +1020,7 @@ class CommonWebSocketManager:
                         retired_generation = self._socket_generation_counter.get(group, 0)
                         with self._lock:
                             if self._sockets.get(group) is socket:
+                                self._group_reconnect.failed(group, retired_generation, time.monotonic(), "RECONCILE_DISCONNECTED")
                                 self._sockets.pop(group, None)
                                 self._socket_tokens.pop(group, None)
                                 self._socket_created_at.pop(group, None)
@@ -877,39 +1057,68 @@ class CommonWebSocketManager:
                         with self._lock:
                             self._clear_failure_recovery_group_locked(group, retired_generation)
                 if socket is None:
-                    # A timed-out close on any retired shard may still occupy
-                    # one of Angel's global sessions. Do not open a replacement
-                    # until all known retired close workers have exited.
+                    # Retirement is a per-shard replacement fence, while broker
+                    # capacity is global. A stuck shard must not block an unrelated
+                    # missing shard when a physical session slot is still available.
                     with self._lock:
-                        if self._retired_transports:
+                        if (self._has_retired_transport_for_group_locked(group)
+                                or self._has_callback_retirement_for_group_locked(group)):
                             continue
-                    socket = self._create_socket()
+                        if self._group_reconnect.blocked(group, time.monotonic()):
+                            continue
+                        # Do not create a placeholder that spends its handshake
+                        # deadline waiting for a known broker-wide rate limit.
+                        if self._group_reconnect.enabled and self._broker_cooldown_remaining() > 0.0:
+                            continue
+                        occupied_sessions = self._broker_session_occupancy_locked()
+                        if occupied_sessions >= self._max_sockets:
+                            continue
+                        if self._closed:
+                            return
+                    try:
+                        socket = self._create_socket()
+                    except Exception as exc:
+                        # A factory failure has not allocated a broker generation.
+                        # Preserve registry intent and attempt eligible siblings.
+                        reconcile_errors.append(exc)
+                        app_logger.warning(
+                            "Common feed shard factory failed; continuing other required shards group=%s error=%s",
+                            f"{group.mode}:{group.shard}", type(exc).__name__,
+                        )
+                        continue
                     subscriptions = self._group_subscriptions(pairs)
                     with self._lock:
-                        generation = self._socket_generation_counter.get(group, 0) + 1
-                        self._socket_generation_counter[group] = generation
-                        self._socket_generation[group] = generation
-                        # A new socket generation must prove its own exchange
-                        # freshness; never inherit a previous generation's tick.
-                        for freshness_key in [
-                            key for key in self._latest_tick_timestamp_ns_by_group_exchange
-                            if key[0] == group
-                        ]:
-                            self._latest_tick_timestamp_ns_by_group_exchange.pop(freshness_key, None)
-                        # Register the socket before broker I/O. Angel's
-                        # SmartWebSocketV2.connect() is asynchronous and may
-                        # invoke on_open/on_data before connect() returns.
-                        # Keeping the registry authoritative during that
-                        # window prevents the recovery supervisor and callbacks
-                        # from observing a false zero-socket state.
-                        self._sockets[group] = socket
-                        self._socket_tokens[group] = set(pairs)
-                        now = time.monotonic()
-                        self._socket_created_at[group] = now
-                        self._last_raw_frame_at_by_group[group] = now
-                        self._last_successful_route_at.pop(group, None)
-                        self._last_data_at[group] = now
-                        self._last_successful_delivery_at[group] = None
+                        if self._closed:
+                            shutdown_race = True
+                            generation = None
+                        else:
+                            shutdown_race = False
+                            generation = self._socket_generation_counter.get(group, 0) + 1
+                            self._socket_generation_counter[group] = generation
+                            self._socket_generation[group] = generation
+                            # A new socket generation must prove its own exchange
+                            # freshness; never inherit a previous generation's tick.
+                            for freshness_key in [
+                                key for key in self._latest_tick_timestamp_ns_by_group_exchange
+                                if key[0] == group
+                            ]:
+                                self._latest_tick_timestamp_ns_by_group_exchange.pop(freshness_key, None)
+                            # Register before broker I/O so early SDK callbacks see
+                            # an authoritative generation in the manager registry.
+                            self._sockets[group] = socket
+                            self._socket_tokens[group] = set(pairs)
+                            now = time.monotonic()
+                            self._socket_created_at[group] = now
+                            self._last_raw_frame_at_by_group[group] = now
+                            self._last_successful_route_at.pop(group, None)
+                            self._last_data_at[group] = now
+                            self._last_successful_delivery_at[group] = None
+                    if shutdown_race:
+                        self._close_socket_tracked(
+                            socket, group=group, generation=None,
+                            reason="manager_shutdown_race", timeout=2.0,
+                        )
+                        return
                     self._install_callback_adapter(group, generation)
                     try:
                         self._start_socket_connect(
@@ -924,7 +1133,7 @@ class CommonWebSocketManager:
                         # later required shards from getting their first connect attempt.
                         # Keep the subscription intent; the recovery supervisor retries
                         # the failed shard once its old transport has closed.
-                        connect_errors.append(exc)
+                        reconcile_errors.append(exc)
                         app_logger.warning(
                             "Common feed shard connect failed; continuing other required shards group=%s error=%s: %s",
                             f"{group.mode}:{group.shard}", type(exc).__name__, exc,
@@ -937,27 +1146,34 @@ class CommonWebSocketManager:
                         continue
                     removed = previous_tokens.get(group, set()) - pairs
                     added = pairs - previous_tokens.get(group, set())
-                    if removed:
-                        self._run_socket_operation_bounded(
-                            socket=socket,
-                            group=group,
-                            operation=lambda: self._unsubscribe_pairs(socket, group.mode, removed),
-                            operation_name="unsubscribe",
-                        )
-                    if added:
-                        self._run_socket_operation_bounded(
-                            socket=socket,
-                            group=group,
-                            operation=lambda: self._subscribe_pairs(socket, group.mode, added),
-                            operation_name="subscribe",
-                        )
+                    try:
+                        if removed:
+                            self._run_socket_operation_bounded(
+                                socket=socket,
+                                group=group,
+                                operation=lambda: self._unsubscribe_pairs(socket, group.mode, removed),
+                                operation_name="unsubscribe",
+                            )
+                        if added:
+                            self._run_socket_operation_bounded(
+                                socket=socket,
+                                group=group,
+                                operation=lambda: self._subscribe_pairs(socket, group.mode, added),
+                                operation_name="subscribe",
+                            )
+                    except Exception as exc:
+                        # The operation helper owns retirement and pending-delta
+                        # fences. Do not acknowledge the failed token set, but
+                        # allow other eligible shards to reconcile this pass.
+                        reconcile_errors.append(exc)
+                        continue
                     with self._lock:
                         self._socket_tokens[group] = set(pairs)
 
-            if connect_errors:
-                # Preserve existing error visibility to the caller, but only after
-                # every required shard has been attempted.
-                raise connect_errors[0]
+            if reconcile_errors:
+                # Preserve the first error for the caller/supervisor, after
+                # attempting all eligible shards under existing broker fences.
+                raise reconcile_errors[0]
 
     @staticmethod
     def _is_broker_connection_limit_error(reason: Any) -> bool:
@@ -981,23 +1197,26 @@ class CommonWebSocketManager:
     def _handle_socket_failure(
         self, group: SocketGroup, socket: Any, generation: int, reason: Any
     ) -> None:
-        # Serialize the generation check with invalidation/reconciliation. A late
-        # failure callback from a retired socket must not impose a broker cooldown
-        # or mark the current authentication session stale.
-        with self._reconcile_lock:
-            with self._lock:
-                is_current = (
-                    not self._closed
-                    and self._sockets.get(group) is socket
-                    and self._socket_generation.get(group) == generation
-                )
-            if not is_current:
+        """Record a failure without blocking the SDK transport callback thread."""
+        reason_text = str(reason)
+        with self._lock:
+            if (
+                self._closed
+                or self._sockets.get(group) is not socket
+                or self._socket_generation.get(group) != generation
+            ):
                 return
-            # Set cooldown before scheduling invalidation/recovery so a current
-            # generation's 429 cannot be followed by an immediate reconnect.
-            if self._apply_broker_cooldown(reason):
-                _mark_socket_auth_stale(socket)
-            self._schedule_socket_failure_recovery(group, socket, generation, str(reason))
+            existing = self._socket_failure_callback_pending.get(group)
+            # Coalesce duplicate callbacks for the same generation, retaining a
+            # broker-limit reason if any callback reports one.
+            if existing is None or existing[0] is not socket or existing[1] != generation:
+                self._socket_failure_callback_pending[group] = (socket, generation, reason_text)
+            elif (
+                self._is_broker_connection_limit_error(reason_text)
+                and not self._is_broker_connection_limit_error(existing[2])
+            ):
+                self._socket_failure_callback_pending[group] = (socket, generation, reason_text)
+            self._recovery_wakeup.set()
 
     def _start_socket_connect(
         self,
@@ -1064,8 +1283,15 @@ class CommonWebSocketManager:
                 # creating the placeholder socket.
                 while _still_current():
                     with self._lock:
-                        retirement_pending = bool(self._retired_transports)
-                    if not retirement_pending:
+                        # Keep the replacement fence local to this shard. Other
+                        # retired shards consume global capacity, but must not
+                        # prevent this handshake when a session slot remains.
+                        admission_blocked = (
+                            self._has_retired_transport_for_group_locked(group)
+                            or self._has_callback_retirement_for_group_locked(group)
+                            or self._broker_session_occupancy_locked() > self._max_sockets
+                        )
+                    if not admission_blocked:
                         break
                     time.sleep(0.05)
                 if not _still_current():
@@ -1115,7 +1341,7 @@ class CommonWebSocketManager:
                         self._close_socket_tracked(
                             socket, group=group, generation=generation,
                             reason="late_connect_success",
-                            on_finished=lambda: self._reconcile_after_retirement(group),
+                            on_finished=lambda: self._reconcile_after_retirement(group, generation),
                         )
                         return
             except Exception as exc:
@@ -1135,6 +1361,7 @@ class CommonWebSocketManager:
                         and self._socket_generation.get(group) == generation
                     )
                     if is_current:
+                        self._group_reconnect.failed(group, generation, time.monotonic(), "CONNECT_FAILURE")
                         self._failure_recovery_groups.add(group)
                         self._failure_recovery_generation_by_group[group] = generation
                         self._sockets.pop(group, None)
@@ -1195,7 +1422,49 @@ class CommonWebSocketManager:
             name=f"common-ws-connect-{group.mode}-{group.shard}",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except Exception as exc:
+            # Thread creation can fail under process/thread pressure. Since the
+            # connect body never ran, release its admission markers and leave the
+            # untouched placeholder eligible for a later reconcile retry.
+            with self._lock:
+                if self._connect_pending_generation.get(group) == generation:
+                    self._connect_pending_generation.pop(group, None)
+                if self._connect_started_generation.get(group) == generation:
+                    self._connect_started_generation.pop(group, None)
+                self._connect_retirement_claims.discard((group, generation))
+                is_current = (
+                    not self._closed
+                    and self._sockets.get(group) is socket
+                    and self._socket_generation.get(group) == generation
+                )
+                if is_current:
+                    self._group_reconnect.failed(group, generation, time.monotonic(), "CONNECT_WORKER_START_FAILURE")
+                    self._connect_failures += 1
+                    self._last_connect_failure = {
+                        "group": f"{group.mode}:{group.shard}",
+                        "error_type": type(exc).__name__,
+                        "error": f"connect worker start failed: {exc}",
+                        "failed_at_ns": time.time_ns(),
+                        "subscriptions": len(pairs),
+                    }
+            if is_current:
+                runtime_diagnostics.record(
+                    component="Common Market Feed",
+                    error_type=type(exc).__name__,
+                    message=f"connect worker start failed: {exc}",
+                    context={
+                        "event": "socket_connect_worker_start",
+                        "group": f"{group.mode}:{group.shard}",
+                        "generation": generation,
+                        "subscriptions": len(pairs),
+                    },
+                )
+            raise RuntimeError(
+                f"Unable to start WebSocket connect worker for group "
+                f"{group.mode}:{group.shard}: {type(exc).__name__}: {exc}"
+            ) from exc
         # Keep the old immediate-error behavior for callers/tests, but cap how
         # long reconcile waits. If connect hangs, the recovery loop can replace
         # the socket after _connect_timeout_seconds instead of waiting on this
@@ -1232,6 +1501,7 @@ class CommonWebSocketManager:
                     return
                 if self._failure_recovery_generation_by_group.get(group) == generation:
                     return
+                self._group_reconnect.failed(group, generation, time.monotonic(), "SOCKET_FAILURE_CALLBACK")
                 self._failure_recovery_groups.add(group)
                 self._failure_recovery_generation_by_group[group] = generation
                 self._sockets.pop(group, None)
@@ -1269,9 +1539,12 @@ class CommonWebSocketManager:
                         return
                 # Admission remains blocked through close completion and recovery,
                 # preventing a late close callback from overlapping a new worker.
-                self.recover_disconnected(min_age_seconds=0.0, silent_age_seconds=None)
+                self.recover_disconnected(min_age_seconds=0.0, silent_age_seconds=-1.0)
                 with self._reconcile_lock:
                     with self._lock:
+                        pending = self._failure_recovery_pending_transports.get(group)
+                        if pending is not None and pending.get("generation") == generation:
+                            self._failure_recovery_pending_transports.pop(group, None)
                         self._clear_failure_recovery_group_locked(group, generation)
                     self._reconcile()
             except Exception as exc:
@@ -1293,10 +1566,17 @@ class CommonWebSocketManager:
                             self._clear_failure_recovery_group_locked(group, generation)
             finally:
                 with self._lock:
+                    pending = self._failure_recovery_pending_transports.get(group)
+                    if pending is not None and pending.get("generation") == generation:
+                        self._failure_recovery_pending_transports.pop(group, None)
                     self._failure_recovery_worker_active = False
 
         def _recover() -> None:
             try:
+                with self._lock:
+                    pending = self._failure_recovery_pending_transports.get(group)
+                    if pending is not None and pending.get("generation") == generation:
+                        pending["close_scheduled"] = True
                 close_worker = self._close_socket_tracked(
                     socket, group=group, generation=generation, reason="failure_callback",
                     on_finished=_recover_after_close,
@@ -1316,7 +1596,13 @@ class CommonWebSocketManager:
                     group, exc,
                 )
                 with self._lock:
-                    self._clear_failure_recovery_group_locked(group, generation)
+                    pending = self._failure_recovery_pending_transports.get(group)
+                    if pending is not None and pending.get("generation") == generation:
+                        pending["close_scheduled"] = False
+                    self._failure_recovery_pending_groups.add(group)
+                    self._failure_recovery_pending_versions[group] = (
+                        self._failure_recovery_pending_versions.get(group, 0) + 1
+                    )
                     self._failure_recovery_worker_active = False
 
         # A simultaneous shard outage must not spawn one recovery thread per
@@ -1350,6 +1636,9 @@ class CommonWebSocketManager:
                         # registry reconcile succeeds; acknowledge only the exact
                         # pending version captured when this close was scheduled.
                         with self._lock:
+                            pending = self._failure_recovery_pending_transports.get(failed_group)
+                            if pending is not None and pending.get("generation") == generation:
+                                self._failure_recovery_pending_transports.pop(failed_group, None)
                             self._clear_failure_recovery_group_locked(failed_group, generation)
                         self._reconcile()
                         with self._lock:
@@ -1359,11 +1648,38 @@ class CommonWebSocketManager:
                         "Common feed coalesced recovery close completion failed group=%s: %s",
                         f"{failed_group.mode}:{failed_group.shard}", exc,
                     )
-            close_worker = self._close_socket_tracked(
-                socket, group=group, generation=generation,
-                reason="coalesced_failure_callback",
-                on_finished=_resume_coalesced_recovery,
-            )
+                finally:
+                    with self._lock:
+                        pending = self._failure_recovery_pending_transports.get(failed_group)
+                        if pending is not None and pending.get("generation") == generation:
+                            self._failure_recovery_pending_transports.pop(failed_group, None)
+
+            # A coalesced shard still owns a physical broker session until
+            # retirement completion. Reserve it before scheduling the close
+            # so a thread-start/scheduler error cannot orphan the transport.
+            with self._lock:
+                self._failure_recovery_pending_transports[group] = {
+                    "socket": socket,
+                    "generation": generation,
+                    "reason": str(reason),
+                    "on_finished": _resume_coalesced_recovery,
+                    "close_scheduled": True,
+                }
+            try:
+                self._close_socket_tracked(
+                    socket, group=group, generation=generation,
+                    reason="coalesced_failure_callback",
+                    on_finished=_resume_coalesced_recovery,
+                )
+            except Exception as exc:
+                with self._lock:
+                    pending = self._failure_recovery_pending_transports.get(group)
+                    if pending is not None and pending.get("generation") == generation:
+                        pending["close_scheduled"] = False
+                app_logger.warning(
+                    "Coalesced WebSocket close scheduling failed; supervisor will retry group=%s: %s",
+                    f"{group.mode}:{group.shard}", exc,
+                )
             return
 
         def _recover_with_admission() -> None:
@@ -1376,11 +1692,131 @@ class CommonWebSocketManager:
                     self._clear_failure_recovery_group_locked(group, generation)
                     self._failure_recovery_worker_active = False
 
-        Thread(
+        with self._lock:
+            self._failure_recovery_pending_transports[group] = {
+                "socket": socket,
+                "generation": generation,
+                "reason": str(reason),
+                "on_finished": _recover_after_close,
+                "close_scheduled": False,
+            }
+        worker = Thread(
             target=_recover_with_admission,
             name=f"common-ws-failure-recovery-{group.mode}-{group.shard}",
             daemon=True,
-        ).start()
+        )
+        try:
+            worker.start()
+        except Exception as exc:
+            # The socket has already been invalidated. Retain it for the
+            # supervisor's close retry and release the global worker admission.
+            with self._lock:
+                pending = self._failure_recovery_pending_transports.get(group)
+                if pending is not None and pending.get("generation") == generation:
+                    pending["close_scheduled"] = False
+                self._failure_recovery_worker_active = False
+                self._failure_recovery_pending_groups.add(group)
+                self._failure_recovery_pending_versions[group] = (
+                    self._failure_recovery_pending_versions.get(group, 0) + 1
+                )
+            runtime_diagnostics.record(
+                component="Common Market Feed",
+                error_type=type(exc).__name__,
+                message=f"failure recovery worker start failed: {exc}",
+                context={"event": "failure_recovery_worker_start", "group": f"{group.mode}:{group.shard}", "generation": generation},
+            )
+            app_logger.warning(
+                "Common feed failure recovery worker could not start; supervisor will retry transport retirement group=%s: %s",
+                f"{group.mode}:{group.shard}", exc,
+            )
+
+    def _retry_pending_failure_transport_closes(self) -> None:
+        """Retire invalidated sockets whose callback recovery worker could not start."""
+        with self._lock:
+            if self._closed:
+                return
+            pending_items = [
+                (group, dict(record))
+                for group, record in self._failure_recovery_pending_transports.items()
+                if not record.get("close_scheduled")
+            ]
+            for group, record in pending_items:
+                current = self._failure_recovery_pending_transports.get(group)
+                if current is not None and current.get("generation") == record.get("generation"):
+                    current["close_scheduled"] = True
+
+        for group, record in pending_items:
+            try:
+                self._close_socket_tracked(
+                    record["socket"],
+                    group=group,
+                    generation=record["generation"],
+                    reason="failure_callback_supervisor_retry",
+                    on_finished=record["on_finished"],
+                )
+            except Exception as exc:
+                with self._lock:
+                    current = self._failure_recovery_pending_transports.get(group)
+                    if current is not None and current.get("generation") == record.get("generation"):
+                        current["close_scheduled"] = False
+                runtime_diagnostics.record(
+                    component="Common Market Feed",
+                    error_type=type(exc).__name__,
+                    message=f"supervisor retry could not schedule failed socket close: {exc}",
+                    context={"event": "failure_recovery_close_retry", "group": f"{group.mode}:{group.shard}", "generation": record["generation"]},
+                )
+                app_logger.warning(
+                    "Common feed supervisor could not schedule pending failed-socket close group=%s: %s",
+                    f"{group.mode}:{group.shard}", exc,
+                )
+
+    def _broker_session_occupancy_locked(self) -> int:
+        """Conservative broker-session upper bound; caller must hold manager lock.
+
+        A connect worker can invalidate its socket placeholder just before its
+        tracked close record is installed. Count that short hand-off as occupied
+        using _connect_pending_generation, but do not double-count it once the
+        corresponding retired generation is visible.
+        """
+        retired_generations = {
+            (record.get("group"), record.get("generation"))
+            for record in self._retired_transports.values()
+        }
+        # Account for sockets removed from the active map before their tracked
+        # retirement record is published. Both connect hand-off and failure
+        # recovery use this transitional state; use identities to avoid counting
+        # the same generation twice when both registries briefly reference it.
+        unrepresented_generations: set[tuple[str, int]] = set()
+        for group, generation in self._connect_pending_generation.items():
+            identity = (f"{group.mode}:{group.shard}", generation)
+            if group not in self._sockets and identity not in retired_generations:
+                unrepresented_generations.add(identity)
+        for group, record in self._failure_recovery_pending_transports.items():
+            generation = record.get("generation")
+            identity = (f"{group.mode}:{group.shard}", generation)
+            if identity not in retired_generations:
+                unrepresented_generations.add(identity)
+        for identity in self._retirement_handoff_pending:
+            if identity not in retired_generations:
+                unrepresented_generations.add(identity)
+        return (
+            len(self._sockets)
+            + len(self._retired_transports)
+            + len(unrepresented_generations)
+        )
+
+    def _has_retired_transport_for_group_locked(self, group: SocketGroup) -> bool:
+        """Whether a retired generation for this exact shard may still own a broker session.
+
+        Caller must hold the manager lock. Retired records intentionally outlive
+        socket-map invalidation until the close worker and underlying transport exit.
+        """
+        group_key = f"{group.mode}:{group.shard}"
+        return any(
+            record.get("group") == group_key
+            for record in self._retired_transports.values()
+        )
+
     def _has_pending_socket_operation_locked(self, group: SocketGroup) -> bool:
         """Return whether a broker SDK operation still owns this shard.
 
@@ -1394,6 +1830,35 @@ class CommonWebSocketManager:
             for item in self._socket_operation_workers.values()
         )
 
+
+    def _queue_late_operation_reconcile_locked(self, group: SocketGroup, sequence: int) -> None:
+        if self._closed:
+            return
+        self._late_operation_reconcile_pending[group] = max(
+            sequence, self._late_operation_reconcile_pending.get(group, 0)
+        )
+        self._recovery_wakeup.set()
+
+    def _recovery_group_fenced_locked(self, group: SocketGroup, now: float) -> bool:
+        """A pending handoff is not ready while its shard cannot be admitted."""
+        return (
+            group in self._failure_recovery_groups
+            or group in self._failure_recovery_pending_transports
+            or self._has_pending_socket_operation_locked(group)
+            or self._has_retired_transport_for_group_locked(group)
+            or self._has_callback_retirement_for_group_locked(group)
+            or self._group_reconnect.remaining(group, now) > 0
+        )
+
+    def _ready_late_operation_reconciles_locked(self) -> dict[SocketGroup, int]:
+        if self._closed or self._broker_cooldown_remaining() > 0.0:
+            return {}
+        now = time.monotonic()
+        return {
+            group: sequence
+            for group, sequence in self._late_operation_reconcile_pending.items()
+            if not self._recovery_group_fenced_locked(group, now)
+        }
 
     def _run_socket_operation_bounded(
         self,
@@ -1425,7 +1890,8 @@ class CommonWebSocketManager:
                     f"WebSocket broker operation still in flight for group {group_key}"
                 )
             self._socket_operation_worker_sequence += 1
-            operation_id = f"op-{self._socket_operation_worker_sequence}"
+            operation_sequence = self._socket_operation_worker_sequence
+            operation_id = f"op-{operation_sequence}"
             self._socket_operation_workers[operation_id] = {
                 "operation_id": operation_id,
                 "operation": operation_name,
@@ -1456,67 +1922,67 @@ class CommonWebSocketManager:
                             tracked["outcome"] = "error" if "exception" in failure else "success"
                         tracked["worker_alive"] = False
                         tracked["completed_at"] = time.monotonic()
-                completed.set()
-                if tracked is not None and tracked.get("timed_out"):
-                    # Late completion can mutate the retired broker socket after
-                    # the caller's timeout invalidated it. Reconcile only while
-                    # the manager remains live; shutdown must be terminal.
-                    with self._lock:
-                        manager_closed = self._closed
-                    if not manager_closed:
-                        try:
-                            self._reconcile()
-                        except Exception as reconcile_exc:
-                            app_logger.warning(
-                                "Common feed reconcile after late broker operation completion failed group=%s error=%s: %s",
-                                group_key, type(reconcile_exc).__name__, reconcile_exc,
-                            )
+                        if tracked.get("timed_out"):
+                            self._queue_late_operation_reconcile_locked(group, operation_sequence)
+                    # Publish completion and remove worker ownership atomically
+                    # to the timeout caller. The worker never reconciles directly.
+                    completed.set()
 
         worker = Thread(
             target=_run,
             name=f"common-ws-{operation_name}-{group.mode}-{group.shard}",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except Exception as exc:
+            # No SDK call ran. Remove the reservation so a later reconcile or
+            # caller retry is not permanently rejected as an in-flight operation.
+            with self._lock:
+                tracked = self._socket_operation_workers.pop(operation_id, None)
+                self._socket_operation_events.pop(operation_id, None)
+                if tracked is not None:
+                    tracked["worker_alive"] = False
+                    tracked["outcome"] = "start_failed"
+                    tracked["completed_at"] = time.monotonic()
+                    self._socket_operation_worker_failures += 1
+                    # Keep the desired subscription delta pending for the
+                    # periodic supervisor; it will retry reconciliation once
+                    # worker creation is available again.
+                    pending_version = self._failure_recovery_pending_versions.get(group, 0) + 1
+                    self._failure_recovery_pending_versions[group] = pending_version
+                    self._failure_recovery_pending_groups.add(group)
+            raise RuntimeError(
+                f"Unable to start WebSocket {operation_name} worker for group "
+                f"{group_key}: {type(exc).__name__}: {exc}"
+            ) from exc
         finished = completed.wait(timeout=max(0.01, self._socket_call_wait_seconds))
         error = failure.get("exception")
         if finished and error is None:
             return
-        late_completion_race = False
         if not finished:
             with self._lock:
+                self._socket_operation_worker_timeouts += 1
                 tracked = self._socket_operation_workers.get(operation_id)
-                if tracked is not None and not tracked.get("timed_out"):
+                if tracked is not None:
                     tracked["timed_out"] = True
-                    self._socket_operation_worker_timeouts += 1
-                # The worker may finish after wait() returns False but before
-                # the timeout flag is set. In that window it removes its record
-                # and misses the late-completion reconcile. Recover that edge
-                # here, from the timeout caller, exactly once.
-                late_completion_race = tracked is None and completed.is_set()
+                else:
+                    # The worker finished after the wait timed out but before
+                    # this lock acquisition. Count and hand off exactly once;
+                    # never recurse into reconcile while the old socket is current.
+                    self._socket_operation_worker_late_completions += 1
+                    if "exception" in failure:
+                        self._socket_operation_worker_late_failures += 1
+                    self._queue_late_operation_reconcile_locked(group, operation_sequence)
         elif error is not None:
             with self._lock:
                 self._socket_operation_worker_failures += 1
-
-        if late_completion_race:
-            # The worker's timeout flag can be missed if it exits between
-            # wait(timeout=False) and the caller's lock acquisition. Shutdown
-            # may win that race too; never resurrect reconciliation then.
-            with self._lock:
-                manager_closed = self._closed
-            if not manager_closed:
-                try:
-                    self._reconcile()
-                except Exception as reconcile_exc:
-                    app_logger.warning(
-                        "Common feed reconcile after timeout/completion race failed group=%s error=%s: %s",
-                        group_key, type(reconcile_exc).__name__, reconcile_exc,
-                    )
 
         # Never leave a potentially half-mutated socket as authoritative.
         with self._lock:
             is_current = self._sockets.get(group) is socket
             if is_current:
+                self._group_reconnect.failed(group, self._socket_generation.get(group), time.monotonic(), "SUBSCRIPTION_OPERATION_FAILURE")
                 self._sockets.pop(group, None)
                 self._socket_tokens.pop(group, None)
                 self._socket_created_at.pop(group, None)
@@ -1537,6 +2003,8 @@ class CommonWebSocketManager:
                 # clear the state marker and let the caller unwind on the error.
                 with self._lock:
                     self._clear_failure_recovery_group_locked(failed_group, operation_generation)
+                    if failed_group in self._late_operation_reconcile_pending:
+                        self._recovery_wakeup.set()
             close_worker = self._close_socket_tracked(
                 socket, group=group,
                 generation=failed_generation,
@@ -1573,12 +2041,91 @@ class CommonWebSocketManager:
             if self._recovery_thread is not None and self._recovery_thread.is_alive():
                 return
             self._recovery_stop.clear()
-            self._recovery_thread = Thread(
+            worker = Thread(
                 target=self._recovery_loop,
                 name="common-ws-recovery",
                 daemon=True,
             )
-            self._recovery_thread.start()
+            self._recovery_thread = worker
+            try:
+                worker.start()
+            except Exception as exc:
+                # Thread creation can fail under process/thread pressure. Do not
+                # retain an unstarted Thread as if a supervisor were alive: a
+                # later subscription/reconcile attempt must be able to retry.
+                if self._recovery_thread is worker:
+                    self._recovery_thread = None
+                self._recovery_stop.set()
+                self._recovery_backoff_errors += 1
+                self._recovery_backoff_last_error = (
+                    f"{type(exc).__name__}: recovery supervisor start failed: {exc}"
+                )[:240]
+                runtime_diagnostics.record(
+                    component="Common Market Feed",
+                    error_type=type(exc).__name__,
+                    message=f"recovery supervisor start failed: {exc}",
+                    context={"event": "recovery_supervisor_worker_start"},
+                )
+                app_logger.warning(
+                    "Common feed recovery supervisor could not start; a later "
+                    "subscription/reconcile will retry: %s", exc,
+                )
+
+    def _process_pending_callback_integrity_faults(self) -> None:
+        with self._lock:
+            pending = list(self._callback_integrity_fault_pending.items())
+            for group, _ in pending:
+                self._callback_integrity_fault_pending.pop(group, None)
+        for group, (socket, generation) in pending:
+            try:
+                self._schedule_socket_failure_recovery(
+                    group, socket, generation, "callback_dispatch_integrity_fault"
+                )
+            except Exception as exc:
+                with self._lock:
+                    current = self._sockets.get(group) is socket and self._socket_generation.get(group) == generation
+                    if current:
+                        self._callback_integrity_fault_pending[group] = (socket, generation)
+                runtime_diagnostics.record(
+                    component="Common Market Feed", error_type=type(exc).__name__,
+                    message=str(exc), context={"event": "callback_integrity_fault_handoff", "group": f"{group.mode}:{group.shard}"},
+                )
+
+    def _process_pending_socket_failure_callbacks(self) -> None:
+        """Apply queued failures in reconcile order; retain events on transient errors."""
+        with self._lock:
+            pending = list(self._socket_failure_callback_pending.items())
+        for group, (socket, generation, reason) in pending:
+            try:
+                with self._reconcile_lock:
+                    with self._lock:
+                        is_current = (
+                            not self._closed
+                            and self._sockets.get(group) is socket
+                            and self._socket_generation.get(group) == generation
+                        )
+                    if is_current:
+                        if self._apply_broker_cooldown(reason):
+                            _mark_socket_auth_stale(socket)
+                        self._schedule_socket_failure_recovery(
+                            group, socket, generation, reason
+                        )
+                with self._lock:
+                    if self._socket_failure_callback_pending.get(group) == (
+                        socket, generation, reason
+                    ):
+                        self._socket_failure_callback_pending.pop(group, None)
+            except Exception as exc:
+                runtime_diagnostics.record(
+                    component="Common Market Feed",
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                    context={"event": "socket_failure_callback_handoff", "group": f"{group.mode}:{group.shard}"},
+                )
+                app_logger.warning(
+                    "Common feed socket failure handoff deferred group=%s generation=%s: %s",
+                    group, generation, exc,
+                )
 
     def _recovery_loop(self) -> None:
         # Subscription changes intentionally remain pending during a shared
@@ -1589,15 +2136,89 @@ class CommonWebSocketManager:
         cooldown_was_active = False
         retry_delay = max(0.1, float(self._recovery_interval_seconds))
         retry_delay_cap = max(retry_delay, float(self._recovery_backoff_max_seconds))
-        while not self._recovery_stop.wait(retry_delay):
+        while True:
+            if self._recovery_stop.is_set():
+                return
+            # Integrity-fault handoffs originate on the SDK callback thread and
+            # should be serviced promptly, without waiting for the normal
+            # five-second polling interval. Keep the ordinary idle cadence.
+            with self._lock:
+                # Clear while holding the same state lock used by callback
+                # enqueue. A concurrent enqueue after this point sets the event
+                # and cannot be lost between the pending check and wait. Shutdown
+                # sets the stop event outside this lock, so check both before and
+                # after clear: otherwise close() can set/wake just before clear()
+                # and have that wakeup erased, delaying supervisor exit by a full
+                # polling interval.
+                if self._closed or self._recovery_stop.is_set():
+                    return
+                self._recovery_wakeup.clear()
+                if self._closed or self._recovery_stop.is_set():
+                    return
+                has_urgent_integrity_fault = bool(self._callback_integrity_fault_pending)
+                has_urgent_socket_failure = bool(self._socket_failure_callback_pending)
+                # Do not spin on late operations still fenced by retirement or
+                # broker cooldown. Respect supervisor error backoff as well.
+                has_ready_late_operation = (
+                    bool(self._late_operation_reconcile_pending)
+                    and retry_delay <= max(0.1, float(self._recovery_interval_seconds))
+                    and bool(self._ready_late_operation_reconciles_locked())
+                )
+            wait_for = (
+                min(retry_delay, 0.1)
+                if has_urgent_integrity_fault or has_urgent_socket_failure or has_ready_late_operation
+                else retry_delay
+            )
+            self._recovery_wakeup.wait(wait_for)
+            if self._recovery_stop.is_set():
+                return
             with self._lock:
                 if self._closed:
                     return
                 has_intent = bool(self.registry.subscriptions())
-            if not has_intent:
+                has_pending_failure_transports = bool(self._failure_recovery_pending_transports)
+                has_pending_retirement_watchers = bool(self._retired_transport_watch_pending)
+                has_pending_retirement_closes = bool(self._retired_transport_close_pending)
+                has_pending_callback_retirements = bool(self._callback_retirement_start_pending)
+                has_pending_callback_watchers = bool(self._callback_retirement_watch_pending)
+                has_pending_integrity_faults = bool(self._callback_integrity_fault_pending)
+                has_pending_socket_failures = bool(self._socket_failure_callback_pending)
+                has_pending_late_operations = bool(self._late_operation_reconcile_pending)
+                has_pending_failure_versions = bool(self._failure_recovery_pending_versions)
+            if not (has_intent or has_pending_failure_transports or has_pending_retirement_watchers
+                    or has_pending_retirement_closes or has_pending_callback_retirements or has_pending_callback_watchers
+                    or has_pending_integrity_faults or has_pending_socket_failures or has_pending_late_operations
+                    or has_pending_failure_versions):
                 retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 continue
             try:
+                # Shutdown can begin while this supervisor is processing a
+                # callback handoff. Stop between phases so a just-closed
+                # manager does not continue scheduling retirement/reconcile
+                # work or keep its daemon supervisor alive behind stale work.
+                if self._recovery_stop.is_set():
+                    return
+                self._process_pending_socket_failure_callbacks()
+                if self._recovery_stop.is_set():
+                    return
+                self._process_pending_callback_integrity_faults()
+                if self._recovery_stop.is_set():
+                    return
+                self._retry_pending_retired_transport_closes()
+                if self._recovery_stop.is_set():
+                    return
+                self._retry_pending_retired_transport_watchers()
+                if self._recovery_stop.is_set():
+                    return
+                self._retry_pending_callback_retirements()
+                if self._recovery_stop.is_set():
+                    return
+                self._retry_pending_callback_retirement_watchers()
+                if self._recovery_stop.is_set():
+                    return
+                self._retry_pending_failure_transport_closes()
+                if self._recovery_stop.is_set():
+                    return
                 # Before/after the regular session, tick silence is expected;
                 # don't churn otherwise-connected sockets every 30 seconds.
                 silent_timeout = (
@@ -1605,17 +2226,29 @@ class CommonWebSocketManager:
                     if _is_regular_trading_window()
                     else -1.0
                 )
-                self.recover_disconnected(
-                    min_age_seconds=0.0,
-                    silent_age_seconds=silent_timeout,
-                )
+                # A queued lifecycle handoff can exist in isolated/manual
+                # manager states without any registry subscriptions. Retry its
+                # exact pending task above, but do not let the periodic socket
+                # sweep interpret those intentionally installed test/transition
+                # sockets as obsolete desired state and retire their adapters.
+                if has_intent or has_pending_failure_transports:
+                    self.recover_disconnected(
+                        min_age_seconds=0.0,
+                        silent_age_seconds=silent_timeout,
+                    )
                 cooldown_remaining = self._broker_cooldown_remaining()
                 with self._lock:
-                    pending_failures_to_ack = dict(self._failure_recovery_pending_versions)
+                    now = time.monotonic()
+                    pending_failures_to_ack = {
+                        group: version
+                        for group, version in self._failure_recovery_pending_versions.items()
+                        if not self._recovery_group_fenced_locked(group, now)
+                    }
                     has_pending_failures = bool(pending_failures_to_ack)
+                    late_operations_to_ack = self._ready_late_operation_reconciles_locked()
                 if cooldown_remaining > 0.0:
                     cooldown_was_active = True
-                elif cooldown_was_active or has_pending_failures:
+                elif cooldown_was_active or has_pending_failures or late_operations_to_ack:
                     # A disconnected-socket pass alone is not a full desired-state
                     # reconcile. Pending coalesced failures must survive until the
                     # registry reconcile actually succeeds (or cooldown permits it).
@@ -1625,7 +2258,17 @@ class CommonWebSocketManager:
                     cooldown_was_active = False
                     with self._lock:
                         for pending_group, pending_version in pending_failures_to_ack.items():
+                            # Reconcile can return normally while a failed shard
+                            # remains fenced behind a tracked retirement. Do not
+                            # acknowledge the pending generation prematurely.
+                            if (self._broker_cooldown_remaining() > 0.0
+                                    or self._recovery_group_fenced_locked(pending_group, time.monotonic())):
+                                continue
                             self._acknowledge_pending_failure_locked(pending_group, pending_version)
+                        ready_after = self._ready_late_operation_reconciles_locked()
+                        for group, sequence in late_operations_to_ack.items():
+                            if ready_after.get(group) == sequence:
+                                self._late_operation_reconcile_pending.pop(group, None)
                 retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 with self._lock:
                     self._recovery_backoff_current_seconds = retry_delay
@@ -1682,7 +2325,11 @@ class CommonWebSocketManager:
                 # A normal async handshake gets a grace period, but a socket
                 # that remains "connecting" beyond the deadline is wedged.
                 # Replace it so the supervisor can retry with fresh auth/socket.
-                if connecting and age < max(1.0, self._connect_timeout_seconds):
+                connect_pending = (
+                    group in self._connect_pending_generation
+                    and self._connect_pending_generation[group] == self._socket_generation.get(group)
+                )
+                if (connecting or connect_pending) and age < max(1.0, self._connect_timeout_seconds):
                     continue
                 if age < max(1.0, float(min_age_seconds)):
                     continue
@@ -1705,12 +2352,12 @@ class CommonWebSocketManager:
                     }
                     primary_exchange_types = group_exchange_types.intersection({1, 2})
                     primary_exchange_silent = age >= float(timeout) and any(
-                        now - self._last_raw_frame_at_by_exchange_type.get(
-                            (group, exchange_type), 0.0
+                        now - self._transport_activity_locked(
+                            group, exchange_type, created_at if self._async_callback_dispatch else 0.0
                         ) >= float(timeout)
                         for exchange_type in primary_exchange_types
                     )
-                    last_transport_activity_at = self._last_raw_frame_at_by_group.get(group, created_at)
+                    last_transport_activity_at = self._transport_activity_locked(group, None, created_at)
                     transport_silent = now - last_transport_activity_at >= float(timeout)
                     # For NSE/NFO groups, require silence on a primary exchange;
                     # frames from another exchange cannot mask a dead subscription.
@@ -1759,14 +2406,39 @@ class CommonWebSocketManager:
             missing_groups = (
                 set(self._sockets) != expected_socket_groups or assignments_changed
             )
-            # Reconciliation intentionally blocks new broker sessions while any
-            # retired transport is still alive. If the only remaining issue is a
-            # missing shard, don't count/re-run a recovery attempt on every
-            # supervisor tick: the retirement watcher will reconcile when the
-            # old transport actually exits.
-            retirement_pending = bool(self._retired_transports)
+            # Avoid repeatedly counting a missing shard whose own retired
+            # generation still owns that shard. Retirements on sibling shards
+            # are not a reason to suppress this recovery pass; _reconcile()
+            # applies the global capacity guard before admitting another session.
+            retired_group_names = {
+                record.get("group") for record in self._retired_transports.values()
+            }
+            missing_required_groups = expected_socket_groups - set(self._sockets)
+            # A blocked callback fences only its own shard. Do not count or
+            # attempt repeated recoveries if every missing shard is fenced,
+            # but let any other missing shard make progress.
+            missing_group_retirement_pending = bool(missing_required_groups) and all(
+                f"{group.mode}:{group.shard}" in retired_group_names
+                or self._has_callback_retirement_for_group_locked(group)
+                for group in missing_required_groups
+            )
 
+            # Missing groups in local cooldown must not inflate recovery counts
+            # or repeatedly run a full reconcile. Assignment changes and healthy
+            # sibling repair are still allowed to make progress.
+            if (not stale and not assignments_changed and missing_required_groups
+                    and expected_socket_groups.issuperset(self._sockets)
+                    and all((self._group_reconnect.enabled and self._broker_cooldown_remaining() > 0.0)
+                            or self._recovery_group_fenced_locked(g, now)
+                            for g in missing_required_groups)):
+                return 0
             for group, _, _, _ in stale:
+                generation = self._socket_generation_counter.get(group)
+                self._group_reconnect.failed(group, generation, now, "STALE_TRANSPORT_RECOVERY")
+                if generation is not None:
+                    self._retirement_handoff_pending.add(
+                        (f"{group.mode}:{group.shard}", generation)
+                    )
                 self._sockets.pop(group, None)
                 self._socket_tokens.pop(group, None)
                 self._socket_created_at.pop(group, None)
@@ -1778,7 +2450,7 @@ class CommonWebSocketManager:
                 self._socket_generation.pop(group, None)
         if not stale and not missing_groups:
             return 0
-        if not stale and missing_groups and retirement_pending:
+        if not stale and missing_groups and missing_group_retirement_pending:
             return 0
 
         with self._lock:
@@ -1790,8 +2462,14 @@ class CommonWebSocketManager:
                 socket, group=stale_group,
                 generation=self._socket_generation_counter.get(stale_group),
                 reason="stale_recovery",
-                on_finished=lambda retired_group=stale_group: self._reconcile_after_retirement(retired_group),
+                on_finished=lambda retired_group=stale_group, retired_generation=self._socket_generation_counter.get(stale_group): self._reconcile_after_retirement(retired_group, retired_generation),
             )
+        # Shutdown may publish its fence while this recovery pass is retiring
+        # stale transports. Retirement is still required, but a recovery pass
+        # must not attempt desired-state reconciliation after admission closes.
+        with self._lock:
+            if self._closed:
+                return len(stale)
         try:
             self._reconcile()
         except Exception:
@@ -1824,6 +2502,83 @@ class CommonWebSocketManager:
     def _unsubscribe_pairs(cls, socket: Any, mode: int, pairs: set[tuple[int, str]]) -> None:
         socket.unsubscribe_groups(cls._by_exchange(pairs))
 
+    def _callback_retirement_key(self, group: SocketGroup, generation: int) -> str:
+        return f"{group.mode}:{group.shard}:{generation}"
+
+    def _has_callback_retirement_for_group_locked(self, group: SocketGroup) -> bool:
+        """Per-shard callback ownership fence, including the stop handoff."""
+        self._reap_callback_retirements_locked()
+        return any(
+            record["group"] == group
+            for records in (self._callback_retirement_start_pending,
+                            self._callback_retirement_inflight,
+                            self._callback_retirement_watch_pending)
+            for record in records.values()
+        )
+
+    def _schedule_callback_adapter_retirement(
+        self, adapter: AngelShardCallbackAdapter, group: SocketGroup, generation: int
+    ) -> None:
+        """Own the retirement before starting a bounded stop worker."""
+        key = self._callback_retirement_key(group, generation)
+        record = {"adapter": adapter, "group": group, "generation": generation, "starting": False}
+
+        def _retire() -> None:
+            try:
+                self._stop_retired_callback_adapter(adapter, group, generation)
+            except Exception as exc:
+                # Preserve ownership if an unexpected stop error prevented the
+                # normal timeout handoff. The supervisor may retry this adapter.
+                with self._lock:
+                    self._callback_retirement_start_pending[key] = record
+                app_logger.error(
+                    "Callback retirement failed group={} generation={} error={}",
+                    f"{group.mode}:{group.shard}", generation, type(exc).__name__,
+                )
+            finally:
+                with self._lock:
+                    self._callback_retirement_inflight.pop(key, None)
+                self._recovery_wakeup.set()
+
+        with self._lock:
+            if key in self._callback_retirement_inflight or key in self._callback_retirement_watch_pending:
+                return
+            self._callback_retirement_inflight[key] = record
+            self._callback_retirement_start_pending.pop(key, None)
+            try:
+                worker = Thread(
+                    target=_retire,
+                    name=f"angel-callback-retire-{group.mode}-{group.shard}-{generation}",
+                    daemon=True,
+                )
+                worker.start()
+            except Exception as exc:
+                self._callback_retirement_inflight.pop(key, None)
+                self._callback_retirement_start_pending[key] = record
+                runtime_diagnostics.record(
+                    component="Common Market Feed", error_type=type(exc).__name__,
+                    message="callback retirement worker start failed",
+                    context={"event": "callback_retirement_worker_start", "group": f"{group.mode}:{group.shard}", "generation": generation},
+                )
+                app_logger.warning(
+                    "Callback retirement worker could not start; supervisor will retry group={} generation={}",
+                    f"{group.mode}:{group.shard}", generation,
+                )
+        self._ensure_recovery_supervisor()
+
+    def _retry_pending_callback_retirements(self) -> None:
+        """Retry callback stop workers whose start or stop was rejected."""
+        with self._lock:
+            pending = list(self._callback_retirement_start_pending.values())
+        for record in pending:
+            with self._lock:
+                key = self._callback_retirement_key(record["group"], record["generation"])
+                if self._callback_retirement_start_pending.get(key) is not record:
+                    continue
+                self._schedule_callback_adapter_retirement(
+                    record["adapter"], record["group"], record["generation"]
+                )
+
     def _install_callback_adapter(self, group: SocketGroup, generation: int) -> None:
         """Create one worker/queue for the exact socket generation when opted in."""
         if not self._async_callback_dispatch:
@@ -1839,12 +2594,10 @@ class CommonWebSocketManager:
                 self._callback_adapters[group] = (generation, adapter)
                 retire = False
         if retire:
-            Thread(target=lambda: adapter.stop(timeout=1.0, drain=False),
-                   name=f"angel-callback-retire-{group.mode}-{group.shard}", daemon=True).start()
+            self._schedule_callback_adapter_retirement(adapter, group, generation)
         elif previous is not None:
             old_generation, old_adapter = previous
-            Thread(target=lambda: self._stop_retired_callback_adapter(old_adapter, group, old_generation),
-                   name=f"angel-callback-replace-{group.mode}-{group.shard}-{old_generation}", daemon=True).start()
+            self._schedule_callback_adapter_retirement(old_adapter, group, old_generation)
 
     def _retire_callback_adapter_locked(self, group: SocketGroup) -> None:
         """Remove an adapter while holding the manager lock; never join its worker here."""
@@ -1857,21 +2610,69 @@ class CommonWebSocketManager:
             key = f"{group.mode}:{group.shard}"
             self._callback_dispatch_retired_faults[key] = {
                 **adapter_state,
-                # Adapter increments its private fence when failing closed;
-                # diagnostics identify the socket generation that faulted.
                 "generation": generation,
             }
             while len(self._callback_dispatch_retired_faults) > 12:
                 self._callback_dispatch_retired_faults.pop(next(iter(self._callback_dispatch_retired_faults)))
-        Thread(target=lambda: self._stop_retired_callback_adapter(adapter, group, generation),
-               name=f"angel-callback-retire-{group.mode}-{group.shard}-{generation}", daemon=True).start()
+        self._schedule_callback_adapter_retirement(adapter, group, generation)
 
-    def _stop_retired_callback_adapter(self, adapter: AngelShardCallbackAdapter, group: SocketGroup, generation: int) -> None:
+    def _start_callback_worker_watcher(
+        self, worker: Thread, key: str, group: SocketGroup, generation: int
+    ) -> None:
+        """Track without allocating a thread that joins an unbounded callback."""
+        with self._lock:
+            self._callback_retirement_watch_pending[key] = {
+                "worker": worker, "group": group, "generation": generation,
+            }
+        self._recovery_wakeup.set()
+        self._ensure_recovery_supervisor()
+
+    def _reap_callback_retirements_locked(self) -> None:
+        """Poll worker completion; never join or run a callback under this lock."""
+        for key, record in tuple(self._callback_retirement_watch_pending.items()):
+            if not record["worker"].is_alive():
+                self._callback_retirement_watch_pending.pop(key, None)
+                self._retired_callback_workers.pop(key, None)
+
+    def _retry_pending_callback_retirement_watchers(self) -> None:
+        """Reap from the existing supervisor, including shutdown retries."""
+        with self._lock:
+            self._reap_callback_retirements_locked()
+
+    def _stop_retired_callback_adapter(
+        self,
+        adapter: AngelShardCallbackAdapter,
+        group: SocketGroup,
+        generation: int,
+        *,
+        timeout_seconds: float = 1.0,
+    ) -> None:
         try:
-            adapter.stop(timeout=1.0, drain=False)
+            # The callback adapter rejects zero-length waits; retain a tiny
+            # positive attempt even when the shared budget is exhausted.
+            adapter.stop(timeout=max(0.001, timeout_seconds), drain=False)
+            # A self-stop cannot join its own callback. It still owns the
+            # worker until actual exit; track it just like a timed-out stop.
+            worker = getattr(adapter, "_thread", None)
+            if isinstance(worker, _THREAD_TYPE) and worker.is_alive():
+                raise TimeoutError("callback worker still owns its execution")
         except TimeoutError:
             worker = getattr(adapter, "_thread", None)
-            key = f"{group.mode}:{group.shard}:{generation}"
+            key = self._callback_retirement_key(group, generation)
+            # Capture only bounded source locations, never locals or tick/auth
+            # payloads. This identifies the blocking call before a restart.
+            frame = sys._current_frames().get(worker.ident) if isinstance(worker, _THREAD_TYPE) else None
+            stack = []
+            if frame is not None:
+                for _ in range(12):
+                    if frame is None:
+                        break
+                    stack.append({
+                        "file": frame.f_code.co_filename.rsplit("/", 1)[-1],
+                        "line": frame.f_lineno,
+                        "function": frame.f_code.co_name,
+                    })
+                    frame = frame.f_back
             with self._lock:
                 self._retired_callback_workers[key] = {
                     "group": f"{group.mode}:{group.shard}",
@@ -1880,49 +2681,103 @@ class CommonWebSocketManager:
                     "worker_ident": worker.ident if isinstance(worker, Thread) else None,
                     "worker_alive": bool(isinstance(worker, Thread) and worker.is_alive()),
                     "retired_at": time.time(),
+                    "blocked_stack": stack,
                 }
             app_logger.warning(
-                "Angel callback worker did not stop within retirement budget group=%s generation=%s",
+                "Angel callback worker did not stop within retirement budget group={} generation={}",
                 f"{group.mode}:{group.shard}", generation,
             )
+            if stack:
+                app_logger.warning("Retired callback stack group={} generation={} locations={}",
+                                   f"{group.mode}:{group.shard}", generation, stack)
             if isinstance(worker, Thread) and worker.is_alive():
-                def _watch_worker() -> None:
-                    worker.join()
-                    with self._lock:
-                        self._retired_callback_workers.pop(key, None)
-                Thread(
-                    target=_watch_worker,
-                    name=f"angel-callback-retire-watch-{group.mode}-{group.shard}-{generation}",
-                    daemon=True,
-                ).start()
+                self._start_callback_worker_watcher(worker, key, group, generation)
             else:
                 with self._lock:
                     self._retired_callback_workers.pop(key, None)
 
     def _dispatch_transport_data(self, group: SocketGroup, socket: Any, message: Any, generation: int) -> None:
         """Keep SDK callback work bounded; optional adapter runs routing/consumers off-thread."""
+        # Immutable local ingress provenance is stamped on the SDK callback,
+        # before manager-lock contention, payload detachment or queue wait.
+        # Do not let a congested adapter manufacture a fresh receipt timestamp.
+        ingress_clocks = (time.monotonic_ns(), time.time_ns())
         if not self._async_callback_dispatch:
-            self._on_data(group, message, generation)
+            self._on_data(group, message, generation, ingress_clocks)
             return
         with self._lock:
             entry = self._callback_adapters.get(group)
             current = (not self._closed and self._sockets.get(group) is socket
                        and self._socket_generation.get(group) == generation
                        and entry is not None and entry[0] == generation)
+            if current:
+                self._record_async_ingress_locked(group, generation, message)
         if not current:
             return
         adapter = entry[1]
         accepted = adapter.publish(
             generation=generation,
             invocations=(CallbackInvocation(
-                callback=lambda payload: self._on_data(group, payload, generation),
+                callback=lambda payload: self._on_data(group, payload, generation, ingress_clocks),
                 payload=message, callback_kind="market_data",
             ),),
         )
         if not accepted and adapter.snapshot().get("integrity_fault"):
-            Thread(target=lambda: self._handle_socket_failure(
-                group, socket, generation, "callback_dispatch_integrity_fault"
-            ), name=f"angel-callback-fault-{group.mode}-{group.shard}-{generation}", daemon=True).start()
+            # Keep the SDK callback bounded: hand off integrity-fault recovery to
+            # the manager-owned supervisor instead of spawning an unmanaged worker.
+            with self._lock:
+                if (not self._closed and self._sockets.get(group) is socket
+                        and self._socket_generation.get(group) == generation):
+                    self._callback_integrity_fault_pending[group] = (socket, generation)
+            self._recovery_wakeup.set()
+            self._ensure_recovery_supervisor()
+
+    def _record_async_ingress_locked(self, group: SocketGroup, generation: int, message: Any) -> None:
+        """Record SDK arrival, not the later worker dequeue time."""
+        now = time.monotonic()
+        self._async_ingress_by_group[group] = (generation, now)
+        if not isinstance(message, dict):
+            return
+        token = str(message.get("token") or message.get("symboltoken") or "").strip()
+        if not token:
+            return
+        raw = message.get("exchange_type")
+        if raw is None:
+            raw = message.get("exchangeType")
+        if raw is None:
+            # Same unambiguous mode-wide token identity rule as routing.
+            exchanges = {
+                exchange for candidate, routes in self._route_index.items()
+                if candidate.mode == group.mode
+                for (exchange, route_token) in routes if route_token == token
+            }
+            if len(exchanges) != 1:
+                return
+            exchange = next(iter(exchanges))
+        else:
+            try:
+                if isinstance(raw, bool):
+                    return
+                numeric = float(raw)
+                if not isfinite(numeric) or not numeric.is_integer() or numeric <= 0:
+                    return
+                exchange = int(numeric)
+            except (TypeError, ValueError, OverflowError):
+                return
+        # Unsubscribed instruments must not make a required exchange look live.
+        if (exchange, token) in self._socket_tokens.get(group, set()):
+            self._async_ingress_by_exchange[(group, exchange)] = (generation, now)
+
+    def _transport_activity_locked(self, group: SocketGroup, exchange: int | None, default: float) -> float:
+        if not self._async_callback_dispatch:
+            if exchange is None:
+                return self._last_raw_frame_at_by_group.get(group, default)
+            return self._last_raw_frame_at_by_exchange_type.get((group, exchange), default)
+        entry = (self._async_ingress_by_group.get(group) if exchange is None
+                 else self._async_ingress_by_exchange.get((group, exchange)))
+        if entry is None or entry[0] != self._socket_generation.get(group):
+            return default
+        return entry[1]
 
     def _is_current_data_generation(self, group: SocketGroup, generation: int | None) -> bool:
         """Fence deferred work from a socket generation that has since retired."""
@@ -1932,7 +2787,11 @@ class CommonWebSocketManager:
                 and (generation is None or self._socket_generation.get(group) == generation)
             )
 
-    def _on_data(self, group: SocketGroup, message: Any, generation: int | None = None) -> None:
+    def _on_data(self, group: SocketGroup, message: Any, generation: int | None = None,
+                 ingress_clocks: tuple[int, int] | None = None) -> None:
+        received_monotonic_ns, received_wall_ns = (
+            ingress_clocks if ingress_clocks is not None else (time.monotonic_ns(), time.time_ns())
+        )
         with self._lock:
             # Direct/internal callers may omit a generation. Bind them to the
             # socket generation observed at entry so a callback that triggers
@@ -1949,7 +2808,8 @@ class CommonWebSocketManager:
             if generation is None:
                 return
             self._raw_frames_received += 1
-            received_monotonic_ns = time.monotonic_ns()
+            # These liveness counters track processing progress. The record
+            # carries separately captured actual SDK ingress clocks.
             frame_at = time.monotonic()
             self._last_raw_frame_at = frame_at
             self._last_raw_frame_at_by_group[group] = frame_at
@@ -1986,6 +2846,12 @@ class CommonWebSocketManager:
                 self._raw_frames_by_instrument[f"{group.mode}:{exchange_type}:{token}"] += 1
             else:
                 self._raw_frames_by_instrument[f"{group.mode}:unknown:{token}"] += 1
+            socket_instrument_key = (
+                f"{group.mode}:{group.shard}:{exchange_type}:{token}"
+                if exchange_type is not None
+                else f"{group.mode}:{group.shard}:unknown:{token}"
+            )
+            self._raw_frames_by_socket_instrument[socket_instrument_key] += 1
             routes = self._route_index.get(group, {})
             if exchange_type is not None:
                 matching = tuple(routes.get((exchange_type, token), ()))
@@ -2030,25 +2896,29 @@ class CommonWebSocketManager:
             # Registry route membership is set-backed. Normalize callback order
             # so fan-out is deterministic across processes and a generation fence
             # always has the same owner boundary to protect.
-            matching = tuple(sorted(matching, key=lambda item: item[0]))
+            if len(matching) > 1:
+                matching = tuple(sorted(matching, key=lambda item: item[0]))
             raw_callbacks_by_identity: dict[int, tuple[Callable[..., Any], list[str]]] = {}
-            for name, _ in matching:
+            callbacks_by_key: dict[InstrumentKey, list[tuple[str, Callable[..., Any]]]] = defaultdict(list)
+            observers_by_key: dict[InstrumentKey, list[tuple[str, Callable[..., Any]]]] = defaultdict(list)
+            matching_keys: dict[InstrumentKey, None] = {}
+            for name, key in matching:
+                matching_keys[key] = None
                 callback = self._callbacks.get(name)
-                if callback is None:
-                    continue
-                entry = raw_callbacks_by_identity.get(id(callback))
-                if entry is None:
-                    raw_callbacks_by_identity[id(callback)] = (callback, [name])
-                else:
-                    entry[1].append(name)
-            record_callbacks = [(name, self._record_callbacks.get(name), key) for name, key in matching]
-            record_observers = [(name, self._record_observers.get(name), key) for name, key in matching]
-            self._missing_callback_routes += sum(
-                1 for name, _ in matching
-                if self._callbacks.get(name) is None
-                and self._record_callbacks.get(name) is None
-                and self._record_observers.get(name) is None
-            )
+                normalized = self._record_callbacks.get(name)
+                observer = self._record_observers.get(name)
+                if callback is not None:
+                    entry = raw_callbacks_by_identity.get(id(callback))
+                    if entry is None:
+                        raw_callbacks_by_identity[id(callback)] = (callback, [name])
+                    else:
+                        entry[1].append(name)
+                if normalized is not None:
+                    callbacks_by_key[key].append((name, normalized))
+                if observer is not None:
+                    observers_by_key[key].append((name, observer))
+                if callback is None and normalized is None and observer is None:
+                    self._missing_callback_routes += 1
             if matching:
                 self._ticks_received += 1
                 self._last_successful_route_at[group] = time.monotonic()
@@ -2073,6 +2943,8 @@ class CommonWebSocketManager:
                     self._raw_callback_successes += 1
                     self._last_data_at[group] = time.monotonic()
                     self._last_successful_delivery_at[group] = self._last_data_at[group]
+                    if group in self._group_reconnect.groups:
+                        self._group_reconnect.delivered(group, self._socket_generation.get(group), self._last_data_at[group])
             except Exception as exc:
                 with self._lock:
                     self._delivery_errors += 1
@@ -2083,15 +2955,7 @@ class CommonWebSocketManager:
                     message="Raw market-data consumer callback failed.",
                     context={"event": "delivery", "group": f"{group.mode}:{group.shard}", "token": token},
                 )
-        observers_by_key: dict[InstrumentKey, list[Callable[..., None]]] = defaultdict(list)
-        for observer_owner, observer, observer_key in record_observers:
-            if observer is not None:
-                observers_by_key[observer_key].append((observer_owner, observer))
-        callbacks_by_key: dict[InstrumentKey, list[Callable[..., None]]] = defaultdict(list)
-        for callback_owner, callback, callback_key in record_callbacks:
-            if callback is not None:
-                callbacks_by_key[callback_key].append((callback_owner, callback))
-        for key in dict.fromkeys([key for _, _, key in record_callbacks] + [key for _, _, key in record_observers]):
+        for key in matching_keys:
             callbacks = callbacks_by_key.get(key, ())
             if not callbacks and not observers_by_key.get(key):
                 continue
@@ -2111,7 +2975,14 @@ class CommonWebSocketManager:
                 # The manager's monotonic ingress clock is captured before raw
                 # consumer fan-out. Preserve it separately from the provider's
                 # exchange timestamp and the normalizer's standalone fallback.
-                record = replace(record, received_at_monotonic_ns=received_monotonic_ns)
+                record = replace(
+                    record,
+                    received_at_monotonic_ns=received_monotonic_ns,
+                    received_at_wall_ns=received_wall_ns,
+                    provider_session_id=(
+                        f"{self._provider_process_session_id}:{group.mode}:{group.shard}:{generation}"
+                    ),
+                )
                 # Normalize outside the manager lock, but publish only while the
                 # originating socket generation is still current. This closes the
                 # race where a slow normalizer from a retired socket overwrites the
@@ -2119,9 +2990,10 @@ class CommonWebSocketManager:
                 with self._lock:
                     if group not in self._sockets or (generation is not None and self._socket_generation.get(group) != generation):
                         continue
-                    # Reject out-of-order provider frames before either shared
-                    # cache publication or strategy fan-out. Keep the high-water
-                    # mark per instrument so unrelated contracts remain independent.
+                    # Generic immediate-cache consumers retain the legacy
+                    # source ordering rule. Only the durable shared owner can
+                    # forward distinct delayed ticks; its transport still fences
+                    # invalid sequence/epoch and state protects latest quotes.
                     provider_timestamped = self._has_provider_timestamp(message)
                     incoming_timestamp_ns = (
                         int(record.timestamp_ns) if record.timestamp_ns is not None else None
@@ -2129,19 +3001,23 @@ class CommonWebSocketManager:
                     if provider_timestamped and incoming_timestamp_ns is not None:
                         previous_instrument_timestamp = self._latest_provider_timestamp_ns_by_instrument.get(key)
                         if previous_instrument_timestamp is not None and incoming_timestamp_ns < previous_instrument_timestamp:
-                            continue
-                    # Publish atomically with the generation fence. The cache
-                    # helper is local and must not call back into this manager.
-                    try:
-                        put_market_data_record(record)
-                    except Exception as cache_exc:
-                        app_logger.warning(
-                            "Common feed shared-cache publish failed exchange=%s segment=%s token=%s error=%s",
-                            record.instrument.exchange,
-                            record.instrument.segment,
-                            record.instrument.token,
-                            cache_exc,
-                        )
+                            if not self.ALLOW_DELAYED_PROVIDER_TIMESTAMPS:
+                                continue
+                            self._normalized_delayed_source_records += 1
+                    # General-purpose managers publish immediately. The production
+                    # Shared Index manager delegates this write to SharedIndexMarketDataState,
+                    # which publishes only after its durable callback identity is committed.
+                    if self.PUBLISH_SHARED_CACHE_ON_INGRESS:
+                        try:
+                            put_market_data_record(record)
+                        except Exception as cache_exc:
+                            app_logger.warning(
+                                "Common feed shared-cache publish failed exchange=%s segment=%s token=%s error=%s",
+                                record.instrument.exchange,
+                                record.instrument.segment,
+                                record.instrument.token,
+                                cache_exc,
+                            )
                     self._normalized_records_emitted += 1
                     if provider_timestamped and incoming_timestamp_ns is not None:
                         self._latest_provider_timestamp_ns_by_instrument[key] = max(
@@ -2177,7 +3053,7 @@ class CommonWebSocketManager:
                         # The normalizer deliberately falls back to local time
                         # when the provider omits timestamps. That is useful for
                         # generic consumers, but it is not proof of source freshness.
-                        if self._has_provider_timestamp(message):
+                        if provider_timestamped:
                             previous_exchange_timestamp = self._latest_tick_timestamp_ns_by_exchange_type.get(
                                 incoming_exchange_type
                             )
@@ -2197,10 +3073,29 @@ class CommonWebSocketManager:
                                     (group, incoming_exchange_type)
                                 ] = incoming_timestamp_ns
                             self._last_exchange_tick_received_at[incoming_exchange_type] = time.monotonic()
+                non_delivery = False
                 for callback_owner, callback in callbacks:
                     if not self._is_current_data_generation(group, generation):
                         break
-                    self._invoke_consumer_callback((callback_owner,), "normalized", callback, record)
+                    result = self._invoke_consumer_callback((callback_owner,), "normalized", callback, record)
+                    if result is NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED:
+                        with self._lock:
+                            self._normalized_exact_duplicate_rejections += 1
+                        # Preserve existing rejection fan-out semantics. Never
+                        # count this as delivered or refresh successful-delivery liveness.
+                        non_delivery = True
+                        break
+                    if result is NormalizedCallbackDisposition.LANE_FENCED_REJECTED:
+                        # Explicit backpressure, not an unexpected callback
+                        # exception. Keep loss counters without flooding the
+                        # diagnostic ring on every tick of a fenced lane.
+                        with self._lock:
+                            self._normalized_lane_fenced_rejections += 1
+                            self._normalized_delivery_errors += 1
+                            self._delivery_errors += 1
+                            self._last_delivery_error = "shared event lane fenced; see event transport recovery diagnostics"
+                        non_delivery = True
+                        break
                     with self._lock:
                         generation_retired = (
                             group not in self._sockets
@@ -2210,10 +3105,14 @@ class CommonWebSocketManager:
                             self._normalized_records_delivered += 1
                             self._last_data_at[group] = time.monotonic()
                             self._last_successful_delivery_at[group] = self._last_data_at[group]
+                            if group in self._group_reconnect.groups:
+                                self._group_reconnect.delivered(group, generation, self._last_data_at[group])
                     if generation_retired:
                         # Stop the entire frame fan-out, including remaining
                         # owners and observers, once the originating socket retires.
                         return
+                if non_delivery:
+                    continue
                 for observer_name, observer in observers_by_key.get(key, ()):
                     if not self._is_current_data_generation(group, generation):
                         return
@@ -2282,14 +3181,19 @@ class CommonWebSocketManager:
         """Expose and supervise a retired transport until its close call exits."""
         key = retirement_key or f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:{reason}:{time.time_ns()}"
         with self._lock:
-            self._retired_transports[key] = {
+            # Keep the original retirement provenance and transport identity
+            # across close-worker and watcher handoffs.
+            record = self._retired_transports.setdefault(key, {
                 "group": f"{group.mode}:{group.shard}",
                 "generation": generation,
                 "reason": reason,
-                "retired_at": self._retired_transports.get(key, {}).get("retired_at", time.time()),
-                "close_worker_alive": bool(close_worker.is_alive()),
-                "last_observed_at": time.time(),
-            }
+                "retired_at": time.time(),
+                "retired_at_monotonic": time.monotonic(),
+            })
+            record.update(
+                close_worker_alive=bool(close_worker.is_alive()),
+                last_observed_at=time.time(),
+            )
 
         def _watch() -> None:
             next_stack_dump_at = time.monotonic() + 30.0
@@ -2335,22 +3239,172 @@ class CommonWebSocketManager:
                         f"{group.mode}:{group.shard}", reason, exc,
                     )
 
-        Thread(
+        self._start_retired_transport_watcher(
+            key=key,
+            group=group,
+            generation=generation,
+            reason=reason,
+            close_worker=close_worker,
             target=_watch,
+        )
+
+    def _start_retired_transport_watcher(
+        self,
+        *,
+        key: str,
+        group: SocketGroup,
+        generation: int | None,
+        reason: str,
+        close_worker: Thread,
+        target: Callable[[], None],
+    ) -> None:
+        """Start or queue the watcher that owns retired-session release."""
+        watcher = Thread(
+            target=target,
             name=f"common-ws-retire-watch-{group.mode}-{group.shard}",
             daemon=True,
-        ).start()
-
-    def _reconcile_after_retirement(self, group: SocketGroup) -> None:
-        """Resume desired-state reconciliation after a retired close completes."""
+        )
         try:
-            with self._reconcile_lock:
-                self._reconcile()
+            watcher.start()
         except Exception as exc:
+            with self._lock:
+                self._retired_transport_watch_pending[key] = {
+                    "group": group,
+                    "generation": generation,
+                    "reason": reason,
+                    "close_worker": close_worker,
+                    "target": target,
+                    "starting": False,
+                }
+            runtime_diagnostics.record(
+                component="Common Market Feed",
+                error_type=type(exc).__name__,
+                message=f"retired transport watcher start failed: {exc}",
+                context={"event": "retired_transport_watcher_start", "group": f"{group.mode}:{group.shard}", "generation": generation},
+            )
             app_logger.warning(
-                "Common feed reconcile after retired transport close failed group=%s: %s",
+                "Common feed retired transport watcher could not start; supervisor will retry group=%s: %s",
                 f"{group.mode}:{group.shard}", exc,
             )
+            return
+        with self._lock:
+            self._retired_transport_watch_pending.pop(key, None)
+
+    def _retry_pending_retired_transport_watchers(self) -> None:
+        """Retry watcher creation while keeping retired socket admission fenced."""
+        with self._lock:
+            pending_items = [
+                (key, dict(record))
+                for key, record in self._retired_transport_watch_pending.items()
+                if not record.get("starting")
+            ]
+            for key, _ in pending_items:
+                current = self._retired_transport_watch_pending.get(key)
+                if current is not None:
+                    current["starting"] = True
+
+        for key, record in pending_items:
+            self._start_retired_transport_watcher(
+                key=key,
+                group=record["group"],
+                generation=record["generation"],
+                reason=record["reason"],
+                close_worker=record["close_worker"],
+                target=record["target"],
+            )
+
+    def _reconcile_after_retirement(
+        self, group: SocketGroup, generation: int | None = None
+    ) -> None:
+        """Resume desired-state reconciliation once per retired socket generation."""
+        try:
+            with self._reconcile_lock:
+                with self._lock:
+                    if self._closed:
+                        return
+                    if generation is not None:
+                        if self._retirement_reconciled_generation_by_group.get(group) == generation:
+                            return
+                        self._retirement_reconciled_generation_by_group[group] = generation
+                try:
+                    self._reconcile()
+                except Exception:
+                    if generation is not None:
+                        with self._lock:
+                            if self._retirement_reconciled_generation_by_group.get(group) == generation:
+                                self._retirement_reconciled_generation_by_group.pop(group, None)
+                    raise
+        except Exception as exc:
+            app_logger.warning(
+                "Common feed reconcile after retired transport close failed group=%s generation=%s: %s",
+                f"{group.mode}:{group.shard}", generation, exc,
+            )
+
+    def _start_retired_transport_close(
+        self, key: str, record: dict[str, Any], *, wait_for_close: bool = True
+    ) -> bool:
+        """Start one close worker; retain the retirement fence on spawn failure."""
+        try:
+            worker = self._close_socket_bounded(
+                record["socket"], timeout=record["timeout"] if wait_for_close else 0.0,
+                group=record["group"], generation=record["generation"],
+                reason=record["reason"],
+            )
+        except Exception as exc:
+            with self._lock:
+                pending = self._retired_transport_close_pending.get(key)
+                if pending is not None:
+                    pending["starting"] = False
+                    retired = self._retired_transports.get(key)
+                    if retired is not None:
+                        retired["close_worker_alive"] = False
+                        retired["close_start_pending"] = True
+                        retired["last_observed_at"] = time.time()
+            runtime_diagnostics.record(
+                component="Common Market Feed", error_type=type(exc).__name__,
+                message=f"retired socket close worker start failed: {exc}",
+                context={"event": "retired_transport_close_start", "group": f"{record['group'].mode}:{record['group'].shard}", "generation": record["generation"]},
+            )
+            app_logger.warning(
+                "Common feed close worker could not start; retired socket remains fenced group=%s generation=%s: %s",
+                f"{record['group'].mode}:{record['group'].shard}", record["generation"], exc,
+            )
+            return False
+
+        with self._lock:
+            self._retired_transport_close_pending.pop(key, None)
+            retired = self._retired_transports.get(key)
+            if retired is not None:
+                retired["close_start_pending"] = False
+                retired["close_worker_alive"] = bool(worker.is_alive())
+                retired["last_observed_at"] = time.time()
+        record["worker"] = worker
+        self._watch_retired_transport(
+            worker, group=record["group"], generation=record["generation"],
+            reason=record["reason"], on_finished=record["finish_once"],
+            retirement_key=key,
+        )
+        return True
+
+    def _retry_pending_retired_transport_closes(self, *, allow_closed: bool = False) -> None:
+        """Retry close-worker creation without ever closing a socket on this thread."""
+        with self._lock:
+            if self._closed and not allow_closed:
+                return
+            pending_items = [
+                (key, dict(record))
+                for key, record in self._retired_transport_close_pending.items()
+                if not record.get("starting")
+            ]
+            for key, _ in pending_items:
+                current = self._retired_transport_close_pending.get(key)
+                if current is not None:
+                    current["starting"] = True
+        for key, record in pending_items:
+            # Supervisor retries (including shutdown drain) only start work.
+            # Waiting on each close would serialize blocked shards and consume
+            # the shutdown budget; the watcher still owns physical release.
+            self._start_retired_transport_close(key, record, wait_for_close=False)
 
     def _close_socket_tracked(
         self,
@@ -2366,32 +3420,32 @@ class CommonWebSocketManager:
         key = f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:{reason}:{time.time_ns()}"
         connect_identity = (group, generation) if generation is not None else None
         with self._lock:
+            handoff_identity = (f"{group.mode}:{group.shard}", generation) if generation is not None else None
+            if handoff_identity is not None:
+                # Convert the transitional reservation into the durable retired
+                # record under the same lock, so occupancy never drops to zero.
+                self._retirement_handoff_pending.discard(handoff_identity)
             if connect_identity is not None and self._connect_pending_generation.get(group) == generation:
                 if connect_identity in self._connect_retirement_claims:
                     # The first retirement owns close completion and its callback.
                     return Thread(name="common-ws-close-already-retired")
                 self._connect_retirement_claims.add(connect_identity)
+            transport_thread = getattr(socket, "_transport_thread", None)
             self._retired_transports[key] = {
                 "group": f"{group.mode}:{group.shard}",
                 "generation": generation,
                 "reason": reason,
                 "retired_at": time.time(),
+                "retired_at_monotonic": time.monotonic(),
                 "close_worker_alive": True,
+                "transport_thread_name": getattr(transport_thread, "name", None),
+                "transport_thread_ident": getattr(transport_thread, "ident", None),
+                "transport_thread_alive_at_retirement": bool(
+                    transport_thread is not None and transport_thread.is_alive()
+                ),
                 "last_observed_at": time.time(),
             }
-        try:
-            worker = self._close_socket_bounded(
-                socket, timeout=timeout, group=group, generation=generation, reason=reason
-            )
-        except Exception:
-            with self._lock:
-                self._retired_transports.pop(key, None)
-                if connect_identity is not None:
-                    self._connect_retirement_claims.discard(connect_identity)
-            raise
-        # Bounded close may finish between the caller's first liveness check
-        # and watcher registration. Own completion in this helper and guard it
-        # exactly once so fast-close and watcher paths cannot double-reconcile.
+        # Own completion exactly once across initial start and supervisor retries.
         completion_lock = Lock()
         completion_claimed = False
 
@@ -2410,14 +3464,20 @@ class CommonWebSocketManager:
                         f"{group.mode}:{group.shard}", reason, exc,
                     )
 
-        # Always use the watcher, even for an already-finished close. It
-        # invokes completion on its own thread, avoiding reentrant reconcile
-        # when this helper is called from inside _reconcile().
-        self._watch_retired_transport(
-            worker, group=group, generation=generation, reason=reason,
-            on_finished=_finish_once, retirement_key=key,
-        )
-        return worker
+        record = {
+            "socket": socket, "group": group, "generation": generation,
+            "reason": reason, "timeout": timeout, "finish_once": _finish_once,
+            "starting": True,
+        }
+        with self._lock:
+            self._retired_transport_close_pending[key] = record
+        if not self._start_retired_transport_close(key, record):
+            # Return an inert handle for compatibility with callers that ignore
+            # the worker; the supervisor owns the retained task and retry.
+            return Thread(name="common-ws-close-pending")
+        # The watcher is installed by _start_retired_transport_close.
+        # Preserve the actual worker reference for legacy callers that inspect it.
+        return record.get("worker") or Thread(name="common-ws-close-scheduled")
 
     @staticmethod
     def _close_socket_bounded(
@@ -2446,7 +3506,7 @@ class CommonWebSocketManager:
             # tracked close worker alive so the retirement watcher continues
             # blocking replacement admission.
             transport_thread = getattr(socket, "_transport_thread", None)
-            if isinstance(transport_thread, Thread) and transport_thread is not current_thread():
+            if isinstance(transport_thread, _THREAD_TYPE) and transport_thread is not current_thread():
                 while transport_thread.is_alive():
                     transport_thread.join(timeout=10.0)
                 return
@@ -2466,8 +3526,20 @@ class CommonWebSocketManager:
                     if not isinstance(health, dict) or health.get("transport_thread_alive") is not True:
                         break
         worker = Thread(target=_close, name="common-ws-close", daemon=True)
+        # Only start failure is retryable. Once start succeeds, never queue a
+        # duplicate close merely because the bounded join itself is interrupted.
         worker.start()
-        worker.join(timeout=max(0.1, float(timeout)))
+        if timeout <= 0:
+            # Explicit start-only mode for retained retirement retries.
+            # No timeout has elapsed; do not emit a false close-timeout log.
+            return worker
+        try:
+            worker.join(timeout=max(0.1, float(timeout)))
+        except Exception as exc:
+            app_logger.warning(
+                "Common feed close worker join failed; watcher retains retirement fence "
+                f"group={f'{group.mode}:{group.shard}' if group is not None else 'unknown'}: {exc}"
+            )
         if worker.is_alive():
             app_logger.error(
                 "Common feed socket close timed out "
@@ -2487,6 +3559,7 @@ class CommonWebSocketManager:
             sockets = dict(self._sockets)
             subscriptions = self.registry.subscriptions()
             pairs_by_mode: dict[int, set[tuple[int, str]]] = defaultdict(set)
+            consumers_by_pair = {}
             for sub in subscriptions:
                 mode = getattr(sub, "mode", None)
                 key = getattr(sub, "key", None)
@@ -2497,7 +3570,9 @@ class CommonWebSocketManager:
                     exchange_type = self._resolve_exchange_type(key)
                 except (TypeError, ValueError, AttributeError):
                     continue
-                pairs_by_mode[mode].add((exchange_type, token))
+                pair = (exchange_type, token)
+                pairs_by_mode[mode].add(pair)
+                consumers_by_pair.setdefault((mode, pair), set()).update(getattr(sub, "consumers", ()))
 
             # Reuse the last successfully reconciled placement map. Recomputing
             # preferred lanes would require a descriptor lookup for every token,
@@ -2514,6 +3589,14 @@ class CommonWebSocketManager:
                 len(set(mode_assignments) - pairs_by_mode.get(mode, set()))
                 for mode, mode_assignments in assignments.items()
             )
+            group_counts: dict[str, int] = {}
+            group_consumers: dict[str, set[str]] = {}
+            for (mode, pair), consumers in consumers_by_pair.items():
+                shard = assignments.get(mode, {}).get(pair)
+                if shard is not None:
+                    name = f"{mode}:{shard}"
+                    group_counts[name] = group_counts.get(name, 0) + 1
+                    group_consumers.setdefault(name, set()).update(consumers)
             required_groups = {
                 SocketGroup(mode=mode, shard=shard)
                 for mode, mode_assignments in assignments.items()
@@ -2568,10 +3651,12 @@ class CommonWebSocketManager:
                 "snapshot_kind": "health-lite",
                 "details_omitted": [
                     "subscription_roster", "raw_frames_by_instrument",
-                    "socket_token_set_mismatches", "consumer_callback_metrics",
-                    "retired_worker_details",
+                    "socket_token_set_mismatches", "retired_worker_details",
                 ],
                 "subscriptions": len(subscriptions),
+                "subscription_counts_by_group": group_counts,
+                "subscription_consumers_by_group": {name: sorted(owners) for name, owners in group_consumers.items()},
+                "retired_transport_count": len(self._retired_transports),
                 "active_instruments": len(subscriptions),
                 "socket_groups": len(sockets),
                 "required_socket_groups": required_names,
@@ -2592,6 +3677,20 @@ class CommonWebSocketManager:
                     if bool(health.get("transport_close_timed_out", False))
                 ),
                 "max_socket_sessions": self._max_sockets,
+                "broker_session_accounting": {
+                    "active_or_connecting": len(sockets),
+                    "retired_or_closing": len(self._retired_transports),
+                    "connect_retirement_handoff": max(
+                        0,
+                        self._broker_session_occupancy_locked()
+                        - len(sockets) - len(self._retired_transports),
+                    ),
+                    "occupied_upper_bound": self._broker_session_occupancy_locked(),
+                    "capacity_remaining": max(
+                        0, self._max_sockets - self._broker_session_occupancy_locked()
+                    ),
+                    "capacity_guard": "ACTIVE_PLUS_CONNECTING_PLUS_RETIRED_LE_MAX",
+                },
                 "consumers": sorted(set(self._callbacks) | set(self._record_callbacks) | set(self._record_observers)),
                 "socket_health_by_group": socket_health,
                 "async_callback_dispatch": self._async_callback_dispatch,
@@ -2604,12 +3703,15 @@ class CommonWebSocketManager:
                 "missing_callback_routes": self._missing_callback_routes,
                 "missing_descriptor_records": self._missing_descriptor_records,
                 "normalized_records_emitted": self._normalized_records_emitted,
+                "normalized_delayed_source_records": self._normalized_delayed_source_records,
                 "normalized_records_delivered": self._normalized_records_delivered,
                 "raw_callback_attempts": self._raw_callback_attempts,
                 "raw_callback_successes": self._raw_callback_successes,
                 "missing_exchange_type_frames": self._missing_exchange_type_frames,
                 "ambiguous_token_frames": self._ambiguous_token_frames,
                 "normalized_delivery_errors": self._normalized_delivery_errors,
+                "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
+                "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
@@ -2672,6 +3774,10 @@ class CommonWebSocketManager:
                     f"{group.mode}:{group.shard}" for group in self._failure_recovery_pending_groups
                 ),
                 "failure_recovery_admission_rejections": self._failure_recovery_admission_rejections,
+                "socket_reconnect_backoff": self._group_reconnect.snapshot(time.monotonic()),
+                "late_operation_reconcile_pending_groups": sorted(
+                    f"{group.mode}:{group.shard}" for group in self._late_operation_reconcile_pending
+                ),
                 "recovery_attempts": self._recovery_attempts,
                 "last_recovery_at": self._last_recovery_at,
                 "recovery_backoff_current_seconds": self._recovery_backoff_current_seconds,
@@ -2692,6 +3798,8 @@ class CommonWebSocketManager:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            # Also reap after shutdown, when the recovery supervisor is stopped.
+            self._reap_callback_retirements_locked()
             sockets = dict(self._sockets)
             # Distinguish the broker session cap from the number of groups the
             # current subscription set actually requires. A partial reconcile can
@@ -2807,7 +3915,12 @@ class CommonWebSocketManager:
             return {
                 "subscriptions": len(self.registry.subscriptions()),
                 "subscription_roster": subscription_roster,
+                "consumer_callback_metrics": {
+                    owner: {kind: dict(metrics) for kind, metrics in kinds.items()}
+                    for owner, kinds in self._consumer_callback_metrics.items()
+                },
                 "raw_frames_by_instrument": dict(sorted(self._raw_frames_by_instrument.items())),
+                "raw_frames_by_socket_instrument": dict(sorted(self._raw_frames_by_socket_instrument.items())),
                 "active_instruments": len(self.registry.active_keys()),
                 "socket_groups": len(sockets),
                 "required_socket_groups": sorted(
@@ -2849,6 +3962,7 @@ class CommonWebSocketManager:
                 "missing_callback_routes": self._missing_callback_routes,
                 "missing_descriptor_records": self._missing_descriptor_records,
                 "normalized_records_emitted": self._normalized_records_emitted,
+                "normalized_delayed_source_records": self._normalized_delayed_source_records,
                 "normalized_records_delivered": self._normalized_records_delivered,
                 "raw_callback_attempts": self._raw_callback_attempts,
                 "raw_callback_successes": self._raw_callback_successes,
@@ -2860,6 +3974,8 @@ class CommonWebSocketManager:
                 "missing_exchange_type_frames": self._missing_exchange_type_frames,
                 "ambiguous_token_frames": self._ambiguous_token_frames,
                 "normalized_delivery_errors": self._normalized_delivery_errors,
+                "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
+                "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
@@ -2957,11 +4073,24 @@ class CommonWebSocketManager:
                 ),
                 "failure_recovery_admission_rejections": self._failure_recovery_admission_rejections,
                 "retired_transport_count": len(self._retired_transports),
+                "retired_transport_close_start_pending_count": len(self._retired_transport_close_pending),
+                "retired_transport_watch_pending_count": len(self._retired_transport_watch_pending),
+                "callback_integrity_fault_pending_count": len(self._callback_integrity_fault_pending),
                 "retired_transports": [dict(item) for item in self._retired_transports.values()],
                 "retired_transport_groups": sorted({
                     str(item.get("group")) for item in self._retired_transports.values()
                 }),
                 "retired_callback_worker_count": len(self._retired_callback_workers),
+                "callback_retirement_start_pending_count": len(self._callback_retirement_start_pending),
+                "callback_retirement_inflight_count": len(self._callback_retirement_inflight),
+                "callback_retirement_fenced_groups": sorted({
+                    f"{record['group'].mode}:{record['group'].shard}"
+                    for records in (self._callback_retirement_start_pending,
+                                    self._callback_retirement_inflight,
+                                    self._callback_retirement_watch_pending)
+                    for record in records.values()
+                }),
+                "callback_retirement_watch_pending_count": len(self._callback_retirement_watch_pending),
                 "retired_callback_workers": [dict(item) for item in self._retired_callback_workers.values()],
                 "socket_operation_worker_count": len(self._socket_operation_workers),
                 "socket_operation_workers": [dict(item) for item in self._socket_operation_workers.values()],
@@ -2970,6 +4099,10 @@ class CommonWebSocketManager:
                 "socket_operation_worker_late_failures": self._socket_operation_worker_late_failures,
                 "socket_operation_worker_admission_rejections": self._socket_operation_worker_admission_rejections,
                 "socket_operation_worker_failures": self._socket_operation_worker_failures,
+                "socket_reconnect_backoff": self._group_reconnect.snapshot(time.monotonic()),
+                "late_operation_reconcile_pending_groups": sorted(
+                    f"{group.mode}:{group.shard}" for group in self._late_operation_reconcile_pending
+                ),
                 "recovery_attempts": self._recovery_attempts,
                 "last_recovery_at": self._last_recovery_at,
                 "recovery_backoff_current_seconds": self._recovery_backoff_current_seconds,
@@ -2979,37 +4112,142 @@ class CommonWebSocketManager:
                 "recovery_backoff_last_error": self._recovery_backoff_last_error,
             }
 
+    def _drain_shutdown_retirements(self, deadline: float) -> bool:
+        """Retry retirement bookkeeping and wait only until the shared shutdown deadline.
+
+        A close worker that remains alive at the deadline deliberately keeps the
+        retired-session fence in place. The caller can then retain the singleton
+        and a later close() call can retry pending watcher/worker starts.
+        """
+        while True:
+            self._retry_pending_retired_transport_closes(allow_closed=True)
+            self._retry_pending_retired_transport_watchers()
+            self._retry_pending_callback_retirement_watchers()
+            if time.monotonic() < deadline:
+                self._retry_pending_callback_retirements()
+            state = self.snapshot()
+            # Socket-operation workers have their own bounded wait above in
+            # close(). A late SDK operation remains separately observable, but
+            # must not hold the transport-retirement drain open: the retirement
+            # fence is specifically about close workers and watcher bookkeeping.
+            # Callback stop workers and their late-exit watchers are also
+            # owned by this manager. Returning early here races the singleton
+            # retirement fence even when every transport has already closed.
+            retirement_fields = (
+                "retired_transport_count",
+                "retired_transport_close_start_pending_count",
+                "retired_transport_watch_pending_count",
+                "retired_callback_worker_count",
+                "callback_retirement_start_pending_count",
+                "callback_retirement_inflight_count",
+                "callback_retirement_watch_pending_count",
+            )
+            unresolved = {field: int(state.get(field, 0) or 0) for field in retirement_fields}
+            if not any(unresolved.values()):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                app_logger.warning(
+                    "Common feed shutdown drain deadline expired; retired session remains fenced "
+                    "state=%s",
+                    {**unresolved, "socket_operation_worker_count": state.get("socket_operation_worker_count", 0)},
+                )
+                return False
+            time.sleep(min(0.05, remaining))
+
     def close(self) -> None:
+        # Every blocking phase consumes the same monotonic deadline. Independent
+        # per-shard/per-adapter timeouts can otherwise multiply beyond the
+        # service manager's process-stop budget.
+        shutdown_deadline = time.monotonic() + max(0.0, self._shutdown_total_timeout_seconds)
+        # Publish the shutdown fence before waiting for reconciliation. A
+        # recovery pass may currently be inside broker I/O while holding the
+        # reconcile lock; setting _closed first prevents its next socket from
+        # being admitted once that operation returns.
         self._recovery_stop.set()
-        # Serialize shutdown with reconciliation/recovery so a late pass cannot
-        # publish fresh sockets after shutdown clears the active sessions.
-        with self._reconcile_lock:
+        self._recovery_wakeup.set()
+        with self._lock:
+            self._closed = True
+        reconcile_lock_acquired = self._reconcile_lock.acquire(
+            timeout=min(
+                self._shutdown_reconcile_lock_timeout_seconds,
+                max(0.0, shutdown_deadline - time.monotonic()),
+            )
+        )
+        if not reconcile_lock_acquired:
+            # A reconcile pass may be stuck in provider SDK I/O. Never let the
+            # ASGI lifespan wait indefinitely for that lock: keep this manager
+            # fenced and reachable so singleton admission cannot create a
+            # second broker session beside the still-owned sockets. A later
+            # shutdown retry can finish cleanup if the operation eventually exits.
+            app_logger.error(
+                "Common feed shutdown could not acquire reconcile lock within {:.2f}s; "
+                "manager remains fenced for retry",
+                self._shutdown_reconcile_lock_timeout_seconds,
+            )
+            raise TimeoutError("common feed shutdown reconcile lock deadline expired")
+        try:
             with self._lock:
-                self._closed = True
                 recovery_thread = self._recovery_thread
                 self._recovery_thread = None
                 socket_items = list(self._sockets.items())
                 callback_adapters = list(self._callback_adapters.items())
+                pending_callback_retirements = list(self._callback_retirement_start_pending.values())
+                self._callback_retirement_start_pending.clear()
                 self._callback_adapters.clear()
                 self._sockets.clear()
                 self._socket_tokens.clear()
                 self._socket_created_at.clear()
                 self._last_raw_frame_at_by_group.clear()
+                self._async_ingress_by_group.clear()
+                self._async_ingress_by_exchange.clear()
                 self._last_successful_route_at.clear()
                 self._last_data_at.clear()
                 self._last_successful_delivery_at.clear()
                 self._socket_generation.clear()
+                self._group_reconnect.retain(set())
                 self._failure_recovery_groups.clear()
                 self._failure_recovery_generation_by_group.clear()
                 self._failure_recovery_pending_groups.clear()
+                self._failure_recovery_pending_transports.clear()
                 self._failure_recovery_pending_versions.clear()
+                self._late_operation_reconcile_pending.clear()
+                self._socket_failure_callback_pending.clear()
+        finally:
+            self._reconcile_lock.release()
+        # The recovery supervisor may be waiting for _reconcile_lock. Release
+        # that lock before joining it, otherwise every shutdown can burn the
+        # full join timeout while the thread is unable to observe _closed.
+        if recovery_thread is not None and recovery_thread is not current_thread():
+            # The recovery loop is woken above and must actually exit before
+            # close() reports success. A fixed one-second join could return
+            # with a live daemon still logging during interpreter shutdown.
+            recovery_thread.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
+            if recovery_thread.is_alive():
+                raise TimeoutError(
+                    "common feed recovery supervisor did not stop before shutdown deadline"
+                )
         # Do not hold either manager lock while waiting for consumer callbacks:
         # a callback may legitimately request subscription changes during shutdown.
         for group, (generation, adapter) in callback_adapters:
-            self._stop_retired_callback_adapter(adapter, group, generation)
+            self._stop_retired_callback_adapter(
+                adapter, group, generation,
+                timeout_seconds=min(1.0, max(0.0, shutdown_deadline - time.monotonic())),
+            )
+        # A failed worker start may have left adapters outside the active map.
+        # Shutdown gets one final bounded stop attempt after the supervisor exits.
+        for record in pending_callback_retirements:
+            self._stop_retired_callback_adapter(
+                record["adapter"], record["group"], record["generation"],
+                timeout_seconds=min(1.0, max(0.0, shutdown_deadline - time.monotonic())),
+            )
+        # Retry callback retirement bookkeeping on every close attempt. A prior
+        # watcher/stop-worker Thread.start() failure must not strand the singleton
+        # permanently after the recovery supervisor has exited.
+        self._retry_pending_callback_retirements()
+        self._retry_pending_callback_retirement_watchers()
         # Wait briefly for in-flight SDK subscription mutations before closing
         # their sockets. Avoid racing close() against subscribe/unsubscribe calls.
-        shutdown_operation_wait_seconds = 1.0
         for group, socket in socket_items:
             with self._lock:
                 pending_events = [
@@ -3017,28 +4255,39 @@ class CommonWebSocketManager:
                     if self._socket_operation_workers.get(operation_id, {}).get("group")
                     == f"{group.mode}:{group.shard}"
                 ]
-            deadline = time.monotonic() + shutdown_operation_wait_seconds
             for event in pending_events:
-                event.wait(timeout=max(0.0, deadline - time.monotonic()))
+                event.wait(timeout=max(0.0, shutdown_deadline - time.monotonic()))
             if any(not event.is_set() for event in pending_events):
                 app_logger.warning(
                     "Common feed shutdown closing socket with broker operation still in flight group=%s:%s",
                     group.mode, group.shard,
                 )
+        # All socket closes share one deadline. Per-socket timeouts must not
+        # multiply shutdown latency when several shards are active.
+        # The SDK close path can spend up to ~11s across close_connection,
+        # graceful join, abort, descriptor shutdown and final worker join.
+        # Start every shard close promptly, then drain all retirements against
+        # one deadline long enough for that bounded lower-level sequence.
         for group, socket in socket_items:
-            # Shutdown must retain visibility of close calls that outlive the
-            # bounded wait. Otherwise the manager can return while an orphaned
-            # SDK close worker is still running with no retirement diagnostic.
             self._close_socket_tracked(
                 socket,
                 group=group,
                 generation=None,
                 reason="manager_shutdown",
-                timeout=2.0,
+                timeout=0.1,
             )
-        if recovery_thread is not None and recovery_thread is not current_thread():
-            recovery_thread.join(timeout=1.0)
+        # Wait for fast/near-boundary closes to finish and for their watchers
+        # to release retirement records. A genuinely stuck transport remains
+        # visible and continues to block replacement-manager admission.
         # Wait for callbacks admitted before closure; new OPEN/ERROR callbacks
         # are rejected after _closed is set. Retired CLOSED remains admissible.
-        with self._transport_observer_dispatch_lock:
-            pass
+        observer_lock_acquired = self._transport_observer_dispatch_lock.acquire(
+            timeout=max(0.0, shutdown_deadline - time.monotonic())
+        )
+        if observer_lock_acquired:
+            self._transport_observer_dispatch_lock.release()
+        else:
+            app_logger.warning(
+                "Common feed shutdown deadline expired waiting for admitted transport observers"
+            )
+        self._drain_shutdown_retirements(shutdown_deadline)

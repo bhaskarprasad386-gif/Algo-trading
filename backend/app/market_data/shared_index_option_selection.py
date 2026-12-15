@@ -89,9 +89,12 @@ class IndexOptionSelection:
         return tuple(sorted({c.strike for c in self.contracts}))
 
 
+LOCKED_OPTION_STRIKE_COUNTS = {"NIFTY": 13, "BANKNIFTY": 11}
+LOCKED_OPTION_CONTRACT_COUNTS = {name: count * 2 for name, count in LOCKED_OPTION_STRIKE_COUNTS.items()}
+
 _LOCKED_UNIVERSE = {
-    "NIFTY": {"expiry_type": "WEEKLY", "radius": 15},
-    "BANKNIFTY": {"expiry_type": "MONTHLY", "radius": 15},
+    "NIFTY": {"expiry_type": "WEEKLY", "radius": (LOCKED_OPTION_STRIKE_COUNTS["NIFTY"] - 1) // 2},
+    "BANKNIFTY": {"expiry_type": "MONTHLY", "radius": (LOCKED_OPTION_STRIKE_COUNTS["BANKNIFTY"] - 1) // 2},
 }
 
 
@@ -105,7 +108,7 @@ def select_locked_index_options(
     """Select a complete symmetric strike window; reject partial chains.
 
     Caller supplies the already-classified expiry. Expiry matching is by calendar
-    date. ATM is the closest *listed* strike; ties resolve to the lower strike.
+    date. ATM is the closest *listed* strike; ties resolve to the upper strike, matching the IV scanner.
     """
     symbol = str(underlying).strip().upper()
     if symbol not in _LOCKED_UNIVERSE:
@@ -155,7 +158,7 @@ def select_locked_index_options(
         raise LookupError(
             f"{symbol} {target_expiry}: insufficient listed strikes for ATM +/-{radius}"
         )
-    atm_index = min(range(len(strikes)), key=lambda index: (abs(strikes[index] - price), strikes[index]))
+    atm_index = min(range(len(strikes)), key=lambda index: (abs(strikes[index] - price), -strikes[index]))
     start, stop = atm_index - radius, atm_index + radius + 1
     if start < 0 or stop > len(strikes):
         raise LookupError(f"{symbol} {target_expiry}: complete symmetric ATM window unavailable")
@@ -201,6 +204,8 @@ def select_locked_index_options(
 
 
 __all__ = [
+    "LOCKED_OPTION_STRIKE_COUNTS",
+    "LOCKED_OPTION_CONTRACT_COUNTS",
     "IndexOptionContract",
     "IndexOptionSelection",
     "select_locked_index_options",

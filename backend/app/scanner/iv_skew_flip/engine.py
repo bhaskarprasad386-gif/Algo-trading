@@ -11,6 +11,8 @@ from datetime import datetime
 from math import erf, exp, isfinite, log, sqrt
 from typing import Iterable, Mapping
 
+from .iv_provenance import valid_native_iv
+
 
 @dataclass(frozen=True)
 class OptionQuote:
@@ -28,6 +30,12 @@ class OptionQuote:
     bid_qty: float | None = None
     ask_qty: float | None = None
     oi_timestamp_ns: int | None = None
+    broker_iv: float | None = None
+    iv_source: str | None = None
+    iv_timestamp_ns: int | None = None
+    broker_iv_change_points: float | None = None
+    broker_iv_interval_seconds: float | None = None
+    native_iv_capture_digest: str | None = None
 
     @property
     def mark(self) -> float | None:
@@ -62,6 +70,7 @@ class ScannerConfig:
     bullish_skew_threshold: float
     bearish_skew_threshold: float
     max_quote_age_seconds: float = 5.0
+    max_broker_iv_age_seconds: float = 90.0
     risk_free_rate: float = 0.065
     dividend_yield: float = 0.0
     min_flip_gap_iv_points: float = 0.15
@@ -128,7 +137,7 @@ def _expiry_years(expiry: str, now: datetime) -> float | None:
         return None
 
 
-def _fresh(quote: OptionQuote, now_ns: int, max_age_seconds: float) -> bool:
+def _valid_observation(quote: OptionQuote, now_ns: int, _max_age_seconds: float) -> bool:
     # bool is an int subclass in Python; never treat True/False as provider time.
     return (
         isinstance(now_ns, int)
@@ -137,13 +146,22 @@ def _fresh(quote: OptionQuote, now_ns: int, max_age_seconds: float) -> bool:
         and not isinstance(quote.timestamp_ns, bool)
         and quote.timestamp_ns > 0
         and now_ns >= quote.timestamp_ns
-        and now_ns - quote.timestamp_ns <= max_age_seconds * 1_000_000_000
     )
 
 
-def _iv(quote: OptionQuote, spot: float, years: float, config: ScannerConfig) -> float | None:
-    """Never derive IV from local option marks."""
-    return None
+def _iv(quote: OptionQuote, spot: float, years: float, config: ScannerConfig, now_ns: int | None = None) -> float | None:
+    """Accept only validated Angel One broker-native IV; local inversion is disabled."""
+    value = quote.broker_iv
+    if now_ns is None or not valid_native_iv(
+        value, quote.iv_source, quote.iv_timestamp_ns, now_ns, maximum=5.0,
+    ):
+        return None
+    return float(value)
+
+
+def _select_atm_strike(strikes: Iterable[float], spot: float) -> float:
+    """Use the upper listed strike when spot is exactly midway between strikes."""
+    return min(strikes, key=lambda strike: (abs(float(strike) - float(spot)), -float(strike)))
 
 
 def evaluate_skew(
@@ -151,8 +169,8 @@ def evaluate_skew(
     config: ScannerConfig,
 ) -> Signal:
     """Average CE-IV minus PE-IV at ATM and two matched OTM strike steps."""
-    # Resolve ATM from the complete selected-expiry universe before checking
-    # freshness. Otherwise a stale ATM tick silently shifts the reference strike.
+    # Resolve ATM from the complete selected-expiry universe before validating
+    # observations. Missing ATM data must never shift the reference strike.
     chain = [q for q in quotes if q.underlying.upper() == config.symbol]
     if len({q.expiry for q in chain}) > 1:
         return Signal("IV_SKEW", None, None, None, "WAITING", "multiple expiries supplied; isolate the configured expiry first")
@@ -168,20 +186,24 @@ def evaluate_skew(
     strike_steps = [right - left for left, right in zip(strikes, strikes[1:])]
     if any(step <= 0 for step in strike_steps) or any(abs(step - strike_steps[0]) > 1e-8 for step in strike_steps):
         return Signal("IV_SKEW", None, None, None, "WAITING", "non-uniform strike ladder; equidistant IV skew pairs unavailable")
-    atm_index = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
-    fresh_rows = [q for q in chain if _fresh(q, now_ns, config.max_quote_age_seconds)]
+    atm_index = strikes.index(_select_atm_strike(strikes, spot))
+    valid_rows = [q for q in chain if _valid_observation(q, now_ns, config.max_quote_age_seconds)]
     by_key: dict[tuple[float, str], OptionQuote] = {}
-    for quote in fresh_rows:
+    for quote in valid_rows:
         key = (quote.strike, quote.option_type.upper())
         if key in by_key:
-            return Signal("IV_SKEW", None, None, None, "WAITING", "duplicate fresh option contract in selected expiry")
+            return Signal("IV_SKEW", None, None, None, "WAITING", "duplicate option contract in selected expiry")
         by_key[key] = quote
     atm = strikes[atm_index]
     if (atm, "CE") not in by_key or (atm, "PE") not in by_key:
-        return Signal("IV_SKEW", None, None, None, "WAITING", "fresh ATM CE and PE quotes are required; ATM cannot shift on stale ticks")
+        return Signal("IV_SKEW", None, None, None, "WAITING", "valid ATM CE and PE observations are required; Angel One broker-native IV must have valid provider timestamps; ATM cannot shift on missing ticks")
     years = _expiry_years(chain[0].expiry, now)
     if years is None:
         return Signal("IV_SKEW", None, None, None, "WAITING", "expiry is expired or invalid")
+    # Two neighboring pairs cannot substitute for invalid/missing ATM IV.
+    if (_iv(by_key[(atm, "CE")], spot, years, config, now_ns) is None
+            or _iv(by_key[(atm, "PE")], spot, years, config, now_ns) is None):
+        return Signal("IV_SKEW", None, None, None, "WAITING", "valid Angel One broker-native IV required for exact ATM CE and PE")
     spreads = []
     for offset in (0, 1, 2):
         call_i, put_i = atm_index + offset, atm_index - offset
@@ -191,11 +213,11 @@ def evaluate_skew(
         put = by_key.get((strikes[put_i], "PE"))
         if call is None or put is None:
             continue
-        call_iv, put_iv = _iv(call, spot, years, config), _iv(put, spot, years, config)
+        call_iv, put_iv = _iv(call, spot, years, config, now_ns), _iv(put, spot, years, config, now_ns)
         if call_iv is not None and put_iv is not None:
             spreads.append((call_iv - put_iv) * 100.0)
     if len(spreads) < 2:
-        return Signal("IV_SKEW", None, None, None, "WAITING", "local IV calculation is disabled; broker-native IV is not wired into this signal engine")
+        return Signal("IV_SKEW", None, None, None, "WAITING", "Angel One broker-native IV is required for at least two matched CE/PE strike pairs")
     value = sum(spreads) / len(spreads)
     direction = "BULLISH" if value >= config.bullish_skew_threshold else "BEARISH" if value <= config.bearish_skew_threshold else None
     return Signal("IV_SKEW", direction, round(value, 4), config.bullish_skew_threshold if direction == "BULLISH" else config.bearish_skew_threshold if direction == "BEARISH" else None, "SIGNAL" if direction else "NEUTRAL", f"mean matched CE-IV minus PE-IV across {len(spreads)} strike pairs")
@@ -208,27 +230,27 @@ def evaluate_flip(
     if len({q.expiry for q in chain}) > 1:
         return Signal("IV_FLIP", None, None, None, "WAITING", "multiple expiries supplied; isolate the configured expiry first")
     if not chain or isinstance(spot, bool) or not isinstance(spot, (int, float)) or not isfinite(float(spot)) or spot <= 0:
-        return Signal("IV_FLIP", None, None, None, "WAITING", "fresh ATM option quotes or valid spot unavailable")
+        return Signal("IV_FLIP", None, None, None, "WAITING", "ATM option observations or valid spot unavailable")
     # Select ATM from the complete resolved chain, then require both sides at
-    # that exact strike to be fresh. Do not silently shift ATM when its ticks stale.
-    atm = min({q.strike for q in chain}, key=lambda strike: abs(strike - spot))
-    fresh_rows = [q for q in chain if _fresh(q, now_ns, config.max_quote_age_seconds)]
-    pair_rows = [q for q in fresh_rows if q.strike == atm]
+    # that exact strike. Do not silently shift ATM when its ticks are missing.
+    atm = _select_atm_strike({q.strike for q in chain}, spot)
+    valid_rows = [q for q in chain if _valid_observation(q, now_ns, config.max_quote_age_seconds)]
+    pair_rows = [q for q in valid_rows if q.strike == atm]
     pair: dict[str, OptionQuote] = {}
     for quote in pair_rows:
         side = quote.option_type.upper()
         if side in pair:
-            return Signal("IV_FLIP", None, None, None, "WAITING", "duplicate fresh ATM option contract")
+            return Signal("IV_FLIP", None, None, None, "WAITING", "duplicate ATM option contract")
         pair[side] = quote
     if "CE" not in pair or "PE" not in pair:
-        return Signal("IV_FLIP", None, None, None, "WAITING", "fresh ATM option quotes unavailable: ATM CE and PE pair unavailable")
+        return Signal("IV_FLIP", None, None, None, "WAITING", "ATM option quotes unavailable: CE and PE pair missing")
     years = _expiry_years(pair["CE"].expiry, now)
     if years is None:
         return Signal("IV_FLIP", None, None, None, "WAITING", "invalid or expired option expiry")
-    call_iv = _iv(pair["CE"], spot, years, config)
-    put_iv = _iv(pair["PE"], spot, years, config)
+    call_iv = _iv(pair["CE"], spot, years, config, now_ns)
+    put_iv = _iv(pair["PE"], spot, years, config, now_ns)
     if call_iv is None or put_iv is None:
-        return Signal("IV_FLIP", None, None, None, "WAITING", "local IV calculation is disabled; broker-native IV is not wired into this signal engine")
+        return Signal("IV_FLIP", None, None, None, "WAITING", "Angel One broker-native IV is required for the ATM CE/PE pair")
     diff = (call_iv - put_iv) * 100.0
     gap = config.min_flip_gap_iv_points
     crossed_up = previous_atm_diff is not None and previous_atm_diff <= -gap and diff >= gap

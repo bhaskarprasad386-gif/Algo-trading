@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import json
+from os import environ
 from pydantic import BaseModel
 import asyncio
 import queue
@@ -12,19 +13,24 @@ import threading
 import math
 import time as time_module
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func
 
 from app.core.config import settings
 from app.core.logger import app_logger
-from app.core.daemon_worker import run_blocking_daemon
+from app.core.daemon_worker import run_blocking_daemon, run_owned_blocking
+from app.core.bounded_read_executor import BoundedReadExecutor, ReadExecutorBusy, ReadExecutorTimeout
+from app.core.runtime_admission import RuntimeAdmission, RuntimeAdmissionMiddleware
 from app.core.diagnostics import runtime_diagnostics
 from app.core.exceptions import TradingAppException, trading_exception_handler, global_exception_handler
 from app.core.database import engine, Base, SessionLocal, check_database, check_database_bounded, DatabaseHealthProbeBusy, DatabaseHealthProbeTimeout, database_pool_snapshot
 from app.core.contention_telemetry import set_database_owner, reset_database_owner
 from app.core.event_loop_telemetry import EventLoopLagMonitor
+from app.core.snapshot_http_response import (
+    runtime_diagnostics_responses, feed_health_responses, dashboard_responses,
+)
 from app.core.dashboard_stream_telemetry import DashboardStreamTelemetry
 from app.core.schema_migrations import run_schema_migrations
 from app.core.iv_basket_guards import install_iv_basket_immutability_guards
@@ -32,34 +38,52 @@ from app.models.broker_replay_eligibility_audit import BrokerReplayEligibilityAu
 from app.models.broker_order_event import BrokerOrderEventRecord  # noqa: F401 - register durable broker callback event table
 from app.models.execution_intent import ExecutionIntentRecord, ExecutionLegRecord, ExecutionIntentEventRecord, ExecutionFillRecord, ExecutionBrokerOrderRecord  # noqa: F401 - register durable execution and broker order identity tables
 from app.models.broker_reconciliation import BrokerReconciliationRecord  # noqa: F401 - register durable reconciliation evidence
-from app.models.iv_scanner_control import IVScannerControl
+from app.models.iv_scanner_control import IVScannerControl, IVScannerControlMigration
 from app.models.iv_option_observation import IVOptionObservation
 from app.models.iv_early_entry_alert import IVEarlyEntryAlertEvent, IVEarlyEntryCooldown  # noqa: F401 - register durable IV early-entry alert tables
 from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbox  # noqa: F401 - register alert notification outbox
+from app.models.iv_session_notice import IVSessionNotice  # noqa: F401 - register daily session notices
 from app.models.iv_constituent_basket_version import IVConstituentBasketVersion  # noqa: F401 - register isolated IV basket history table
 from app.market_data.client import MarketDataClient
 from app.market_data.dashboard_snapshot_cache import cached_snapshot
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_lifecycle_worker import SerializedLifecycleWorker
+from app.market_data.shared_index_recovery_controller import (
+    recover_shared_index_recorder as _recover_shared_index_recorder,
+    run_shared_index_recovery_loop,
+)
+from app.market_data.shared_index_runtime_factory import create_shared_index_observation_journal
 from app.market_data.instruments import InstrumentMaster
 from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
 from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
-from app.scanner.early_impulse_shoonya_observer import early_impulse_observer
+from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
+from app.scanner.early_impulse_alerts import EarlyImpulseAlerts
+from app.scanner.early_impulse_health import EarlyImpulseHealth
+from app.notifications.telegram import TelegramConfig, TelegramNotifier
+from app.scanner.early_impulse_recovery import run_universe_reconcile
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
-from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot
+from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot, configure_shared_index_runner_spot_snapshot, dashboard_exchange_health, build_dashboard_market_overview, _nse_market_is_open
 from app.scanner.weekly_swing_scanner import router as weekly_swing_scanner_router, weekly_swing_daily_refresh_loop, configure_page_update_callback as configure_weekly_swing_page_push, nifty200_scan_status
 
 from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+from app.scanner.iv_skew_flip.broker_iv import AngelOneBrokerIVCache
+from app.scanner.iv_skew_flip.iv_provenance import valid_persisted_native_iv
+from app.scanner.iv_skew_flip.model_iv_live import configured_model_iv_lane
 from app.scanner.iv_skew_flip.alerts import AlertCooldownStore
 from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_option_snapshot
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
-from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, publish_page_update
-from app.scanner.early_impulse_routes import router as early_impulse_router
-from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router
+from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher, page_read_executor_snapshot
+from app.scanner.early_impulse_routes import router as early_impulse_router, configure_shared_runner_adapter, page_snapshot as early_impulse_page_snapshot
+from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router, configure_live_generation as configure_vptx_live_generation
+from app.scanner.short_covering_long_unwinding.routes import router as positioning_router
+from app.scanner.short_covering_long_unwinding.option_projection import OptionProjectionPublisher
+from app.scanner.vptx_live_mailbox import FEED_PATH as VPTX_FEED_PATH, SharedTapePublisher
 from app.intelligence.routes import router as intelligence_router
 from app.alert_routes import router as alert_router
 from app.backtesting.replay_routes import create_replay_router
@@ -80,18 +104,74 @@ install_iv_basket_immutability_guards(engine)
 # Reuse one process-local instrument-master manager for live feed/API resolution.
 # Its own lazy cache prevents repeated OpenAPIScripMaster downloads.
 instrument_master = InstrumentMaster()
-shared_index_market_data_runner = SharedIndexMarketDataRunner(instrument_master=instrument_master)
+shared_index_observation_journal: SharedIndexObservationJournal | None = None
+
+def _admit_shared_index_record(record) -> tuple[bool, int | None]:
+    journal = shared_index_observation_journal
+    # Runner startup is gated on journal initialization; fail closed if the
+    # durable sink is not available rather than publishing an unjournaled tick.
+    if journal is None:
+        return False, None
+    return journal.admit_with_sequence(record)
+
+shared_index_market_data_runner = SharedIndexMarketDataRunner(
+    instrument_master=instrument_master,
+    admit=_admit_shared_index_record,
+)
+shared_index_lifecycle_worker = SerializedLifecycleWorker()
+
+def _shared_index_runner_health_snapshot() -> dict:
+    snapshot = shared_index_market_data_runner.health_snapshot()
+    journal = shared_index_observation_journal
+    if journal is not None:
+        snapshot["observation_journal"] = journal.snapshot()
+    return snapshot
+
 configure_shared_index_runner_snapshot(shared_index_market_data_runner.snapshot)
-configure_shared_index_runner_health_snapshot(shared_index_market_data_runner.health_snapshot)
+configure_shared_index_runner_spot_snapshot(shared_index_market_data_runner.dashboard_spot_snapshot)
+configure_shared_index_runner_health_snapshot(_shared_index_runner_health_snapshot)
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
 provider_readiness_bridge = ProviderReadinessBridge()
-early_impulse_observer.configure_readiness(provider_readiness_bridge)
+_impulse_notifier = TelegramNotifier(TelegramConfig(
+    bot_token=settings.TELEGRAM_BOT_TOKEN, enabled=settings.TELEGRAM_ENABLED,
+))
+if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
+    from app.scanner.early_impulse_durable_delivery import DurableImpulseDelivery
+    early_impulse_alerts = DurableImpulseDelivery(
+        _impulse_notifier, settings.TELEGRAM_CHAT_ID,
+        path=environ.get("EARLY_IMPULSE_OUTBOX_PATH", ""),
+        confirmation_only=True,
+        session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
+    )
+else:
+    early_impulse_alerts = EarlyImpulseAlerts(_impulse_notifier, settings.TELEGRAM_CHAT_ID,
+        confirmation_only=True)
+early_impulse_health = EarlyImpulseHealth(early_impulse_alerts.offer_health)
+
+def _early_impulse_native_iv_values(stream_id, *, now_ns):
+    # Read existing immutable cache values only; do not start IV runtime or
+    # acquire the IV runtime lifecycle lock from an impulse snapshot.
+    runtime = iv_skew_flip_runtime
+    cache = runtime.broker_iv_cache if runtime is not None else None
+    return cache.research_values(stream_id,now_ns=now_ns) if cache is not None else ()
+
+early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
+    shared_index_market_data_runner,
+    confirmation_only=True,
+    on_signal=early_impulse_alerts.offer,
+    native_iv_reader=_early_impulse_native_iv_values,
+    alert_status=lambda: {**early_impulse_alerts.snapshot(), "health": early_impulse_health.snapshot()},
+    session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
+)
+configure_shared_runner_adapter(early_impulse_shared_adapter)
+configure_page_push_snapshot("early-impulse", early_impulse_page_snapshot)
 iv_skew_flip_runtime: IVSkewFlipRuntime | None = None
+_iv_default_on_migration_lock = threading.Lock()
 _iv_skew_flip_runtime_lock = threading.RLock()
 def _shared_runner_feed_snapshot() -> dict:
     """Read broker feed diagnostics from the sole Shared Runner owner."""
-    runner_snapshot = shared_index_market_data_runner.snapshot()
+    runner_snapshot = shared_index_market_data_runner.health_snapshot()
     lifecycle = runner_snapshot.get("lifecycle", {}) if isinstance(runner_snapshot, dict) else {}
     feed = lifecycle.get("shared_websocket", {}) if isinstance(lifecycle, dict) else {}
     return dict(feed) if isinstance(feed, dict) else {}
@@ -118,50 +198,49 @@ def _scanner_page_push_runtime_health(runner_name, runner):
 
 
 
+async def _await_owned_recovery_step(function, *args):
+    """Run one blocking recovery step off-loop, preserving shutdown ownership.
+
+    Cancellation must not abandon a mutating worker: the lifespan waits for
+    this recovery task before closing its resources. Do not retry while the
+    previous operation is still running. The existing operation-level
+    deadlines remain authoritative; no forced thread cancellation.
+    """
+    return await run_owned_blocking(function, *args, thread_name="embedded-owned-recovery")
+
+
 async def _shared_index_market_data_recovery_loop() -> None:
-    """Start the data-only shared index runner and retry transient master/feed failures."""
-    retry_delay = 5.0
-    max_retry_delay = 60.0
-    try:
-        
-        while True:
-            # Do not redownload the Angel One master while the runner is
-            # already active; only retry after a failed start.
-            if shared_index_market_data_runner.snapshot().get("enabled"):
-                await asyncio.sleep(15.0)
-                continue
-            try:
-                rows = await run_blocking_daemon(
-                    shared_index_market_data_runner.instrument_master.download,
-                    thread_name="shared-index-instrument-master-fetch",
-                )
-                if not rows:
-                    raise RuntimeError("Angel One instrument master returned no rows")
-                snapshot = shared_index_market_data_runner.start(instrument_rows=rows)
-                if snapshot.get("enabled"):
-                    retry_delay = 10.0
-                    await asyncio.sleep(15.0)
-                    continue
-                app_logger.warning("Shared index data runner did not start: {}", snapshot.get("last_error"))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                app_logger.warning("Shared index data runner startup/recovery failed: {}", exc)
-            await asyncio.sleep(retry_delay)
-            retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
-    finally:
-        try:
-            shared_index_market_data_runner.stop()
-        except Exception:
-            app_logger.exception("Shared index data runner shutdown failed")
+    """Embedded owner delegates to the same recovery policy as the feed process."""
+    await run_shared_index_recovery_loop(
+        shared_index_market_data_runner,
+        shared_index_lifecycle_worker,
+        shared_index_observation_journal,
+        app_logger=app_logger,
+        owned_recovery_step=_await_owned_recovery_step,
+        run_blocking_daemon=run_blocking_daemon,
+        sleep=asyncio.sleep,
+    )
+
+
+def _iv_scanner_recovery_step() -> bool:
+    """Inspect/start the existing IV consumer from the recovery worker only."""
+    with _iv_skew_flip_runtime_lock:
+        runtime = iv_skew_flip_runtime
+        status = runtime.lifecycle_status() if runtime is not None else None
+    if status == "RUNNING":
+        return False
+    runner_health = shared_index_market_data_runner.readiness_snapshot()
+    if not runner_health.get("enabled") or not runner_health.get("initial_option_bootstrap_done"):
+        return False
+    snapshot = _start_iv_skew_flip_runtime()
+    return snapshot.get("status") == "RUNNING"
 
 
 async def _iv_scanner_recovery_loop() -> None:
     """Retry a persisted IV Scanner ON state after transient startup failures.
 
     This loop never relaxes the
-    instrument snapshot freshness/integrity checks. An explicitly saved OFF
-    state is always respected.
+    instrument snapshot freshness/integrity checks. The IV scanner is permanently auto-enabled; no operator ON/OFF state exists.
     """
     retry_delay = 0.0
     max_retry_delay = 60.0
@@ -179,20 +258,10 @@ async def _iv_scanner_recovery_loop() -> None:
             if not iv_scanner_enabled:
                 retry_delay = 5.0
                 continue
-            with _iv_skew_flip_runtime_lock:
-                runtime = iv_skew_flip_runtime
-                state = runtime.snapshot() if runtime is not None else None
-            if state and state.get("status") == "RUNNING":
-                retry_delay = 5.0
-                continue
-            # IV waits for the shared runner to publish its single instrument
-            # master + live option universe; it never downloads a second master.
-            runner_health = shared_index_market_data_runner.health_snapshot()
-            if not runner_health.get("enabled") or not runner_health.get("initial_option_bootstrap_done"):
-                retry_delay = 5.0
-                continue
-            snapshot = _start_iv_skew_flip_runtime()
-            if snapshot.get("status") == "RUNNING":
+            # Both runtime snapshot and startup can acquire locks, join
+            # workers or perform durable consumer registration. Never execute
+            # them on the ASGI loop, and never abandon a mutating startup.
+            if await _await_owned_recovery_step(_iv_scanner_recovery_step):
                 app_logger.info("IV Scanner recovered successfully after startup retry")
             retry_delay = 5.0
         except asyncio.CancelledError:
@@ -206,11 +275,53 @@ async def _iv_scanner_recovery_loop() -> None:
             retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
 
 
+async def _early_impulse_recovery_loop() -> None:
+    """Auto-reconcile both isolated index consumers on the existing hub."""
+    delay = 1.0
+    while True:
+        try:
+            await run_universe_reconcile(early_impulse_shared_adapter)
+            delay = 1.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            app_logger.warning("Early Impulse hub recovery failed: {}", exc)
+            delay = min(60.0, max(5.0, delay * 2))
+        await asyncio.sleep(delay)
+
+
+async def _early_impulse_page_push_loop() -> None:
+    """Coalesce public snapshots off the market-data callback and event loop."""
+    previous = None
+    last_sent = 0.0
+    while True:
+        try:
+            payload = await asyncio.to_thread(early_impulse_page_snapshot)
+            early_impulse_health.observe(payload["status"].get("indices", {}),
+                market_open=_nse_market_is_open(datetime.now(timezone.utc)))
+            view = (payload["status"], payload["history"])
+            now = time_module.monotonic()
+            heartbeat = 2.0 if payload["status"]["scanner_active"] else 8.0
+            if view != previous or now - last_sent >= heartbeat:
+                if publish_page_update("early-impulse", "PATCH", payload):
+                    previous, last_sent = view, now
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            early_impulse_health.observe({}, market_open=_nse_market_is_open(datetime.now(timezone.utc)))
+            app_logger.warning("Early Impulse page push unavailable: {}", exc)
+        await asyncio.sleep(1.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.market_data.feed_owner_lease import acquire_feed_owner_lease
+    if settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH and not settings.SHARED_INDEX_OWNER_LOCK:
+        raise RuntimeError("shared feed snapshot export requires an exclusive owner lock")
+    acquire_feed_owner_lease(settings.SHARED_INDEX_OWNER_LOCK)
     global _dashboard_snapshot_task, _event_loop_lag_task
-    global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
-    global provider_quote_parity_store, provider_quote_parity_worker
+    global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task, _early_impulse_recovery_task
+    global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal
     app_logger.info(f"{settings.app_name} started successfully in {settings.environment} mode")
     if settings.PROVIDER_QUOTE_PARITY_ENABLED:
         parity_retention_days = settings.PROVIDER_QUOTE_PARITY_RETENTION_DAYS
@@ -244,6 +355,13 @@ async def lifespan(app: FastAPI):
     # restarts. Never trust a persisted connected flag after process startup.
     with SessionLocal() as owner_state_db:
         reconcile_owner_state_on_startup(owner_state_db)
+    if settings.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
+        shared_index_observation_journal = create_shared_index_observation_journal(
+            settings, external_replay_enabled=bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
+        )
+        shared_index_observation_journal.start()
+    else:
+        shared_index_observation_journal = None
     # A single market-data WebSocket owner is permitted in production:
     # SharedIndexMarketDataRunner for NIFTY/BANKNIFTY only. The isolated
     # Shoonya supervisor is deliberately not started by application lifespan.
@@ -255,6 +373,11 @@ async def lifespan(app: FastAPI):
         _shared_index_runner_task = asyncio.create_task(_shared_index_market_data_recovery_loop())
     if _iv_scanner_recovery_task is None:
         _iv_scanner_recovery_task = asyncio.create_task(_iv_scanner_recovery_loop())
+    if _early_impulse_recovery_task is None:
+        early_impulse_alerts.start()
+        await asyncio.to_thread(early_impulse_shared_adapter.start)
+        _early_impulse_recovery_task = asyncio.create_task(_early_impulse_recovery_loop())
+    early_impulse_page_push_task = asyncio.create_task(_early_impulse_page_push_loop())
     if _weekly_swing_refresh_task is None:
         _weekly_swing_refresh_task = asyncio.create_task(weekly_swing_daily_refresh_loop())
     # IV market data is consumed exclusively from Shared Runner records; no
@@ -263,22 +386,81 @@ async def lifespan(app: FastAPI):
         _contract_master_sync_task = asyncio.create_task(_contract_master_sync_loop())
     _dashboard_snapshot_task = asyncio.create_task(_dashboard_snapshot_publisher_loop())
     _event_loop_lag_task = asyncio.create_task(event_loop_lag_monitor.run())
+    feed_process_publisher = None
+    if settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH:
+        try:
+            from app.market_data.shared_index_process_snapshot import FeedProcessSnapshotPublisher, validate_snapshot_destination
+            journal_path = settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB
+            validate_snapshot_destination(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH, protected_paths=(
+                settings.SHARED_INDEX_OWNER_LOCK, journal_path, str(journal_path) + ".spool",
+            ))
+            feed_process_publisher = FeedProcessSnapshotPublisher(
+                shared_index_market_data_runner, settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH,
+                logger=app_logger, journal=shared_index_observation_journal,
+            )
+            feed_process_publisher.start()
+        except Exception:
+            app_logger.exception("Optional shared feed shadow snapshot publisher could not start")
+    vptx_publisher = None
+    positioning_options = None
+    configure_vptx_live_generation(lambda: None)
+    # The systemd runtime directory opts in the production exporter. It is
+    # absent in ordinary test/dev lifespans. Never make startup depend on it.
+    if VPTX_FEED_PATH.parent.is_dir():
+        try:
+            vptx_publisher = SharedTapePublisher(
+                shared_index_market_data_runner,
+                journal_path=settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB if shared_index_observation_journal is not None else None,
+            )
+            configure_vptx_live_generation(lambda: vptx_publisher.generation)
+            vptx_publisher.start()
+        except Exception:
+            app_logger.exception("Optional VPT-X publisher could not start")
+        if vptx_publisher is not None:
+            try:
+                positioning_options = OptionProjectionPublisher(
+                    lambda: iv_skew_flip_runtime, lambda: vptx_publisher.generation)
+                positioning_options.start()
+            except Exception:
+                app_logger.exception("Optional positioning option exporter could not start")
     try:
         yield
     finally:
-        # IV scanner is opt-in and owns only its named shared-feed consumers.
-        if iv_skew_flip_runtime is not None:
-            iv_skew_flip_runtime.stop()
-            iv_skew_flip_runtime = None
-        # Signal blocking worker threads before cancelling their asyncio wrappers.
-        # This makes to_thread(run_forever) unwind promptly during service stop.
+        early_impulse_page_push_task.cancel()
+        await asyncio.gather(early_impulse_page_push_task, return_exceptions=True)
+        if _early_impulse_recovery_task is not None:
+            _early_impulse_recovery_task.cancel()
+            await asyncio.gather(_early_impulse_recovery_task, return_exceptions=True)
+            _early_impulse_recovery_task = None
+        try:
+            await asyncio.to_thread(early_impulse_shared_adapter.stop)
+        except Exception:
+            app_logger.exception("Early Impulse hub consumer shutdown failed")
+        finally:
+            await asyncio.to_thread(early_impulse_alerts.stop)
+        if feed_process_publisher is not None:
+            if not await asyncio.to_thread(feed_process_publisher.stop):
+                app_logger.warning("Shared feed snapshot publisher did not retire within its shutdown budget")
+        if positioning_options is not None:
+            positioning_options.stop()
+        if vptx_publisher is not None:
+            vptx_publisher.stop()
+            configure_vptx_live_generation(lambda: None)
+        # Close admission first: recovery must not recreate the IV runtime or
+        # shared runner while application shutdown is in progress.
         if _dashboard_snapshot_task is not None:
             _dashboard_snapshot_task.cancel()
         if _event_loop_lag_task is not None:
             _event_loop_lag_task.cancel()
-        for task in (_dashboard_snapshot_task, _event_loop_lag_task, _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, _shared_index_runner_task):
+        for task in (_dashboard_snapshot_task, _event_loop_lag_task, _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task):
             if task is not None:
                 task.cancel()
+        # An IV recovery worker can be attaching a durable consumer. Wait for
+        # its cancellation barrier before asking the Shared Runner to stop.
+        if _iv_scanner_recovery_task is not None:
+            await asyncio.gather(_iv_scanner_recovery_task, return_exceptions=True)
+        if _shared_index_runner_task is not None:
+            _shared_index_runner_task.cancel()
         shutdown_tasks = tuple(
             task
             for task in (
@@ -299,6 +481,43 @@ async def lifespan(app: FastAPI):
             for result in results:
                 if isinstance(result, Exception) and not isinstance(result, asyncio.CancelledError):
                     app_logger.error("Background task shutdown failed: %s", result)
+        # Recovery tasks and the shared-runner loop have now been cancelled
+        # and awaited. Stop IV consumers before closing their process-wide source.
+        if iv_skew_flip_runtime is not None:
+            try:
+                iv_stop_state = iv_skew_flip_runtime.stop()
+                if isinstance(iv_stop_state, dict) and iv_stop_state.get("status") not in {"STOPPED", None}:
+                    app_logger.warning(
+                        "IV runtime did not report a clean STOPPED state during shutdown: %s",
+                        iv_stop_state.get("status"),
+                    )
+            except Exception:
+                app_logger.exception("IV runtime shutdown failed")
+            finally:
+                iv_skew_flip_runtime = None
+        # Scanner producers are stopped; drain the browser page-push writer
+        # before application shutdown so its daemon thread cannot outlive the
+        # ASGI lifespan or lose accepted journal work.
+        try:
+            await asyncio.to_thread(close_page_push_publisher, 8.0)
+        except Exception:
+            app_logger.exception("Scanner page push publisher shutdown failed")
+        # The runner has stopped and no more observations can be admitted; drain
+        # the durable journal before closing its SQLite shard handles.
+        if shared_index_observation_journal is not None:
+            try:
+                shared_index_observation_journal.close()
+            except Exception:
+                app_logger.exception("Shared index observation journal shutdown failed")
+            shared_index_observation_journal = None
+        # SharedIndexMarketDataRunner.stop() runs in the recovery task's finally.
+        # It only detaches its three consumers; the application lifespan is the
+        # sole owner allowed to close the process-wide broker manager.
+        try:
+            from app.market_data.common_strategy_feed import close_shared_common_manager
+            close_shared_common_manager()
+        except Exception:
+            app_logger.exception("Shared common WebSocket manager shutdown failed")
         # Broker adapters own authenticated provider sessions in process memory.
         # Drain them before shutdown completes; failures are logged per provider
         # and must not prevent the remaining sessions or market-data runners closing.
@@ -328,7 +547,8 @@ async def lifespan(app: FastAPI):
         if universal_result_ledger is not None:
             universal_result_ledger.close()
 
-event_loop_lag_monitor = EventLoopLagMonitor(interval_seconds=1.0)
+# 10 Hz bounded sampling reveals sub-second loop stalls without a busy loop.
+event_loop_lag_monitor = EventLoopLagMonitor(interval_seconds=0.1)
 
 app = FastAPI(title=settings.app_name, version="0.1.0", debug=settings.debug, lifespan=lifespan)
 
@@ -349,6 +569,17 @@ async def database_checkout_owner_middleware(request: Request, call_next):
         return await call_next(request)
     finally:
         reset_database_owner(token)
+runtime_admission = RuntimeAdmission({
+    "http": settings.API_HTTP_MAX_INFLIGHT,
+    "readiness": settings.API_READINESS_MAX_INFLIGHT,
+    "liveness": settings.API_LIVENESS_MAX_INFLIGHT,
+    "dashboard_ws": settings.API_DASHBOARD_WS_MAX_CLIENTS,
+    "page_ws": settings.API_PAGE_WS_MAX_CLIENTS,
+    "other_ws": settings.API_OTHER_WS_MAX_CLIENTS,
+})
+_dashboard_read_executor = BoundedReadExecutor("dashboard", 1)
+_health_read_executor = BoundedReadExecutor("readiness", 2)
+app.add_middleware(RuntimeAdmissionMiddleware, admission=runtime_admission)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"https://([a-z0-9-]+\.)?vercel\.app$|http://localhost(:\d+)?$|http://127\.0\.0\.1(:\d+)?$",
@@ -372,6 +603,7 @@ app.include_router(page_push_websocket_router)
 app.include_router(intelligence_router)
 app.include_router(early_impulse_router)
 app.include_router(vpt_x_reversal_router)
+app.include_router(positioning_router)
 # Durable backtesting-download status is kept in its own SQLite file so API
 # requests never depend on an in-memory status object. The path can be
 # overridden for deployments through the BACKTEST_STATUS_DB environment var.
@@ -403,10 +635,63 @@ _dashboard_clients: set[WebSocket] = set()
 _dashboard_stream_telemetry = DashboardStreamTelemetry()
 
 
+@dashboard_responses.route(app, "/api/v1/dashboard/operations")
+@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=4.0, encode_http=True)
+def dashboard_operations():
+    """Single process-wide, bounded in-memory telemetry; no DB or broker I/O."""
+    started_at = datetime.now(IST)
+    shared = shared_index_market_data_runner.health_snapshot(lightweight_transport=True)
+    common = shared.get("lifecycle", {}).get("shared_websocket", {})
+    runtime = iv_skew_flip_runtime
+    iv = runtime.dashboard_health(shared) if runtime is not None else {"health": {"status": "NOT_INITIALIZED"}}
+    spots = shared_index_market_data_runner.dashboard_spot_snapshot()
+    sampled = datetime.now(IST)
+    market_open = _nse_market_is_open(sampled)
+    overview = build_dashboard_market_overview(spots, sampled)
+    # Keep a compact dashboard contract, not the full diagnostic snapshot.
+    shared = {key: shared[key] for key in (
+        "runner", "checked_at", "enabled", "started_at", "last_error",
+        "initial_option_bootstrap_done", "option_expiry_selection", "spot_freshness",
+        "option_bootstrap", "state", "lifecycle", "latest_spots", "feed_health_by_group",
+        "live_data_ready", "core_market_data_ready", "option_quote_coverage",
+        "readiness_reason", "readiness", "event_transport", "pipeline_observability",
+    ) if key in shared}
+    shared["state"] = {key: shared.get("state", {}).get(key) for key in ("accepted_ticks", "max_age_seconds")}
+    shared["lifecycle"] = {"shared_websocket": {key: common[key] for key in (
+        "active_instruments", "socket_groups", "connected_groups", "required_socket_groups",
+        "required_socket_group_count", "missing_socket_groups", "disconnected_groups",
+        "routing_assignments_current", "unassigned_instruments", "stale_assignment_count",
+        "broker_session_accounting", "subscription_counts_by_group", "subscription_consumers_by_group",
+        "last_connect_failure", "last_socket_failure", "retired_transport_count",
+        "broker_cooldown_remaining_seconds", "failure_recovery_groups", "transport_close_timed_out_groups",
+        "socket_health_by_group", "max_socket_sessions", "delivery_errors", "normalizer_errors",
+        "runtime_started_at", "ticks_received", "consumers",
+    ) if key in common}}
+    shared["event_transport"] = {"lanes": {
+        lane: {key: values.get(key) for key in ("status", "queue_depth", "handler_errors")}
+        for lane, values in shared.get("event_transport", {}).get("lanes", {}).items()
+    }}
+    return {
+        "schema_version": 1,
+        "checked_at": started_at.isoformat(),
+        "overview": overview,
+        "runtime_feed": dashboard_exchange_health(common, sampled, market_open),
+        "shared_runner": shared,
+        "iv_runner": iv,
+        "live_orders": "OFF",
+    }
+
+
 def _build_dashboard_snapshot_payload() -> dict:
-    """Publish the dashboard runtime snapshot."""
+    """Publish one shared operations sample to all browser clients."""
+    try:
+        operations = dashboard_operations()
+    except Exception as exc:
+        # An unavailable data snapshot must not terminate the transport heartbeat.
+        operations = {"schema_version": 1, "status": "UNAVAILABLE", "error_type": type(exc).__name__}
     return {
         "type": "dashboard_snapshot",
+        "operations": operations,
         "timestamp": datetime.now(IST).isoformat(),
         "integration": {
             "transport": "server-websocket",
@@ -424,11 +709,18 @@ def _build_dashboard_snapshot_frame() -> tuple[str, float, float, int]:
     serialization_started = time_module.monotonic()
     # Match Starlette WebSocket.send_json defaults while avoiding one JSON dump
     # per browser connection. Serialization runs in the publisher worker thread.
-    serialized = json.dumps(
-        payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-    )
+    try:
+        serialized = json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+    except (ValueError, TypeError):
+        payload["operations"] = {"schema_version": 1, "status": "UNAVAILABLE", "error_type": "INVALID_TELEMETRY"}
+        serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     serialization_seconds = time_module.monotonic() - serialization_started
-    return serialized, build_seconds, serialization_seconds, len(serialized.encode("utf-8"))
+    payload_bytes = len(serialized.encode("utf-8"))
+    if payload_bytes > 2 * 1024 * 1024:
+        raise ValueError("dashboard frame exceeds byte budget")
+    return serialized, build_seconds, serialization_seconds, payload_bytes
 
 
 async def _send_dashboard_snapshot(client: WebSocket, payload: str) -> bool:
@@ -446,7 +738,7 @@ async def _send_dashboard_snapshot(client: WebSocket, payload: str) -> bool:
         )
         _dashboard_clients.discard(client)
         try:
-            await client.close(code=1013, reason="dashboard consumer too slow")
+            await asyncio.wait_for(client.close(code=1013, reason="dashboard consumer too slow"), timeout=0.25)
         except Exception:
             pass
         return False
@@ -468,7 +760,7 @@ async def _dashboard_snapshot_publisher_loop() -> None:
             if client_count:
                 dispatch_started = time_module.monotonic()
                 payload, build_seconds, serialization_seconds, payload_bytes = (
-                    await asyncio.to_thread(_build_dashboard_snapshot_frame)
+                    await _dashboard_read_executor.run(_build_dashboard_snapshot_frame, timeout=3.0)
                 )
                 # The function reports only time spent executing build/JSON work.
                 # The residual await time estimates queueing/scheduling delay before
@@ -530,8 +822,12 @@ async def dashboard_websocket(websocket: WebSocket):
     try:
         # Clients are receive-only. The shared publisher owns all snapshot work
         # and sends one bounded latest snapshot to every connected browser.
-        while True:
-            await websocket.receive_text()
+        # This read-only endpoint has no application commands. Reject any
+        # message instead of allowing a busy receive loop. Protocol ping/pong
+        # is handled by the ASGI server.
+        message = await websocket.receive()
+        if message.get("type") == "websocket.receive":
+            await asyncio.wait_for(websocket.close(code=1008), timeout=.25)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
@@ -539,13 +835,14 @@ async def dashboard_websocket(websocket: WebSocket):
     finally:
         _dashboard_clients.discard(websocket)
         try:
-            await websocket.close()
+            await asyncio.wait_for(websocket.close(), timeout=.25)
         except Exception:
             pass
 
 
 _iv_scanner_recovery_task: asyncio.Task | None = None
 _shared_index_runner_task: asyncio.Task | None = None
+_early_impulse_recovery_task: asyncio.Task | None = None
 _weekly_swing_refresh_task: asyncio.Task | None = None
 _contract_master_sync_task: asyncio.Task | None = None
 IST = ZoneInfo("Asia/Kolkata")
@@ -668,8 +965,8 @@ def _summarize_primary_exchange_feed(common_feed: dict) -> dict:
     }
 
 
-@app.get("/api/v1/market-data/runtime/health")
-@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0)
+@runtime_diagnostics_responses.route(app, "/api/v1/market-data/runtime/health")
+@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0, encode_http=True)
 def market_data_runtime_health():
     """Expose only the Shared Runner's NIFTY/BANKNIFTY market-data feed."""
     runner_snapshot = shared_index_market_data_runner.snapshot()
@@ -680,6 +977,8 @@ def market_data_runtime_health():
     common_feed = dict(common_feed)
     common_feed["owner"] = "SharedIndexMarketDataRunner"
     common_feed["universe"] = ["NIFTY", "BANKNIFTY"]
+    runtime = iv_skew_flip_runtime
+    iv_health = runtime.dashboard_health(runner_snapshot) if runtime is not None else {"health": {"status": "NOT_INITIALIZED"}}
     return {
         "status": "ok",
         "server_timestamp": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
@@ -688,6 +987,7 @@ def market_data_runtime_health():
         "dashboard_stream": _dashboard_stream_telemetry.snapshot(),
         "runners": {
             "shared_index_market_data": runner_snapshot,
+            "iv_skew_flip": iv_health,
         },
         "live_orders": "OFF",
     }
@@ -700,23 +1000,30 @@ def runtime_diagnostic_errors(limit: int = 50):
 
 
 def _get_iv_scanner_enabled() -> bool:
-    """Default IV Scanner ON on first install; preserve an explicitly saved OFF."""
-    with SessionLocal() as db:
-        setting = db.get(IVScannerControl, 1)
-        return bool(setting.enabled) if setting is not None else True
-
-
-def _save_iv_scanner_enabled(enabled: bool) -> bool:
-    with SessionLocal() as db:
-        setting = db.get(IVScannerControl, 1)
-        if setting is None:
-            setting = IVScannerControl(id=1, enabled=bool(enabled))
-            db.add(setting)
-        else:
-            setting.enabled = bool(enabled)
-            setting.updated_at = datetime.now(timezone.utc)
-        db.commit()
-    return bool(enabled)
+    """IV scanner is always enabled; repair any legacy OFF row on read."""
+    with _iv_default_on_migration_lock:
+        with SessionLocal() as db:
+            marker = db.query(IVScannerControlMigration).filter_by(
+                migration_key="iv_scanner_default_on_2026_11"
+            ).one_or_none()
+            setting = db.get(IVScannerControl, 1)
+            changed = False
+            if setting is None:
+                setting = IVScannerControl(id=1, enabled=True)
+                db.add(setting)
+                changed = True
+            elif not setting.enabled:
+                setting.enabled = True
+                setting.updated_at = datetime.now(timezone.utc)
+                changed = True
+            if marker is None:
+                db.add(IVScannerControlMigration(
+                    id=1, migration_key="iv_scanner_default_on_2026_11"
+                ))
+                changed = True
+            if changed:
+                db.commit()
+            return True
 
 
 def _start_iv_skew_flip_runtime():
@@ -764,9 +1071,15 @@ def _start_iv_skew_flip_runtime():
             feed_manager=iv_feed_manager,
             shared_runner=shared_index_market_data_runner,
             close_feed_manager=False,
+            broker_iv_cache=AngelOneBrokerIVCache(client=MarketDataClient()),
+            model_iv_lane=configured_model_iv_lane(settings),
+            observation_journal=shared_index_observation_journal,
         )
         runtime.set_page_update_callback(
-            lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {"runtime": snapshot})
+            lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {
+                **_iv_page_runtime_payload(snapshot, include_diagnostics=False),
+                "page_push_publisher": page_push_publisher_snapshot(),
+            })
         )
         try:
             snapshot = runtime.start()
@@ -790,8 +1103,42 @@ def _stop_iv_skew_flip_runtime():
         snapshot = runtime.stop()
         if iv_skew_flip_runtime is runtime and snapshot.get("status") == "STOPPED":
             iv_skew_flip_runtime = None
-        publish_page_update("iv-skew-flip", "PATCH", {"runtime": snapshot})
+        publish_page_update("iv-skew-flip", "PATCH", {
+            **_iv_page_runtime_payload(snapshot),
+            "page_push_publisher": page_push_publisher_snapshot(),
+        })
         return snapshot
+
+
+def _iv_page_runtime_payload(snapshot: dict | None, *, include_diagnostics: bool = True) -> dict:
+    """One read-only browser telemetry contract for both push and recovery.
+
+    Do not replace the runtime's hot-path readiness API or introduce broker I/O.
+    """
+    sampled = datetime.now(timezone.utc)
+    data = {"sampled_at_ms": int(sampled.timestamp() * 1000),
+            "market_open": _nse_market_is_open(sampled), "runtime": snapshot}
+    return _enrich_iv_page_payload(data) if include_diagnostics else data
+
+
+def _enrich_iv_page_payload(data: dict) -> dict:
+    snapshot = data.get("runtime")
+    if not isinstance(snapshot, dict):
+        return data
+    shared = shared_index_market_data_runner.health_snapshot(lightweight_transport=True)
+    journal = shared_index_observation_journal
+    if journal is not None:
+        shared["observation_journal"] = journal.snapshot()
+    transport = (shared.get("lifecycle") or {}).get("shared_websocket") or {}
+    spot_feed = snapshot.get("spot_feed") or {}
+    shared = {key: shared[key] for key in (
+        "enabled", "checked_at", "initial_option_bootstrap_done", "last_error",
+        "option_expiry_selection", "event_transport", "consumer_hub",
+        "pipeline_observability", "observation_journal",
+    ) if key in shared}
+    return {**data, "runtime": {**snapshot, "spot_feed": {**spot_feed, "transport": transport}, "market_data_connection": {
+                **(snapshot.get("market_data_connection") or {}), "runner": shared,
+            }}}
 
 
 def _iv_page_push_snapshot():
@@ -801,12 +1148,14 @@ def _iv_page_push_snapshot():
         snapshot = runtime.snapshot() if runtime is not None else None
     return {
         "saved_enabled": enabled,
-        "runtime": snapshot,
+        **_iv_page_runtime_payload(snapshot),
+        "page_push_publisher": page_push_publisher_snapshot(),
         "orders_enabled": False,
     }
 
 
 configure_page_push_snapshot("iv-skew-flip", _iv_page_push_snapshot)
+configure_payload_enricher("iv-skew-flip", _enrich_iv_page_payload)
 
 
 @app.get("/api/v1/scanner/iv-skew-flip/baskets")
@@ -876,13 +1225,68 @@ def iv_early_entry_latest_alert(
         "next_cursor": next_cursor,
     }
 
+@app.get("/api/v1/scanner/common-daily-context")
+def scanner_common_daily_context():
+    """Read-only advisory context for any scanner; no live feed interaction."""
+    from app.scanner.common_daily_context import optional_status_context
+    return optional_status_context().get("daily_index_context",{"quality":"DISABLED"})
+
+
 @app.get("/api/v1/scanner/iv-skew-flip/status")
 def iv_skew_flip_status():
     enabled = _get_iv_scanner_enabled()
     with _iv_skew_flip_runtime_lock:
         runtime = None if iv_skew_flip_runtime is None else iv_skew_flip_runtime.snapshot()
-    return {"status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
-            "runner_status": runtime.get("status", "STOPPED") if runtime else "STOPPED",
+    # This endpoint is polled by the IV page; the bounded health snapshot
+    # exposes real lifecycle/transport state plus master-derived expiry metadata.
+    # Include durable journal/spool diagnostics in the existing read-only status response.
+    shared_runner = _shared_index_runner_health_snapshot()
+    lifecycle = shared_runner.get("lifecycle") if isinstance(shared_runner, dict) else {}
+    websocket = lifecycle.get("shared_websocket") if isinstance(lifecycle, dict) else {}
+    websocket = websocket if isinstance(websocket, dict) else {}
+    required_groups = set(websocket.get("required_socket_groups") or ())
+    connected_groups = set(websocket.get("connected_groups") or ())
+    shared_connected = bool(required_groups and required_groups.issubset(connected_groups))
+    shared_ready = bool(shared_runner.get("enabled") and shared_runner.get("initial_option_bootstrap_done"))
+    if runtime is not None:
+        runner_status = str(runtime.get("status") or "UNKNOWN")
+        runner_health = runtime.get("health") if isinstance(runtime.get("health"), dict) else {}
+    elif shared_runner.get("last_error"):
+        runner_status = "SHARED_RUNNER_ERROR"
+        runner_health = {"status": runner_status, "reason": str(shared_runner.get("last_error"))[:200],
+                         "worker_alive": False, "shared_runner_ready": False, "degraded": True}
+    elif not shared_runner.get("enabled"):
+        runner_status = "STARTING_SHARED_RUNNER"
+        runner_health = {"status": runner_status, "reason": "Waiting for Shared Index Runner startup",
+                         "worker_alive": False, "shared_runner_ready": False, "degraded": False}
+    elif required_groups and not shared_connected:
+        disconnected_groups = set(websocket.get("disconnected_groups") or ())
+        runner_status = "SHARED_RUNNER_DISCONNECTED" if disconnected_groups else "SHARED_RUNNER_CONNECTING"
+        runner_health = {"status": runner_status, "reason": "Waiting for all required shared WebSocket groups to connect",
+                         "worker_alive": False, "shared_runner_ready": False, "degraded": bool(disconnected_groups)}
+    elif not shared_ready:
+        runner_status = "WAITING_FOR_OPTION_BOOTSTRAP"
+        runner_health = {"status": runner_status, "reason": "Waiting for independent valid NIFTY and BANKNIFTY spot observations",
+                         "worker_alive": False, "shared_runner_ready": False, "degraded": False}
+    else:
+        runner_status = "STARTING_IV_RUNTIME"
+        runner_health = {"status": runner_status, "reason": "Shared option universe is ready; IV worker startup is pending",
+                         "worker_alive": False, "shared_runner_ready": True, "degraded": False}
+    if runtime is not None:
+        runtime = {**runtime, "spot_feed": {**(runtime.get("spot_feed") or {}), "transport": websocket}}
+    sampled = datetime.now(timezone.utc)
+    from app.scanner.common_daily_context import optional_status_context, iv_status_evidence
+    now_ms=int(sampled.timestamp()*1000)
+    context=optional_status_context(now_ms)
+    if context:
+        context["daily_index_strategy_evidence"]=iv_status_evidence(runtime,now_ms)
+    return {**context, "status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
+            "sampled_at_ms": int(sampled.timestamp() * 1000), "market_open": _nse_market_is_open(sampled),
+            "page_push_publisher": page_push_publisher_snapshot(),
+            "runner_status": runner_status, "runner_health": runner_health,
+            "shared_runner": shared_runner,
+            "shared_runner_connected": shared_connected,
+            "shared_runner_ready": shared_ready,
             "runtime": runtime, "orders_enabled": False}
 
 
@@ -958,7 +1362,6 @@ def iv_skew_flip_option_timeseries(
             base_query = db.query(IVOptionObservation).filter(
                 IVOptionObservation.underlying == symbol,
                 IVOptionObservation.expiry == selected_expiry,
-                IVOptionObservation.iv_source == "ANGEL_ONE",
                 IVOptionObservation.source_timestamp_ns <= now_ns,
             )
             rows = (
@@ -967,9 +1370,9 @@ def iv_skew_flip_option_timeseries(
                 .limit(limit)
                 .all()
             )
-            # Option Greeks has no exchange event timestamp; source_timestamp_ns
-            # is our response-capture time, so it must never be advertised as a
-            # fresh exchange tick even when fetched moments ago.
+            # The option quote timestamp remains separate from the Greeks
+            # response-capture timestamp. A recent Angel One Greeks capture may
+            # be LIVE for IV while the quote/spot clocks retain their own ages.
             data_status = "LAST"
             # After the live window expires (including overnight and across
             # non-trading days), retain the newest durable observations for this
@@ -991,17 +1394,36 @@ def iv_skew_flip_option_timeseries(
                     "reason": f"{type(exc).__name__}: {exc}"},
         ) from exc
     rows.reverse()  # keep the newest bounded window in chronological order
+    active_runtime = iv_skew_flip_runtime
+    stream_id = "NIFTY_WEEKLY" if symbol == "NIFTY" else "BANKNIFTY_MONTHLY"
+    active_tokens = active_runtime.active_option_tokens(stream_id, selected_expiry) if active_runtime is not None and callable(getattr(active_runtime, "active_option_tokens", None)) else frozenset()
+    fresh_iv_tokens = {
+        row.token for row in rows
+        if row.token in active_tokens and valid_persisted_native_iv(row, now_ns)
+        and 0 <= now_ns - int(row.iv_timestamp_ns) <= 90_000_000_000
+    }
+    iv_live_contracts = len(fresh_iv_tokens) if _nse_market_is_open(datetime.fromtimestamp(now_ns / 1e9, tz=timezone.utc)) else 0
+    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
+    iv_expected_contracts = LOCKED_OPTION_CONTRACT_COUNTS[symbol]
+    data_status = (
+        "LIVE" if iv_live_contracts == iv_expected_contracts and len(active_tokens) == iv_expected_contracts
+        else "PARTIAL" if iv_live_contracts > 0
+        else "LAST"
+    )
     observations = [
         {
             "token": row.token,
             "strike": row.strike,
             "option_type": row.option_type,
             "timestamp_ns": row.source_timestamp_ns,
-            "spot_timestamp_ns": row.spot_timestamp_ns,
-            "spot_price": row.spot_price,
-            "iv": row.iv,
+            "spot_timestamp_ns": row.spot_timestamp_ns if 0 < (row.spot_timestamp_ns or 0) <= now_ns else None,
+            "spot_price": row.spot_price if 0 < (row.spot_timestamp_ns or 0) <= now_ns else None,
+            "iv": row.iv if valid_iv else None,
+            "iv_timestamp_ns": row.iv_timestamp_ns if valid_iv else None,
+            "iv_source": "ANGEL_ONE" if valid_iv else None,
         }
         for row in rows
+        for valid_iv in (valid_persisted_native_iv(row, now_ns),)
     ]
     return {
         "status": "ok",
@@ -1010,15 +1432,17 @@ def iv_skew_flip_option_timeseries(
         "window_seconds": window_seconds,
         "count": len(observations),
         "observations": observations,
-        "data_status": data_status if observations else "EMPTY",
-        "fallback": bool(observations and data_status == "LAST"),
+        "data_status": (data_status if any(item["iv"] is not None for item in observations) else "SPOT_ONLY") if observations else "EMPTY",
+        "iv_live_contracts": iv_live_contracts,
+        "iv_expected_contracts": iv_expected_contracts,
+        "fallback": bool(observations and data_status in {"LAST", "PARTIAL"}),
         "source": "iv_option_observations",
     }
 
 
 def _capture_iv_broker_option_snapshot(underlying: str = "NIFTY"):
     runtime = iv_skew_flip_runtime
-    if runtime is None or runtime.snapshot().get("status") != "RUNNING":
+    if runtime is None or runtime.lifecycle_status() != "RUNNING":
         raise RuntimeError("IV Scanner runner must be ON before broker option snapshot capture")
     symbol = str(underlying or "").strip().upper()
     stream_id = {"NIFTY": "NIFTY_WEEKLY", "BANKNIFTY": "BANKNIFTY_MONTHLY"}.get(symbol)
@@ -1033,34 +1457,56 @@ def _capture_iv_broker_option_snapshot(underlying: str = "NIFTY"):
     )
 
 
-def _iv_snapshot_saved_today(day, underlying: str = "NIFTY", expected_contracts: int = 22):
-    # An earlier manual fetch must not suppress the scheduled near-close snapshot.
-    start = datetime.combine(day, time(15, 27), tzinfo=IST).timestamp() * 1_000_000_000
-    end = datetime.combine(day, time.max, tzinfo=IST).timestamp() * 1_000_000_000
+def _iv_snapshot_saved_today(day, underlying: str = "NIFTY", expected_contracts: int | None = None):
+    # Only the exact current expiry and roster can complete the EOD capture.
+    # Distinct retired ATM tokens or missing/invalid Greeks cannot do so.
+    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
+    start = int(datetime.combine(day, time(15, 27), tzinfo=IST).timestamp() * 1_000_000_000)
+    end = min(time_module.time_ns(), int(datetime.combine(day, time.max, tzinfo=IST).timestamp() * 1_000_000_000))
     symbol = str(underlying or "").strip().upper()
+    stream_id = {"NIFTY": "NIFTY_WEEKLY", "BANKNIFTY": "BANKNIFTY_MONTHLY"}.get(symbol)
+    runtime = iv_skew_flip_runtime
+    if stream_id is None or runtime is None:
+        return False
+    try:
+        universe, _ = runtime.broker_snapshot_context(stream_id)
+    except RuntimeError:
+        return False
+    expiry = universe.expiry
+    tokens = runtime.active_option_tokens(stream_id, expiry)
+    expected = LOCKED_OPTION_CONTRACT_COUNTS[symbol]
+    if len(tokens) != expected or (expected_contracts is not None and expected_contracts != expected):
+        return False
     with SessionLocal() as db:
         received_iv_contracts = db.query(
             func.count(func.distinct(IVOptionObservation.token))
         ).filter(
             IVOptionObservation.underlying == symbol,
+            IVOptionObservation.expiry == expiry,
+            IVOptionObservation.token.in_(tokens),
             IVOptionObservation.iv_source == "ANGEL_ONE",
-            IVOptionObservation.iv.isnot(None),
-            IVOptionObservation.sampled_at_ns >= int(start),
-            IVOptionObservation.sampled_at_ns <= int(end),
+            IVOptionObservation.iv > 0,
+            IVOptionObservation.iv <= 500,
+            IVOptionObservation.iv_timestamp_ns >= start,
+            IVOptionObservation.iv_timestamp_ns <= end,
+            IVOptionObservation.iv_timestamp_ns <= IVOptionObservation.sampled_at_ns,
+            IVOptionObservation.sampled_at_ns >= start,
+            IVOptionObservation.sampled_at_ns <= end,
         ).scalar() or 0
-        return received_iv_contracts >= int(expected_contracts)
+        return received_iv_contracts == expected
 
 
 async def _iv_option_snapshot_daily_loop():
     """Persist bounded broker-IV snapshots independently for each active index chain."""
     last_attempt = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
     next_delay = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
-    expected_by_symbol = {"NIFTY": 22, "BANKNIFTY": 14}
+    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
+    expected_by_symbol = LOCKED_OPTION_CONTRACT_COUNTS
     while True:
         now = datetime.now(IST)
         current_time = now.time()
         runtime = iv_skew_flip_runtime
-        runner_on = runtime is not None and runtime.snapshot().get("status") == "RUNNING"
+        runner_on = runtime is not None and runtime.lifecycle_status() == "RUNNING"
         capture_window = time(9, 20) <= current_time <= time(15, 30, 20)
         if runner_on and capture_window:
             near_close = time(15, 28) <= current_time <= time(15, 30, 20)
@@ -1133,6 +1579,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
     if symbol not in {"NIFTY", "BANKNIFTY"}:
         raise HTTPException(status_code=422, detail="underlying must be NIFTY or BANKNIFTY")
     limit = max(1, min(int(limit), 2000))
+    now_ns = time_module.time_ns()
     try:
         with SessionLocal() as db:
             selected_expiry = str(expiry or "").strip()
@@ -1168,7 +1615,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 .filter(
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
                 .group_by(IVOptionObservation.token)
                 .subquery()
@@ -1183,7 +1630,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 .filter(
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
                 .order_by(IVOptionObservation.strike.asc(), IVOptionObservation.option_type.asc())
                 .limit(limit)
@@ -1191,60 +1638,67 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             )
             # A later quote-only/partial Greeks response must not erase the
             # last valid broker IV shown for that contract.
-            latest_iv_per_token = (
+            # Multiple 1-second option ticks can reuse one 30-second Greeks
+            # response. Deduplicate by the Greeks capture timestamp before
+            # selecting the latest and prior snapshots for broker-IV deltas.
+            iv_capture_time = IVOptionObservation.iv_timestamp_ns
+            distinct_iv_captures = (
                 db.query(
                     IVOptionObservation.token.label("token"),
-                    func.max(IVOptionObservation.source_timestamp_ns).label("latest_iv_tick"),
+                    IVOptionObservation.strike.label("strike"),
+                    IVOptionObservation.option_type.label("option_type"),
+                    iv_capture_time.label("capture_ns"),
+                    func.max(IVOptionObservation.id).label("observation_id"),
                 )
                 .filter(
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
                     IVOptionObservation.iv_source == "ANGEL_ONE",
-                    IVOptionObservation.iv.isnot(None),
+                    IVOptionObservation.iv > 0,
+                    IVOptionObservation.iv <= 500,
+                    IVOptionObservation.iv_timestamp_ns > 0,
+                    IVOptionObservation.iv_timestamp_ns <= now_ns,
+                    IVOptionObservation.iv_timestamp_ns <= IVOptionObservation.sampled_at_ns,
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
-                .group_by(IVOptionObservation.token)
+                .group_by(
+                    IVOptionObservation.token, IVOptionObservation.strike,
+                    IVOptionObservation.option_type, iv_capture_time,
+                )
+                .subquery()
+            )
+            ranked_iv_captures = (
+                db.query(
+                    distinct_iv_captures.c.token.label("token"),
+                    distinct_iv_captures.c.observation_id.label("observation_id"),
+                    func.row_number().over(
+                        partition_by=(
+                            distinct_iv_captures.c.token, distinct_iv_captures.c.strike,
+                            distinct_iv_captures.c.option_type,
+                        ),
+                        order_by=distinct_iv_captures.c.capture_ns.desc(),
+                    ).label("row_number"),
+                )
                 .subquery()
             )
             latest_iv_rows = (
                 db.query(IVOptionObservation)
-                .join(
-                    latest_iv_per_token,
-                    (IVOptionObservation.token == latest_iv_per_token.c.token)
-                    & (IVOptionObservation.source_timestamp_ns == latest_iv_per_token.c.latest_iv_tick),
-                )
-                .filter(
-                    IVOptionObservation.underlying == symbol,
-                    IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
-                )
+                .join(ranked_iv_captures, IVOptionObservation.id == ranked_iv_captures.c.observation_id)
+                .filter(ranked_iv_captures.c.row_number == 1)
                 .all()
-            )
-            last_valid_iv_by_token = {row.token: row for row in latest_iv_rows}
-            # Broker IV delta is measured between actual Angel One snapshots,
-            # never copied from the local-model 1-second sampler.
-            ranked_iv = (
-                db.query(
-                    IVOptionObservation.id.label("id"),
-                    func.row_number().over(
-                        partition_by=IVOptionObservation.token,
-                        order_by=IVOptionObservation.source_timestamp_ns.desc(),
-                    ).label("row_number"),
-                )
-                .filter(
-                    IVOptionObservation.underlying == symbol,
-                    IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
-                    IVOptionObservation.iv.isnot(None),
-                )
-                .subquery()
             )
             prior_iv_rows = (
                 db.query(IVOptionObservation)
-                .join(ranked_iv, IVOptionObservation.id == ranked_iv.c.id)
-                .filter(ranked_iv.c.row_number == 2)
+                .join(ranked_iv_captures, IVOptionObservation.id == ranked_iv_captures.c.observation_id)
+                .filter(ranked_iv_captures.c.row_number == 2)
                 .all()
             )
-            prior_iv_by_token = {row.token: row for row in prior_iv_rows}
+            last_valid_iv_by_identity = {
+                (row.token, row.strike, row.option_type): row for row in latest_iv_rows
+            }
+            prior_iv_by_identity = {
+                (row.token, row.strike, row.option_type): row for row in prior_iv_rows
+            }
     except Exception as exc:
         app_logger.exception("IV option history read failed")
         raise HTTPException(
@@ -1253,8 +1707,11 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
         ) from exc
     metrics = []
     for row in rows:
-        iv_row = last_valid_iv_by_token.get(row.token)
-        prior_iv_row = prior_iv_by_token.get(row.token)
+        # Underlying and expiry were pinned by SQL; strike and side belong
+        # to the display row's identity, not just to a reused token.
+        identity = (row.token, row.strike, row.option_type)
+        iv_row = last_valid_iv_by_identity.get(identity)
+        prior_iv_row = prior_iv_by_identity.get(identity)
         metrics.append({
             "token": row.token,
             "underlying": row.underlying,
@@ -1264,7 +1721,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             "oi": row.oi,
             "volume": row.volume,
             "oi_live": False,
-            "oi_timestamp_ns": row.source_timestamp_ns if row.oi is not None else None,
+            "oi_timestamp_ns": row.oi_timestamp_ns if row.oi is not None else None,
             "oi_stale": row.oi is not None,
             "iv": iv_row.iv if iv_row is not None else None,
             "iv_source": "ANGEL_ONE" if iv_row is not None else None,
@@ -1275,16 +1732,14 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 and iv_row.iv is not None and prior_iv_row.iv is not None else None
             ),
             "iv_interval_seconds": (
-                round((iv_row.source_timestamp_ns - prior_iv_row.source_timestamp_ns) / 1_000_000_000, 2)
+                round((iv_row.iv_timestamp_ns - prior_iv_row.iv_timestamp_ns) / 1_000_000_000, 2)
                 if iv_row is not None and prior_iv_row is not None else None
             ),
             "iv_live": False,
             "iv_status": "LAST" if iv_row is not None else "UNAVAILABLE",
             "iv_source_timestamp_ns": iv_row.source_timestamp_ns if iv_row is not None else None,
-            "iv_input": (
-                "BID_ASK_MIDPOINT" if iv_row is not None and iv_row.bid is not None and iv_row.ask is not None
-                else ("LTP" if iv_row is not None and iv_row.ltp is not None else None)
-            ),
+            "iv_timestamp_ns": iv_row.iv_timestamp_ns if iv_row is not None else None,
+            "iv_input": "BROKER_NATIVE" if iv_row is not None else None,
             "mark": row.mark,
             "ltp": row.ltp,
             "source_timestamp_ns": row.source_timestamp_ns,
@@ -1315,69 +1770,27 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
 
 @app.post("/api/v1/scanner/iv-skew-flip/config")
 def save_iv_skew_flip_config(payload: dict):
-    enabled = payload.get("enabled")
-    if not isinstance(enabled, bool):
-        raise HTTPException(status_code=422, detail="enabled must be a boolean")
-    # Keep runtime transition and persisted desired state in one critical
-    # section; otherwise a racing OFF/ON request could leave them contradictory.
-    with _iv_skew_flip_runtime_lock:
-        if enabled:
-            # Persist ON first. If persistence fails, the runner is never
-            # started, so a database outage cannot leave an unsaved live runner.
-            try:
-                _save_iv_scanner_enabled(True)
-            except Exception as exc:
-                app_logger.exception("IV Scanner ON state could not be persisted")
-                raise HTTPException(status_code=503, detail={"message": "IV Scanner was not started because ON state could not be saved.", "reason": type(exc).__name__}) from exc
-            try:
-                snapshot = _start_iv_skew_flip_runtime()
-            except Exception as exc:
-                # Compensate the desired state if backend startup fails.
-                try:
-                    _save_iv_scanner_enabled(False)
-                except Exception:
-                    app_logger.exception("IV Scanner failed to roll back persisted ON state after startup failure")
-                app_logger.exception("IV Scanner could not be enabled")
-                raise HTTPException(status_code=503, detail={"message": "IV Scanner ON save failed because backend runner did not start.", "reason": type(exc).__name__}) from exc
-        else:
-            # Persist OFF first. If the database is unavailable, leave the
-            # currently running scanner untouched rather than create a
-            # STOPPED runtime with a persisted ON state that restarts later.
-            try:
-                _save_iv_scanner_enabled(False)
-            except Exception as exc:
-                app_logger.exception("IV Scanner OFF state could not be persisted")
-                raise HTTPException(status_code=503, detail={"message": "IV Scanner was not stopped because OFF state could not be saved.", "reason": type(exc).__name__}) from exc
-            snapshot = _stop_iv_skew_flip_runtime()
-        return {"status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
-                "runner_status": snapshot.get("status", "STOPPED"),
-                "runtime": snapshot, "orders_enabled": False}
+    """Manual runner controls are retired; IV starts and recovers automatically."""
+    raise HTTPException(
+        status_code=410,
+        detail="Manual IV Scanner ON/OFF controls are retired; the scanner runs in automatic mode.",
+    )
 
 
 @app.post("/api/v1/scanner/iv-skew-flip/start")
 def start_iv_skew_flip_scanner():
-    with _iv_skew_flip_runtime_lock:
-        try:
-            _save_iv_scanner_enabled(True)
-            try:
-                snapshot = _start_iv_skew_flip_runtime()
-            except Exception:
-                try:
-                    _save_iv_scanner_enabled(False)
-                except Exception:
-                    app_logger.exception("IV Scanner failed to roll back persisted ON state after startup failure")
-                raise
-            return snapshot
-        except Exception as exc:
-            app_logger.exception("IV Skew / IV Flip scanner startup failed")
-            raise HTTPException(status_code=503, detail={"message": "IV scanner could not start; verify Angel One session, shared feed and instrument master.", "reason": str(exc)}) from exc
+    raise HTTPException(
+        status_code=410,
+        detail="Manual IV Scanner start is retired; automatic startup owns the lifecycle.",
+    )
 
 
 @app.post("/api/v1/scanner/iv-skew-flip/stop")
 def stop_iv_skew_flip_scanner():
-    with _iv_skew_flip_runtime_lock:
-        _save_iv_scanner_enabled(False)
-        return _stop_iv_skew_flip_runtime()
+    raise HTTPException(
+        status_code=410,
+        detail="Manual IV Scanner stop is retired; the scanner runs in automatic mode.",
+    )
 
 
 @app.get("/api/v1/scanner/iv-skew-flip/validation")
@@ -1449,6 +1862,20 @@ def _database_health_failure_class(exc: Exception) -> str:
     return "DATABASE_CHECK_FAILURE"
 
 
+@app.get("/api/v1/runtime/admission")
+async def runtime_admission_health():
+    return {
+        "admission": runtime_admission.snapshot(),
+        "read_executors": {"dashboard": _dashboard_read_executor.snapshot(),
+                           "readiness": _health_read_executor.snapshot(),
+                           "runtime_diagnostics_http": runtime_diagnostics_responses.snapshot(),
+                           "feed_health_http": feed_health_responses.snapshot(),
+                           "dashboard_http": dashboard_responses.snapshot(),
+                           "page": page_read_executor_snapshot()},
+        "live_orders": "OFF",
+    }
+
+
 @app.get("/health/live")
 async def health_liveness_check():
     """Fast process liveness probe; deliberately performs no DB or broker I/O."""
@@ -1457,6 +1884,19 @@ async def health_liveness_check():
 
 @app.get("/health")
 async def health_check():
+    # The database probe is synchronously bounded, not asynchronous. Running
+    # it on the ASGI loop delays unrelated liveness/WebSocket traffic. Use
+    # A dedicated, cancellation-fenced read bulkhead for readiness.
+    try:
+        return await _health_read_executor.run(_health_check_sync, timeout=4.0)
+    except (ReadExecutorBusy, ReadExecutorTimeout):
+        return JSONResponse(status_code=503, content={
+            "status": "degraded", "app": settings.app_name, "version": "0.1.0",
+            "database": "Readiness capacity unavailable",
+        })
+
+
+def _health_check_sync():
     # Fail immediately when a finite pool is already saturated. A healthy
     # response still requires a real SELECT 1 below.
     pool_snapshot = database_pool_snapshot()
@@ -1541,3 +1981,4 @@ async def health_check():
         "database": "Connected",
         "database_pool": database_pool_snapshot(),
     }
+

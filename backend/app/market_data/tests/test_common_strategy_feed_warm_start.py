@@ -173,3 +173,22 @@ def test_warm_start_is_opt_in_and_stale_cache_is_never_replayed():
         opt_in_feed.stop()
         manager.close()
         cache.clear()
+
+
+
+def test_common_strategy_feed_tests_leave_no_background_manager_workers():
+    from threading import enumerate as active_threads
+    from time import monotonic, sleep
+
+    prefixes = ("common-ws-", "angel-callback-")
+    deadline = monotonic() + 2.0
+    leaked = []
+    while monotonic() < deadline:
+        leaked = [
+            thread.name for thread in active_threads()
+            if thread.is_alive() and thread.name.startswith(prefixes)
+        ]
+        if not leaked:
+            break
+        sleep(0.01)
+    assert leaked == [], f"Common feed daemon workers survived manager shutdown: {leaked}"

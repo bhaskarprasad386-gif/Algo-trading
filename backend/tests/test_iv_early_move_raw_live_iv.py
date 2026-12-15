@@ -45,8 +45,13 @@ def test_early_move_metrics_do_not_reuse_display_carried_iv_for_new_quote():
     # No locally solved or display-carried IV may leak into live metrics.
     assert second["live_metrics"][0]["iv"] is None
     assert second["live_metrics"][0]["iv_live"] is False
-    assert second["live_metrics"][0]["iv_status"] == "DISABLED"
+    assert second["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
     # Alert-facing metrics must retain the raw current quote's missing IV.
     assert second["raw_live_metrics"][0]["iv"] is None
     assert second["raw_live_metrics"][0]["iv_input"] is None
     assert second["raw_live_metrics"][0]["source_timestamp_ns"] == next_ns
+
+    compact = sampler.signal_snapshot()
+    assert compact["live_samples"] == second["live_samples"]
+    assert compact["raw_live_metrics"] == second["raw_live_metrics"]
+    assert "live_metrics" not in compact

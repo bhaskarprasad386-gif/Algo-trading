@@ -180,6 +180,17 @@ class AngelOneTickNormalizer:
             timestamp_ns=self._timestamp_ns(payload),
             exchange_timestamp_ns=self._timestamp_ns(payload, fallback=False),
             received_at_monotonic_ns=monotonic_ns(),
+            received_at_wall_ns=time_ns(),
+            # SmartAPI explicitly does not provide a usable sequence number
+            # for index feeds. Ignore any index packet value rather than treating
+            # its reserved/undefined bytes as a real provider sequence.
+            provider_sequence_number=(
+                sequence_number
+                if instrument_type != InstrumentType.INDEX
+                and (sequence_number := self._integer(payload, "sequence_number"))
+                and sequence_number > 0
+                else None
+            ),
             timeframe="1s",
             ltp=self._price(payload, "last_traded_price", "ltp", "lastTradedPrice"),
             bid=bid,
@@ -194,6 +205,7 @@ class AngelOneTickNormalizer:
             close=self._price(payload, "closed_price", "close"),
             underlying=(str(payload.get("underlying") or "").strip().upper() or descriptor.underlying or descriptor.symbol),
             expiry=descriptor.expiry,
+            expiry_type=descriptor.expiry_type,
             strike=descriptor.strike,
             option_type=option_type,
             lot_size=descriptor.lot_size,
@@ -201,3 +213,4 @@ class AngelOneTickNormalizer:
             payload=dict(payload),
         )
         return record
+

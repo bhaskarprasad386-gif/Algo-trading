@@ -100,5 +100,5 @@ def test_vps_git_fetch_does_not_retry_non_transient_authentication_error(tmp_pat
 def test_vps_git_fetch_must_succeed_before_fast_forward_merge():
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     assert workflow.index("git_fetch_with_retry || exit 1") < workflow.index(
-        "git merge --ff-only origin/main"
+        'git merge --ff-only "$EXPECTED_SHA"'
     )

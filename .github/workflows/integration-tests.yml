@@ -1,7 +1,7 @@
 name: Integration Tests
 on:
   push:
-    branches: [main]
+    branches: [main, fix/shared-runner-diagnostics-batch6]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -42,6 +42,22 @@ jobs:
           backend/app/market_data/tests/test_integration.py
           backend/tests/test_universal_result_main_integration.py
           backend/tests/test_historical_catalog_replay.py
+
+      - name: IV full-roster replay benchmark and decision assertions
+        env:
+          SECRET_KEY: ci-test-secret-key-not-for-production
+          PYTHONPATH: backend
+          DATABASE_URL: "sqlite:///:memory:"
+          LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
+        run: |
+          timeout 180s python backend/benchmarks/iv_decision_replay.py --frames 1200 > iv-decision-benchmark.json
+          cat iv-decision-benchmark.json
+      - name: Upload IV replay benchmark evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: iv-decision-benchmark
+          path: iv-decision-benchmark.json
+          retention-days: 7
 
   common-feed-targeted:
     name: Common Feed Targeted Regression

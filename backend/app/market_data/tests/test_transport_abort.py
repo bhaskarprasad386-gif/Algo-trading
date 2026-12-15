@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import websocket
 
+from app.market_data import websocket as websocket_module
 from app.market_data.websocket import MarketDataWebSocket, _close_sdk_connection_bounded
 
 
@@ -234,3 +235,126 @@ def test_close_uses_shutdown_when_abort_is_noop_and_sdk_clears_wsapp_socket():
     assert not transport.is_alive()
     assert client.health["transport_close_timed_out"] is False
 
+
+
+def test_sdk_close_falls_back_to_shutdown_when_abort_is_noop_and_sdk_clears_socket():
+    release_transport = Event()
+    release_close_worker = Event()
+
+    class NoopAbortLowLevelSocket:
+        def __init__(self):
+            self.abort_called = False
+            self.shutdown_called = False
+
+        def abort(self):
+            self.abort_called = True
+            # Models websocket-client's connected=False abort no-op.
+
+        def shutdown(self):
+            self.shutdown_called = True
+            release_transport.set()
+            release_close_worker.set()
+
+    low_level = NoopAbortLowLevelSocket()
+    wsapp = SimpleNamespace(sock=low_level)
+
+    def hung_close_connection():
+        wsapp.sock = None
+        release_close_worker.wait(timeout=5.0)
+
+    sdk_socket = SimpleNamespace(wsapp=wsapp, close_connection=hung_close_connection)
+    transport = Thread(target=lambda: release_transport.wait(timeout=5.0), daemon=True)
+    transport.start()
+
+    closed = _close_sdk_connection_bounded(
+        sdk_socket, phase="test-noop-abort", timeout_seconds=0.05
+    )
+    transport.join(timeout=1.0)
+    release_close_worker.set()
+
+    assert closed is True
+    assert low_level.abort_called is True
+    assert low_level.shutdown_called is True
+    assert not transport.is_alive()
+
+
+
+def test_sdk_close_retires_transport_even_when_sdk_close_returns_quickly():
+    release_transport = Event()
+
+    class NoopAbortSocket:
+        def __init__(self):
+            self.abort_called = False
+            self.shutdown_called = False
+
+        def abort(self):
+            self.abort_called = True
+
+        def shutdown(self):
+            self.shutdown_called = True
+            release_transport.set()
+
+    low_level = NoopAbortSocket()
+    transport = Thread(target=lambda: release_transport.wait(timeout=5.0), daemon=True)
+    transport.start()
+    sdk_socket = SimpleNamespace(
+        wsapp=SimpleNamespace(sock=low_level),
+        _transport_thread=transport,
+        close_connection=lambda: None,
+    )
+
+    closed = _close_sdk_connection_bounded(
+        sdk_socket, phase="test-fast-sdk-close-live-transport", timeout_seconds=0.05
+    )
+
+    assert closed is True
+    assert low_level.abort_called is True
+    assert low_level.shutdown_called is True
+    assert not transport.is_alive()
+
+
+def test_sdk_close_worker_start_failure_falls_back_to_low_level_shutdown(monkeypatch):
+    from threading import Event, Thread
+
+    release = Event()
+
+    class LowLevelSocket:
+        def __init__(self):
+            self.abort_called = False
+            self.shutdown_called = False
+
+        def abort(self):
+            self.abort_called = True
+
+        def shutdown(self):
+            self.shutdown_called = True
+            release.set()
+
+    low_level = LowLevelSocket()
+    transport = Thread(target=lambda: release.wait(timeout=5.0), daemon=True)
+    transport.start()
+    sdk_socket = SimpleNamespace(
+        wsapp=SimpleNamespace(sock=low_level),
+        _transport_thread=transport,
+        close_connection=lambda: (_ for _ in ()).throw(
+            AssertionError("SDK close must not run on the caller thread")
+        ),
+    )
+
+    class BrokenThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread quota exhausted")
+
+    monkeypatch.setattr(websocket_module, "Thread", BrokenThread)
+
+    closed = _close_sdk_connection_bounded(
+        sdk_socket, phase="test-close-worker-start-failure", timeout_seconds=0.05
+    )
+
+    assert closed is True
+    assert low_level.abort_called is True
+    assert low_level.shutdown_called is True
+    assert not transport.is_alive()

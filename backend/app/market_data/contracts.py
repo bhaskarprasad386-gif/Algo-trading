@@ -16,6 +16,13 @@ class InstrumentType(str, Enum):
     OPTION = "option"
     COMMODITY = "commodity"
 
+class NormalizedCallbackDisposition(Enum):
+    """Explicit non-delivery result from a normalized consumer callback."""
+
+    EXACT_DUPLICATE_REJECTED = "EXACT_DUPLICATE_REJECTED"
+    LANE_FENCED_REJECTED = "LANE_FENCED_REJECTED"
+
+
 class OptionType(str, Enum):
     CALL = "CE"
     PUT = "PE"
@@ -45,6 +52,9 @@ class MarketDataRecord:
     timestamp_ns: int
     exchange_timestamp_ns: int | None = None
     received_at_monotonic_ns: int | None = None
+    # Positive SmartAPI quote sequence; absent for index/depth packets.
+    provider_sequence_number: int | None = None
+    provider_session_id: str | None = None
     timeframe: str = "1s"
     ltp: float | None = None
     bid: float | None = None
@@ -64,6 +74,9 @@ class MarketDataRecord:
     lot_size: int | None = None
     tick_size: float | None = None
     payload: Mapping[str, Any] = field(default_factory=dict)
+    # Local wall-clock callback identity; distinct from broker exchange time.
+    received_at_wall_ns: int | None = None
+    expiry_type: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument, InstrumentKey):
@@ -86,6 +99,20 @@ class MarketDataRecord:
             or self.received_at_monotonic_ns < 0
         ):
             raise ValueError("received_at_monotonic_ns must be a non-negative integer when provided")
+        if self.received_at_wall_ns is not None and (
+            isinstance(self.received_at_wall_ns, bool)
+            or not isinstance(self.received_at_wall_ns, int)
+            or self.received_at_wall_ns <= 0
+        ):
+            raise ValueError("received_at_wall_ns must be a positive integer when provided")
+        if self.provider_sequence_number is not None and (
+            isinstance(self.provider_sequence_number, bool)
+            or not isinstance(self.provider_sequence_number, int)
+            or self.provider_sequence_number <= 0
+        ):
+            raise ValueError("provider_sequence_number must be a positive integer when provided")
+        if self.provider_session_id is not None and not str(self.provider_session_id).strip():
+            raise ValueError("provider_session_id cannot be blank when provided")
         if not str(self.timeframe).strip():
             raise ValueError("timeframe is required")
         for name in ("ltp", "bid", "ask", "bid_qty", "ask_qty", "high", "low", "open", "close", "strike", "tick_size"):
@@ -121,7 +148,7 @@ class MarketDataRecord:
             and self.bid > 0 and self.ask > 0 and self.bid <= self.ask
         )
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self, *, include_payload: bool = True) -> dict[str, Any]:
         result = {
             "exchange": self.instrument.exchange,
             "segment": self.instrument.segment,
@@ -131,6 +158,9 @@ class MarketDataRecord:
             "timestamp_ns": self.timestamp_ns,
             "exchange_timestamp_ns": self.exchange_timestamp_ns,
             "received_at_monotonic_ns": self.received_at_monotonic_ns,
+            "provider_sequence_number": self.provider_sequence_number,
+            "provider_session_id": self.provider_session_id,
+            "received_at_wall_ns": self.received_at_wall_ns,
             "timeframe": self.timeframe,
             "ltp": self.ltp,
             "bid": self.bid,
@@ -145,10 +175,13 @@ class MarketDataRecord:
             "close": self.close,
             "underlying": self.underlying,
             "expiry": self.expiry,
+            "expiry_type": self.expiry_type,
             "strike": self.strike,
             "option_type": self.option_type.value if self.option_type else None,
             "lot_size": self.lot_size,
             "tick_size": self.tick_size,
         }
-        result["payload"] = dict(self.payload)
+        if include_payload:
+            result["payload"] = dict(self.payload)
         return result
+

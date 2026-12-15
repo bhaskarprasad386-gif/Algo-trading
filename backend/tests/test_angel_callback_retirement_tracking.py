@@ -1,6 +1,7 @@
 from threading import Event, Thread
 import time
 
+import app.market_data.common_websocket as websocket_module
 from app.market_data.common_websocket import CommonWebSocketManager, SocketGroup
 from app.market_data.contracts import InstrumentKey
 from app.market_data.registry import InstrumentDescriptor
@@ -34,6 +35,45 @@ def test_retired_callback_worker_remains_visible_until_worker_exits():
     while manager.snapshot()["retired_callback_worker_count"] and time.monotonic() < deadline:
         time.sleep(0.01)
     assert manager.snapshot()["retired_callback_worker_count"] == 0
+    manager.close()
+
+
+def test_pending_callback_retirement_retries_after_thread_start_failure(monkeypatch):
+    import threading
+
+    stopped = Event()
+    manager = CommonWebSocketManager()
+    manager._closed = True  # Prevent the recovery supervisor from racing the explicit retry.
+
+    class Adapter:
+        def stop(self, *, timeout, drain):
+            assert timeout == 1.0
+            assert drain is False
+            stopped.set()
+
+    real_thread = threading.Thread
+
+    class FailFirstRetirementThread(real_thread):
+        failed = False
+
+        def start(self):
+            if self.name.startswith("angel-callback-retire-") and not type(self).failed:
+                type(self).failed = True
+                raise RuntimeError("simulated thread start rejection")
+            return super().start()
+
+    monkeypatch.setattr(websocket_module, "Thread", FailFirstRetirementThread)
+    manager._schedule_callback_adapter_retirement(Adapter(), SocketGroup(1, 0), 11)
+    assert manager.snapshot()["callback_retirement_start_pending_count"] == 1
+
+    monkeypatch.setattr(websocket_module, "Thread", real_thread)
+    manager._retry_pending_callback_retirements()
+
+    assert stopped.wait(timeout=1.0)
+    deadline = time.monotonic() + 1.0
+    while manager.snapshot()["callback_retirement_start_pending_count"] and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert manager.snapshot()["callback_retirement_start_pending_count"] == 0
     manager.close()
 
 
@@ -856,7 +896,7 @@ def test_late_failure_callback_from_retired_generation_cannot_recover_replacemen
 
 
 
-def test_socket_failure_callback_waits_for_atomic_subscription_rotation():
+def test_socket_failure_callback_handoff_returns_during_atomic_subscription_rotation():
     manager = CommonWebSocketManager()
     first = InstrumentDescriptor(
         key=InstrumentKey("NSE", "NSE", "NIFTY-ROTATION-BASE"),
@@ -925,12 +965,14 @@ def test_socket_failure_callback_waits_for_atomic_subscription_rotation():
     rotation.start()
     assert rotation_entered.wait(timeout=1.0), "rotation must enter its reconcile transaction"
     failure.start()
-    time.sleep(0.05)
+    # The transport callback must only enqueue the generation-checked event;
+    # it must return even while subscription reconciliation owns its lock.
+    assert failure_finished.wait(timeout=1.0)
 
-    # Failure invalidation must not interleave with the registry/route transaction.
+    # Actual invalidation/reconciliation remains serialized behind the
+    # registry/route transaction and cannot interleave with subscription rotation.
     assert manager._sockets[group] is socket
     assert manager._socket_generation[group] == 7
-    assert not failure_finished.is_set()
 
     release_rotation.set()
     rotation.join(timeout=2.0)
@@ -941,8 +983,14 @@ def test_socket_failure_callback_waits_for_atomic_subscription_rotation():
     assert failure_finished.is_set()
     assert {sub.key for sub in manager.registry.subscriptions()} == {first.key, second.key}
 
-    deadline = time.monotonic() + 1.0
-    while manager.snapshot()["failure_recovery_worker_active"] and time.monotonic() < deadline:
+    # The SDK callback only enqueues the failure. A false worker-active
+    # value before the supervisor consumes that event is not completion; wait
+    # for both generation invalidation and recovery admission to drain.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        state = manager.snapshot()
+        if group not in manager._sockets and not state["failure_recovery_worker_active"]:
+            break
         time.sleep(0.005)
     assert group not in manager._sockets
     assert manager.snapshot()["failure_recovery_worker_active"] is False
@@ -1013,21 +1061,22 @@ def test_coalesced_close_reconcile_failure_keeps_group_pending_until_supervisor_
     assert state["failure_recovery_pending_groups"] == ["1:1", "1:2"]
     assert "1:1" not in state["failure_recovery_groups"]
 
-    # The supervisor must retry the pending desired-state reconcile and only
-    # acknowledge the captured groups after that reconcile succeeds.
+    # Retry the completed lane's desired-state reconcile. The other
+    # coalesced lane still owns a physical transport, so it must remain
+    # pending despite a successful reconcile of available groups.
     manager._recovery_interval_seconds = 0.01
     manager._recovery_backoff_max_seconds = 0.02
     manager._recovery_stop.clear()
     supervisor = Thread(target=manager._recovery_loop, daemon=True)
     supervisor.start()
     deadline = time.monotonic() + 1.0
-    while manager.snapshot()["failure_recovery_pending_groups"] and time.monotonic() < deadline:
+    while "1:1" in manager.snapshot()["failure_recovery_pending_groups"] and time.monotonic() < deadline:
         time.sleep(0.005)
     manager._recovery_stop.set()
     supervisor.join(timeout=1.0)
 
     state = manager.snapshot()
-    assert state["failure_recovery_pending_groups"] == []
+    assert state["failure_recovery_pending_groups"] == ["1:2"]
     assert len(reconcile_attempts) >= 2
 
     # Finish the other two tracked closes and ensure the primary admission
@@ -1038,6 +1087,7 @@ def test_coalesced_close_reconcile_failure_keeps_group_pending_until_supervisor_
     while manager.snapshot()["failure_recovery_worker_active"] and time.monotonic() < deadline:
         time.sleep(0.005)
     assert manager.snapshot()["failure_recovery_worker_active"] is False
+    assert manager.snapshot()["failure_recovery_pending_groups"] == []
     manager.close()
 
 
@@ -1121,3 +1171,93 @@ def test_failure_recovery_keeps_same_shard_distinct_across_subscription_modes():
     assert state["failure_recovery_pending_groups"] == ["2:0"]
     assert manager._sockets == {}
     manager.close()
+
+
+class StopAdapter:
+    def __init__(self, worker=None):
+        self._thread = worker
+        self.stopped = Event()
+
+    def snapshot(self):
+        return {}
+
+    def stop(self, *, timeout, drain):
+        self.stopped.set()
+
+
+def test_callback_retirement_worker_start_failure_is_queued_and_retried(monkeypatch):
+    import app.market_data.common_websocket as module
+
+    manager = CommonWebSocketManager()
+    group = SocketGroup(1, 0)
+    adapter = StopAdapter()
+    manager._callback_adapters[group] = (9, adapter)
+    real_thread = Thread
+
+    class FailOnceThread:
+        def __init__(self, *args, **kwargs):
+            self._thread = real_thread(*args, **kwargs)
+
+        def start(self):
+            raise RuntimeError("thread quota exhausted")
+
+    monkeypatch.setattr(module, "Thread", FailOnceThread)
+    with manager._lock:
+        manager._retire_callback_adapter_locked(group)
+
+    state = manager.snapshot()
+    assert state["callback_retirement_start_pending_count"] == 1
+    assert group not in manager._callback_adapters
+    assert not adapter.stopped.is_set()
+
+    monkeypatch.setattr(module, "Thread", real_thread)
+    manager._retry_pending_callback_retirements()
+    deadline = time.monotonic() + 1.0
+    while not adapter.stopped.is_set() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert adapter.stopped.is_set()
+    assert manager.snapshot()["callback_retirement_start_pending_count"] == 0
+    manager.close()
+
+
+def test_retired_callback_tracking_requires_no_per_generation_watcher_thread(monkeypatch):
+    manager = CommonWebSocketManager()
+    manager._closed = True  # Exercise reaping even after the supervisor stops.
+    release = Event()
+    workers = [
+        Thread(target=lambda: release.wait(timeout=5.0), daemon=True)
+        for _ in range(8)
+    ]
+    for worker in workers:
+        worker.start()
+
+    # No new Thread allocation is allowed during timeout tracking.
+    real_thread = Thread
+
+    class ThreadFactoryMeta(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, real_thread)
+
+    class ForbiddenThread(metaclass=ThreadFactoryMeta):
+        def __new__(cls, *args, **kwargs):
+            raise AssertionError("retirement must not allocate watcher threads")
+
+    monkeypatch.setattr(websocket_module, "Thread", ForbiddenThread)
+    try:
+        for generation, worker in enumerate(workers, start=1):
+            manager._stop_retired_callback_adapter(
+                TimedOutAdapter(worker), SocketGroup(3, generation % 3), generation,
+            )
+        state = manager.snapshot()
+        assert state["retired_callback_worker_count"] == len(workers)
+        assert state["callback_retirement_watch_pending_count"] == len(workers)
+        assert all(item["worker_alive"] for item in state["retired_callback_workers"])
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=1.0)
+    manager._retry_pending_callback_retirement_watchers()
+    assert manager.snapshot()["retired_callback_worker_count"] == 0
+    assert manager.snapshot()["callback_retirement_watch_pending_count"] == 0
+    manager.close()
+

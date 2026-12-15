@@ -32,7 +32,7 @@ def test_shared_market_data_never_decorates_locally_calculated_iv():
     assert rows[0]["iv_delta_1s"] is None
 
 
-def test_one_second_sampler_keeps_oi_but_never_solves_or_displays_iv():
+def test_one_second_sampler_keeps_oi_and_waits_for_broker_iv_without_local_solving():
     now = datetime(2026, 11, 27, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     now_ns = 1_000_000_000_000_000_000
 
@@ -58,6 +58,6 @@ def test_one_second_sampler_keeps_oi_but_never_solves_or_displays_iv():
     snapshot = sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(26000, now_ns))
     assert snapshot["live_metrics"][0]["oi"] == 1000
     assert snapshot["live_metrics"][0]["iv"] is None
-    assert snapshot["live_metrics"][0]["iv_status"] == "DISABLED"
+    assert snapshot["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
     assert snapshot["iv_live_count"] == 0
-    assert snapshot["iv_calculation"] == "DISABLED"
+    assert snapshot["iv_calculation"] == "WAITING_FOR_ANGEL_ONE_BROKER_GREEKS"

@@ -10,8 +10,10 @@ import asyncio
 import json
 import logging
 import os
+import queue as thread_queue
 import threading
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -20,11 +22,14 @@ from sqlalchemy import Column, Float, Index, Integer, JSON, MetaData, String, Ta
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import engine
+from app.core.bounded_read_executor import BoundedReadExecutor, ReadExecutorBusy, ReadExecutorTimeout
+from time import monotonic
 
 router = APIRouter(tags=["page-push"])
 PAGE_CHANNELS = frozenset({
     "iv-skew-flip",
     "weekly-swing",
+    "early-impulse",
 })
 QUEUE_SIZE = 32
 HEARTBEAT_SECONDS = 20.0
@@ -32,6 +37,66 @@ DISPATCH_POLL_SECONDS = 0.25
 JOURNAL_RETENTION_EVENTS = 10_000
 JOURNAL_PRUNE_INTERVAL = 100
 _log = logging.getLogger(__name__)
+# Separate browser read planes; a hung snapshot never consumes tailer capacity.
+_page_tail_executor = BoundedReadExecutor("page-tail", 1)
+_page_cursor_executor = BoundedReadExecutor("page-cursor", 2)
+_page_snapshot_executor = BoundedReadExecutor("page-snapshot", 2)
+_page_frame_executor = BoundedReadExecutor("page-frame", 8)
+MAX_COMMAND_BYTES = 16 * 1024
+MAX_FRAME_BYTES = 2 * 1024 * 1024
+SEND_TIMEOUT_SECONDS = 1.0
+
+
+class _CommandBudget:
+    """Per-connection bounded token bucket, no registry of remote addresses."""
+    def __init__(self):
+        self.tokens = 8.
+        self.last = monotonic()
+
+    def accept(self, raw: str) -> bool:
+        if not isinstance(raw, str) or len(raw) > MAX_COMMAND_BYTES:
+            return False
+        try:
+            if len(raw.encode()) > MAX_COMMAND_BYTES:
+                return False
+        except UnicodeError:
+            return False
+        now = monotonic()
+        self.tokens = min(8., self.tokens + (now - self.last) * 2.)
+        self.last = now
+        if self.tokens < 1.:
+            return False
+        self.tokens -= 1.
+        return True
+
+
+class _BrowserOverload(RuntimeError):
+    pass
+
+
+def _encode_page_frame(frame):
+    value = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+    if len(value.encode("utf-8")) > MAX_FRAME_BYTES:
+        raise _BrowserOverload("browser frame too large")
+    return value
+
+
+async def _send_page_json(websocket, frame):
+    encoded = await _page_frame_executor.run(_encode_page_frame, frame, timeout=2.0)
+    await asyncio.wait_for(websocket.send_text(encoded), timeout=SEND_TIMEOUT_SECONDS)
+
+
+async def _bounded_snapshot(page):
+    return await _page_snapshot_executor.run(_consistent_snapshot_frame, page, timeout=3.0)
+
+
+def page_read_executor_snapshot():
+    return {name: executor.snapshot() for name, executor in (
+        ("tail", _page_tail_executor), ("cursor", _page_cursor_executor),
+        ("snapshot", _page_snapshot_executor), ("frame", _page_frame_executor),
+    )}
+
+
 metadata = MetaData()
 events = Table(
     "algo_scanner_page_ws_events", metadata,
@@ -51,6 +116,7 @@ Index("ix_algo_scanner_page_ws_page_sequence", events.c.page, events.c.page_sequ
 metadata.create_all(bind=engine)
 
 _snapshot_providers: dict[str, Callable[[], dict[str, Any]]] = {}
+_payload_enrichers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
 _subscribers: set[tuple[asyncio.Queue, frozenset[str]]] = set()
 _dispatch_task: asyncio.Task | None = None
 _dispatch_loop: asyncio.AbstractEventLoop | None = None
@@ -82,6 +148,16 @@ def configure_snapshot_provider(page: str, provider: Callable[[], dict[str, Any]
         _snapshot_providers.pop(page, None)
     else:
         _snapshot_providers[page] = provider
+
+
+def configure_payload_enricher(page: str, enricher: Callable[[dict[str, Any]], dict[str, Any]] | None) -> None:
+    """Register optional read-only diagnostics assembled on the page publisher."""
+    if page not in PAGE_CHANNELS:
+        raise ValueError("unknown page channel")
+    if enricher is None:
+        _payload_enrichers.pop(page, None)
+    else:
+        _payload_enrichers[page] = enricher
 
 
 def _latest_event_id() -> int:
@@ -123,14 +199,15 @@ def _sequence_gap(last_sequence: int, incoming_sequence: int) -> bool:
 
 
 def _requires_resync(last_sequence: int, incoming_sequence: int, snapshot_required: bool = False) -> bool:
-    """Resync only on an explicit reset marker or a missing forward sequence.
+    """Resync on a forward reset marker or a missing forward sequence.
 
-
-
-    Duplicate and stale frames should be ignored by the caller, not reset the stream.
+    Duplicate and stale reset markers are redundant once the client has reached
+    their sequence, and must not trigger repeated expensive snapshots.
     """
-    return bool(snapshot_required or _sequence_gap(last_sequence, incoming_sequence))
-
+    return bool(
+        _sequence_gap(last_sequence, incoming_sequence)
+        or (snapshot_required and incoming_sequence > last_sequence)
+    )
 
 def _events_after(page: str, cursor_sequence: int, limit: int = 100) -> list[dict[str, Any]]:
     """Read journal rows by their per-page transactionally serialized sequence.
@@ -177,7 +254,11 @@ def _snapshot(page: str) -> dict[str, Any]:
         if not isinstance(result, dict):
             _log.error("Scanner page snapshot provider returned non-object for %s", page)
             return {"snapshot_status": "UNAVAILABLE"}
-        return result
+        # Snapshot providers may expose datetimes, non-finite metrics, enums, or
+        # other Python values. Normalize exactly like incremental journal payloads
+        # so a single unserializable field cannot terminate a WebSocket session.
+        safe_result = _json_safe(result)
+        return safe_result if isinstance(safe_result, dict) else {"snapshot_status": "UNAVAILABLE"}
     except Exception:
         _log.exception("Scanner page snapshot failed for %s", page)
         return {"snapshot_status": "UNAVAILABLE"}
@@ -225,11 +306,8 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
-def publish_page_update(page: str, event: str, data: dict[str, Any] | None = None) -> None:
-    """Durably publish a public scanner update for every backend worker."""
-    if page not in PAGE_CHANNELS or event not in {"PATCH", "REMOVE", "SNAPSHOT"}:
-        return
-    safe_data = _json_safe(data if isinstance(data, dict) else {})
+def _persist_page_update(page: str, event: str, data: dict[str, Any]) -> bool:
+    """Commit one page event and its sequence atomically in the shared journal."""
     try:
         with engine.begin() as connection:
             row = connection.execute(
@@ -249,7 +327,7 @@ def publish_page_update(page: str, event: str, data: dict[str, Any] | None = Non
             next_sequence = int(row[0])
             connection.execute(insert(events).values(
                 page=page, page_sequence=next_sequence, event=event,
-                data=safe_data, created_at=datetime.now(timezone.utc).timestamp(),
+                data=data, created_at=datetime.now(timezone.utc).timestamp(),
             ))
             cutoff_sequence = _journal_prune_cutoff(next_sequence)
             if cutoff_sequence is not None:
@@ -259,8 +337,209 @@ def publish_page_update(page: str, event: str, data: dict[str, Any] | None = Non
                         events.c.page_sequence <= cutoff_sequence,
                     )
                 )
+        return True
     except Exception:
         _log.exception("Could not persist scanner page update for %s", page)
+        return False
+
+
+class _PagePushPublisher:
+    """Bounded off-callback writer for durable browser-only page notifications.
+
+    If the queue saturates or a journal write fails, stale deltas for that page
+    are fenced and a durable UNAVAILABLE snapshot marker is written. Browsers
+    reconnect and obtain the authoritative page snapshot; no update is silently
+    treated as a complete state.
+    """
+
+    def __init__(self, persist: Callable[[str, str, dict[str, Any]], bool], capacity: int = 256) -> None:
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+            raise ValueError("page push publisher capacity must be a positive integer")
+        self._persist = persist
+        self._queue: thread_queue.Queue = thread_queue.Queue(maxsize=capacity)
+        self._lock = threading.RLock()
+        self._generations: dict[str, int] = {page: 0 for page in PAGE_CHANNELS}
+        self._pending_resync: dict[str, int] = {}
+        self._thread: threading.Thread | None = None
+        self._dropped_updates = 0
+        self._persistence_failures = 0
+        self._queue_high_watermark = 0
+        self._last_serialization_ms = 0.0
+        self._max_serialization_ms = 0.0
+        self._last_persistence_ms = 0.0
+        self._max_persistence_ms = 0.0
+        self._stopping = False
+
+    def _start_worker_locked(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            worker = threading.Thread(
+                target=self._run, name="scanner-page-push-journal", daemon=True,
+            )
+            self._thread = worker
+            worker.start()
+
+    def _ensure_worker_locked(self) -> None:
+        if self._stopping:
+            raise RuntimeError("page push publisher is shutting down")
+        self._start_worker_locked()
+
+    def _mark_resync_locked(self, page: str) -> int:
+        generation = self._generations.get(page, 0) + 1
+        self._generations[page] = generation
+        self._pending_resync[page] = generation
+        return generation
+
+    def publish(self, page: str, event: str, data: dict[str, Any] | None = None) -> bool:
+        if page not in PAGE_CHANNELS or event not in {"PATCH", "REMOVE", "SNAPSHOT"}:
+            return False
+        started = monotonic()
+        safe_data = _json_safe(data if isinstance(data, dict) else {})
+        elapsed_ms = round((monotonic() - started) * 1000, 3)
+        with self._lock:
+            self._last_serialization_ms = elapsed_ms
+            self._max_serialization_ms = max(self._max_serialization_ms, elapsed_ms)
+            if self._stopping:
+                self._dropped_updates += 1
+                return False
+            self._ensure_worker_locked()
+            # While a page is fenced, coalesce further updates. The recovery
+            # marker forces clients to fetch a fresh snapshot before deltas resume.
+            if page in self._pending_resync:
+                self._dropped_updates += 1
+                return False
+            generation = self._generations.get(page, 0)
+            try:
+                self._queue.put_nowait((page, event, safe_data, generation))
+                self._queue_high_watermark = max(self._queue_high_watermark, self._queue.qsize())
+                return True
+            except thread_queue.Full:
+                self._mark_resync_locked(page)
+                self._dropped_updates += 1
+                return False
+
+    def _persist_timed(self, page: str, event: str, data: dict[str, Any]) -> bool:
+        started = monotonic()
+        try:
+            return bool(self._persist(page, event, data))
+        except Exception:
+            _log.exception("Page push persistence worker failed")
+            return False
+        finally:
+            with self._lock:
+                self._last_persistence_ms = round((monotonic() - started) * 1000, 3)
+                self._max_persistence_ms = max(self._max_persistence_ms, self._last_persistence_ms)
+
+    def _persist_pending_resync(self, page: str, generation: int) -> None:
+        success = self._persist_timed(page, "SNAPSHOT", {"snapshot_status": "UNAVAILABLE"})
+        with self._lock:
+            if success:
+                if self._pending_resync.get(page) == generation:
+                    self._pending_resync.pop(page, None)
+            else:
+                self._persistence_failures += 1
+
+    def _run(self) -> None:
+        while True:
+            try:
+                item = self._queue.get(timeout=0.25)
+            except thread_queue.Empty:
+                with self._lock:
+                    pending = tuple(self._pending_resync.items())
+                    stopping = self._stopping
+                for page, generation in pending:
+                    self._persist_pending_resync(page, generation)
+                if stopping:
+                    with self._lock:
+                        if self._queue.empty() and not self._pending_resync:
+                            return
+                continue
+            try:
+                page, event, data, generation = item
+                with self._lock:
+                    pending_generation = self._pending_resync.get(page)
+                    current_generation = self._generations.get(page, 0)
+                if pending_generation is not None:
+                    # The event was queued before overflow/failure. Do not commit
+                    # stale deltas after the recovery marker.
+                    self._persist_pending_resync(page, pending_generation)
+                    continue
+                if generation != current_generation:
+                    continue
+                enricher = _payload_enrichers.get(page) if event == "PATCH" else None
+                if enricher is not None:
+                    try:
+                        data = _json_safe(enricher(data))
+                    except Exception:
+                        # Optional diagnostics must not kill the writer or delay the scanner.
+                        _log.exception("Page telemetry enrichment failed for %s", page)
+                if not self._persist_timed(page, event, data):
+                    with self._lock:
+                        self._persistence_failures += 1
+                        self._mark_resync_locked(page)
+            finally:
+                self._queue.task_done()
+
+    def close(self, timeout_seconds: float = 8.0) -> None:
+        """Stop accepting updates and drain queued events/resync markers.
+
+        A failed durable marker keeps the worker alive and makes shutdown fail
+        visibly; queued browser updates are never silently discarded at exit.
+        """
+        timeout = float(timeout_seconds)
+        if timeout <= 0:
+            raise ValueError("page push shutdown timeout must be positive")
+        with self._lock:
+            self._stopping = True
+            has_work = not self._queue.empty() or bool(self._pending_resync)
+            if has_work:
+                self._start_worker_locked()
+            worker = self._thread
+        if worker is None:
+            return
+        worker.join(timeout=timeout)
+        if worker.is_alive():
+            raise TimeoutError(
+                "page push journal publisher did not drain before shutdown deadline"
+            )
+        with self._lock:
+            if self._queue.unfinished_tasks:
+                raise RuntimeError("page push publisher stopped with unfinished queue tasks")
+            if self._pending_resync:
+                raise RuntimeError("page push publisher stopped with pending resync markers")
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "queue_depth": self._queue.qsize(),
+                "queue_capacity": self._queue.maxsize,
+                "queue_high_watermark": self._queue_high_watermark,
+                "last_serialization_ms": self._last_serialization_ms,
+                "max_serialization_ms": self._max_serialization_ms,
+                "last_persistence_ms": self._last_persistence_ms,
+                "max_persistence_ms": self._max_persistence_ms,
+                "dropped_or_coalesced_updates": self._dropped_updates,
+                "persistence_failures": self._persistence_failures,
+                "pending_resync_pages": sorted(self._pending_resync),
+                "worker_alive": bool(self._thread and self._thread.is_alive()),
+            }
+
+
+_page_push_publisher = _PagePushPublisher(_persist_page_update, capacity=256)
+
+
+def publish_page_update(page: str, event: str, data: dict[str, Any] | None = None) -> bool:
+    """Enqueue a browser-only update; journal I/O never runs on scanner callbacks."""
+    return _page_push_publisher.publish(page, event, data)
+
+
+def page_push_publisher_snapshot() -> dict[str, Any]:
+    """Expose bounded publisher health without exposing page payloads."""
+    return _page_push_publisher.snapshot()
+
+
+def close_page_push_publisher(timeout_seconds: float = 8.0) -> None:
+    """Drain the process-local page journal writer during ASGI shutdown."""
+    _page_push_publisher.close(timeout_seconds=timeout_seconds)
 
 
 def publish_collection_change(
@@ -312,7 +591,8 @@ async def _journal_dispatch_loop() -> None:
         try:
             active_pages = _active_subscribed_pages()
             for page in active_pages:
-                rows = await asyncio.to_thread(_events_after, page, cursors.get(page, 0))
+                rows = await _page_tail_executor.run(_events_after, page, cursors.get(page, 0), timeout=2.0)
+                overflow_cursors = {}
                 for row in rows:
                     sequence = row["sequence"]
                     # Keep this page cursor monotonic and only advance after the
@@ -331,21 +611,24 @@ async def _journal_dispatch_loop() -> None:
                         if page not in channels:
                             continue
                         if queue.full():
+                            # Read each page cursor at most once per fetched
+                            # journal batch, not once per slow browser. No await
+                            # between clearing and enqueueing recovery markers.
+                            for subscribed_page in channels:
+                                if subscribed_page not in overflow_cursors:
+                                    overflow_cursors[subscribed_page] = await _latest_sequence_or_resync(subscribed_page)
+                            # Subscription changes can race the read above.
+                            if (queue, channels) not in _subscribers:
+                                continue
                             while not queue.empty():
                                 try:
                                     queue.get_nowait()
                                 except asyncio.QueueEmpty:
                                     break
                             for subscribed_page in channels:
-                                # Recovery markers must carry the latest durable cursor,
-                                # not merely the overflowing event's sequence. Later events
-                                # may already be committed while this page is being dispatched.
-                                latest_sequence = await asyncio.to_thread(
-                                    _latest_page_sequence, subscribed_page
-                                )
                                 queue.put_nowait({
                                     "type": "page_update", "page": subscribed_page,
-                                    "event": "SNAPSHOT_REQUIRED", "sequence": latest_sequence,
+                                    "event": "SNAPSHOT_REQUIRED", "sequence": overflow_cursors[subscribed_page],
                                     "generated_at": datetime.now(timezone.utc).isoformat(), "data": {},
                                 })
                         else:
@@ -354,6 +637,8 @@ async def _journal_dispatch_loop() -> None:
                 await asyncio.sleep(DISPATCH_POLL_SECONDS)
         except asyncio.CancelledError:
             raise
+        except (ReadExecutorBusy, ReadExecutorTimeout):
+            await asyncio.sleep(DISPATCH_POLL_SECONDS)
         except Exception:
             _log.exception("Scanner page WebSocket journal poll failed")
             await asyncio.sleep(DISPATCH_POLL_SECONDS)
@@ -373,37 +658,87 @@ async def _subscribe_local() -> asyncio.Queue:
         _dispatch_ready = asyncio.Event()
         _dispatch_task = loop.create_task(_journal_dispatch_loop())
     ready = _dispatch_ready
-    if ready is not None:
-        await ready.wait()
+    try:
+        if ready is not None:
+            await ready.wait()
+    except BaseException:
+        await _unsubscribe_local(queue)
+        raise
     return queue
 
 
-def _set_channels(queue: asyncio.Queue, channels: frozenset[str]) -> None:
+RESYNC_FORCE_SEQUENCE = (1 << 53) - 1
+
+
+async def _latest_sequence_or_resync(page: str) -> int:
+    """Read the durable cursor off-loop; force recovery if the DB is unavailable."""
+    try:
+        return await _page_cursor_executor.run(_latest_page_sequence, page, timeout=1.0)
+    except (ReadExecutorBusy, ReadExecutorTimeout):
+        return RESYNC_FORCE_SEQUENCE
+    except Exception:
+        _log.exception("Could not read page sequence for %s; forcing snapshot recovery", page)
+        # SNAPSHOT_REQUIRED is interpreted server-side. This sentinel is never
+        # sent to the browser; it only guarantees the server treats the marker
+        # as newer than its per-connection cursor.
+        return RESYNC_FORCE_SEQUENCE
+
+
+def _replace_subscriber_channels(
+    queue: asyncio.Queue, channels: frozenset[str],
+) -> frozenset[str]:
     previous = frozenset()
     for entry in tuple(_subscribers):
         if entry[0] is queue:
             previous = entry[1]
             _subscribers.discard(entry)
     _subscribers.add((queue, channels))
-    # Activating a channel can race the journal tailer's global cursor: it may
-    # have advanced past events while this subscriber had no active channels.
-    # Force a snapshot for each newly activated page so that the subscriber
-    # cannot silently start from an incomplete local baseline.
     newly_activated = channels - previous
     if newly_activated and not queue.empty():
-        # A pre-existing backlog may belong to channels that were previously
-        # active, or may be stale relative to this newly activated page.
-        # Discard it and recover every active channel from authoritative snapshots.
+        # Clearing a mixed-channel backlog requires recovery for every active
+        # channel, not just the newly activated one.
         while not queue.empty():
             try:
                 queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-        newly_activated = channels
-    for page in newly_activated:
+        return channels
+    return newly_activated
+
+
+async def _set_channels_async(
+    queue: asyncio.Queue, channels: frozenset[str],
+) -> None:
+    """Update subscriptions without performing synchronous database I/O on ASGI."""
+    pages_to_recover = _replace_subscriber_channels(queue, channels)
+    markers = {page: await _latest_sequence_or_resync(page) for page in pages_to_recover}
+    if (queue, channels) not in _subscribers:
+        return
+    if queue.qsize() + len(markers) > queue.maxsize:
+        while not queue.empty():
+            queue.get_nowait()
+        # The mixed backlog was discarded, so recover every subscribed page.
+        markers = {page: markers.get(page, RESYNC_FORCE_SEQUENCE) for page in channels}
+    for page, sequence in markers.items():
         queue.put_nowait({
             "type": "page_update", "page": page, "event": "SNAPSHOT_REQUIRED",
-            "sequence": _latest_page_sequence(page),
+            "sequence": sequence,
+            "generated_at": datetime.now(timezone.utc).isoformat(), "data": {},
+        })
+
+
+def _set_channels(queue: asyncio.Queue, channels: frozenset[str]) -> None:
+    """Synchronous compatibility helper for unit tests and local callers."""
+    pages_to_recover = _replace_subscriber_channels(queue, channels)
+    for page in pages_to_recover:
+        try:
+            sequence = _latest_page_sequence(page)
+        except Exception:
+            _log.exception("Could not read page sequence for %s; forcing snapshot recovery", page)
+            sequence = RESYNC_FORCE_SEQUENCE
+        queue.put_nowait({
+            "type": "page_update", "page": page, "event": "SNAPSHOT_REQUIRED",
+            "sequence": sequence,
             "generated_at": datetime.now(timezone.utc).isoformat(), "data": {},
         })
 
@@ -482,7 +817,7 @@ async def _restart_event_waiter(queue: asyncio.Queue, event_task: asyncio.Task, 
             try:
                 queue.put_nowait({
                     "type": "page_update", "page": page, "event": "SNAPSHOT_REQUIRED",
-                    "sequence": await asyncio.to_thread(_latest_page_sequence, page),
+                    "sequence": await _latest_sequence_or_resync(page),
                     "generated_at": datetime.now(timezone.utc).isoformat(), "data": {},
                 })
             except asyncio.QueueFull:
@@ -493,25 +828,50 @@ async def _restart_event_waiter(queue: asyncio.Queue, event_task: asyncio.Task, 
     return asyncio.create_task(queue.get())
 
 
+def _normalize_origin(value: str) -> tuple[str, str, int] | None:
+    """Parse an origin into a canonical scheme/host/effective-port tuple."""
+    try:
+        parsed = urlparse(str(value).strip())
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.rstrip(".").lower()
+    if not host:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    if not 1 <= effective_port <= 65535:
+        return None
+    return scheme, host, effective_port
+
+
 def _origin_allowed(websocket: WebSocket) -> bool:
     origin = str(websocket.headers.get("origin") or "").strip()
+    # Non-browser clients may omit Origin. Browser-supplied values are checked
+    # strictly against configured authorities below.
     if not origin:
         return True
-    try:
-        parsed = urlparse(origin)
-    except ValueError:
+    requested = _normalize_origin(origin)
+    if requested is None:
         return False
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        return False
-    normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
     configured = {
-        value.strip().rstrip("/").lower()
+        normalized
         for value in os.getenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "").split(",")
-        if value.strip()
+        if (normalized := _normalize_origin(value.strip())) is not None
     }
-    host = (parsed.hostname or "").lower()
-    return normalized in configured or (
-        host in {"localhost", "127.0.0.1"}
+    scheme, host, _port = requested
+    return requested in configured or (
+        scheme in {"http", "https"} and host in {"localhost", "127.0.0.1", "::1"}
     )
 
 
@@ -532,11 +892,26 @@ async def page_updates(websocket: WebSocket) -> None:
             origin_port = "invalid"
         # Log only parsed origin components. Never include the raw Origin
         # header, which may contain paths, query strings, or user-supplied secrets.
+        requested = _normalize_origin(origin)
+        configured_raw = os.getenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "")
+        configured = sorted({
+            (scheme, host[:253], port)
+            for value in configured_raw.split(",")
+            if (normalized := _normalize_origin(value.strip())) is not None
+            for scheme, host, port in (normalized,)
+        })
+        # Bound diagnostic output and never log raw header or allowlist values.
+        normalized_requested = (requested[0], requested[1][:253], requested[2]) if requested else None
         _log.warning(
-            "Rejected scanner page WebSocket origin scheme=%r host=%r port=%r",
+            "Rejected scanner page WebSocket origin scheme=%r host=%r port=%r "
+            "normalized=%r configured_origins=%r configured_count=%d policy_env_present=%r",
             origin_scheme,
             origin_host,
             origin_port,
+            normalized_requested,
+            configured[:16],
+            len(configured),
+            bool(configured_raw.strip()),
         )
         await websocket.close(code=1008)
         return
@@ -544,8 +919,9 @@ async def page_updates(websocket: WebSocket) -> None:
     queue = await _subscribe_local()
     channels: frozenset[str] = frozenset()
     client_sequences: dict[str, int] = {}
+    commands = _CommandBudget()
     try:
-        await websocket.send_json({
+        await _send_page_json(websocket, {
             "type": "connected", "server_time": datetime.now(timezone.utc).isoformat(),
             "available_pages": sorted(PAGE_CHANNELS),
         })
@@ -558,7 +934,7 @@ async def page_updates(websocket: WebSocket) -> None:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
-                    await websocket.send_json({
+                    await _send_page_json(websocket, {
                         "type": "heartbeat", "server_time": datetime.now(timezone.utc).isoformat(),
                         "subscribed_pages": sorted(channels),
                     })
@@ -570,50 +946,53 @@ async def page_updates(websocket: WebSocket) -> None:
                         sequence = int(frame.get("sequence") or 0)
                         last = client_sequences.get(page, 0)
                         if _requires_resync(last, sequence, frame.get("event") == "SNAPSHOT_REQUIRED"):
-                            snapshot_frame = await asyncio.to_thread(_consistent_snapshot_frame, page)
+                            snapshot_frame = await _bounded_snapshot(page)
                             sequence = int(snapshot_frame.get("sequence") or 0)
-                            await websocket.send_json(snapshot_frame)
+                            await _send_page_json(websocket, snapshot_frame)
                             client_sequences[page] = sequence
                         elif sequence > last:
-                            await websocket.send_json(frame)
+                            await _send_page_json(websocket, frame)
                             client_sequences[page] = sequence
                     event_task = asyncio.create_task(queue.get())
                 if receive_task in done:
                     raw = receive_task.result()
+                    if not commands.accept(raw):
+                        raise _BrowserOverload("browser command budget exceeded")
                     receive_task = asyncio.create_task(websocket.receive_text())
                     try:
                         message = json.loads(raw)
                     except (TypeError, ValueError):
-                        await websocket.send_json({"type": "error", "code": "INVALID_JSON"})
+                        await _send_page_json(websocket, {"type": "error", "code": "INVALID_JSON"})
                         continue
                     if not isinstance(message, dict) or message.get("action") not in {"subscribe", "unsubscribe", "resync"}:
-                        await websocket.send_json({"type": "error", "code": "INVALID_ACTION"})
+                        await _send_page_json(websocket, {"type": "error", "code": "INVALID_ACTION"})
                         continue
                     page = str(message.get("page") or "")
                     if page not in PAGE_CHANNELS:
-                        await websocket.send_json({"type": "error", "code": "UNKNOWN_PAGE"})
+                        await _send_page_json(websocket, {"type": "error", "code": "UNKNOWN_PAGE"})
                         continue
                     if message["action"] == "subscribe":
                         channels = frozenset((*channels, page))
-                        _set_channels(queue, channels)
+                        await _set_channels_async(queue, channels)
                         event_task = await _restart_event_waiter(queue, event_task, page)
-                        initial_frame = await asyncio.to_thread(_consistent_snapshot_frame, page)
-                        await websocket.send_json(initial_frame)
+                        initial_frame = await _bounded_snapshot(page)
+                        await _send_page_json(websocket, initial_frame)
                         client_sequences[page] = int(initial_frame.get("sequence") or 0)
+                        continue
                     elif message["action"] == "unsubscribe":
                         channels = frozenset(item for item in channels if item != page)
-                        _set_channels(queue, channels)
+                        await _set_channels_async(queue, channels)
                         client_sequences.pop(page, None)
-                        await websocket.send_json({"type": "unsubscribed", "page": page})
+                        await _send_page_json(websocket, {"type": "unsubscribed", "page": page})
                         continue
                     elif page not in channels:
-                        await websocket.send_json({"type": "error", "code": "NOT_SUBSCRIBED"})
+                        await _send_page_json(websocket, {"type": "error", "code": "NOT_SUBSCRIBED"})
                         continue
                     else:
                         event_task = await _restart_event_waiter(queue, event_task, page)
-                    snapshot_frame = await asyncio.to_thread(_consistent_snapshot_frame, page)
+                    snapshot_frame = await _bounded_snapshot(page)
                     sequence = int(snapshot_frame.get("sequence") or 0)
-                    await websocket.send_json(snapshot_frame)
+                    await _send_page_json(websocket, snapshot_frame)
                     client_sequences[page] = sequence
         finally:
             receive_task.cancel()
@@ -621,5 +1000,10 @@ async def page_updates(websocket: WebSocket) -> None:
             await asyncio.gather(receive_task, event_task, return_exceptions=True)
     except WebSocketDisconnect:
         pass
+    except (ReadExecutorBusy, ReadExecutorTimeout, TimeoutError, _BrowserOverload):
+        try:
+            await asyncio.wait_for(websocket.close(code=1013), timeout=.25)
+        except Exception:
+            pass
     finally:
         await _unsubscribe_local(queue)

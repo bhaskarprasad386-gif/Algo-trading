@@ -50,6 +50,11 @@ def _close_sdk_connection_bounded(socket: Any, *, phase: str, timeout_seconds: f
     call and any fallback bounded so callbacks and handshake admission unwind.
     """
     failure: dict[str, Exception] = {}
+    # Capture the transport before SDK close starts: close_connection() may
+    # clear wsapp.sock while its run_forever reader is still blocked.
+    wsapp = getattr(socket, "wsapp", None)
+    low_level_socket = getattr(wsapp, "sock", None) if wsapp is not None else None
+    transport_thread = getattr(socket, "_transport_thread", None)
 
     def _close() -> None:
         try:
@@ -58,20 +63,67 @@ def _close_sdk_connection_bounded(socket: Any, *, phase: str, timeout_seconds: f
             failure["exception"] = exc
 
     worker = Thread(target=_close, name=f"angel-ws-sdk-close-{phase}", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except Exception as exc:
+        # The SDK close worker never entered _close(). Fall back to the
+        # retained low-level descriptor directly; do not execute the SDK's
+        # potentially blocking close_connection() on this caller thread.
+        app_logger.error(
+            f"Unable to start Angel WebSocket SDK close worker phase={phase}: {exc}"
+        )
+        for method_name in ("abort", "shutdown"):
+            method = getattr(low_level_socket, method_name, None)
+            if callable(method):
+                try:
+                    method()
+                except Exception as fallback_exc:
+                    app_logger.warning(
+                        f"Angel WebSocket low-level {method_name} fallback failed "
+                        f"phase={phase}: {fallback_exc}"
+                    )
+            if transport_thread is not None and transport_thread is not current_thread():
+                transport_thread.join(timeout=max(0.01, float(timeout_seconds)))
+                if not transport_thread.is_alive():
+                    break
+        transport_alive = bool(transport_thread and transport_thread.is_alive())
+        if transport_alive:
+            _log_transport_thread_stack(transport_thread, phase=f"close-worker-start-failed-{phase}")
+        return not transport_alive
     worker.join(timeout=max(0.01, float(timeout_seconds)))
-    needs_abort = worker.is_alive() or "exception" in failure
+    transport_alive = bool(transport_thread and transport_thread.is_alive())
+    needs_abort = worker.is_alive() or transport_alive or "exception" in failure
     if needs_abort:
-        wsapp = getattr(socket, "wsapp", None)
-        low_level_socket = getattr(wsapp, "sock", None) if wsapp is not None else None
         abort = getattr(low_level_socket, "abort", None)
         if callable(abort):
             try:
                 abort()
             except Exception as exc:
                 app_logger.warning(f"Angel WebSocket low-level abort failed phase={phase}: {exc}")
+        wait_seconds = max(0.01, float(timeout_seconds))
         if worker.is_alive():
-            worker.join(timeout=max(0.01, float(timeout_seconds)))
+            worker.join(timeout=wait_seconds)
+        if transport_thread is not None and transport_thread is not current_thread() and transport_thread.is_alive():
+            transport_thread.join(timeout=wait_seconds)
+        # websocket-client abort() is conditional on its connected flag. During
+        # close-handshake teardown it can be a no-op while recv_frame() remains
+        # blocked. Escalate through WebSocket.shutdown(), which shuts down the
+        # retained underlying descriptor and wakes the reader. The transport
+        # thread is the authoritative reader-liveness signal even when the SDK
+        # close worker returned successfully.
+        if worker.is_alive() or (transport_thread is not None and transport_thread.is_alive()):
+            shutdown = getattr(low_level_socket, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception as exc:
+                    app_logger.warning(
+                        f"Angel WebSocket low-level shutdown failed phase={phase}: {exc}"
+                    )
+                if worker.is_alive():
+                    worker.join(timeout=wait_seconds)
+                if transport_thread is not None and transport_thread is not current_thread():
+                    transport_thread.join(timeout=wait_seconds)
     if "exception" in failure:
         app_logger.warning(
             f"Angel WebSocket SDK close failed phase={phase}: {failure['exception']}"
@@ -81,7 +133,13 @@ def _close_sdk_connection_bounded(socket: Any, *, phase: str, timeout_seconds: f
             f"Angel WebSocket SDK close worker still alive after bounded abort phase={phase}"
         )
         _log_transport_thread_stack(worker, phase=f"sdk-close-{phase}")
-    return not worker.is_alive()
+    transport_still_alive = bool(transport_thread and transport_thread.is_alive())
+    if transport_still_alive:
+        app_logger.error(
+            f"Angel WebSocket transport thread still alive after bounded close phase={phase}"
+        )
+        _log_transport_thread_stack(transport_thread, phase=f"transport-close-{phase}")
+    return not worker.is_alive() and not transport_still_alive
 
 
 def _connect_sdk_socket_with_verified_tls(socket: Any) -> None:
@@ -203,7 +261,15 @@ def _connect_sdk_socket_with_verified_tls(socket: Any) -> None:
 
     worker = Thread(target=run_transport, name="angel-ws-transport", daemon=True)
     socket._transport_thread = worker
-    worker.start()
+    try:
+        worker.start()
+    except Exception:
+        # A failed start never enters run_transport/finally. Remove the
+        # unstarted reference so close/reconnect diagnostics do not mistake it
+        # for an owned transport worker or attempt to join it.
+        if getattr(socket, "_transport_thread", None) is worker:
+            socket._transport_thread = None
+        raise
     timeout = max(1.0, float(getattr(socket, "_connect_handshake_timeout_seconds", 15.0)))
     if not ready.wait(timeout=timeout):
         _close_sdk_connection_bounded(socket, phase="handshake-timeout")
@@ -296,22 +362,33 @@ class MarketDataWebSocket:
         if lock is None:
             return {"heartbeat_state": "UNOBSERVED", "last_pong_age_seconds": None}
         with lock:
-            last_ping = getattr(socket, "_last_ping_at_monotonic_ns", None)
             last_pong = getattr(socket, "_last_pong_at_monotonic_ns", None)
+            # Keep frame counters and timestamps from one callback-consistent
+            # snapshot; on_ping/on_pong update these fields under this lock.
+            server_ping_count = int(getattr(socket, "_ping_count", 0) or 0)
+            pong_count = int(getattr(socket, "_pong_count", 0) or 0)
         now_ns = time.monotonic_ns()
         pong_age = max(0.0, (now_ns - last_pong) / 1_000_000_000) if last_pong else None
-        if last_ping is None:
-            state = "AWAITING_FIRST_PING"
-        elif last_pong is None or last_pong < last_ping:
-            ping_age = max(0.0, (now_ns - last_ping) / 1_000_000_000)
-            state = "PING_TIMEOUT_WINDOW" if ping_age > ANGEL_WS_PING_TIMEOUT_SECONDS else "PING_SENT"
-        elif pong_age is not None and pong_age > (
-            ANGEL_WS_PING_INTERVAL_SECONDS + ANGEL_WS_PING_TIMEOUT_SECONDS
-        ):
-            state = "STALE"
+        # websocket-client's on_ping callback observes a Ping received FROM
+        # the peer; run_forever() sends its own Ping internally. These callbacks
+        # therefore cannot establish the client Ping send time or correlate a
+        # Pong to a particular Ping. Do not infer timeout/staleness from them.
+        if server_ping_count and pong_count:
+            state = "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
+        elif server_ping_count:
+            state = "SERVER_PING_OBSERVED"
+        elif pong_count:
+            state = "PONG_FRAME_OBSERVED_PING_SEND_UNOBSERVED"
         else:
-            state = "RESPONSIVE"
-        return {"heartbeat_state": state, "last_pong_age_seconds": pong_age}
+            state = "NO_HEARTBEAT_FRAMES_OBSERVED"
+        return {
+            "heartbeat_state": state,
+            "last_pong_age_seconds": pong_age,
+            "server_ping_count": server_ping_count,
+            "pong_count": pong_count,
+            "client_ping_send_observed": False,
+            "ping_timeout_verifiable": False,
+        }
 
     @property
     def connecting(self) -> bool:
@@ -529,7 +606,18 @@ class MarketDataWebSocket:
             finally:
                 completed.set()
 
-        Thread(target=_subscribe, name="angel-ws-initial-subscribe", daemon=True).start()
+        subscribe_worker = Thread(
+            target=_subscribe,
+            name="angel-ws-initial-subscribe",
+            daemon=True,
+        )
+        try:
+            subscribe_worker.start()
+        except Exception as exc:
+            # The SDK send body never ran, so route startup failure through
+            # the same fail-closed subscription recovery path as send errors.
+            failure["exception"] = exc
+            completed.set()
         finished = completed.wait(timeout=max(0.01, self._socket_operation_timeout_seconds))
         error = failure.get("exception")
         if finished and error is None:
@@ -751,22 +839,12 @@ class MarketDataWebSocket:
                     )
                 if transport_thread is not None and transport_thread is not current_thread():
                     transport_thread.join(timeout=1.0)
-                if transport_thread is not None and transport_thread.is_alive():
-                    # Failed handshakes use this retry path directly (they do not
-                    # necessarily pass through MarketDataWebSocket.close()). Apply
-                    # the same low-level abort fallback here so a stuck poll does
-                    # not strand the retry loop with a live transport thread.
-                    wsapp = getattr(sdk_socket, "wsapp", None) if sdk_socket is not None else None
-                    low_level_socket = getattr(wsapp, "sock", None) if wsapp is not None else None
-                    abort = getattr(low_level_socket, "abort", None)
-                    if callable(abort):
-                        try:
-                            abort()
-                        except Exception as abort_exc:
-                            app_logger.error(
-                                f"Angel WebSocket handshake-failure transport abort failed: {abort_exc}"
-                            )
-                        transport_thread.join(timeout=6.0)
+                # _close_sdk_connection_bounded() already captured the low-level
+                # descriptor before SDK teardown and applied abort -> shutdown.
+                # Do not re-read wsapp.sock here: SmartAPI may have cleared it,
+                # making a second abort ineffective and obscuring the real
+                # transport-retirement result. If the tracked thread remains
+                # alive, quarantine this attempt below and never overlap sockets.
                 if transport_thread is not None and transport_thread.is_alive():
                     with self._lock:
                         self._transport_close_timed_out = True
@@ -1003,3 +1081,61 @@ class MarketDataWebSocket:
         if close_error is not None:
             raise close_error
         app_logger.info(f"Angel One WebSocket closed transport_alive={still_alive}")
+
+
+# Install the existing abort fallback only when broker transport is imported.
+def _install_transport_abort_fallback() -> None:
+    from threading import current_thread
+
+    from app.core.logger import app_logger
+
+    original_close = MarketDataWebSocket.close
+    if getattr(MarketDataWebSocket, "_transport_abort_fallback_installed", False):
+        return
+
+    def close_with_transport_abort(self):
+        with self._lock:
+            sdk_socket = self.websocket
+            transport_thread = self._transport_thread
+            wsapp = getattr(sdk_socket, "wsapp", None) if sdk_socket is not None else None
+            low_level_socket = getattr(wsapp, "sock", None) if wsapp is not None else None
+            abort = getattr(low_level_socket, "abort", None)
+
+        original_close(self)
+
+        if (
+            transport_thread is None
+            or transport_thread is current_thread()
+            or not transport_thread.is_alive()
+            or not callable(abort)
+        ):
+            return
+
+        try:
+            abort()
+            app_logger.warning("Angel WebSocket transport required low-level abort after graceful close timeout")
+        except Exception as exc:
+            app_logger.error(f"Angel WebSocket low-level transport abort failed: {exc}")
+            return
+
+        # websocket-client's dispatcher may be sleeping in select(ping_timeout=5)
+        # when abort() runs; allow that bounded poll to unwind before declaring
+        # an orphan. This is not a reconnect delay for healthy sockets: this path
+        # runs only after graceful close already exceeded its timeout.
+        transport_thread.join(timeout=6.0)
+        still_alive = transport_thread.is_alive()
+        with self._lock:
+            self._transport_close_timed_out = still_alive
+            if not still_alive:
+                self._transport_thread = None
+        if still_alive:
+            app_logger.error("Angel WebSocket transport remained alive after low-level abort")
+            _log_transport_thread_stack(transport_thread, phase="after-low-level-abort")
+        else:
+            app_logger.info("Angel WebSocket transport terminated after low-level abort")
+
+    MarketDataWebSocket.close = close_with_transport_abort
+    MarketDataWebSocket._transport_abort_fallback_installed = True
+
+
+_install_transport_abort_fallback()

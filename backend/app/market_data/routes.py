@@ -6,6 +6,7 @@ from fastapi import APIRouter, Query, HTTPException
 
 from app.core.exceptions import TradingAppException
 from app.core.logger import app_logger
+from app.core.snapshot_http_response import feed_health_responses, dashboard_responses
 from .dashboard_snapshot_cache import cached_snapshot
 from .persisted_summary_cache import BoundedPersistedSummaryCache
 
@@ -29,6 +30,7 @@ _OVERVIEW_INSTRUMENT_CACHE_LOCK = Lock()
 _OVERVIEW_INSTRUMENT_CACHE_TTL_SECONDS = 900.0
 _shared_index_runner_snapshot_provider = None
 _shared_index_runner_health_provider = None
+_shared_index_runner_spot_provider = None
 
 # Historical shard counts are coverage metadata, not live-feed freshness.
 _LIVE_PERSISTED_SUMMARY_CACHE = BoundedPersistedSummaryCache(
@@ -45,6 +47,11 @@ def configure_shared_index_runner_health_snapshot(provider) -> None:
     """Configure lightweight health-only snapshot for mobile/dashboard polling."""
     global _shared_index_runner_health_provider
     _shared_index_runner_health_provider = provider
+
+
+def configure_shared_index_runner_spot_snapshot(provider) -> None:
+    global _shared_index_runner_spot_provider
+    _shared_index_runner_spot_provider = provider
 
 
 def _nse_market_is_open(now: datetime) -> bool:
@@ -163,8 +170,67 @@ def get_historical(
         raise HTTPException(status_code=502, detail="Historical market data provider request failed") from e
 
 
-@router.get("/live-health")
-@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0)
+def dashboard_exchange_health(common, now: datetime, market_open: bool) -> dict:
+    """Calculate NSE/NFO health from an existing read-only transport sample."""
+    # NSE cash (Angel exchange type 1) and NFO derivatives (type 2) are
+    # the critical shared index spot/option feeds. Do not let a fresh BFO/MCX
+    # tick mask stale or absent NSE/NFO observations.
+    now_ns = int(now.timestamp() * 1_000_000_000)
+    timestamps_by_exchange = (
+        common.get("latest_tick_timestamp_ns_by_exchange_type", {}) if common else {}
+    )
+    exchange_freshness: dict[str, dict[str, object]] = {}
+    for exchange_type, exchange_name in ((1, "NSE"), (2, "NFO")):
+        raw_timestamp = timestamps_by_exchange.get(str(exchange_type))
+        if raw_timestamp is None:
+            raw_timestamp = timestamps_by_exchange.get(exchange_type)
+        try:
+            timestamp_ns = int(raw_timestamp) if raw_timestamp is not None else None
+        except (TypeError, ValueError, OverflowError):
+            timestamp_ns = None
+        raw_age = (
+            (now_ns - timestamp_ns) / 1_000_000_000
+            if timestamp_ns is not None else None
+        )
+        age = None if raw_age is None or raw_age < -5.0 else max(0.0, raw_age)
+        exchange_freshness[exchange_name] = {
+            "exchange_type": exchange_type,
+            "latest_tick_timestamp_ns": timestamp_ns,
+            "age_seconds": age,
+            "status": (
+                "LIVE" if market_open and age is not None and age <= 5.0
+                else "STALE" if market_open and (
+                    age is not None or (common or {}).get("ticks_received", 0) > 0
+                )
+                else "NO_DATA" if market_open
+                else "CLOSED"
+            ),
+        }
+    known_primary_ages = [
+        item["age_seconds"] for item in exchange_freshness.values()
+        if item["age_seconds"] is not None
+    ]
+    runtime_age = max(known_primary_ages) if known_primary_ages else None
+    runtime_live = market_open and all(
+        item["status"] == "LIVE" for item in exchange_freshness.values()
+    )
+    primary_any_data = any(
+        item["latest_tick_timestamp_ns"] is not None
+        for item in exchange_freshness.values()
+    )
+    # Runtime tick freshness and persisted-source freshness are different signals.
+    # Never report persisted rows or an unrelated exchange's ticks as NSE/NFO health.
+    runtime_status = (
+        "CLOSED" if not market_open else
+        "LIVE" if runtime_live else
+        "STALE" if primary_any_data or (common or {}).get("ticks_received", 0) > 0 else
+        "NO_DATA"
+    )
+    return {"status": runtime_status, "age_seconds": runtime_age, "exchange_freshness": exchange_freshness}
+
+
+@feed_health_responses.route(router, "/live-health")
+@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0, encode_http=True)
 def get_live_data_health():
     """Return live tick freshness plus separately aged persisted coverage metadata."""
     from datetime import datetime
@@ -245,60 +311,8 @@ def get_live_data_health():
         })
     one_second = next(x for x in sources if x["source"] == "angelone-live-1s")
     common = shared_common_manager_snapshot()
-    # NSE cash (Angel exchange type 1) and NFO derivatives (type 2) are
-    # the critical shared index spot/option feeds. Do not let a fresh BFO/MCX
-    # tick mask stale or absent NSE/NFO observations.
-    now_ns = int(now.timestamp() * 1_000_000_000)
-    timestamps_by_exchange = (
-        common.get("latest_tick_timestamp_ns_by_exchange_type", {}) if common else {}
-    )
-    exchange_freshness: dict[str, dict[str, object]] = {}
-    for exchange_type, exchange_name in ((1, "NSE"), (2, "NFO")):
-        raw_timestamp = timestamps_by_exchange.get(str(exchange_type))
-        if raw_timestamp is None:
-            raw_timestamp = timestamps_by_exchange.get(exchange_type)
-        try:
-            timestamp_ns = int(raw_timestamp) if raw_timestamp is not None else None
-        except (TypeError, ValueError, OverflowError):
-            timestamp_ns = None
-        raw_age = (
-            (now_ns - timestamp_ns) / 1_000_000_000
-            if timestamp_ns is not None else None
-        )
-        age = None if raw_age is None or raw_age < -5.0 else max(0.0, raw_age)
-        exchange_freshness[exchange_name] = {
-            "exchange_type": exchange_type,
-            "latest_tick_timestamp_ns": timestamp_ns,
-            "age_seconds": age,
-            "status": (
-                "LIVE" if market_open and age is not None and age <= 5.0
-                else "STALE" if market_open and (
-                    age is not None or (common or {}).get("ticks_received", 0) > 0
-                )
-                else "NO_DATA" if market_open
-                else "CLOSED"
-            ),
-        }
-    known_primary_ages = [
-        item["age_seconds"] for item in exchange_freshness.values()
-        if item["age_seconds"] is not None
-    ]
-    runtime_age = max(known_primary_ages) if known_primary_ages else None
-    runtime_live = market_open and all(
-        item["status"] == "LIVE" for item in exchange_freshness.values()
-    )
-    primary_any_data = any(
-        item["latest_tick_timestamp_ns"] is not None
-        for item in exchange_freshness.values()
-    )
-    # Runtime tick freshness and persisted-source freshness are different signals.
-    # Never report persisted rows or an unrelated exchange's ticks as NSE/NFO health.
-    runtime_status = (
-        "CLOSED" if not market_open else
-        "LIVE" if runtime_live else
-        "STALE" if primary_any_data or (common or {}).get("ticks_received", 0) > 0 else
-        "NO_DATA"
-    )
+    runtime_feed = dashboard_exchange_health(common, now, market_open)
+    runtime_status = runtime_feed["status"]
     return {
         "status": "success", "market_session": "OPEN" if market_open else "CLOSED",
         "checked_at": now.isoformat(),
@@ -324,16 +338,16 @@ def get_live_data_health():
             "last_recovery_at": common.get("last_recovery_at") if common else None,
             "delivery_errors": common.get("delivery_errors", 0) if common else 0,
             "status": runtime_status,
-            "age_seconds": runtime_age,
-            "exchange_freshness": exchange_freshness,
+            "age_seconds": runtime_feed["age_seconds"],
+            "exchange_freshness": runtime_feed["exchange_freshness"],
             "required_exchange_types": [1, 2],
         },
         "sources": sources, "live_orders": "OFF",
     }
 
 
-@router.get("/common-feed-health")
-@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0)
+@feed_health_responses.route(router, "/common-feed-health")
+@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0, encode_http=True)
 def get_common_feed_health():
     """Return process-local Angel common WebSocket telemetry; raw ticks are never persisted."""
     from app.core.config import settings
@@ -464,11 +478,11 @@ def _overview_quote_batch(client, exchange: str, instruments: list[dict[str, str
         raise
 
 
-@router.get("/overview")
-@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=5.0)
+@dashboard_responses.route(router, "/overview")
+@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=5.0, encode_http=True)
 def get_market_overview():
     """Return NIFTY/BANKNIFTY spot quotes from the sole Shared Runner; never poll broker REST."""
-    provider = _shared_index_runner_snapshot_provider
+    provider = _shared_index_runner_spot_provider or _shared_index_runner_snapshot_provider
     snapshot = None
     if callable(provider):
         try:
@@ -477,6 +491,11 @@ def get_market_overview():
         except Exception:
             snapshot = None
 
+    return build_dashboard_market_overview(snapshot, datetime.now(ZoneInfo("Asia/Kolkata")))
+
+
+def build_dashboard_market_overview(snapshot, now: datetime) -> dict:
+    market_open = _nse_market_is_open(now)
     latest_spots = snapshot.get("latest_spots", {}) if snapshot else {}
     records = snapshot.get("records", ()) if snapshot else ()
     records_by_symbol = {
@@ -496,10 +515,10 @@ def get_market_overview():
         if age is None:
             age = row.get("feed_age_seconds")
         try:
-            age = max(0.0, float(age)) if age is not None else None
+            age = float(age) if age is not None else None
         except (TypeError, ValueError):
             age = None
-        fresh = bool(snapshot and snapshot.get("enabled") and row.get("fresh") and age is not None and age <= 5.0)
+        fresh = bool(snapshot and snapshot.get("enabled") and row.get("ltp") is not None and age is not None and 0 <= age <= 5.0)
         try:
             change_percent = (
                 (float(ltp) - float(close)) / float(close) * 100.0
@@ -523,14 +542,13 @@ def get_market_overview():
             "bid": row.get("bid"),
             "ask": row.get("ask"),
             "quote_cache_age_seconds": age,
-            "status": "LIVE" if fresh and ltp is not None else "STALE" if ltp is not None else "NO_DATA",
+            "status": "LIVE" if fresh and market_open and ltp is not None else "LAST_KNOWN" if ltp is not None else "NO_DATA",
         })
 
-    now = datetime.now(ZoneInfo("Asia/Kolkata"))
-    market_open = _nse_market_is_open(now)
     return {
         "status": "success",
         "mode": "shared-runner-only",
+        "checked_at": now.isoformat(),
         "market_session": "OPEN" if market_open else "CLOSED",
         "nse_market_session": "OPEN" if market_open else "CLOSED",
         "mcx_market_session": "DISABLED",
@@ -563,3 +581,11 @@ def get_shared_index_runner_health_lite():
         return snapshot if isinstance(snapshot, dict) else {"runner": "shared-index-market-data", "state": "UNAVAILABLE"}
     except Exception:
         return {"runner": "shared-index-market-data", "state": "UNAVAILABLE"}
+
+
+@router.get("/rest-transport-health")
+def get_rest_transport_health():
+    """Read-only process-local transport circuit; no broker request."""
+    from app.market_data.rest_circuit import shared_market_rest_circuit
+
+    return shared_market_rest_circuit.snapshot()
