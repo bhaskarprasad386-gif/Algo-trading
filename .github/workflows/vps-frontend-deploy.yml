@@ -1,0 +1,58 @@
+name: VPS Frontend Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: "Type YES_DEPLOY_TO_VPS to authorize a VPS frontend deployment"
+        required: true
+        default: "NO"
+        type: choice
+        options:
+          - "NO"
+          - "YES_DEPLOY_TO_VPS"
+
+concurrency:
+  # Share the lock with the existing backend deploy workflow.
+  group: vps-service-mutation
+  cancel-in-progress: false
+
+jobs:
+  deploy-frontend:
+    if: ${{ inputs.confirm_deploy == 'YES_DEPLOY_TO_VPS' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Deploy merged frontend commit to VPS
+        env:
+          VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          set -euo pipefail
+          # NSE/FAOP/77356: non-expiring F&O trades until 15:45 IST from 2026-12-07.
+          IST_HHMM="$(TZ=Asia/Kolkata date +%H%M)"
+          IST_HHMM_NUM=$((10#$IST_HHMM))
+          IST_DOW="$(TZ=Asia/Kolkata date +%u)"
+          if [[ "$IST_DOW" -le 5 && "$IST_HHMM_NUM" -ge 915 && "$IST_HHMM_NUM" -lt 1545 ]]; then
+            printf 'FRONTEND_DEPLOY_DEFERRED_MARKET_HOURS=IST_%s\\n' "$IST_HHMM"
+            exit 0
+          fi
+          test -n "$VPS_KEY_B64"
+          test -n "$VPS_HOST"
+          test -n "$VPS_USER"
+          printf '%s' "$VPS_KEY_B64" | base64 --decode > /tmp/vps_key
+          chmod 600 /tmp/vps_key
+          mkdir -p ~/.ssh
+          ssh-keyscan -T 10 -H "$VPS_HOST" > /tmp/vps_known_hosts 2>/dev/null
+          test -s /tmp/vps_known_hosts
+          SSH_OPTS=(-i /tmp/vps_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=10 -o KexAlgorithms=curve25519-sha256 -o UserKnownHostsFile=/tmp/vps_known_hosts -o StrictHostKeyChecking=yes)
+          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" "bash -s" <<'REMOTE'
+          set -Eeuo pipefail
+          APP_DIR=/opt/Algo-Trading
+          cd "$APP_DIR"
+          git fetch origin main
+          git merge --ff-only origin/main
+          TARGET_SHA="$(git rev-parse HEAD)"
+          bash deploy/deploy-frontend-vps.sh "$TARGET_SHA"
+          REMOTE
