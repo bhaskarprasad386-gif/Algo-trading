@@ -16,7 +16,8 @@ POLICY = "OBSERVATION_IMPULSE_V2"
 class ImpulseLifecycle:
     """One state per underlying, retained across same-spot ATM/consumer rebinding."""
 
-    def __init__(self):
+    def __init__(self, confirmation_only=False):
+        self._confirmation_only = confirmation_only
         self.identity = None
         self.active = None
         self.terminal = None
@@ -36,9 +37,10 @@ class ImpulseLifecycle:
         self.exhaustion_serial = None
         self.suppression_reasons = Counter()
         self.closed_history = deque(maxlen=16)
+        self.warning_episode = None
 
     def reset_session(self):
-        self.__init__()
+        self.__init__(confirmation_only=self._confirmation_only)
 
     def bind(self, identity):
         if identity != self.identity:
@@ -94,6 +96,10 @@ class ImpulseLifecycle:
             return
         self.price = price
         self.serial += 1
+        if self.warning_episode is not None:
+            lo, hi = self.warning_episode["bounds"]
+            if price <= lo or price >= hi:
+                self.warning_episode = None
         if self.active is not None:
             a = self.active
             sign = 1 if a["direction"] == "BUY" else -1
@@ -111,7 +117,7 @@ class ImpulseLifecycle:
             sign = 1 if t["direction"] == "BUY" else -1
             if sign * (price-t["extreme"]) > 0:
                 t["extreme"] = price
-            if sign * (t["extreme"]-price) >= .25*t["risk"]:
+            if sign * (t["extreme"]-price) >= (1.0 if self._confirmation_only else .25)*t["risk"]:
                 t["rearmed"] = True
 
     def _observe_exhaustion(self, result):
@@ -123,15 +129,19 @@ class ImpulseLifecycle:
             return
         self.exhaustion_serial = self.serial
         opposing = "SELL" if a["direction"] == "BUY" else "BUY"
-        directions = result.get("features", {}).get("engine_directions", {})
-        score = result.get("score")
-        gates = result.get("gates", {})
-        credible = (gates.get("data_valid") is True and gates.get("spread_ok") is True
-                    and result.get("direction") == opposing
-                    and type(score) in (int, float) and isfinite(score) and score >= EXHAUSTION_MIN_SCORE
-                    and sum(directions.get(k) == opposing for k in (
-                        "absorption", "synthetic_spot", "failed_auction", "market_impact", "cross_instrument")) >= 3
-                    and any(directions.get(k) == opposing for k in ("absorption", "failed_auction")))
+        if self._confirmation_only:
+            from .early_impulse_confirmation import is_confirmed
+            credible = result.get("direction") == opposing and is_confirmed(result)
+        else:
+            directions = result.get("features", {}).get("engine_directions", {})
+            score = result.get("score")
+            gates = result.get("gates", {})
+            credible = (gates.get("data_valid") is True and gates.get("spread_ok") is True
+                        and result.get("direction") == opposing
+                        and type(score) in (int, float) and isfinite(score) and score >= EXHAUSTION_MIN_SCORE
+                        and sum(directions.get(k) == opposing for k in (
+                            "absorption", "synthetic_spot", "failed_auction", "market_impact", "cross_instrument")) >= 3
+                        and any(directions.get(k) == opposing for k in ("absorption", "failed_auction")))
         move = a["current_move_r"]
         # Require a real price deterioration as well as opposing structure.
         # A monotonic continuation or stationary quote cannot cause exhaustion.
@@ -146,13 +156,18 @@ class ImpulseLifecycle:
 
     def evaluate(self, result):
         self.ready = False
+        confirmed=True
+        if self._confirmation_only:
+            from .early_impulse_confirmation import is_confirmed
+            sequence=result.get("pressure_sequence")
+            confirmed=is_confirmed(result) and type(sequence) is int and sequence>0
         if self.active is not None:
             self.reason = "ACTIVE_IMPULSE"
             self.candidate = None
             self._observe_exhaustion(result)
             if self.active is not None and self.exhaustion_streak:
                 self.reason = "EXHAUSTION_CONFIRMING"
-        elif self.price is None or not result.get("eligible"):
+        elif self.price is None or not result.get("eligible") or not confirmed:
             self.reason = "CANDIDATE_NOT_ELIGIBLE"
             self.candidate = None
         else:
@@ -166,21 +181,42 @@ class ImpulseLifecycle:
             rearmed = (t is None or (self.serial > t["serial"] and (
                 t["rearmed"] if t["kind"] == "TARGET_OBSERVED"
                 else sign*(self.price-t["exit_reference"]) >= .25*t["risk"])))
+            if self._confirmation_only and t is not None:
+                noise = result.get("noise_floor") or t["risk"]
+                if d != t["direction"]:
+                    rearmed = self.serial > t["serial"] and sign*(self.price-t["invalidation"]) >= noise
+                elif t["kind"] != "TARGET_OBSERVED":
+                    rearmed = self.serial > t["serial"] and sign*(self.price-t["exit_reference"]) >= max(noise,t["risk"])
             if not rearmed:
                 self.reason = "STRUCTURAL_REARM_REQUIRED"
                 self.candidate = None
             elif self.candidate is None or self.candidate["direction"] != d:
                 self.candidate = {"direction": d, "price": self.price, "serial": self.serial}
+                if self._confirmation_only:
+                    self.candidate["pressure_sequence"] = result.get("pressure_sequence")
                 self.reason = "AWAITING_DIRECTION_CONFIRMATION"
             elif self.serial <= self.candidate["serial"]:
                 self.reason = "AWAITING_DISTINCT_SPOT"
             else:
                 move = sign*(self.price-self.candidate["price"])
                 # Minimum 0.2 basis point directional movement, not a time gate.
-                threshold = max(.05, self.candidate["price"]*.00002)
+                threshold = (result["noise_floor"]*.5 if self._confirmation_only
+                             else max(.05, self.candidate["price"]*.00002))
                 if move < 0:
                     self.candidate = {"direction": d, "price": self.price, "serial": self.serial}
+                    if self._confirmation_only:
+                        self.candidate["pressure_sequence"] = result.get("pressure_sequence")
                     self.reason = "DIRECTION_CONFIRMATION_RESET"
+                elif self._confirmation_only and move > result["noise_floor"]:
+                    # The original release moved too far while confirmation was
+                    # pending. Never convert that jump into an immediate entry.
+                    self.candidate = None
+                    self.reason = "RELEASE_EXTENDED_RESET"
+                elif (move >= threshold and self._confirmation_only
+                      and (type(result.get("pressure_sequence")) is not int
+                           or type(self.candidate.get("pressure_sequence")) is not int
+                           or result["pressure_sequence"] <= self.candidate["pressure_sequence"])):
+                    self.reason = "AWAITING_DISTINCT_FUTURES"
                 elif move >= threshold:
                     self.ready = True
                     self.reason = "ENTRY_READY"
@@ -190,6 +226,26 @@ class ImpulseLifecycle:
             self.suppressed += 1
             self.suppression_reasons[self.reason] += 1
         return self.ready
+
+    def admit_warning(self, result):
+        """One non-entry warning per observed structural corridor.
+
+        Caller must hold the existing owner and local admission fences. A
+        reconnect or duplicate evaluation does not rearm a warning.
+        """
+        if (self._confirmation_only or self.active is not None or self.ready or self.candidate is None
+                or self.reason != "AWAITING_DIRECTION_CONFIRMATION"
+                or not result.get("eligible") or self.warning_episode is not None
+                or result.get("direction") != self.candidate["direction"]):
+            return False
+        entry, stop, target = (result.get(k) for k in ("entry", "invalidation", "target_1"))
+        if not all(type(v) in (int,float) and isfinite(v) and v > 0 for v in (entry,stop,target)):
+            return False
+        side = 1 if result["direction"] == "BUY" else -1
+        if not side*(entry-stop) > 0 or not side*(target-entry) > 0:
+            return False
+        self.warning_episode = {"bounds": tuple(sorted((stop,target)))}
+        return True
 
     def admitted_signal(self, result):
         # Called only after the existing owner fence and signal store admit.
@@ -210,7 +266,7 @@ class ImpulseLifecycle:
         self.reason = "ACTIVE_IMPULSE"
 
     def snapshot(self):
-        return {"policy": POLICY, "status": self.reason,
+        return {"policy": "CONFIRMATION_ONLY_V1" if self._confirmation_only else POLICY, "status": self.reason,
                 "active": dict(self.active) if self.active else None,
                 "last_terminal": dict(self.terminal) if self.terminal else None,
                 "candidate_direction": self.candidate["direction"] if self.candidate else None,

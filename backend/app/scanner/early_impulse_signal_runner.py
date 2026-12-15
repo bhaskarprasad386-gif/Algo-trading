@@ -15,6 +15,8 @@ from typing import Any, Callable
 
 from app.market_data.contracts import MarketDataRecord
 from app.scanner.early_impulse_engine import evaluate_market_features
+from app.scanner.early_impulse_futures_intelligence import BasisCache, futures_observation
+from app.scanner.common_futures_pressure import FuturesPressureLane
 from app.scanner.early_impulse_synchronized_snapshot import TimedQuote, build_synchronized_snapshot
 from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
 from app.scanner.early_impulse_lifecycle import ImpulseLifecycle
@@ -65,14 +67,33 @@ class EarlyImpulseLiveRunner:
                  elapsed_time_windows: bool = False,
                  latest_available: bool = False,
                  impulse_lifecycle: bool = False,
+                 futures_intelligence: bool = False,
+                 feature_isolation: bool = False,
+                 confirmation_only: bool = False,
                  monotonic_clock: Callable[[], int] | None = None,
                  wall_clock: Callable[[], int] | None = None):
         if max_age_seconds <= 0 or max_skew_ms < 0:
             raise ValueError("age/skew limits invalid")
-        self.store = signal_store or EarlyImpulseSignalStore()
+        self.store = signal_store if signal_store is not None else EarlyImpulseSignalStore(confirmation_only=confirmation_only)
+        if self.store.confirmation_only is not confirmation_only:
+            raise ValueError("signal store policy mismatch")
         self._elapsed_time_windows = elapsed_time_windows
         self._latest_available = latest_available
-        self._impulse = ImpulseLifecycle() if impulse_lifecycle else None
+        if confirmation_only and not (latest_available and impulse_lifecycle):
+            raise ValueError("confirmation requires latest-available lifecycle")
+        self._confirmation_only = confirmation_only
+        self._confirmation_oi = None
+        self._confirmation_structure = None
+        self._futures_intelligence = (futures_intelligence or confirmation_only) and latest_available
+        self._pressure_lane = None
+        self._pressure_identity = None
+        self._pressure_latest = None
+        self._basis_cache = BasisCache()
+        self._feature_worker = None
+        if feature_isolation and latest_available and not confirmation_only:
+            from app.scanner.early_impulse_feature_process import FeatureProcess
+            self._feature_worker = FeatureProcess()
+        self._impulse = ImpulseLifecycle(confirmation_only=confirmation_only) if impulse_lifecycle else None
         # Use late-bound defaults so existing direct callers and test clock
         # patches keep their semantics; replay injects instance-local clocks.
         self._mono = monotonic_clock or (lambda: monotonic_ns())
@@ -102,6 +123,22 @@ class EarlyImpulseLiveRunner:
         self._option_pair_selection: dict[str, Any] | None = None
         self._enabled = False
 
+    def set_confirmation_structure(self, structure) -> None:
+        """Supervisor/replay supplies immutable prior-session levels, never disk on a tick."""
+        if not self._confirmation_only:
+            return
+        from .early_impulse_structure import validate_structure
+        clean=validate_structure(structure) if structure is not None else None
+        with self._lock:
+            if clean != self._confirmation_structure:
+                self._confirmation_structure=clean
+                self._last_result=None
+                self._impulse.fence()
+
+    def confirmation_structure_snapshot(self):
+        with self._lock:
+            return deepcopy(self._confirmation_structure)
+
     def configure_roles(self, roles: dict[str, str]) -> dict:
         allowed = {"spot", "future", "cross"}
         if not isinstance(roles, dict) or len(roles) > MAX_ROLE_COUNT:
@@ -119,6 +156,9 @@ class EarlyImpulseLiveRunner:
             if self._impulse is not None:
                 self._impulse.bind(next(key for key, role in staged.items() if role == "spot"))
             self._history.clear()
+            self._basis_cache.clear()
+            self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+            self._confirmation_oi = None
             self._aligned_history.clear()
             self._last_alignment_signature = None
             self._last_volume.clear()
@@ -352,6 +392,9 @@ class EarlyImpulseLiveRunner:
                 # A local consumer restart can occur without a Shared Runner
                 # epoch change. Retire every frame/quote from the old consumer.
                 self._history.clear()
+                self._basis_cache.clear()
+                self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+                self._confirmation_oi = None
                 self._aligned_history.clear()
                 self._last_alignment_signature = None
                 self._last_volume.clear()
@@ -369,10 +412,18 @@ class EarlyImpulseLiveRunner:
             self._enabled = True
         return self.snapshot()
 
+    def close_feature_worker(self) -> None:
+        # Only after the hub lane has retired; never under an owner guard.
+        with self._lock:
+            if self._feature_worker is not None:
+                self._feature_worker.close()
+
     def reset_impulse_session(self) -> None:
         with self._lock:
             if self._impulse is not None:
                 self._impulse.reset_session()
+            self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+            self._confirmation_oi = None
 
     def disable(self) -> dict:
         with self._lock:
@@ -380,6 +431,9 @@ class EarlyImpulseLiveRunner:
             if self._impulse is not None:
                 self._impulse.fence()
             self._history.clear()
+            self._basis_cache.clear()
+            self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+            self._confirmation_oi = None
             self._aligned_history.clear()
             self._last_alignment_signature = None
             self._last_volume.clear()
@@ -406,6 +460,9 @@ class EarlyImpulseLiveRunner:
                     self._impulse.fence()
                 self._last_eval_ns = 0
                 self._history.clear()
+                self._basis_cache.clear()
+                self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+                self._confirmation_oi = None
                 self._aligned_history.clear()
                 self._last_alignment_signature = None
                 self._last_volume.clear()
@@ -721,8 +778,41 @@ class EarlyImpulseLiveRunner:
                 volume_segment=self._volume_segment.get(identity) if record.volume is not None else None,
                 exchange_timestamp_ns=exchange_ns,
             ))
+            if role == "future" and self._futures_intelligence:
+                spot_key = next(key for key, kind in self._roles.items() if kind == "spot")
+                spots = self._history.get(spot_key)
+                observation = futures_observation(record, received_ns, epoch,
+                                                  self._consumer_generation,
+                                                  spots[-1] if spots else None)
+                if observation is None:
+                    self._pressure_lane = self._pressure_identity = self._pressure_latest = None
+                    self._confirmation_oi = None
+                else:
+                    if observation.identity != self._pressure_identity:
+                        self._confirmation_oi = None
+                        self._pressure_identity = observation.identity
+                        self._pressure_lane = FuturesPressureLane(observation.identity)
+                    self._pressure_latest = self._pressure_lane.observe(observation)
+                    if self._confirmation_only:
+                        evidence = self._pressure_latest.evidence
+                        if (type(record.oi) is not int or not 0 <= record.oi <= 10**15
+                                or evidence.status != "OBSERVED" or evidence.volume_status == "CUMULATIVE_RESET"):
+                            self._confirmation_oi = None
+                        elif evidence.oi_delta is not None:
+                            self._confirmation_oi = {"positioning": evidence.positioning,
+                                "price": evidence.price, "sequence": evidence.sequence}
             if role == "spot" and self._impulse is not None:
-                self._impulse.observe_spot(float(price))
+                if self._confirmation_only:
+                    from .early_impulse_structure import session_matches,source_day
+                    session=source_day(self._wall())
+                    prior_sources=[q.exchange_timestamp_ns for q in list(self._history[identity])[:-1]
+                                   if session_matches(q.exchange_timestamp_ns,session)]
+                    if not session_matches(exchange_ns,session) or (prior_sources and exchange_ns<max(prior_sources)):
+                        self._impulse.fence()
+                    else:
+                        self._impulse.observe_spot(float(price))
+                else:
+                    self._impulse.observe_spot(float(price))
             self._evaluations += 1
             # Legacy compatibility only: a tick from another role can be older than the last evaluation even
             # when its own instrument stream is monotonic. Never rewind the global
@@ -860,8 +950,10 @@ class EarlyImpulseLiveRunner:
             last = spot_quotes[-1]
             if len(spot_quotes) < 2 or len(future_quotes) < 2:
                 basis_spot, basis_future = [], []
+            if self._futures_intelligence and not self._confirmation_only:
+                basis_future, basis_spot = self._basis_cache.evaluate(future_quotes, spot_quotes)
         executable = future_quotes[-1]
-        impact_prices, volumes = _aligned_impact_window(future_quotes)
+        impact_prices, volumes = ([], []) if self._confirmation_only else _aligned_impact_window(future_quotes)
         reference_high, reference_low = (
             (max(prices[:-2]), min(prices[:-2])) if (self._elapsed_time_windows or self._latest_available) and len(prices) >= 5
             else _auction_reference(prices)
@@ -927,8 +1019,43 @@ class EarlyImpulseLiveRunner:
                 features.update(impact_prices=[], volumes=[])
             features.update(impact_elapsed_seconds=impact_span,
                             entry_reference_high=max(prices), entry_reference_low=min(prices))
-        result = (evaluate_market_features(features, latest_available=True) if self._latest_available
-                  else evaluate_market_features(features))
+        if self._confirmation_only:
+            from .early_impulse_engine import confirmation_option_features
+            # Null is a compatibility marker only; no legacy score is computed.
+            result = {"score": None, "features": confirmation_option_features(features)}
+        elif self._feature_worker is not None:
+            result = self._feature_worker.evaluate(features, pressure=self._pressure_latest,
+                futures_intelligence=self._futures_intelligence)
+            if result is None:
+                # No stale result, local fallback, or fabricated signal. The
+                # accepted observation remains in history for later evaluation.
+                self._last_result = None
+                if self._impulse is not None:
+                    self._impulse.fence()
+                return None
+        elif self._futures_intelligence:
+            result = evaluate_market_features(features, latest_available=True,
+                                              futures_pressure=self._pressure_latest,
+                                              use_futures_intelligence=True)
+        else:
+            result = (evaluate_market_features(features, latest_available=True) if self._latest_available
+                      else evaluate_market_features(features))
+        if self._confirmation_only:
+            from .early_impulse_confirmation import apply_confirmation
+            from .early_impulse_structure import source_day
+            from .early_impulse_confirmation_observations import forward_quotes
+            from .early_impulse_futures_intelligence import causal_basis_series
+            session=source_day(option_now_exchange_ns)
+            spot_forward=forward_quotes(spot_quotes,session)
+            future_forward=forward_quotes(future_quotes,session)
+            cross_forward=forward_quotes(self._history[cross_key],session)
+            fp,sp=causal_basis_series(future_forward,spot_forward)
+            confirmation_features={**features,"prices":[q.price for q in spot_forward],
+                "future_prices":fp,"spot_prices":sp,"cross_prices":[q.price for q in cross_forward],
+                "feed_ready":bool(spot_forward and future_forward and cross_forward)}
+            result = apply_confirmation(result, confirmation_features, self._pressure_latest,
+                                        self._option_underlying, self._confirmation_oi,
+                                        structure=self._confirmation_structure, session=session)
         if time_windows is not None:
             result["time_windows"] = time_windows
             result["primary_window_seconds"] = None if self._latest_available else HORIZONS[0]
@@ -966,6 +1093,12 @@ class EarlyImpulseLiveRunner:
             self.commit_candidate(result)
         return result
 
+    def commit_warning(self, result: dict) -> bool:
+        with self._lock:
+            return bool(self._enabled and self._feed_ready and self._latest_available
+                        and self._impulse is not None and result is self._last_result
+                        and self._impulse.admit_warning(result))
+
     def commit_candidate(self, result: dict) -> bool:
         """Commit only the exact still-current evaluation; caller may add owner fencing."""
         with self._lock:
@@ -973,6 +1106,10 @@ class EarlyImpulseLiveRunner:
                     or not result.get("eligible")
                     or (self._impulse is not None and (not result.get("publication_ready") or not self._impulse.ready))):
                 return False
+            if self._confirmation_only:
+                from .early_impulse_confirmation import is_confirmed
+                if not is_confirmed(result):
+                    return False
             if self._elapsed_time_windows and not self._latest_available and (
                 not 0 <= self._mono() - result["frame_oldest_receive_ns"] <= self.max_age_ns
                 or not -NS <= self._wall() - result["frame_oldest_exchange_ns"] <= self.max_age_ns
@@ -1087,7 +1224,7 @@ class EarlyImpulseLiveRunner:
                     for q in self._aligned_history[-1].values()
                 )
             current_result = self._last_result
-            if current_result and "components" in current_result:
+            if current_result and ("components" in current_result or "decision_policy" in current_result):
                 if (not core_ready
                         or (self._elapsed_time_windows and not frame_fresh)
                         or (not self._latest_available and now_ns - current_result.get("received_at_ns", 0) > self.max_age_ns)
@@ -1109,6 +1246,11 @@ class EarlyImpulseLiveRunner:
                 "age_policy": "INFORMATION_ONLY" if self._latest_available else "STRICT",
                 "calculation_window_kind": "OBSERVATION_COUNT" if self._latest_available else "LEGACY",
                 "calculation_window_samples": MAX_HISTORY if self._latest_available else None,
+                "futures_intelligence_enabled": self._futures_intelligence,
+                 "confirmation_only_enabled": self._confirmation_only,
+                "feature_process": self._feature_worker.snapshot() if self._feature_worker is not None else {"enabled":False},
+                "futures_pressure_status": (self._pressure_latest.status if self._pressure_latest is not None else "UNAVAILABLE"),
+                "futures_basis_computations": self._basis_cache.computations,
                 "available_quote_count": len(latest),
                 "exchange_age_seconds_by_instrument": {key: (option_now_wall - q.exchange_timestamp_ns) / NS
                     if type(q.exchange_timestamp_ns) is int and q.exchange_timestamp_ns > 0 else None for key, q in latest.items()},
@@ -1124,6 +1266,7 @@ class EarlyImpulseLiveRunner:
                 "generated_signals": self._signals, "last_result": deepcopy(current_result),
                 "impulse_lifecycle": self._impulse.snapshot() if self._impulse is not None else None,
                 "option_quote_count": len(self._option_quotes),
+                "option_pair_selection": (dict(self._option_pair_selection) if self._option_pair_selection is not None else None),
                 "option_fresh_quote_count": sum(
                     0 <= now_ns - q["received_at_monotonic_ns"] <= self.max_age_ns
                     and type(q.get("exchange_timestamp_ns")) is int and q["exchange_timestamp_ns"] > 0

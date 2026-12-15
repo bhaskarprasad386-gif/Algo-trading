@@ -6,6 +6,7 @@ on:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_recorder_fault_recovery.py"
       - "backend/benchmarks/benchmark_shared_index_external_replay.py"
       - "backend/app/backtesting/market_data_replay.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
@@ -16,6 +17,16 @@ on:
       - "backend/app/core/service_watchdog.py"
       - "backend/app/core/config.py"
       - "backend/app/scanner/page_push_websocket.py"
+      - "backend/app/scanner/early_impulse_feature_process.py"
+      - "backend/app/scanner/early_impulse_history_process.py"
+      - "backend/app/scanner/early_impulse_history_shadow.py"
+      - "backend/app/scanner/early_impulse_history_service.py"
+      - "deploy/algo-impulse-history.socket"
+      - "deploy/algo-impulse-history@.service"
+      - "deploy/algo-impulsehistory.slice"
+      - "backend/app/scanner/early_impulse_signal_runner.py"
+      - "backend/app/scanner/early_impulse_hub_adapter.py"
+      - "backend/benchmarks/common_futures_concurrent.py"
       - "backend/app/scanner/vptx_live_stream.py"
       - "backend/app/market_data/external_projection_api.py"
       - "backend/tests/market_data/test_backend_runtime_bulkheads.py"
@@ -133,6 +144,7 @@ on:
       - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_recorder_fault_recovery.py"
       - "backend/benchmarks/benchmark_shared_index_external_replay.py"
       - "backend/app/backtesting/market_data_replay.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
@@ -143,6 +155,16 @@ on:
       - "backend/app/core/service_watchdog.py"
       - "backend/app/core/config.py"
       - "backend/app/scanner/page_push_websocket.py"
+      - "backend/app/scanner/early_impulse_feature_process.py"
+      - "backend/app/scanner/early_impulse_history_process.py"
+      - "backend/app/scanner/early_impulse_history_shadow.py"
+      - "backend/app/scanner/early_impulse_history_service.py"
+      - "deploy/algo-impulse-history.socket"
+      - "deploy/algo-impulse-history@.service"
+      - "deploy/algo-impulsehistory.slice"
+      - "backend/app/scanner/early_impulse_signal_runner.py"
+      - "backend/app/scanner/early_impulse_hub_adapter.py"
+      - "backend/benchmarks/common_futures_concurrent.py"
       - "backend/app/scanner/vptx_live_stream.py"
       - "backend/app/market_data/external_projection_api.py"
       - "backend/tests/market_data/test_backend_runtime_bulkheads.py"
@@ -422,7 +444,29 @@ jobs:
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250
+        # Three independent attempts; every attempt must pass. Preserve failures
+        # for diagnosis rather than accepting a subsequent successful retry.
+        run: |
+          set -o pipefail
+          mkdir -p coarse-admission-evidence
+          failed=0
+          for attempt in 1 2 3; do
+            if python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250 2>&1 | tee "coarse-admission-evidence/attempt-$attempt.log"; then
+              echo "attempt $attempt: PASS"
+            else
+              echo "attempt $attempt: FAIL"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Upload coarse admission repeat evidence
+        if: ${{ !cancelled() && (steps.coarse_microbatch.outcome == 'success' || steps.coarse_microbatch.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coarse-admission-repeat-evidence-${{ github.sha }}
+          path: backend/coarse-admission-evidence/
+          if-no-files-found: error
+          retention-days: 14
       - name: Run sustained two-core mixed ingress with per-instrument durable microbatches
         id: sustained_microbatch
         if: ${{ !cancelled() && (steps.coarse_microbatch.outcome == 'success' || steps.coarse_microbatch.outcome == 'failure') }}
@@ -450,6 +494,15 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run isolated recorder crash and durable recovery smoke
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
+        timeout-minutes: 5
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python -m py_compile benchmarks/benchmark_recorder_fault_recovery.py
+          python benchmarks/benchmark_recorder_fault_recovery.py --cycles 3 --normal-per-cycle 128 --hog-workers 2 --segmented-spool
       - name: Run spawned Model IV process benchmark
         id: spawned_model_iv
         # Collect independent model evidence after recorder performance failure.

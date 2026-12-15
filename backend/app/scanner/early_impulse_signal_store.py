@@ -10,13 +10,16 @@ from typing import Any, Mapping
 
 class EarlyImpulseSignalStore:
     """Stores scanner signals only; no broker or paper execution side effects."""
-    def __init__(self, *, max_signals: int = 300, cooldown_seconds: float = 30.0, signal_ttl_seconds: float = 300.0) -> None:
+    def __init__(self, *, max_signals: int = 300, cooldown_seconds: float = 30.0, signal_ttl_seconds: float = 300.0, confirmation_only: bool = False) -> None:
         if isinstance(max_signals, bool) or not isinstance(max_signals, int) or max_signals < 1:
             raise ValueError("max_signals must be a positive integer")
         if isinstance(cooldown_seconds, bool) or not isinstance(cooldown_seconds, (int, float)) or not isfinite(cooldown_seconds) or cooldown_seconds < 0:
             raise ValueError("cooldown_seconds must be nonnegative")
         if isinstance(signal_ttl_seconds, bool) or not isinstance(signal_ttl_seconds, (int, float)) or not isfinite(signal_ttl_seconds) or signal_ttl_seconds <= 0:
             raise ValueError("signal_ttl_seconds must be positive")
+        if type(confirmation_only) is not bool:
+            raise ValueError("invalid signal store policy")
+        self.confirmation_only = confirmation_only
         self.max_signals, self.cooldown_seconds = max_signals, float(cooldown_seconds)
         self.signal_ttl_seconds = float(signal_ttl_seconds)
         self._lock = RLock()
@@ -96,7 +99,9 @@ class EarlyImpulseSignalStore:
     def publish(self, signal: Mapping[str, Any], *, now: float | None = None) -> bool:
         key = self._key(signal)
         score = signal.get("score")
-        if isinstance(score, bool) or not isinstance(score, (int, float)) or not isfinite(score) or not 75 <= score <= 100:
+        from .early_impulse_confirmation import validate_delivery_policy
+        validate_delivery_policy(dict(signal), self.confirmation_only)
+        if not self.confirmation_only and (isinstance(score, bool) or not isinstance(score, (int, float)) or not isfinite(score) or not 75 <= score <= 100):
             raise ValueError("signal score must be numeric 75..100")
         timestamp = monotonic() if now is None else now
         if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not isfinite(timestamp):

@@ -114,3 +114,55 @@ def test_watchdog_uses_bounded_journal_compatible_record(monkeypatch):
     assert event["event"] == "EVENT_LOOP_HEARTBEAT_TIMEOUT"
     assert 0 < len(event["stack"]) < 32
     assert event["stack"][0]["line"] == 0
+
+
+def test_recent_window_does_not_carry_old_startup_spikes(monkeypatch):
+    from app.core import event_loop_telemetry as module
+
+    now = [100.]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    monitor = EventLoopLagMonitor(interval_seconds=.1)
+    monitor.observe(.9, missed_deadlines=9)
+    now[0] += 61
+    for _ in range(100):
+        monitor.observe(.001)
+        now[0] += .1
+    snapshot = monitor.snapshot()
+    assert snapshot["max_lag_seconds"] == .9
+    assert snapshot["missed_deadlines"] == 9
+    assert snapshot["recent"]["max_lag_seconds"] == .001
+    assert snapshot["recent"]["missed_deadlines"] == 0
+    assert snapshot["recent"]["p99_lag_bucket"] == "le_0.01s"
+    assert snapshot["recent"]["sample_count"] == 100
+    now[0] += 61
+    assert monitor.snapshot()["recent"]["sample_count"] == 0
+    assert monitor.snapshot()["recent"]["max_lag_seconds"] is None
+
+
+def test_lag_rolling_window_has_hard_sample_cap():
+    monitor = EventLoopLagMonitor(interval_seconds=.001)
+    for _ in range(monitor.RECENT_CAPACITY + 1):
+        monitor.observe(.01)
+    snapshot = monitor.snapshot()
+    assert snapshot["sample_count"] == monitor.RECENT_CAPACITY + 1
+    assert snapshot["recent"]["sample_count"] == monitor.RECENT_CAPACITY
+
+
+def test_subsecond_stall_counts_missed_deadlines():
+    import time
+
+    async def run():
+        monitor = EventLoopLagMonitor(interval_seconds=.02)
+        task = asyncio.create_task(monitor.run())
+        try:
+            await asyncio.sleep(.03)
+            time.sleep(.1)
+            await asyncio.sleep(.04)
+            snapshot = monitor.snapshot()
+            assert snapshot["max_lag_seconds"] >= .07
+            assert snapshot["missed_deadlines"] >= 3
+            assert snapshot["recent"]["missed_deadlines"] >= 3
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(run())

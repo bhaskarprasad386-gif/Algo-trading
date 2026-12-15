@@ -208,3 +208,62 @@ class ManifestTests(TestCase):
         wrong["roles"] = {}
         with self.assertRaises(ValueError):
             self.report(wrong)
+
+
+class ConfirmationManifestTests(TestCase):
+    setUp=ManifestTests.setUp
+    segment=ManifestTests.segment
+    # Reuse immutable journal fixture, not a separate mock engine.
+    def paired(self,*segments,kind="synthetic"):
+        from datetime import date,timedelta
+        from app.scanner.early_impulse_structure import source_day,prior_week
+        session=date.fromisoformat(source_day(WALL))
+        first,_=prior_week(session)
+        friday=first+timedelta(days=4)
+        levels=dict(previous_high=1000,previous_low=10,weekly_high=1100,weekly_low=5)
+        context=dict(contract="impulse-prior-structure-v1",source="NSE_AUTHORIZED_EOD",
+            for_session=session.isoformat(),previous_session=friday.isoformat(),
+            weekly_first_session=first.isoformat(),weekly_last_session=friday.isoformat(),
+            weekly_observations=5,indices={"NIFTY":levels,"BANKNIFTY":dict(levels)})
+        rows=[dict(s,structure_context=s.get("structure_context",context),
+                   partition=s.get("partition","development")) for s in segments]
+        return replay_manifest(dict(dataset_kind=kind,minimum_move_bps=0,
+            compare_confirmation_only=True,audit_move_points={"NIFTY":.2,"BANKNIFTY":.2},
+            segments=rows),directory=self.directory)
+
+    def test_paired_zero_signal_is_not_success(self):
+        n,b=self.segment("n",seconds=32),self.segment("b","BANKNIFTY",seconds=32)
+        result=self.paired(n,b,kind="recorded")["confirmation_comparison"]
+        self.assertEqual(result["status"],"INSUFFICIENT_PAIRED_EVIDENCE")
+        self.assertFalse(result["automatic_activation_allowed"])
+        for group in result["groups"].values():
+            self.assertEqual(group["baseline"]["counts"]["opportunities"],
+                             group["candidate"]["counts"]["opportunities"])
+            self.assertEqual(group["candidate"]["counts"]["admitted"],0)
+            self.assertIsNone(group["candidate"]["first_touch_rate"])
+
+    def test_same_session_cannot_be_development_and_holdout_even_across_indices(self):
+        n,b=self.segment("n",seconds=5),self.segment("b","BANKNIFTY",seconds=5)
+        with self.assertRaisesRegex(ValueError,"session leakage"):
+            self.paired(n,dict(b,partition="holdout"))
+
+    def test_wrong_session_context_fails_closed(self):
+        n=self.segment("n",seconds=5)
+        with self.assertRaises(ValueError):
+            self.paired(dict(n,structure_context={}))
+
+    def test_unified_research_observes_exact_roster_without_changing_admission(self):
+        n=self.segment("n",seconds=32,with_pair=True)
+        roster=[dict(key="NFO:NFO:9",symbol="CE",strike=100,side="CE"),
+                dict(key="NFO:NFO:10",symbol="PE",strike=100,side="PE")]
+        original=self.paired(n)["segments"][0]["candidate_replay"]
+        research=self.paired(dict(n,research_option_roster=roster))["segments"][0]["candidate_replay"]
+        self.assertEqual(original["counts"],research["counts"])
+        self.assertEqual(original["quality_audit"],research["quality_audit"])
+        self.assertFalse(research["unified_research"]["live_alert_authority"])
+        self.assertEqual(research["unified_research"]["native_iv_status"],"RECEIPTS_NOT_SUPPLIED")
+        self.assertGreater(research["unified_research"]["counts"]["option_records"],0)
+        with self.assertRaises(ValueError):
+            self.paired(dict(n,research_option_roster=roster[:1]))
+        with self.assertRaisesRegex(ValueError,"roster identity mismatch"):
+            self.paired(dict(n,research_option_roster=[dict(roster[0],symbol="wrong"),roster[1]]))

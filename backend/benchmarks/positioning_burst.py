@@ -51,7 +51,7 @@ def option_frame(i, revision):
     return frame
 
 
-def main(with_options=False, soak_cycles=0):
+def main(with_options=False, soak_cycles=0, futures_intelligence=False):
     lanes={(s,k):deque(maxlen=512) for s in SYMBOLS for k in KINDS}
     def extend(start,n):
         for (s,k),q in lanes.items():
@@ -68,7 +68,7 @@ def main(with_options=False, soak_cycles=0):
         path=Path(tmp)
         input_file,output=path/"feed.json",path/"result.json"
         option_file=path/"options.json"
-        runtime=Runtime(input_file,output,option_file)
+        runtime=Runtime(input_file,output,option_file, **({"futures_intelligence":True} if futures_intelligence else {}))
         if with_options:
             write_snapshot(option_file,option_frame(0,0),max_bytes=OPTION_MAX_BYTES)
         extend(0,48)
@@ -85,6 +85,8 @@ def main(with_options=False, soak_cycles=0):
             ms=(time.process_time()-cpu)*1000
             result=read_snapshot(output)
             assert all(x["status"]=="CALCULATED" for x in result["symbols"])
+            if futures_intelligence:
+                assert all("common_futures_pressure" in x["features"] for x in result["symbols"])
             assert all(x["lanes"][k]["observations"]==start for x in result["symbols"] for k in KINDS)
             assert all(x["arrival_recovery"][k]["missed"]==0 for x in result["symbols"] for k in KINDS)
             assert all(x["session_context"]["observations"]==start for x in result["symbols"])
@@ -92,7 +94,7 @@ def main(with_options=False, soak_cycles=0):
             assert all(x["session_context"]["profile_bins"]<=257 for x in result["symbols"])
             if with_options:
                 assert all(x["options_context"]["premium_pairs"]==STREAMS[x["underlying"]][2]//2 for x in result["symbols"])
-            print(json.dumps({"options":with_options,"observations":n*4,"cpu_ms":round(ms,2),"frame_bytes":input_file.stat().st_size,
+            print(json.dumps({"options":with_options,"futures_intelligence":futures_intelligence,"observations":n*4,"cpu_ms":round(ms,2),"frame_bytes":input_file.stat().st_size,
                               "option_bytes":option_file.stat().st_size if with_options else 0,"result_bytes":output.stat().st_size,"all_arrivals_accounted":True,"session_volume_accounted":True}))
         if soak_cycles:
             durations=[]
@@ -107,13 +109,15 @@ def main(with_options=False, soak_cycles=0):
                 durations.append((time.process_time()-cpu)*1000)
                 result=read_snapshot(output)
                 assert all(x["status"]=="CALCULATED" for x in result["symbols"])
+                if futures_intelligence:
+                    assert all("common_futures_pressure" in x["features"] for x in result["symbols"])
                 assert all(x["lanes"][k]["observations"]==start and x["lanes"][k]["retained"]<=180
                            for x in result["symbols"] for k in KINDS)
                 assert all(x["arrival_recovery"][k]["missed"]==0 for x in result["symbols"] for k in KINDS)
                 assert all(x["session_context"]["observations"]==start and
                            x["session_context"]["profile_bins"]<=257 for x in result["symbols"])
                 max_result=max(max_result,output.stat().st_size)
-            print(json.dumps({"options":with_options,"soak_cycles":soak_cycles,
+            print(json.dumps({"options":with_options,"futures_intelligence":futures_intelligence,"soak_cycles":soak_cycles,
                               "soak_observations":soak_cycles*256,"median_cpu_ms":round(statistics.median(durations),2),
                               "p95_cpu_ms":round(sorted(durations)[(len(durations)*95-1)//100],2),
                               "max_cpu_ms":round(max(durations),2),"max_result_bytes":max_result,
@@ -125,13 +129,14 @@ def main(with_options=False, soak_cycles=0):
         idle_ms=(time.process_time()-cpu)*1000/20
         result=read_snapshot(output)
         assert [r["evaluations"] for r in result["symbols"]]==baseline
-        print(json.dumps({"options":with_options,"idle_cpu_ms":round(idle_ms,3),"extra_evaluations":0,"reused_frames":result["performance"]["reused_frames"]}))
+        print(json.dumps({"options":with_options,"futures_intelligence":futures_intelligence,"idle_cpu_ms":round(idle_ms,3),"extra_evaluations":0,"reused_frames":result["performance"]["reused_frames"]}))
 
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--soak-cycles",type=int,default=0)
+    parser.add_argument("--futures-intelligence",action="store_true")
     args=parser.parse_args()
     if not 0<=args.soak_cycles<=1000:parser.error("soak cycles must be 0..1000")
-    main(soak_cycles=args.soak_cycles)
-    main(with_options=True,soak_cycles=args.soak_cycles)
+    main(soak_cycles=args.soak_cycles,futures_intelligence=args.futures_intelligence)
+    main(with_options=True,soak_cycles=args.soak_cycles,futures_intelligence=args.futures_intelligence)

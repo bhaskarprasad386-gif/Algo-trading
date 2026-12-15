@@ -13,6 +13,7 @@ import os
 import queue as thread_queue
 import threading
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -362,6 +363,11 @@ class _PagePushPublisher:
         self._thread: threading.Thread | None = None
         self._dropped_updates = 0
         self._persistence_failures = 0
+        self._queue_high_watermark = 0
+        self._last_serialization_ms = 0.0
+        self._max_serialization_ms = 0.0
+        self._last_persistence_ms = 0.0
+        self._max_persistence_ms = 0.0
         self._stopping = False
 
     def _start_worker_locked(self) -> None:
@@ -386,8 +392,12 @@ class _PagePushPublisher:
     def publish(self, page: str, event: str, data: dict[str, Any] | None = None) -> bool:
         if page not in PAGE_CHANNELS or event not in {"PATCH", "REMOVE", "SNAPSHOT"}:
             return False
+        started = monotonic()
         safe_data = _json_safe(data if isinstance(data, dict) else {})
+        elapsed_ms = round((monotonic() - started) * 1000, 3)
         with self._lock:
+            self._last_serialization_ms = elapsed_ms
+            self._max_serialization_ms = max(self._max_serialization_ms, elapsed_ms)
             if self._stopping:
                 self._dropped_updates += 1
                 return False
@@ -400,14 +410,27 @@ class _PagePushPublisher:
             generation = self._generations.get(page, 0)
             try:
                 self._queue.put_nowait((page, event, safe_data, generation))
+                self._queue_high_watermark = max(self._queue_high_watermark, self._queue.qsize())
                 return True
             except thread_queue.Full:
                 self._mark_resync_locked(page)
                 self._dropped_updates += 1
                 return False
 
+    def _persist_timed(self, page: str, event: str, data: dict[str, Any]) -> bool:
+        started = monotonic()
+        try:
+            return bool(self._persist(page, event, data))
+        except Exception:
+            _log.exception("Page push persistence worker failed")
+            return False
+        finally:
+            with self._lock:
+                self._last_persistence_ms = round((monotonic() - started) * 1000, 3)
+                self._max_persistence_ms = max(self._max_persistence_ms, self._last_persistence_ms)
+
     def _persist_pending_resync(self, page: str, generation: int) -> None:
-        success = self._persist(page, "SNAPSHOT", {"snapshot_status": "UNAVAILABLE"})
+        success = self._persist_timed(page, "SNAPSHOT", {"snapshot_status": "UNAVAILABLE"})
         with self._lock:
             if success:
                 if self._pending_resync.get(page) == generation:
@@ -449,7 +472,7 @@ class _PagePushPublisher:
                     except Exception:
                         # Optional diagnostics must not kill the writer or delay the scanner.
                         _log.exception("Page telemetry enrichment failed for %s", page)
-                if not self._persist(page, event, data):
+                if not self._persist_timed(page, event, data):
                     with self._lock:
                         self._persistence_failures += 1
                         self._mark_resync_locked(page)
@@ -489,6 +512,11 @@ class _PagePushPublisher:
             return {
                 "queue_depth": self._queue.qsize(),
                 "queue_capacity": self._queue.maxsize,
+                "queue_high_watermark": self._queue_high_watermark,
+                "last_serialization_ms": self._last_serialization_ms,
+                "max_serialization_ms": self._max_serialization_ms,
+                "last_persistence_ms": self._last_persistence_ms,
+                "max_persistence_ms": self._max_persistence_ms,
                 "dropped_or_coalesced_updates": self._dropped_updates,
                 "persistence_failures": self._persistence_failures,
                 "pending_resync_pages": sorted(self._pending_resync),
@@ -864,11 +892,26 @@ async def page_updates(websocket: WebSocket) -> None:
             origin_port = "invalid"
         # Log only parsed origin components. Never include the raw Origin
         # header, which may contain paths, query strings, or user-supplied secrets.
+        requested = _normalize_origin(origin)
+        configured_raw = os.getenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "")
+        configured = sorted({
+            (scheme, host[:253], port)
+            for value in configured_raw.split(",")
+            if (normalized := _normalize_origin(value.strip())) is not None
+            for scheme, host, port in (normalized,)
+        })
+        # Bound diagnostic output and never log raw header or allowlist values.
+        normalized_requested = (requested[0], requested[1][:253], requested[2]) if requested else None
         _log.warning(
-            "Rejected scanner page WebSocket origin scheme=%r host=%r port=%r",
+            "Rejected scanner page WebSocket origin scheme=%r host=%r port=%r "
+            "normalized=%r configured_origins=%r configured_count=%d policy_env_present=%r",
             origin_scheme,
             origin_host,
             origin_port,
+            normalized_requested,
+            configured[:16],
+            len(configured),
+            bool(configured_raw.strip()),
         )
         await websocket.close(code=1008)
         return

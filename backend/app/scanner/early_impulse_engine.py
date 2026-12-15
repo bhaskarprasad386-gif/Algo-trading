@@ -182,57 +182,8 @@ def _evaluate_cross_instrument_engine(
     return valid, direction, confidence, conflict
 
 
-def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: bool = False) -> dict[str, Any]:
-    """Calculate the five signal engines from quote history and synchronized instruments.
-
-    Expected fields:
-      prices: chronological positive LTP list; volumes: same-length volume deltas
-      bid_qty, ask_qty: current displayed depth; future_prices, spot_prices:
-      synchronized chronological series; reference_high/low: auction levels.
-      current_price, bid, ask, quote_age_seconds, feed_ready, cross_prices:
-      other synchronized instruments (e.g. confirming indices).
-    Missing/invalid evidence makes relevant engines neutral and gates fail closed.
-    """
-    prices, price_series_valid = _price_series(snapshot.get("prices", []))
-    raw_volumes = snapshot.get("volumes", [])
-    volumes = [_number(v) for v in raw_volumes] if isinstance(raw_volumes, Sequence) and not isinstance(raw_volumes, (str, bytes)) else []
-    raw_current = snapshot.get("current_price")
-    current = _number(raw_current) if raw_current is not None else (prices[-1] if prices else None)
-    current_valid = current is not None and current > 0
-    bid, ask = _number(snapshot.get("bid")), _number(snapshot.get("ask"))
-    bid_qty, ask_qty = _number(snapshot.get("bid_qty")), _number(snapshot.get("ask_qty"))
-    execution_prices, execution_valid = _price_series(snapshot.get("execution_prices", prices))
-    impact_prices, impact_valid = _price_series(snapshot.get("impact_prices", execution_prices))
-    quote_reference = _number(snapshot.get("quote_reference_price", current))
-    # Engine 1: depth-backed absorption.
-    absorption_raw, absorption_dir, imbalance, depth_valid, price_move = _evaluate_absorption_engine(
-        execution_prices, execution_valid, bid_qty, ask_qty,
-    )
-
-    fut, future_series_valid = _price_series(snapshot.get("future_prices", []))
-    spot, spot_series_valid = _price_series(snapshot.get("spot_prices", []))
-    # Engine 2: synchronized future/spot basis and lead-lag.
-    future_spot_series_valid, basis_change, basis_dir, synthetic_confidence = _evaluate_synthetic_spot_engine(
-        fut, spot, future_series_valid, spot_series_valid,
-    )
-
-    # Failed auction/rejection: close near one edge then reverse inside the prior
-    # range. No auction signal without explicit levels and at least 3 prices.
-    ref_high, ref_low = _number(snapshot.get("reference_high")), _number(snapshot.get("reference_low"))
-    failed_dir, failed_score = _evaluate_failed_auction_engine(prices, ref_high, ref_low)
-
-    # Market impact: directional move per unit volume, capped and normalized.
-    # Market impact needs a complete, nonnegative volume-delta series paired
-    # one-to-one with the price samples. Partial counters are not zero volume.
-    # Engine 4: price impact requires a complete volume-delta series.
-    volume_series_valid, total_vol, impact_dir, impact_conf = _evaluate_market_impact_engine(
-        impact_prices, impact_valid, volumes, None if latest_available else _number(snapshot.get("impact_elapsed_seconds")),
-    )
-
-    # Cross-instrument: direction must agree across at least one independent,
-    # synchronized symbol; otherwise score zero or penalize conflict.
-    # Optional ATM option confirmation. Only a complete, fresh CE/PE pair
-    # with identical underlying/strike/expiry may influence the signal.
+def evaluate_option_evidence(snapshot: Mapping[str, Any], *, latest_available: bool = False):
+    """Reuse exact option identity and quote validation without weighted engines."""
     option_rows = snapshot.get("option_quotes", ())
     raw_option_max_age = _number(snapshot.get("option_max_age_seconds"))
     option_max_age = 2.0 if raw_option_max_age is None else raw_option_max_age
@@ -420,6 +371,81 @@ def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: b
             option_oi_delta = sum(oi_values)
         if option_volume_delta is not None and option_volume_delta > 0 and option_oi_delta is not None:
             option_flow_direction = "NET_OI_INCREASE" if option_oi_delta > 0 else "NET_OI_DECREASE" if option_oi_delta < 0 else "VOLUME_ONLY"
+    return (option_confirmation, option_imbalance, option_confidence, option_spread_ok, option_volume_delta, option_oi_delta, option_flow_direction, pair, option_context, engine_option_contexts, option_frame_alignment_checked)
+
+
+def confirmation_option_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Small standalone option corroboration payload for confirmation-only admission."""
+    (option_confirmation, option_imbalance, option_confidence, option_spread_ok, option_volume_delta, option_oi_delta, option_flow_direction, pair, option_context, engine_option_contexts, option_frame_alignment_checked) = evaluate_option_evidence(snapshot, latest_available=True)
+    from .early_impulse_option_record import paired_premium_shift
+    premium_shift = paired_premium_shift(pair) if option_spread_ok else {"state":"UNAVAILABLE","direction":None}
+    return {"option_confirmation": option_confirmation,
+            "option_premium_shift": premium_shift,
+            "option_depth_imbalance": round(option_imbalance, 4) if option_imbalance is not None else None,
+            "option_pair_available": pair is not None,
+            "option_pair_spread_ok": option_spread_ok,
+            "option_frame_alignment_checked": option_frame_alignment_checked,
+            "option_pair_frame_alignment_checked": option_frame_alignment_checked,
+            "option_pair_frame_aligned": (pair is not None) if option_frame_alignment_checked else None,
+            "option_rejection_reasons": dict(snapshot.get("option_rejection_reasons") or {}),
+            "option_volume_delta": option_volume_delta, "option_oi_delta": option_oi_delta,
+            "option_flow": option_flow_direction,
+            "option_pair_context": option_context_diagnostics(option_context)}
+
+
+def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: bool = False,
+                             futures_pressure=None, use_futures_intelligence: bool = False) -> dict[str, Any]:
+    """Calculate the five signal engines from quote history and synchronized instruments.
+
+    Expected fields:
+      prices: chronological positive LTP list; volumes: same-length volume deltas
+      bid_qty, ask_qty: current displayed depth; future_prices, spot_prices:
+      synchronized chronological series; reference_high/low: auction levels.
+      current_price, bid, ask, quote_age_seconds, feed_ready, cross_prices:
+      other synchronized instruments (e.g. confirming indices).
+    Missing/invalid evidence makes relevant engines neutral and gates fail closed.
+    """
+    prices, price_series_valid = _price_series(snapshot.get("prices", []))
+    raw_volumes = snapshot.get("volumes", [])
+    volumes = [_number(v) for v in raw_volumes] if isinstance(raw_volumes, Sequence) and not isinstance(raw_volumes, (str, bytes)) else []
+    raw_current = snapshot.get("current_price")
+    current = _number(raw_current) if raw_current is not None else (prices[-1] if prices else None)
+    current_valid = current is not None and current > 0
+    bid, ask = _number(snapshot.get("bid")), _number(snapshot.get("ask"))
+    bid_qty, ask_qty = _number(snapshot.get("bid_qty")), _number(snapshot.get("ask_qty"))
+    execution_prices, execution_valid = _price_series(snapshot.get("execution_prices", prices))
+    impact_prices, impact_valid = _price_series(snapshot.get("impact_prices", execution_prices))
+    quote_reference = _number(snapshot.get("quote_reference_price", current))
+    # Engine 1: depth-backed absorption.
+    absorption_raw, absorption_dir, imbalance, depth_valid, price_move = _evaluate_absorption_engine(
+        execution_prices, execution_valid, bid_qty, ask_qty,
+    )
+
+    fut, future_series_valid = _price_series(snapshot.get("future_prices", []))
+    spot, spot_series_valid = _price_series(snapshot.get("spot_prices", []))
+    # Engine 2: synchronized future/spot basis and lead-lag.
+    future_spot_series_valid, basis_change, basis_dir, synthetic_confidence = _evaluate_synthetic_spot_engine(
+        fut, spot, future_series_valid, spot_series_valid,
+    )
+
+    # Failed auction/rejection: close near one edge then reverse inside the prior
+    # range. No auction signal without explicit levels and at least 3 prices.
+    ref_high, ref_low = _number(snapshot.get("reference_high")), _number(snapshot.get("reference_low"))
+    failed_dir, failed_score = _evaluate_failed_auction_engine(prices, ref_high, ref_low)
+
+    # Market impact: directional move per unit volume, capped and normalized.
+    # Market impact needs a complete, nonnegative volume-delta series paired
+    # one-to-one with the price samples. Partial counters are not zero volume.
+    # Engine 4: price impact requires a complete volume-delta series.
+    volume_series_valid, total_vol, impact_dir, impact_conf = _evaluate_market_impact_engine(
+        impact_prices, impact_valid, volumes, None if latest_available else _number(snapshot.get("impact_elapsed_seconds")),
+    )
+
+    # Cross-instrument: direction must agree across at least one independent,
+    # synchronized symbol; otherwise score zero or penalize conflict.
+    # Optional ATM option confirmation. Only a complete, fresh CE/PE pair
+    # with identical underlying/strike/expiry may influence the signal.
+    (option_confirmation, option_imbalance, option_confidence, option_spread_ok, option_volume_delta, option_oi_delta, option_flow_direction, pair, option_context, engine_option_contexts, option_frame_alignment_checked) = evaluate_option_evidence(snapshot, latest_available=latest_available)
     # Engine 5: independent synchronized cross-instrument confirmation.
     cross_series_valid, cross_dir, cross_conf, cross_conflict = _evaluate_cross_instrument_engine(
         snapshot.get("cross_prices", []), absorption_dir,
@@ -487,6 +513,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: b
         "no_strong_opposite": not opposite,
     }
     result = evaluate_early_impulse(gates_input)
+    if latest_available and use_futures_intelligence:
+        from .early_impulse_futures_intelligence import apply_pressure_decision
+        result = apply_pressure_decision(result, futures_pressure)
     result.update({
         "features": {"price_move_pct": round(price_move * 100, 5),
             "execution_price_series_valid": execution_valid,

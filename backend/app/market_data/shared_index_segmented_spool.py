@@ -172,14 +172,20 @@ class SharedIndexSegmentedSpool:
                 raise SpoolCorruptionError("segment shortened during read")
             offset += len(chunk)
             pending.extend(chunk)
+            # A cursor scans each chunk once; compact the consumed prefix
+            # only once instead of shifting the remaining bytes per frame.
+            base = offset - len(pending)
+            consumed = 0
             while True:
-                boundary = pending.find(b"\n")
+                boundary = pending.find(b"\n", consumed)
                 if boundary < 0:
                     break
-                begin = offset - len(pending)
-                raw = bytes(pending[:boundary])
-                del pending[:boundary + 1]
-                yield begin, offset - len(pending), SharedIndexDurableSpool._decode_frame(raw)
+                begin = base + consumed
+                raw = bytes(pending[consumed:boundary])
+                consumed = boundary + 1
+                yield begin, base + consumed, SharedIndexDurableSpool._decode_frame(raw)
+            if consumed:
+                del pending[:consumed]
             if len(pending) > cls.MAX_FRAME_BYTES:
                 raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
         if pending and not allow_torn_tail:
@@ -326,6 +332,12 @@ class SharedIndexSegmentedSpool:
 
     def append(self, payload):
         return self.append_many([payload])[0]
+
+    def at_verified_durable_end(self, offset: int) -> bool:
+        """Hint for a previously validated logical recorder cursor."""
+        with self._read_lock:
+            self._ensure_available_locked()
+            return offset == self._segments[-1].end
 
     def replay_with_offsets(self, *, after_offset: int = 0) -> Iterator[tuple[int, int, dict[str, Any]]]:
         if type(after_offset) is not int or after_offset < 0:

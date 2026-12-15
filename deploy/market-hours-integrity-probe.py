@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, timezone
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -31,7 +32,16 @@ GROUPS = {"3:0", "3:1", "3:2"}
 FEED_GROUPS = tuple(f"{symbol}:{kind}" for symbol in ("NIFTY", "BANKNIFTY") for kind in ("index", "future", "option"))
 SHA = re.compile(r"[0-9a-f]{40}")
 PHASES = ("baseline", "pressure", "recovery")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+def load_resource_evidence():
+    path = Path(__file__).with_name("market_resource_evidence.py")
+    spec = importlib.util.spec_from_file_location("market_resource_evidence", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 # Process-lifetime counters survive lane-local recovery. Queue snapshots alone
 # can look healthy after a retirement even though delivery errors accumulated.
@@ -90,6 +100,17 @@ RECORDER_GAUGES = (
     "sqlite_pending_bytes", "checkpoint_lag_bytes", "checkpoint_dirty_frames",
     "checkpoint_dirty_age_ns",
 ) + RECORDER_TIMING_GAUGES
+IPC_COUNTERS = (
+    "ipc_admitted", "ipc_acked", "ipc_rejected", "ipc_cancelled_before_send",
+    "ipc_uncertain", "ipc_ack_timeouts", "ipc_fault_wakeup_callbacks",
+    "ipc_fault_wakeup_errors", "ipc_watchdog_wakes", "ipc_recovery_attempts",
+    "ipc_recovery_successes", "ipc_recovery_failures",
+)
+IPC_GAUGES = (
+    "process_generation", "ipc_pending", "ipc_in_flight", "ipc_capacity",
+    "ipc_fault_notifications_in_flight", "ipc_watchdog_max_lateness_ns",
+    "ipc_recovery_max_ns",
+)
 STATE_COUNTERS = (
     "accepted_ticks", "durable_admitted_ticks", "durable_admission_errors",
     "durable_admission_rejected", "journaled_not_live_published_ticks",
@@ -302,6 +323,7 @@ def extract(payload):
             "gauges": counters(recorder, RECORDER_GAUGES),
             "admission_outstanding": count(adm.get("outstanding_depth")),
             "local_committed_sequence": count(notifications.get("local_committed_sequence")),
+            "isolated_recorder": flag(recorder.get("process_isolated")),
             # A cached spool snapshot is intentionally returned rather than
             # blocking a health request behind append I/O. Never present that
             # cached view as a current physical phase sample.
@@ -356,6 +378,26 @@ def extract(payload):
     checks["journal_metrics"] = all(v is not None for v in result["journal"]["counters"].values()) and all(
         v is not None for v in result["journal"]["gauges"].values()
     ) and result["journal"]["admission_outstanding"] is not None and result["journal"]["local_committed_sequence"] is not None
+    # The embedded writer has no IPC owner; do not imply that its process
+    # recovery was measured. If isolation is enabled, require explicit IPC evidence.
+    if result["journal"]["isolated_recorder"] is True:
+        ipc = {
+            "counters": counters(recorder, IPC_COUNTERS),
+            "gauges": {**counters(recorder, IPC_GAUGES),
+                       **metrics(recorder, ("status_age_seconds", "ipc_last_reply_age_seconds"))},
+            "ipc_worker_alive": flag(recorder.get("ipc_worker_alive")),
+            "ipc_deadline_watchdog_alive": flag(recorder.get("ipc_deadline_watchdog_alive")),
+        }
+        result["journal"]["ipc"] = ipc
+        g = ipc["gauges"]
+        checks["isolated_recorder_ipc"] = (
+            ipc["ipc_worker_alive"] is True and ipc["ipc_deadline_watchdog_alive"] is True
+            and all(v is not None for v in ipc["counters"].values())
+            and all(v is not None for v in g.values())
+            and g["process_generation"] > 0
+            and 0 < g["ipc_capacity"] >= g["ipc_pending"] + g["ipc_in_flight"]
+            and g["ipc_fault_notifications_in_flight"] == 0
+        )
     checks["state_metrics"] = all(v is not None for v in result["state_counters"].values())
     checks["refresh_metrics"] = result["refresh"]["last_refresh_age_ms"] is not None and result["refresh"]["last_refresh_cycle_duration_ms"] is not None and result["refresh"]["last_refresh_cycle_failed"] is False
     chains = obj(runtime.get("option_chains"))
@@ -721,6 +763,10 @@ def series(snapshot):
     add(counter, "state", snapshot["state_counters"])
     add(counter, "journal", snapshot["journal"]["counters"])
     add(gauge, "journal", snapshot["journal"]["gauges"])
+    if snapshot["journal"].get("isolated_recorder") is True:
+        ipc = obj(snapshot["journal"].get("ipc"))
+        add(counter, "journal.ipc", counters(obj(ipc.get("counters")), IPC_COUNTERS))
+        add(gauge, "journal.ipc", obj(ipc.get("gauges")))
     for name, lane in snapshot["lanes"].items():
         add(counter, "lane." + name, counters(lane["counters"], LANE_COUNTERS))
         add(gauge, "lane." + name, lane["gauges"])
@@ -835,8 +881,11 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
         # Reconnect/retirement can replace process-local counters between two
         # successful samples. Without continuous generation ownership, their
         # difference would not be an unsegmented clean-loss observation.
-        for key in [*(f"lane.{name}.lane_generation" for name in LANES),
-                    *(f"callback.{group}.generation" for group in sorted(GROUPS))]:
+        generation_keys = [*(f"lane.{name}.lane_generation" for name in LANES),
+                           *(f"callback.{group}.generation" for group in sorted(GROUPS))]
+        if snap["journal"].get("isolated_recorder") is True:
+            generation_keys.append("journal.ipc.process_generation")
+        for key in generation_keys:
             generation = count(gauge.get(key))
             if generation is None or generation == 0:
                 failures["MISSING_GENERATION"] = failures.get("MISSING_GENERATION", 0) + 1
@@ -889,6 +938,10 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     critical = {"state.durable_admission_errors", "state.durable_admission_rejected",
                 "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows",
                 "journal.append_ack_timeout_count", "journal.append_late_durable_count"}
+    critical.update("journal.ipc." + field for field in (
+        "ipc_rejected", "ipc_cancelled_before_send", "ipc_uncertain", "ipc_ack_timeouts",
+        "ipc_fault_wakeup_errors", "ipc_recovery_failures",
+    ))
     critical.update("feed." + field for field in (
         "delivery_errors", "normalized_delivery_errors", "normalizer_errors",
         "missing_callback_routes", "missing_descriptor_records",
@@ -939,7 +992,15 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     resource_summary = summarize_resources(samples)
     if resource_summary is not None and not resource_summary["complete"]:
         failures["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
+    extended = None
+    if any("extended_resources" in row for row in samples):
+        extended = load_resource_evidence().summarize_resource_samples(
+            [{"resources": row.get("extended_resources")} for row in samples],
+            duration=duration, interval=interval, identity=identity_start)
+        if not extended["complete"]:
+            failures["EXTENDED_RESOURCE_EVIDENCE_INCOMPLETE"] = 1
     return {"observation_complete": not failures, "failed_checks": failures,
+            "extended_resource_evidence": extended,
             "resource_evidence": resource_summary,
             "storage_evidence": storage_summary,
             "iv_telegram_evidence": telegram_summary,
@@ -963,7 +1024,7 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
 
 def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=read_identity,
             fetcher=fetch_status, monotonic=time.monotonic, wall_ns=time.time_ns, sleep=time.sleep,
-            resource_reader=None, scanner_reader=None):
+            resource_reader=None, scanner_reader=None, extended_resource_reader=None):
     if not SHA.fullmatch(expected_sha) or phase not in PHASES or type(duration) is not int or not 900 <= duration <= 3600 or type(interval) is not int or not 10 <= interval <= 60:
         raise ValueError("INVALID_CAPTURE_CONFIGURATION")
     identity_start = identity_reader(expected_sha)
@@ -993,6 +1054,11 @@ def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=r
                     row["resources"] = resource_reader(identity_start["main_pid"])
                 except (OSError, ValueError, KeyError, IndexError):
                     row["resources"] = None
+            if extended_resource_reader is not None:
+                try:
+                    row["extended_resources"] = extended_resource_reader()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    row["extended_resources"] = None
             if scanner_reader is not None and not error and isinstance(payload, dict) and payload.get("market_open") is True and payload.get("orders_enabled") is False:
                 name = tuple(SCANNER_PATHS)[len(samples) % len(SCANNER_PATHS)]
                 try:
@@ -1041,7 +1107,8 @@ def aware_datetime(value):
 
 def collector_sha256():
     """Bind the evidence contract to the actual standalone collector bytes."""
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    script = Path(__file__)
+    return hashlib.sha256(script.read_bytes() + script.with_name("market_resource_evidence.py").read_bytes()).hexdigest()
 
 
 def valid_identity(identity, expected_sha):
@@ -1068,6 +1135,9 @@ def compare_captures(paths, expected_sha):
     prior_end = None
     failures = []
     phases = {}
+    extended_modes = set()
+    ipc_modes = set()
+    ipc_generations = set()
     for name, path in zip(PHASES, paths):
         with Path(path).open("rb") as stream:
             raw = stream.read(32_000_001)
@@ -1108,6 +1178,17 @@ def compare_captures(paths, expected_sha):
         rows = doc["samples"]
         if not isinstance(rows, list) or not 1 <= len(rows) <= 362:
             raise ValueError("INVALID_SAMPLE_LIST")
+        extended_modes.add(any("extended_resources" in row for row in rows))
+        for row in rows:
+            journal = obj(obj(row.get("snapshot")).get("journal"))
+            if not journal:
+                continue
+            isolated = journal.get("isolated_recorder") is True
+            ipc_modes.add(isolated)
+            if isolated:
+                generation = count(obj(obj(journal.get("ipc")).get("gauges")).get("process_generation"))
+                if generation is not None:
+                    ipc_generations.add(generation)
         start_ms, end_ms = started.timestamp() * 1000, ended.timestamp() * 1000
         for row in rows:
             offset = number(row.get("offset_seconds"))
@@ -1123,6 +1204,12 @@ def compare_captures(paths, expected_sha):
             failures.append(name + "_OBSERVATION_INCOMPLETE_OR_MISMATCH")
         phases[name] = {"sha256": digest, "bytes": len(raw), "sample_count": len(rows),
                         "recomputed_observation_complete": computed["observation_complete"]}
+    if len(extended_modes) != 1:
+        failures.append("CROSS_PHASE_RESOURCE_EVIDENCE_MODE")
+    if len(ipc_modes) > 1:
+        failures.append("CROSS_PHASE_IPC_MODE")
+    if len(ipc_generations) > 1:
+        failures.append("CROSS_PHASE_IPC_GENERATION")
     return {"evidence_kind": "market_hours_integrity_comparison", "expected_sha": expected_sha,
             "schema_version": SCHEMA_VERSION, "collector_sha256": collector_sha256(),
             "phase_artifacts": phases, "failed_checks": sorted(set(failures)),
@@ -1148,7 +1235,8 @@ def main():
             try:
                 report = (compare_captures(args.compare, args.expected_sha) if args.compare else
                           capture(args.expected_sha, args.phase, args.duration_seconds, args.interval_seconds,
-                                  resource_reader=read_resources, scanner_reader=fetch_scanner))
+                                  resource_reader=read_resources, scanner_reader=fetch_scanner,
+                                  extended_resource_reader=load_resource_evidence().collect_resource_sample))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 json.dump({"evidence_kind": "market_hours_integrity_observation", "status": "PRECONDITION_FAILED",
                            "production_certified": False}, stream)

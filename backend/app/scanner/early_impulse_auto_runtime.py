@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from threading import RLock
+from time import time_ns
 from typing import Any
 
 from app.scanner.early_impulse_hub_adapter import CONSUMER, EarlyImpulseHubAdapter, _make_plan
@@ -12,17 +13,22 @@ INDICES = ("NIFTY", "BANKNIFTY")
 class EarlyImpulseAutoRuntime:
     """Two independent local lanes; one failed index does not stop its peer."""
 
-    def __init__(self, owner: Any, *, on_signal=None, alert_status=None, session_open=lambda: True):
+    def __init__(self, owner: Any, *, on_signal=None, alert_status=None, session_open=lambda: True, confirmation_only=None, native_iv_reader=None):
         self.owner = owner
         self._alert_status = alert_status
         self._session_open = session_open
         self.adapters = {
             index: EarlyImpulseHubAdapter(
                 owner, consumer_name=f"{CONSUMER}:{index.lower()}", on_signal=on_signal,
-                session_open=session_open, impulse_lifecycle=True
+                session_open=session_open, impulse_lifecycle=True, confirmation_only=confirmation_only,
+                native_iv_reader=native_iv_reader
             )
             for index in INDICES
         }
+        self._structure_reader = None
+        if any(a._confirmation_only for a in self.adapters.values()):
+            from .early_impulse_structure import ImpulseStructureReader
+            self._structure_reader = ImpulseStructureReader()
         self._lock = RLock()
         self._desired = True
         self._configured = set()
@@ -49,8 +55,11 @@ class EarlyImpulseAutoRuntime:
                     except (RuntimeError, ValueError) as exc:
                         self._errors[index] = str(exc)
                 return
+            structure = self._structure_reader.snapshot_for(time_ns()) if self._structure_reader is not None else None
             for index, adapter in self.adapters.items():
                 try:
+                    if self._structure_reader is not None:
+                        adapter.signal_runner.set_confirmation_structure(structure)
                     if index not in self._configured:
                         other = "BANKNIFTY" if index == "NIFTY" else "NIFTY"
                         plan = _make_plan(self.owner.strategy_universe_snapshot(), {
