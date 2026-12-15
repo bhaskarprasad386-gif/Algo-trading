@@ -427,8 +427,11 @@ class EarlyImpulseHubAdapter:
                     self._breadth_shadow.reset(self._generation,self._floor_ns)
                 if self._shadow_plan_generation is not None:
                     self._shadow.advance_generation(self._generation)
-            if self._breadth_shadow is not None and key in self._breadth_shadow.identities:
-                self._breadth_shadow.observe(record)
+            if self._breadth_shadow is not None:
+                if key in self._breadth_shadow.identities:
+                    self._breadth_shadow.observe(record)
+                elif role=="future":
+                    self._breadth_shadow.observe_future(record)
             result = None
             if self._shadow_plan_generation is not None:
                 # The shadow applies its own per-leg receive-order checks.
