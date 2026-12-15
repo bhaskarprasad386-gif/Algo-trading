@@ -107,6 +107,8 @@ class EarlyImpulseHubAdapter:
         self._early_warnings = not self._confirmation_only and environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
         self._breadth_enabled = self._confirmation_only and environ.get("EARLY_IMPULSE_OPTION_BREADTH_SHADOW") == "1"
         self._breadth_shadow = None
+        self._intraday_enabled = self._confirmation_only and environ.get("EARLY_IMPULSE_INTRADAY_SHADOW") == "1"
+        self._intraday_shadow = None
         self._native_iv_reader = native_iv_reader
         self._shadow_enabled = environ.get("EARLY_IMPULSE_HISTORY_SHADOW") == "1"
         self._shadow_service = environ.get("EARLY_IMPULSE_HISTORY_SERVICE") == "1"
@@ -154,6 +156,7 @@ class EarlyImpulseHubAdapter:
         self._retire_shadow_locked()
         self._plan = None
         self._breadth_shadow = None
+        self._intraday_shadow = None
         self._identities.clear()
         self._provider_fence = None
         self._generation += 1
@@ -226,6 +229,10 @@ class EarlyImpulseHubAdapter:
         self.signal_runner.enable()
         self._identities = {d[0]: d for d in (*plan.identities, *plan.pair)}
         self._provider_fence = ProviderSessionFence(self._identities)
+        self._intraday_shadow = None
+        if self._intraday_enabled:
+            from .early_impulse_intraday_context import IntradayContext
+            self._intraday_shadow = IntradayContext()
         self._breadth_shadow = None
         if plan.breadth and plan.selection:
             from .early_impulse_option_breadth_shadow import BreadthShadow
@@ -423,10 +430,14 @@ class EarlyImpulseHubAdapter:
                 self._generation += 1
                 self._floor_ns = max(self._floor_ns, received)
                 self.signal_runner.set_consumer_generation(self._generation)
+                if self._intraday_shadow is not None:
+                    self._intraday_shadow.reset()
                 if self._breadth_shadow is not None:
                     self._breadth_shadow.reset(self._generation,self._floor_ns)
                 if self._shadow_plan_generation is not None:
                     self._shadow.advance_generation(self._generation)
+            if self._intraday_shadow is not None and role in ("spot","future"):
+                self._intraday_shadow.observe(role,record)
             if self._breadth_shadow is not None:
                 if key in self._breadth_shadow.identities:
                     self._breadth_shadow.observe(record)
@@ -561,6 +572,8 @@ class EarlyImpulseHubAdapter:
                              "rebinds_total": self._rebinds, "retirement_pending": self._owned and self._off.is_set()},
                 "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
                 "alert_callback_errors": self._alert_callback_errors,
+                "intraday_shadow": {"enabled":self._intraday_enabled,"live_alert_authority":False,
+                    "evidence":self._intraday_shadow.snapshot(time_ns()) if current and self._intraday_shadow is not None else None},
                 "option_breadth_shadow": {"enabled":self._breadth_enabled,
                     "live_alert_authority":False,
                     "evidence":self._breadth_evidence_locked(current)},
