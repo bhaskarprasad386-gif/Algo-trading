@@ -18,9 +18,9 @@ type RuntimeHealth = { performance?: WorkerPerformance; input_status: string; in
 type Live = { runtime_health?: RuntimeHealth; runner_status: string; scanner_active: boolean; market_open?: boolean; worker_heartbeat_ok?: boolean; source_heartbeat_ok?: boolean; published_at_ms?: number; served_at_ms?: number; processing_ms?: number; telegram?: TelegramStatus; symbols: IndexState[] };
 const symbols = ["NIFTY", "BANKNIFTY"];
 const patterns = [
-  ["SWING_EXHAUSTION", "Swing / exhaustion", "Sweep → force decay → failed continuation → micro-pivot"],
-  ["COMPRESSION_REVERSAL", "Impulse + compression", "Range compression → opposing control → pivot break"],
-  ["V_REVERSAL", "Immediate V reversal", "Sharp impulse → collapse in impact → opposing pressure"],
+  ["SWING_EXHAUSTION", "Swing Exhaustion", "Sweep → force decay → failed continuation → micro-pivot"],
+  ["COMPRESSION_REVERSAL", "Compression Reversal", "Range compression → opposing control → pivot break"],
+  ["V_REVERSAL", "V Reversal", "Sharp impulse → collapse in impact → opposing pressure"],
 ];
 const layerNames: Record<string, string> = { liquidity_vacuum: "Liquidity vacuum", book_resiliency: "Book resiliency", persistence: "Buyer / seller persistence", flow_toxicity: "Flow toxicity / traps", positioning: "Positioning / OI transition", cross_market: "Cross-market context", control_transfer: "Control transfer" };
 const human = (s?: string | null) => s?.replaceAll("_", " ") ?? "—";
@@ -189,9 +189,9 @@ export default function VptXPage() {
       <div className="p-3 border-b theme-border"><h2 className="font-bold flex items-center gap-2"><BellRing size={16}/> Early alerts · Both indices {(!transportHealthy || data?.market_open !== true) && <span className="text-xs theme-muted">· Last calculated</span>}</h2><p className="text-xs theme-muted">Signals change with market evidence, never a fixed timer. PRE-ARM is a warning, not entry. EARLY ENTRY is the first qualified control shift; late expansion is never a new entry. Same index + direction alerts are grouped; each pattern stays independent.</p></div>
       {alerts.length ? <div className="grid sm:grid-cols-2 gap-2 p-3">{alerts.map(({key, primary: a, members}) => <button key={key} type="button" onClick={() => setSelected(a.underlying)} className={"rounded-xl border p-3 text-left border-l-4 " + (a.status === "TRIGGERED" ? "border-emerald-500/70 bg-emerald-500/10" : "border-amber-500/60 bg-amber-500/10")}>
         <div className="flex justify-between gap-2 items-center"><b className="text-xs">{a.underlying} · {a.direction}</b><span className={"text-[10px] uppercase font-bold rounded-full border px-2 py-1 " + statusTone(a.status)}>{a.status === "TRIGGERED" ? "EARLY ENTRY" : "PRE-ARM ALERT"}</span></div>
-        <div className="mt-1 text-xs">{human(a.pattern)} · {fmtTime(a.entry_at_ms ?? a.armed_at_ms)}</div>
+        <div className="mt-2 text-sm font-bold">{a.direction === "BUY" ? "Bullish reversal" : "Bearish reversal"} · {human(a.pattern)}</div><p className="mt-1 text-xs theme-muted">{a.status === "TRIGGERED" ? "Early entry observed" : "Watch only — reversal not confirmed"} · {fmtTime(a.entry_at_ms ?? a.armed_at_ms)}</p>
         {(a.status === "TRIGGERED" ? a.entry_pressure : a.anchor?.armed_pressure) && <p className="mt-1 text-[10px] theme-muted">Observed evidence: {human((a.status === "TRIGGERED" ? a.entry_pressure : a.anchor?.armed_pressure)?.state)} · Impact decay {pct((a.status === "TRIGGERED" ? a.entry_pressure : a.anchor?.armed_pressure)?.adverse_impact_decay)}</p>}
-        {members.length > 1 && <p className="mt-1 text-[10px] theme-muted">Also: {members.slice(1).map(m => human(m.pattern) + " (" + (m.status === "TRIGGERED" ? "entry" : "pre-arm") + ")").join(" · ")}</p>}
+        {members.length > 1 && <p className="mt-1 text-[10px] theme-muted">Other qualified patterns: {members.slice(1).map(m => human(m.pattern) + " (" + (m.status === "TRIGGERED" ? "entry" : "pre-arm") + ")").join(" · ")}</p>}
         <div className="mt-3 grid grid-cols-2 gap-2 text-xs tabular-nums"><div><p className="theme-muted">Reference pivot</p><b className="text-base">{price(a.micro_pivot)}</b></div><div><p className="theme-muted">{a.status === "TRIGGERED" ? "Entry observed" : "Last futures price"}</p><b className="text-base">{price(a.status === "TRIGGERED" ? a.entry_price : a.last_price)}</b></div><div><p className="theme-muted">Invalidation</p><b>{price(a.invalidation_price)}</b></div><div><p className="theme-muted">No-chase boundary</p><b>{price(a.entry_limit)}</b></div></div>
       </button>)}</div> : <div className="px-4 py-6 text-center"><BellRing size={20} className="mx-auto theme-muted mb-2"/><p className="text-sm font-semibold">No qualified early alerts</p><p className="mt-1 text-xs theme-muted">Watching for independent pre-arm and control-shift evidence.</p></div>}
     </section>

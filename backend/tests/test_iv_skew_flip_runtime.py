@@ -1051,6 +1051,10 @@ def test_runtime_snapshot_requires_nonblank_telegram_credentials(monkeypatch):
     monkeypatch.setattr(settings, "TELEGRAM_ADMIN_CHAT_IDS", "")
     snapshot = runtime.snapshot()
     assert snapshot["telegram_alerts_enabled"] is True
+    assert snapshot["orders_enabled"] is False
+    assert snapshot["iv_source_policy"]["signal_source"] == "ANGEL_ONE_OPTION_GREEKS"
+    assert snapshot["iv_source_policy"]["model_iv_in_live_signals"] is False
+    assert snapshot["iv_source_policy"]["local_iv_fallback_enabled"] is False
     assert snapshot["telegram_configuration"]["enabled"] is True
     assert snapshot["telegram_configuration"]["configured"] is False
     assert snapshot["telegram_configured"] is False
@@ -1808,6 +1812,8 @@ def test_dashboard_iv_reports_chain_failure_and_redacts_raw_broker_error():
     runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(), broker_iv_cache=cache)
     runtime._last_error = {"BANKNIFTY_MONTHLY": "SHARED_RUNNER_UNIVERSE_MISMATCH: private context"}
     data = runtime.dashboard_health({"enabled": True, "initial_option_bootstrap_done": True})
+    assert data["iv_source_policy"]["model_iv_in_live_signals"] is False
+    assert data["iv_source_policy"]["local_iv_fallback_enabled"] is False
     assert data["chain_health"]["BANKNIFTY_MONTHLY"] == {"status": "REFRESH_FAILED", "universe_contracts": 0, "error_code": "SHARED_RUNNER_UNIVERSE_MISMATCH"}
     assert data["chain_health"]["NIFTY_WEEKLY"]["status"] == "WAITING_FOR_UNIVERSE"
     chain = data["broker_iv"]["chains"]["NIFTY_WEEKLY"]
@@ -1843,7 +1849,7 @@ def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch)
     monkeypatch.setattr(runtime, "_refresh_stream", lambda *args: None)
     monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *args: None)
     monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *args: None)
-    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *args: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *args: ({}, {}))
 
     def slow_evaluation(now, now_ns):
         wall[0] += 16_000_000_000
@@ -1916,12 +1922,19 @@ def test_roster_handover_cache_failure_does_not_restart_retired_sampler(monkeypa
     old = runtime._samplers[stream]
     feed = runtime._option_feeds[stream]
     assert old.started
+    runtime._signals[stream] = {"signals_allowed": True}
+    runtime._signals["BANKNIFTY_MONTHLY"] = {"signals_allowed": True}
+    runtime._early_entry_alerts._last_results[stream] = {"state":"EARLY_ENTRY","signals_allowed":True}
     cache.fail = True
     runtime._refresh_stream(stream, config, SpotSnapshot(110, 11_000_000_000), now)
     assert feed.start_calls == 2
     assert not old.started
     assert stream not in runtime._samplers
     assert runtime._retired_sampler_handover[stream] is old
+    assert not runtime._signals[stream]["signals_allowed"]
+    assert runtime._signals["BANKNIFTY_MONTHLY"]["signals_allowed"]
+    assert not runtime._early_entry_alerts._last_results[stream]["signals_allowed"]
+    assert stream in runtime._blocked_streams
     cache.fail = False
     runtime._refresh_stream(stream, config, SpotSnapshot(110, 12_000_000_000), now)
     assert feed.start_calls == 2
@@ -1930,6 +1943,7 @@ def test_roster_handover_cache_failure_does_not_restart_retired_sampler(monkeypa
     assert runtime._samplers[stream].started
     assert not old.started
     assert stream not in runtime._retired_sampler_handover
+    assert stream not in runtime._blocked_streams
 
 
 def test_runtime_off_retains_feeds_until_sampler_worker_quiesces():
@@ -1959,3 +1973,213 @@ def test_runtime_off_retains_feeds_until_sampler_worker_quiesces():
     assert runtime.stop()["status"] == "STOPPED"
     assert not feed.started
     assert not runtime._samplers
+
+
+def test_master_expiry_diagnostics_are_cached_but_roll_at_exchange_close(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    now = datetime(2026, 11, 26, 15, 29, tzinfo=IST)
+    rows = tuple(make_rows("BANKNIFTY", "26NOV2026", 700, 100) + make_rows("BANKNIFTY", "31DEC2026", 700, 100))
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster(rows), spot_feed=FakeSpotFeed())
+    cfg = dict(CHAIN_CONFIGS)["BANKNIFTY_MONTHLY"]
+    original = runtime_module.choose_locked_expiry
+    calls = []
+    def choose(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(runtime_module, "choose_locked_expiry", choose)
+    for _ in range(5):
+        assert runtime._master_expiry("BANKNIFTY_MONTHLY", cfg, rows, now) == "2026-11-26"
+    assert len(calls) == 1
+    assert runtime._master_expiry("BANKNIFTY_MONTHLY", cfg, rows, now.replace(minute=30)) == "2026-12-31"
+    assert len(calls) == 2
+
+
+def test_expired_authoritative_roster_cannot_keep_previous_signal_after_close(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    from types import SimpleNamespace
+    now = datetime(2026, 11, 26, 15, 30, tzinfo=IST)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+                                clock_datetime=lambda: now, clock_ns=lambda: 10_000_000_000)
+    stream = "BANKNIFTY_MONTHLY"
+    cfg = dict(CHAIN_CONFIGS)[stream]
+    runtime._rows_by_stream[stream] = ()
+    runtime._signals[stream] = {"signals_allowed":True}
+    runtime._early_move[stream] = {"signals_allowed":True}
+    runtime._early_entry_alerts._last_results[stream] = {"state":"EARLY_ENTRY","signals_allowed":True,"accepted_alerts":[{"event_id":1}]}
+    monkeypatch.setattr(runtime_module, "resolve_shared_option_universe", lambda *args, **kw: SimpleNamespace(expiry="2026-11-26"))
+    runtime._refresh_stream(stream,cfg,SpotSnapshot(700,9_000_000_000),now,
+        shared_snapshot={"enabled":True,"initial_option_bootstrap_done":True,"option_descriptors":()})
+    assert runtime._last_error[stream] == "SHARED_RUNNER_EXPIRY_ROLLOVER_PENDING"
+    assert not runtime._signals[stream]["signals_allowed"]
+    assert not runtime._early_move[stream]["signals_allowed"]
+    assert not runtime._early_entry_alerts._last_results[stream]["signals_allowed"]
+
+
+@pytest.mark.parametrize("stream_id,index,atm", [
+    ("NIFTY_WEEKLY", "NIFTY", 100.0),
+    ("BANKNIFTY_MONTHLY", "BANKNIFTY", 200.0),
+])
+def test_runtime_iv_flip_keeps_confirmed_side_across_neutral_observations(stream_id,index,atm):
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    now_ns = 10_000_000_000
+    expiry = "2026-11-24"
+    class Feed:
+        diff = 0.0
+        def latest_quotes(self):
+            return (
+                OptionQuote(index, expiry, atm, "CE", now_ns, 100, token="ce",
+                            broker_iv=.20+self.diff/100, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+                OptionQuote(index, expiry, atm, "PE", now_ns, 100, token="pe",
+                            broker_iv=.20, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+            )
+    class Cache:
+        def enrich_available(self, stream, quotes, now_ns=None):
+            return tuple(quotes)
+    class Sampler:
+        def oi_reference(self, token, lookback_seconds=300):
+            return None
+    feed = Feed()
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now, broker_iv_cache=Cache())
+    runtime._option_feeds[stream_id] = feed
+    runtime._samplers[stream_id] = Sampler()
+    config = next(config for stream, config in CHAIN_CONFIGS if stream == stream_id)
+    statuses = []
+    directions = []
+    for diff in (-.30, -.10, .05, .25, .30, .10, -.05, -.25):
+        feed.diff = diff
+        assert runtime._evaluate_symbol(stream_id, config, now, now_ns)
+        flip = runtime._signals[stream_id]["strategies"][1]
+        statuses.append(flip["status"])
+        directions.append(flip["direction"])
+    assert statuses == ["NEUTRAL","NEUTRAL","NEUTRAL","SIGNAL","NEUTRAL","NEUTRAL","NEUTRAL","SIGNAL"]
+    assert directions[3] == "BULLISH" and directions[-1] == "BEARISH"
+
+
+@pytest.mark.parametrize("missing_side,foreign_quote,should_evaluate", [
+    ("outer", False, True),
+    ("atm", False, False),
+    ("outer", True, False),
+])
+def test_banknifty_partial_outer_leg_does_not_block_pair_local_alerts(
+    missing_side, foreign_quote, should_evaluate,
+):
+    from types import SimpleNamespace
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=IST)
+    now_ns = int(now.timestamp()) * 10**9
+    expiry = "2026-12-29"
+    atm = 64600.0
+    contracts = tuple(SimpleNamespace(token=f"{strike}-{side}", expiry=expiry,
+                                      strike=strike, option_type=side)
+                      for strike in range(64100, 65200, 100) for side in ("CE","PE"))
+    universe = SimpleNamespace(underlying="BANKNIFTY", expiry_type="MONTHLY",
+                               expiry=expiry, atm_strike=atm, strike_step=100.0,
+                               contracts=contracts)
+    # A 30-second-old observation must remain available; only identity matters.
+    all_quotes = tuple(OptionQuote("BANKNIFTY", expiry, c.strike, c.option_type,
+                                  now_ns-30*10**9, 100, token=c.token)
+                       for c in contracts)
+    missing = 64100 if missing_side == "outer" else atm
+    quotes = tuple(q for q in all_quotes if not (q.strike == missing and q.option_type == "PE"))
+    if foreign_quote:
+        quotes = (replace(quotes[0], token="WRONG"), *quotes[1:])
+    feed = SimpleNamespace(resolved_universe=lambda: universe,
+        latest_quotes=lambda: quotes, snapshot=lambda **kw: {
+            "status":"LAST_KNOWN", "expected_contracts":22, "available_contracts":21})
+    sampler = SimpleNamespace(configured_expiry=expiry,
+        snapshot=lambda: {"status":"LIVE", "live_samples": all_quotes})
+    class Alerts:
+        def __init__(self):
+            self.calls = []
+        def evaluate(self, **kw):
+            self.calls.append(kw)
+        def watch(self, *args):
+            pass
+    spot_feed = FakeSpotFeed()
+    spot_feed.prices["BANKNIFTY"] = SpotSnapshot(atm, now_ns)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=spot_feed,
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now)
+    runtime._option_feeds["BANKNIFTY_MONTHLY"] = feed
+    runtime._samplers["BANKNIFTY_MONTHLY"] = sampler
+    alerts = Alerts()
+    runtime._early_entry_alerts = alerts
+    runtime._evaluate_early_move(now_ns)
+    view = runtime._early_move["BANKNIFTY_MONTHLY"]
+    assert view["baseline_status"] == "WAITING_FOR_COMPLETE_OPTION_UNIVERSE"
+    assert view["signals_allowed"] is False
+    assert view["partial_native_alerts_evaluated"] is should_evaluate
+    assert len(alerts.calls) == int(should_evaluate)
+    if should_evaluate:
+        assert alerts.calls[0]["underlying"] == "BANKNIFTY"
+        samples = alerts.calls[0]["sampler_snapshot"]["live_samples"]
+        assert len(samples) == 21 and all(q.token != "64100-PE" for q in samples)
+
+
+def test_expedited_wakeup_coalesces_current_owners_and_rejects_retired_sampler():
+    runtime=IVSkewFlipRuntime(instrument_master=FakeMaster([]),spot_feed=FakeSpotFeed())
+    runtime._started=True
+    owner,retired,other=object(),object(),object()
+    runtime._samplers={"NIFTY_WEEKLY":owner,"BANKNIFTY_MONTHLY":other}
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",retired)
+    assert not runtime._alert_wakeup.is_set()
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    runtime._request_alert_wakeup("BANKNIFTY_MONTHLY",other)
+    assert runtime._alert_wakeup.is_set()
+    assert runtime._take_alert_wakeups()=={"NIFTY_WEEKLY":owner,"BANKNIFTY_MONTHLY":other}
+    assert not runtime._alert_wakeup.is_set()
+    runtime._stop.set()
+    runtime._request_alert_wakeup("NIFTY_WEEKLY",owner)
+    assert not runtime._alert_wakeup.is_set()
+
+
+def test_future_trigger_uses_accepted_reference_changes_without_option_sampler_update():
+    from types import SimpleNamespace
+    from dataclasses import replace
+    from app.market_data.contracts import MarketDataRecord, InstrumentType, InstrumentKey
+    now = 1_800_000_000_000_000_000
+    nifty = MarketDataRecord(InstrumentKey("NFO","NFO","101"),"NIFTYFUT",
+        InstrumentType.FUTURE, now-90_000_000_000, exchange_timestamp_ns=now-90_000_000_000,
+        underlying="NIFTY",expiry="2026-12-29",ltp=25000.,volume=100,bid=24999.,ask=25000.,bid_qty=50.,ask_qty=30.)
+    bank = replace(nifty,instrument=InstrumentKey("NFO","NFO","102"),
+                   symbol="BANKNIFTYFUT",underlying="BANKNIFTY")
+    captured = [(nifty,bank),False]
+    class State:
+        def try_export_latest(self, keys):
+            assert set(keys)=={"NFO:NFO:101","NFO:NFO:102"}
+            return tuple(captured)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]),spot_feed=FakeSpotFeed())
+    runtime.shared_runner=SimpleNamespace(state=State())
+    runtime._started=True
+    runtime._future_contracts=(SimpleNamespace(token="101",underlying="NIFTY"),
+                               SimpleNamespace(token="102",underlying="BANKNIFTY"))
+    n,b=object(),object()
+    runtime._samplers={"NIFTY_WEEKLY":n,"BANKNIFTY_MONTHLY":b}
+    baseline=runtime._future_probe_markers()
+    assert not runtime._queue_future_changes(baseline,baseline)
+    # Same exchange timestamp: actual book/volume change is a new hint.
+    captured[0]=(replace(nifty,volume=110,ask_qty=20.),bank)
+    latest=runtime._future_probe_markers()
+    assert runtime._queue_future_changes(baseline,latest)
+    assert runtime._take_alert_wakeups()=={"NIFTY_WEEKLY":n}
+    captured[1]=True
+    assert runtime._future_probe_markers() is None
+    assert not runtime._queue_future_changes(latest,None)
+    runtime._stop.set()
+    runtime._queue_future_changes(baseline,latest)
+    assert runtime._take_alert_wakeups()=={}
+
+
+def test_future_trigger_does_not_replay_regressed_or_rotated_marker():
+    runtime=IVSkewFlipRuntime(instrument_master=FakeMaster([]),spot_feed=FakeSpotFeed())
+    runtime._started=True
+    runtime._samplers={"NIFTY_WEEKLY":object()}
+    baseline={"NIFTY":("NFO:NFO:101","2026-12-29",100,1)}
+    assert not runtime._queue_future_changes(baseline,{"NIFTY":("NFO:NFO:101","2026-12-29",99,2)})
+    assert not runtime._queue_future_changes(baseline,{"NIFTY":("NFO:NFO:102","2027-01-26",101,2)})
+    assert not runtime._alert_wakeup.is_set()

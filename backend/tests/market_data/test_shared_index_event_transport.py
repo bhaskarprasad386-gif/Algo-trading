@@ -1191,3 +1191,72 @@ def test_keyed_orphaned_claim_is_counted_and_only_retired_after_worker_exit():
     finally:
         release.set()
         assert transport.stop(timeout=1)
+
+
+def test_keyed_idle_workers_wait_for_events_and_retirement_without_polling(monkeypatch):
+    from threading import Event, Lock
+    from app.market_data.shared_index_event_transport import LANES
+
+    transport = SharedIndexEventTransport(lambda _: True, keyed_dispatch=True,
+                                          partitions_per_lane=2)
+    entered = {lane: Event() for lane in LANES}
+    waits = {lane: [] for lane in LANES}
+    lock = Lock()
+    for lane in LANES:
+        condition = transport._queues[lane][0]._condition
+        original = condition.wait
+        def observe(timeout=None, *, lane=lane, original=original):
+            with lock:
+                waits[lane].append(timeout)
+                if len(waits[lane]) >= 2:
+                    entered[lane].set()
+            return original(timeout)
+        monkeypatch.setattr(condition, "wait", observe)
+    transport.start()
+    try:
+        assert all(event.wait(2) for event in entered.values())
+        assert transport.snapshot()["worker_wait_policy"] == "EVENT_DRIVEN_KEYED"
+        with lock:
+            assert all(all(value is None for value in calls) for calls in waits.values())
+        assert transport.stop(timeout=2)
+        assert transport.snapshot()["total_worker_count"] == 0
+        # Reused queues receive a new stop event on restart.
+        transport.start()
+        assert transport.stop(timeout=2)
+    finally:
+        transport.stop(timeout=2)
+
+
+def test_transport_diagnostic_materialization_does_not_hold_ingress_lock(monkeypatch):
+    from threading import Event, Thread
+    from app.market_data.provider_sequence_tracker import ProviderSequenceTracker
+    entered, release, admitted = Event(), Event(), Event()
+    transport = SharedIndexEventTransport(lambda _: True, keyed_dispatch=True, partitions_per_lane=1)
+    original = ProviderSequenceTracker._detach_snapshot
+    def block(captured):
+        entered.set()
+        assert release.wait(5)
+        return original(captured)
+    monkeypatch.setattr(ProviderSequenceTracker, "_detach_snapshot", staticmethod(block))
+    snapshots = []
+    transport.start()
+    reader = Thread(target=lambda: snapshots.append(transport.snapshot()))
+    writer = Thread(target=lambda: (transport.enqueue(_record("f", InstrumentType.FUTURE, 1)), admitted.set()))
+    try:
+        reader.start()
+        assert entered.wait(2)
+        writer.start()
+        assert admitted.wait(2), "diagnostic formatting blocked ingress"
+        release.set()
+        reader.join(3)
+        writer.join(3)
+        assert not reader.is_alive() and not writer.is_alive()
+        assert snapshots[0]["provider_sequence_integrity"]["observations"] == 0
+        assert snapshots[0]["lanes"]["futures"]["accepted"] == 0
+        assert transport.snapshot()["lanes"]["futures"]["accepted"] == 1
+    finally:
+        release.set()
+        reader.join(3)
+        if writer.ident is not None:
+            writer.join(3)
+        assert transport.stop(timeout=3)

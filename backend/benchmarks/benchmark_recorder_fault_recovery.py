@@ -134,10 +134,9 @@ def run(cycles=8, normal_per_cycle=2000, hog_workers=2, *, segmented=False):
                 cpu_measurements.append(measure)
             for name, heavy in (("fast", False), ("cpu-heavy", True)):
                 ready, counter, pauses = ctx.Event(), ctx.Value("q", 0), ctx.Value("q", 0)
-                stats = ctx.Array("q", 4)
                 child = ctx.Process(target=_external_worker, args=(
                     db, mailbox, str(checkpoint_dir), name, ready, stop, counter, heavy,
-                    .15, pauses, .10, stats))
+                    .15, pauses))
                 child.start()
                 consumers.append(child)
                 progress.append(counter)

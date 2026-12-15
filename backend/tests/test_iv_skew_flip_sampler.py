@@ -1,4 +1,6 @@
 from datetime import datetime
+
+import pytest
 from zoneinfo import ZoneInfo
 
 from app.scanner.iv_skew_flip.engine import OptionQuote, ScannerConfig, black_scholes_price
@@ -1535,3 +1537,156 @@ def test_retired_pending_history_retry_cannot_advance_new_live_cursor(monkeypatc
     assert not current._last_source_timestamp
     assert not current._latest
     assert current.history_snapshot("reused") == ()
+
+
+@pytest.mark.parametrize("selected_roster", [False, True])
+def test_rest_captures_are_display_only_and_cannot_poison_exchange_cursor(selected_roster):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[IVOptionObservation.__table__])
+    Session = sessionmaker(bind=engine)
+    now_ns = 1_800_000_000_000_000_000
+    expiry = "2026-11-12"
+    def row(token, stamp, kind, capture, source="ANGEL_ONE", iv=12.0, oi_stamp=None):
+        return IVOptionObservation(token=token, underlying="NIFTY", expiry=expiry,
+            strike=21950, option_type="CE", source_timestamp_ns=stamp,
+            spot_timestamp_ns=stamp, spot_price=21950, sampled_at_ns=stamp,
+            iv=iv, iv_source=source, iv_timestamp_ns=capture, oi=1000,
+            oi_timestamp_ns=oi_stamp, observation_kind=kind)
+    with Session() as db:
+        db.add_all([
+            row("ce", now_ns-20, "WS_QUOTE", now_ns-30, oi_stamp=now_ns-20),
+            row("ce", now_ns-5, "REST_SNAPSHOT", now_ns-5),
+            row("legacy", now_ns-4, "WS_QUOTE", now_ns-4),
+            row("missing", now_ns-9, "WS_QUOTE", None),
+            row("invalid", now_ns-9, "WS_QUOTE", now_ns-10, iv=501.0),
+            row("future", now_ns-9, "WS_QUOTE", now_ns+1),
+            row("model", now_ns-9, "WS_QUOTE", now_ns-10, source="LOCAL_MODEL"),
+        ])
+        db.commit()
+        # Simulate ambiguous pre-migration REST provenance (NULL kind).
+        db.execute(text("UPDATE iv_option_observations SET observation_kind=NULL WHERE token='legacy'"))
+        db.commit()
+    source = QuoteSource()
+    if selected_roster:
+        from types import SimpleNamespace
+        source._universe = SimpleNamespace(expiry=expiry, contracts=tuple(
+            SimpleNamespace(token=token, strike=21950, option_type="CE")
+            for token in ("ce", "legacy", "missing", "invalid", "future", "model")))
+    sampler = IVOneSecondSampler(quote_source=source, spot_provider=lambda: None,
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        history_session_factory=Session, clock_ns=lambda: now_ns)
+    assert sampler._restore_history(now_ns) == 5
+    assert sampler._last_display["ce"].source_timestamp_ns == now_ns-5
+    assert sampler._last_source_timestamp["ce"] == now_ns-20
+    assert "legacy" not in sampler._last_source_timestamp
+    assert sampler.history_snapshot("legacy") == ()
+    assert [item.source_timestamp_ns for item in sampler.history_snapshot("ce")] == [now_ns-20]
+    for token in ("missing", "invalid", "future", "model"):
+        item = sampler.history_snapshot(token)[0]
+        assert item.iv is item.iv_timestamp_ns is item.iv_input is item.iv_source is None
+    source.quotes = (OptionQuote("NIFTY", expiry, 21950, "CE", now_ns-10,
+        100.0, 99.0, 101.0, 1200, 20, "ce", oi_timestamp_ns=now_ns-10,
+        broker_iv=.13, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns-3),)
+    result = sampler.sample_once(now_ns=now_ns, spot=SpotSnapshot(21950, now_ns),
+        now=datetime(2026,11,6,10,0,tzinfo=ZoneInfo("Asia/Kolkata")))
+    assert result["live_samples"][0].source_timestamp_ns == now_ns-10
+    assert result["live_samples"][0].iv == 13.0
+    engine.dispose()
+
+
+def test_projection_commit_before_lost_ack_survives_sampler_recreation(tmp_path, monkeypatch):
+    """Real file-backed SQL transaction; no claim of a killed OS process."""
+    from threading import Event
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    url = "sqlite:///" + str(tmp_path / "iv-history.sqlite3")
+    engine = create_engine(url)
+    Base.metadata.create_all(bind=engine, tables=[IVOptionObservation.__table__])
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamps = (now_ns - 2_000_000_000, now_ns - 1_000_000_000, now_ns)
+    quotes = tuple(
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", stamp,
+                    100.0 + i, 99.5 + i, 100.5 + i, 12000 + i,
+                    100 + i, "recreated-projection-ce", oi_timestamp_ns=stamp)
+        for i, stamp in enumerate(stamps)
+    )
+
+    def build(db_engine, acknowledge):
+        session_factory = sessionmaker(bind=db_engine, autoflush=False)
+        source = QuoteSource()
+        source.quotes = quotes[-1:]
+        receipt = Event()
+        source.projection_batch = lambda: (receipt, quotes)
+        source.acknowledge_projection = lambda identity: acknowledge(identity, receipt, session_factory)
+        sampler = IVOneSecondSampler(
+            quote_source=source, spot_provider=lambda: SpotSnapshot(21950, now_ns),
+            config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+            clock_ns=lambda: now_ns, clock_datetime=lambda: now,
+            history_session_factory=session_factory,
+        )
+        monkeypatch.setattr(sampler, "_prune_durable_history", lambda _now: None)
+        return sampler, receipt, session_factory
+
+    def lost_ack(identity, receipt, session_factory):
+        assert identity is receipt
+        with session_factory() as db:
+            assert db.query(IVOptionObservation).count() == 3
+        raise OSError("injected loss after SQL commit, before ACK")
+
+    def acknowledged(identity, receipt, session_factory):
+        assert identity is receipt
+        with session_factory() as db:
+            assert db.query(IVOptionObservation).count() == 3
+        receipt.set()
+
+    try:
+        first, receipt, Session = build(engine, lost_ack)
+        first.sample_once()
+        assert not receipt.is_set()
+        with Session() as db:
+            assert db.query(IVOptionObservation).count() == 3
+    finally:
+        engine.dispose()
+
+    # Discard all sampler state and reopen the durable history database.
+    engine = create_engine(url)
+    try:
+        second, receipt, Session = build(engine, acknowledged)
+        second.sample_once()
+        assert receipt.is_set()
+        with Session() as db:
+            rows = db.query(IVOptionObservation).order_by(IVOptionObservation.source_timestamp_ns).all()
+            assert [r.source_timestamp_ns for r in rows] == list(stamps)
+            assert [r.ltp for r in rows] == [100.0, 101.0, 102.0]
+    finally:
+        engine.dispose()
+
+
+def test_signal_change_notification_ignores_resample_clock_and_detects_native_updates():
+    from dataclasses import replace
+    source=QuoteSource()
+    sampler=_sampler(source,lambda:100)
+    calls=[]
+    sampler._on_signal_change=lambda owner:calls.append(owner)
+    row=OptionMetricSample(token="ce",underlying="NIFTY",expiry="2026-11-12",
+        strike=21950,option_type="CE",sampled_at_ns=100,source_timestamp_ns=90,
+        spot_timestamp_ns=80,spot_price=21950,oi=100,mark=10,ltp=10,iv=12,
+        iv_input="BROKER_NATIVE",bid=9,ask=11,volume=10,
+        oi_timestamp_ns=90,iv_source="ANGEL_ONE",iv_timestamp_ns=90)
+    sampler._latest={"ce":row}
+    sampler._notify_signal_change()
+    sampler._latest={"ce":replace(row,sampled_at_ns=101)}
+    sampler._notify_signal_change()
+    assert calls==[sampler]
+    sampler._latest={"ce":replace(row,iv_timestamp_ns=99)}
+    sampler._notify_signal_change()
+    assert calls==[sampler,sampler]

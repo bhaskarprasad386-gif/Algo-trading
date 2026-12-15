@@ -153,6 +153,18 @@ class IntegrityProbeTests(unittest.TestCase):
         del recorder["status_age_seconds"]
         self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
 
+    def test_ipc_watchdog_liveness_and_capacity_gate_observation(self):
+        data = isolated_payload()
+        recorder = data["shared_runner"]["observation_journal"]["recorder"]
+        recorder["ipc_deadline_watchdog_alive"] = False
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+        recorder["ipc_deadline_watchdog_alive"] = True
+        recorder["ipc_pending"] = recorder["ipc_capacity"]
+        recorder["ipc_in_flight"] = 1
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+        recorder["ipc_pending"] -= 1
+        self.assertTrue(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+
     def test_ipc_fault_delta_and_generation_change_gate_observation(self):
         rows = [sample(i, isolated_payload(i)) for i in range(61)]
         self.assertTrue(summary(rows)["observation_complete"])
@@ -170,6 +182,7 @@ class IntegrityProbeTests(unittest.TestCase):
         report = summary(rows)
         self.assertFalse(report["observation_complete"])
         self.assertIn("journal.ipc.ipc_uncertain", report["missing_counter_samples"])
+
 
     def test_actual_schema_and_allowlist(self):
         evidence = probe.extract(payload())
@@ -231,6 +244,307 @@ class IntegrityProbeTests(unittest.TestCase):
                     "NO_FEED_PROGRESS", "BANKNIFTY_MONTHLY_NO_PROJECTION_PROGRESS"):
             self.assertIn(key, report["failed_checks"])
 
+    def test_aggregate_progress_cannot_mask_individual_socket_or_lane_stall(self):
+        rows = [sample(i) for i in range(61)]
+        for row in rows:
+            snap = row["snapshot"]
+            snap["callbacks"]["3:1"]["counters"]["processed_batches"] = 0
+            snap["lanes"]["futures"]["counters"]["accepted"] = 0
+            snap["lanes"]["futures"]["counters"]["processed"] = 0
+        report = summary(rows)
+        self.assertGreater(report["counter_deltas"]["feed.ticks_received"], 0)
+        self.assertFalse(report["observation_complete"])
+        self.assertEqual(report["failed_checks"]["INDEPENDENT_PIPELINE_NO_PROGRESS"], 3)
+        self.assertCountEqual(report["independent_progress_missing"], [
+            "callback.3:1.processed_batches", "lane.futures.accepted", "lane.futures.processed"])
+        self.assertGreater(report["independent_progress_deltas"]["callback.3:0.processed_batches"], 0)
+
+    def test_durable_ack_or_sqlite_stall_fails_evidence_even_with_live_feed(self):
+        for section, key, expected in (
+                ("state_counters", "durable_admitted_ticks", "state.durable_admitted_ticks"),
+                ("journal", "append_ack_count", "journal.append_ack_count"),
+                ("journal", "sqlite_committed", "journal.sqlite_committed")):
+            with self.subTest(key=key):
+                rows = [sample(i) for i in range(61)]
+                for row in rows:
+                    snap = row["snapshot"]
+                    target = snap[section] if section == "state_counters" else snap[section]["counters"]
+                    target[key] = 0
+                report = summary(rows)
+                self.assertFalse(report["observation_complete"])
+                self.assertEqual(report["independent_progress_missing"], [expected])
+
+    def test_window_progress_does_not_require_every_sample_or_equal_stage_counts(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            # A temporarily quiet group is acceptable if it makes progress
+            # across the full observation window without integrity faults.
+            row["snapshot"]["callbacks"]["3:2"]["counters"]["processed_batches"] = int(i >= 30)
+        report = summary(rows)
+        self.assertTrue(report["observation_complete"], report["failed_checks"])
+        self.assertEqual(report["independent_progress_missing"], [])
+        self.assertEqual(report["independent_progress_deltas"]["callback.3:2.processed_batches"], 1)
+
+    def test_resource_reader_numeric_allowlist_and_process_identity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            proc = root / "proc"
+            proc.mkdir()
+            process = proc / "42"
+            process.mkdir()
+            # Fields 3 onward, including a process name with a parenthesis.
+            tail = ["0"] * 22
+            tail[0], tail[11], tail[12] = "S", "40", "10"
+            tail[17], tail[19], tail[21] = "4", "123", "5"
+            (process / "stat").write_text("42 (private process) name) " + " ".join(tail))
+            (proc / "meminfo").write_text(
+                "MemTotal: 4096 kB\nMemAvailable: 2048 kB\nSwapTotal: 1024 kB\nSwapFree: 512 kB\n")
+            cgroups = root / "cgroups"
+            service = cgroups / probe.SERVICE
+            service.mkdir(parents=True)
+            (service / "cpu.stat").write_text("usage_usec 200\nthrottled_usec 10\n")
+            (service / "memory.events").write_text("oom_kill 0\n")
+            (service / "memory.current").write_text("4096")
+            (service / "io.stat").write_text("8:0 rbytes=10 wbytes=20\n8:1 rbytes=30 wbytes=40\n")
+            data = probe.read_resources(42, proc=proc, cgroups=cgroups, filesystem=root)
+            self.assertEqual(data["process_start_ticks"], 123)
+            self.assertEqual(data["process_cpu_ticks"], 50)
+            self.assertEqual(data["process_threads"], 4)
+            self.assertEqual(data["host_memory_available_bytes"], 2048 * 1024)
+            self.assertEqual(data["services"][probe.SERVICE]["io_write_bytes"], 60)
+            self.assertIsNone(data["services"]["algo-analytics.service"])
+            self.assertNotIn("private process", json.dumps(data))
+
+    @staticmethod
+    def resource_sample(index):
+        return {
+            "process_start_ticks": 123, "process_cpu_ticks": 100 + index * 750,
+            "clock_ticks_per_second": 100, "process_threads": 8,
+            "process_rss_bytes": 1000 + index, "host_memory_total_bytes": 4000,
+            "host_memory_available_bytes": 3000, "host_swap_total_bytes": 2000,
+            "host_swap_free_bytes": 1500, "disk_total_bytes": 100000,
+            "disk_available_bytes": 70000 - index,
+            "services": {probe.SERVICE: {
+                "cpu_usage_usec": index * 1000, "cpu_throttled_usec": index * 2,
+                "memory_bytes": 1000 + index, "oom_kills": 0,
+                "io_read_bytes": index * 10, "io_write_bytes": index * 20}},
+        }
+
+    def test_resource_summary_reports_cpu_api_and_service_deltas(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            row["resources"] = self.resource_sample(i)
+            row["api_duration_ms"] = 10 + i
+        report = summary(rows)
+        self.assertTrue(report["observation_complete"], report["failed_checks"])
+        resources = report["resource_evidence"]
+        self.assertTrue(resources["complete"])
+        self.assertEqual(resources["process_cpu_percent_one_core"], {"min": 50.0, "max": 50.0})
+        self.assertEqual(resources["api_duration_ms"], {"min": 10, "max": 70})
+        self.assertEqual(resources["services"][probe.SERVICE]["counter_deltas"]["io_write_bytes"], 1200)
+        self.assertEqual(resources["services"]["algo-analytics.service"]["samples"], 0)
+        self.assertIsNone(resources["services"]["algo-analytics.service"]["counter_deltas"]["oom_kills"])
+
+    def test_resource_missing_sample_or_process_replacement_fails_evidence(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            row["resources"] = self.resource_sample(i)
+            row["api_duration_ms"] = 10
+        rows[20]["resources"] = None
+        report = summary(rows)
+        self.assertIn("RESOURCE_EVIDENCE_INCOMPLETE", report["failed_checks"])
+        rows[20]["resources"] = self.resource_sample(20)
+        rows[30]["resources"]["process_start_ticks"] = 124
+        report = summary(rows)
+        self.assertIn("RESOURCE_EVIDENCE_INCOMPLETE", report["failed_checks"])
+        self.assertTrue(report["resource_evidence"]["process_identity_changed"])
+
+    def test_storage_means_use_window_deltas_and_exclude_cached_spool_samples(self):
+        rows = []
+        for i in range(61):
+            data = payload(i)
+            journal = data["shared_runner"]["observation_journal"]
+            recorder = journal["recorder"]
+            recorder.update({
+                "append_ack_count": 100 + i * 10,
+                "append_ack_total_ns": 500_000_000 + i * 20_000_000,
+                "append_fsync_count": 20 + i * 2,
+                "append_fsync_total_ns": 200_000_000 + i * 8_000_000,
+                "spool_snapshot_consistent": True,
+                "spool": {"fsync_count": 20 + i * 2, "fsync_total_ns": 100_000_000 + i * 4_000_000,
+                          "fsync_max_ns": 9_000_000, "path": "private-spool-path"},
+            })
+            journal["consumer_checkpoints"] = {"metrics": {"save_noops": i, "save_writes": i * 2}}
+            rows.append(sample(i, data))
+        report = summary(rows)
+        storage = report["storage_evidence"]
+        self.assertTrue(report["observation_complete"], report["failed_checks"])
+        self.assertEqual(storage["recorder_window_mean_ms"]["append_ack_per_record"], 2.0)
+        self.assertEqual(storage["recorder_window_mean_ms"]["append_batch_elapsed"], 4.0)
+        self.assertEqual(storage["spool_phase_evidence"]["fsync"]["window_mean_ms"], 2.0)
+        self.assertEqual(storage["spool_phase_evidence"]["fsync"]["sampled_lifetime_max_ns"], 9_000_000)
+        self.assertEqual(storage["checkpoint_store_counter_deltas"]["save_noops"], 60)
+        self.assertNotIn("private-spool-path", json.dumps(rows))
+        rows[20]["snapshot"]["journal"]["spool_snapshot_consistent"] = False
+        rows[20]["snapshot"]["journal"]["spool_phases"] = {}
+        storage = summary(rows)["storage_evidence"]
+        self.assertEqual(storage["spool_consistent_samples"], 60)
+        self.assertIsNone(storage["spool_phase_evidence"]["fsync"]["window_mean_ms"])
+        self.assertEqual(storage["spool_phase_evidence"]["fsync"]["samples_present"], 60)
+
+    def test_ack_timeout_and_late_durable_commit_are_not_clean_integrity(self):
+        rows = [sample(i) for i in range(61)]
+        counters = rows[-1]["snapshot"]["journal"]["counters"]
+        counters["append_ack_timeout_count"] = 1
+        counters["append_late_durable_count"] = 2
+        report = summary(rows)
+        self.assertFalse(report["observation_complete"])
+        self.assertEqual(report["integrity_counter_increases"]["journal.append_ack_timeout_count"], 1)
+        self.assertEqual(report["integrity_counter_increases"]["journal.append_late_durable_count"], 2)
+
+    def test_optional_storage_counter_reset_is_not_reported_as_a_valid_delta(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            row["snapshot"]["journal"]["checkpoint_metrics"]["save_writes"] = i
+        rows[30]["snapshot"]["journal"]["checkpoint_metrics"]["save_writes"] = 0
+        result = summary(rows)["storage_evidence"]
+        self.assertIsNone(result["checkpoint_store_counter_deltas"]["save_writes"])
+
+    def test_iv_telegram_ready_without_new_attempt_is_not_delivery_failure(self):
+        rows = []
+        for i in range(61):
+            data = payload(i)
+            runtime = data["runtime"]
+            runtime["telegram_alerts_enabled"] = True
+            runtime["telegram_configured"] = True
+            runtime["telegram_delivery"] = {
+                "status": "SENT", "worker_alive": True,
+                "supported_underlyings": ["NIFTY", "BANKNIFTY"],
+                "by_underlying": {"NIFTY": {"status": "SENT",
+                    "last_attempt_ns": (START_MS - 1000) * 1_000_000,
+                    "event_id": "private-event", "last_error": "private-error"}},
+                "chat_id": "private-recipient",
+            }
+            rows.append(sample(i, data))
+        report = summary(rows)
+        self.assertTrue(report["observation_complete"], report["failed_checks"])
+        telegram = report["iv_telegram_evidence"]
+        self.assertTrue(telegram["readiness_complete"])
+        self.assertEqual(telegram["by_underlying"]["NIFTY"]["delivery_evidence"],
+                         "NO_NEW_ATTEMPT_OBSERVED")
+        self.assertEqual(telegram["by_underlying"]["BANKNIFTY"]["sampled_distinct_attempts"], 0)
+        for secret in ("private-event", "private-error", "private-recipient"):
+            self.assertNotIn(secret, json.dumps(rows))
+
+    def test_iv_telegram_window_deduplicates_attempts_and_rejects_future_timestamps(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            telegram = row["snapshot"]["telegram"]
+            telegram["by_underlying"]["NIFTY"] = {
+                "status": "SENT", "last_attempt_ns": (START_MS + 15_000) * 1_000_000}
+            telegram["by_underlying"]["BANKNIFTY"] = {
+                "status": "RETRY", "last_attempt_ns": (START_MS + 30_000) * 1_000_000}
+        rows[30]["snapshot"]["telegram"]["by_underlying"]["BANKNIFTY"] = {
+            "status": "SENT", "last_attempt_ns": (START_MS + 999_999) * 1_000_000}
+        result = summary(rows)["iv_telegram_evidence"]
+        self.assertFalse(result["readiness_complete"])
+        self.assertEqual(result["by_underlying"]["NIFTY"]["sampled_outcomes"], {"SENT": 1})
+        self.assertEqual(result["by_underlying"]["BANKNIFTY"]["sampled_outcomes"], {"RETRY": 1})
+        self.assertEqual(result["by_underlying"]["BANKNIFTY"]["delivery_evidence"], "ATTEMPT_OBSERVED")
+
+    def test_iv_telegram_conflicting_sampled_attempt_is_not_counted_as_sent(self):
+        rows = [sample(i) for i in range(61)]
+        stamp = (START_MS + 15_000) * 1_000_000
+        rows[1]["snapshot"]["telegram"]["by_underlying"]["NIFTY"] = {
+            "status": "SENT", "last_attempt_ns": stamp}
+        rows[2]["snapshot"]["telegram"]["by_underlying"]["NIFTY"] = {
+            "status": "UNCERTAIN", "last_attempt_ns": stamp}
+        result = summary(rows)["iv_telegram_evidence"]["by_underlying"]["NIFTY"]
+        self.assertEqual(result["conflicting_attempts"], 1)
+        self.assertEqual(result["sampled_outcomes"], {})
+        self.assertEqual(result["delivery_evidence"], "ATTEMPT_OBSERVED")
+
+    def test_independent_scanner_reports_per_symbol_and_telegram_deltas(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            name = tuple(probe.SCANNER_PATHS)[i % 3]
+            data = {"runner_status": "AUTO ON", "scanner_active": True,
+                    "order_routing_enabled": False, "owns_broker_websocket": False,
+                    "generation": "private-generation", "worker_instance": "private-instance",
+                    "processing_ms": 4.5, "symbols": [
+                        {"underlying": "NIFTY", "evaluations": i * 2, "status": "CALCULATED",
+                         "price": 123.45},
+                        {"underlying": "BANKNIFTY", "evaluations": i, "status": "CALCULATED"}],
+                    "telegram": {"status": "READY", "configured": True, "sent": i,
+                                 "pending": 0, "chat_id": "private-recipient"}}
+            if name == "EARLY_IMPULSE_PRO":
+                data = {"status": "FEED_OBSERVED", "scanner_active": True,
+                        "order_routing_enabled": False, "feed_epoch": 1,
+                        "runner": {"evaluations": i, "aligned_evaluations": i}}
+            row["scanner_observation"] = {"name": name, "error": None,
+                                          "snapshot": probe.extract_scanner(name, data)}
+        evidence = summary(rows)["independent_scanner_evidence"]
+        self.assertEqual(evidence["VPT_X"]["successful_samples"], 20)
+        self.assertEqual(evidence["VPT_X"]["evaluation_deltas_by_symbol"]["NIFTY"], 114)
+        self.assertEqual(evidence["POSITIONING"]["telegram_counter_deltas"]["sent"], 57)
+        self.assertIsNone(evidence["EARLY_IMPULSE_PRO"]["telegram_counter_deltas"]["sent"])
+        self.assertEqual(evidence["EARLY_IMPULSE_PRO"]["counter_deltas"]["evaluations"], 60)
+        for secret in ("private-generation", "private-instance", "private-recipient", "123.45"):
+            self.assertNotIn(secret, json.dumps(rows))
+
+    def test_independent_scanner_reset_or_missing_sample_invalidates_deltas(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows[:3]):
+            row["scanner_observation"] = {"name": "POSITIONING", "error": None,
+                "snapshot": probe.extract_scanner("POSITIONING", {
+                    "generation": "g1", "worker_instance": "w1",
+                    "performance": {"cycles": i}, "telegram": {"sent": i}})}
+        self.assertEqual(summary(rows)["independent_scanner_evidence"]["POSITIONING"]
+                         ["counter_deltas"]["cycles"], 2)
+        rows[1]["scanner_observation"]["snapshot"]["worker_instance_hash"] = "different"
+        result = summary(rows)["independent_scanner_evidence"]["POSITIONING"]
+        self.assertFalse(result["stable_observed_identity"])
+        self.assertIsNone(result["counter_deltas"]["cycles"])
+        rows[1]["scanner_observation"] = {"name": "POSITIONING", "error": "NETWORK_ERROR", "snapshot": None}
+        result = summary(rows)["independent_scanner_evidence"]["POSITIONING"]
+        self.assertEqual(result["successful_samples"], 2)
+        self.assertIsNone(result["telegram_counter_deltas"]["sent"])
+
+    def test_scanner_sampling_rotates_once_per_primary_sample_and_skips_closed_session(self):
+        class Clock:
+            value = 0.0
+            def now(self):
+                return self.value
+            def wall(self):
+                return int((START_MS / 1000 + self.value) * 1e9)
+            def sleep(self, seconds):
+                self.value += seconds
+        clock = Clock()
+        calls = []
+        def primary():
+            data = payload()
+            data["sampled_at_ms"] = clock.wall() // 1_000_000
+            return data, None
+        def scanner(name):
+            calls.append(name)
+            return {}, None
+        identity = {"deployed_sha": SHA, "main_pid": 4}
+        report = probe.capture(SHA, "baseline", identity_reader=lambda _: identity,
+            fetcher=primary, monotonic=clock.now, wall_ns=clock.wall, sleep=clock.sleep,
+            scanner_reader=scanner)
+        self.assertEqual(len(calls), len(report["samples"]))
+        self.assertEqual(calls[:6], list(probe.SCANNER_PATHS) * 2)
+        calls.clear()
+        clock.value = 0.0
+        def closed():
+            data, error = primary()
+            data["market_open"] = False
+            return data, error
+        probe.capture(SHA, "baseline", identity_reader=lambda _: identity,
+            fetcher=closed, monotonic=clock.now, wall_ns=clock.wall, sleep=clock.sleep,
+            scanner_reader=scanner)
+        self.assertEqual(calls, [])
+
     def test_same_expiry_roster_rotation_and_sampler_stall_are_visible(self):
         rows = [sample(i) for i in range(61)]
         for i in range(20, 61):
@@ -272,6 +586,14 @@ class IntegrityProbeTests(unittest.TestCase):
             probe.capture(SHA, "pressure", duration=899, identity_reader=lambda _: identity)
         with self.assertRaises(ValueError):
             probe.capture("short-sha", "baseline", identity_reader=lambda _: identity)
+
+    def test_missing_extended_resource_samples_fail_closed(self):
+        rows = [sample(i) for i in range(61)]
+        rows[0]["extended_resources"] = None
+        result = summary(rows)
+        self.assertFalse(result["observation_complete"])
+        self.assertIn("EXTENDED_RESOURCE_EVIDENCE_INCOMPLETE", result["failed_checks"])
+        self.assertFalse(result["extended_resource_evidence"]["production_certified"])
 
     def test_exact_repeat_is_not_integrity_error_but_durable_drop_is(self):
         rows = [sample(i) for i in range(61)]
@@ -354,7 +676,7 @@ class IntegrityProbeTests(unittest.TestCase):
                 computed = probe.summarize(rows, duration=900, interval=15,
                     identity_start=identity, identity_end=identity)
                 doc = {"schema_version": probe.SCHEMA_VERSION, "evidence_kind": "market_hours_integrity_observation",
-                       "collector_sha256": probe.collector_sha256(), "resource_evidence_enabled": False,
+                       "collector_sha256": probe.collector_sha256(),
                        "phase": phase, "expected_sha": SHA, "identity_start": copy.deepcopy(identity),
                        "identity_end": copy.deepcopy(identity),
                        "started_at": datetime.fromtimestamp((start_ms+shift)/1000, timezone.utc).isoformat(),
@@ -369,6 +691,27 @@ class IntegrityProbeTests(unittest.TestCase):
             self.assertTrue(result["observation_complete"], result)
             self.assertFalse(result["production_certified"])
             self.assertEqual(len(result["phase_artifacts"]["baseline"]["sha256"]), 64)
+            # Mixed extended-resource phases cannot certify continuity.
+            docs[1]["samples"][0]["extended_resources"] = None
+            paths[1].write_text(json.dumps(docs[1]))
+            self.assertIn("CROSS_PHASE_RESOURCE_EVIDENCE_MODE", probe.compare_captures(paths, SHA)["failed_checks"])
+            del docs[1]["samples"][0]["extended_resources"]
+            paths[1].write_text(json.dumps(docs[1]))
+            original = copy.deepcopy(docs)
+            for j, doc in enumerate(docs):
+                for i, row in enumerate(doc["samples"]):
+                    ipc = probe.extract(isolated_payload(i))["journal"]["ipc"]
+                    ipc["gauges"]["process_generation"] = 1 if j < 2 else 2
+                    row["snapshot"]["journal"].update(isolated_recorder=True, ipc=ipc)
+                    row["snapshot"]["checks"]["isolated_recorder_ipc"] = True
+                doc["summary"] = probe.summarize(doc["samples"], duration=900, interval=15,
+                    identity_start=identity, identity_end=identity)
+                self.assertTrue(doc["summary"]["observation_complete"], doc["summary"]["failed_checks"])
+                paths[j].write_text(json.dumps(doc))
+            self.assertIn("CROSS_PHASE_IPC_GENERATION", probe.compare_captures(paths, SHA)["failed_checks"])
+            docs = original
+            for j, doc in enumerate(docs):
+                paths[j].write_text(json.dumps(doc))
             docs[2]["identity_start"]["main_pid"] = 4
             docs[2]["identity_end"]["main_pid"] = 4
             paths[2].write_text(json.dumps(docs[2]))
@@ -382,6 +725,21 @@ class IntegrityProbeTests(unittest.TestCase):
             paths[0].write_text(json.dumps(docs[0]))
             with self.assertRaisesRegex(ValueError, "PHASE_OR_REVISION_MISMATCH"):
                 probe.compare_captures(paths, SHA)
+
+    def test_scanner_http_paths_are_fixed_and_unknown_scanner_fails_closed(self):
+        from unittest.mock import patch
+        expected = {
+            "EARLY_IMPULSE_PRO": "/api/v1/early-impulse/status",
+            "POSITIONING": "/api/v1/scanner/positioning/live",
+            "VPT_X": "/api/v1/scanner/vpt-x/live",
+        }
+        with patch.object(probe, "fetch_status", return_value=({"status": "ok"}, None)) as fetch:
+            for name, path in expected.items():
+                self.assertEqual(probe.fetch_scanner(name), ({"status": "ok"}, None))
+                fetch.assert_called_with(timeout=1.0, url="http://127.0.0.1:8000" + path)
+            with self.assertRaisesRegex(ValueError, "UNKNOWN_SCANNER"):
+                probe.fetch_scanner("https://example.invalid")
+            self.assertEqual(fetch.call_count, 3)
 
     def test_http_capture_is_get_only_no_redirect_and_size_limit(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -435,141 +793,6 @@ class IntegrityProbeTests(unittest.TestCase):
                     probe.read_identity(SHA)
 
 
-
-class ResourceEvidenceTests(unittest.TestCase):
-    def resource_fixture(self, root, index):
-        proc = root / "proc"
-        group = root / "cgroup" / "system.slice" / probe.SERVICE
-        proc.mkdir(exist_ok=True)
-        group.mkdir(parents=True, exist_ok=True)
-        (proc / "pressure").mkdir(exist_ok=True)
-        pressure = "some avg10=1.25 avg60=0.10 avg300=0.00 total=123\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
-        for kind in ("cpu", "memory", "io"):
-            (proc / "pressure" / kind).write_text(pressure)
-            (group / (kind + ".pressure")).write_text(pressure)
-        (proc / "meminfo").write_text("MemTotal: 4000000 kB\nMemAvailable: 2500000 kB\nSwapTotal: 10000 kB\nSwapFree: 9000 kB\n")
-        (proc / "stat").write_text(f"cpu {1000+index*400} 0 100 {2000+index*600} 0 0 0 0 0 0\n")
-        (proc / "vmstat").write_text(f"pswpin {index}\npswpout 0\noom_kill 0\n")
-        (group / "cpu.stat").write_text("\n".join(f"{key} {index*3_000_000 if key == 'usage_usec' else index}"
-                                                   for key in probe.CPU_FIELDS))
-        (group / "cpu.max").write_text("50000 100000")
-        (group / "memory.stat").write_text("anon 100000000\nfile 200000000\nkernel 30000000\nslab 10000000\nshmem 1000\nsock 0\n")
-        (group / "memory.events").write_text("low 0\nhigh 3\nmax 0\noom 0\noom_kill 0\n")
-        for key, val in {"memory.current": "330001000", "memory.peak": "340000000",
-                         "memory.high": "max", "memory.max": "512000000",
-                         "memory.swap.current": "0", "pids.current": "12", "pids.max": "32"}.items():
-            (group / key).write_text(val)
-        fields = {unit: {"Id": unit, "LoadState": "not-found", "ActiveState": "inactive",
-                          "secret": "secret-value"} for unit in probe.RESOURCE_UNITS}
-        fields[probe.SERVICE].update({"LoadState": "loaded", "ActiveState": "active",
-                                      "MainPID": "42", "ExecMainStartTimestampMonotonic": "123",
-                                      "NRestarts": "0", "ControlGroup": "/system.slice/" + probe.SERVICE})
-        clock = iter([10**9+index*15*10**9, 10**9+index*15*10**9+1234])
-        return probe.collect_resource_sample(cgroup_root=root / "cgroup", proc=proc,
-                                             unit_reader=lambda: fields, clock=lambda: next(clock))
-
-    def test_resource_attribution_and_delta_math(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            rows = [{"resources": self.resource_fixture(root, i)} for i in range(3)]
-            summary = probe.summarize_resource_samples(rows)
-            self.assertTrue(summary["complete"], summary["failed_checks"])
-            self.assertEqual(summary["host"]["cpu_busy_pct"], 40)
-            self.assertEqual(summary["units"][probe.SERVICE]["cpu_cores_mean"], .2)
-            unit = summary["units"][probe.SERVICE]
-            self.assertEqual(unit["memory_bytes_max"], 330001000)
-            self.assertEqual(unit["memory_anon_bytes_max"], 100000000)
-            self.assertEqual(unit["memory_file_bytes_max"], 200000000)
-            self.assertEqual(unit["local_limits"]["cpu_max"]["quota_usec"], 50000)
-            self.assertFalse(summary["units"]["algo-vptx.service"]["observed_active"])
-            self.assertEqual(rows[0]["resources"]["collection_ns"], 1234)
-            self.assertNotIn("secret-value", json.dumps(rows))
-            self.assertFalse(summary["production_certified"])
-
-    def test_resource_capture_identity_bound_and_invalid_psi_rejected(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            rows = [{"resources": self.resource_fixture(root, i)} for i in range(3)]
-            identity = {"main_pid": 42, "start_monotonic_us": 123, "restarts": 0}
-            self.assertTrue(probe.summarize_resource_samples(rows, identity=identity)["complete"])
-            identity["main_pid"] = 43
-            rows[1]["resources"]["host"]["pressure"]["io"]["some"]["avg10_pct"] = 200
-            result = probe.summarize_resource_samples(rows, identity=identity)
-            self.assertIn(probe.SERVICE + ".capture_identity_mismatch", result["failed_checks"])
-            self.assertIn("HOST_PSI_MISSING", result["failed_checks"])
-
-    def test_compare_rejects_mixed_resource_evidence_modes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            identity = {"deployed_sha": SHA, "checkout_sha": SHA, "main_pid": 42,
-                        "start_monotonic_us": 123, "restarts": 0, "kernel": "test",
-                        "host_id_sha256": "b"*64, "boot_id_sha256": "c"*64}
-            resources = [self.resource_fixture(root, i) for i in range(61)]
-            paths = []
-            for j, phase in enumerate(probe.PHASES):
-                shift = j * 910_000
-                rows = [sample(i) for i in range(61)]
-                for i, row in enumerate(rows):
-                    row["wall_start_ms"] += shift
-                    row["wall_end_ms"] += shift
-                    row["snapshot"]["sampled_at_ms"] += shift
-                    if j != 1:
-                        row["resources"] = copy.deepcopy(resources[i])
-                        row["resources"]["sample_monotonic_ns"] += shift * 1_000_000
-                computed = probe.summarize(rows, duration=900, interval=15,
-                    identity_start=identity, identity_end=identity)
-                if j != 1:
-                    computed["resources"] = probe.summarize_resource_samples(rows, duration=900, interval=15, identity=identity)
-                    self.assertTrue(computed["resources"]["complete"])
-                doc = {"schema_version": probe.SCHEMA_VERSION, "evidence_kind": "market_hours_integrity_observation",
-                       "collector_sha256": probe.collector_sha256(), "resource_evidence_enabled": j != 1,
-                       "phase": phase, "expected_sha": SHA, "identity_start": identity, "identity_end": identity,
-                       "started_at": datetime.fromtimestamp((START_MS+shift)/1000, timezone.utc).isoformat(),
-                       "ended_at": datetime.fromtimestamp((START_MS+shift+901_000)/1000, timezone.utc).isoformat(),
-                       "duration_seconds": 901, "requested_duration_seconds": 900, "interval_seconds": 15,
-                       "samples": rows, "summary": computed}
-                path = root / (phase + ".json")
-                path.write_text(json.dumps(doc))
-                paths.append(path)
-            report = probe.compare_captures(paths, SHA)
-            self.assertEqual(report["failed_checks"], ["CROSS_PHASE_RESOURCE_EVIDENCE_MODE"])
-            self.assertFalse(report["observation_complete"])
-
-    def test_resource_missing_reset_oom_restarts_and_psi_fail_closed(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            rows = [{"resources": self.resource_fixture(root, i)} for i in range(3)]
-            latest = rows[-1]["resources"]
-            latest["units"][probe.SERVICE]["identity"]["restarts"] = 1
-            latest["units"][probe.SERVICE]["metrics"]["cpu"]["usage_usec"] = 0
-            latest["units"][probe.SERVICE]["metrics"]["memory_events"]["oom_kill"] = 1
-            latest["host"]["pressure"]["cpu"] = None
-            report = probe.summarize_resource_samples(rows)
-            self.assertFalse(report["complete"])
-            for key in ("HOST_PSI_MISSING", probe.SERVICE+".identity_changed_or_missing",
-                        probe.SERVICE+".cpu.usage_usec.reset", probe.SERVICE+".oom_increase"):
-                self.assertIn(key, report["failed_checks"])
-
-    def test_invalid_cgroup_path_and_symlink_fail_closed(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.resource_fixture(root, 0)
-            cgroup = root / "cgroup"
-            for invalid in ("/../"+probe.SERVICE, "/system.slice/other.service", "//"+probe.SERVICE):
-                with self.assertRaises((ValueError, OSError)):
-                    probe.cgroup_path(cgroup, invalid, probe.SERVICE)
-            link = root / "link"
-            link.symlink_to(root / "proc" / "meminfo")
-            self.assertIsNone(probe.read_optional(link, lambda raw: raw))
-            broken = probe.read_systemd_units  # no live systemctl invocation
-            self.assertTrue(callable(broken))
-
-    def test_psi_validation_no_invalid_numbers_or_duplicate_rows(self):
-        for invalid in ("some avg10=nan total=1", "some avg10=101 total=1",
-                        "full avg10=1 total=1", "some avg10=1 avg10=2 total=1"):
-            with self.assertRaises(ValueError):
-                probe.parse_pressure(invalid)
-
-
 if __name__ == "__main__":
     unittest.main()
+

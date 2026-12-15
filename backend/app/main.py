@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import json
+from os import environ
 from pydantic import BaseModel
 import asyncio
 import queue
@@ -12,7 +13,7 @@ import threading
 import math
 import time as time_module
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func
@@ -41,6 +42,7 @@ from app.models.iv_scanner_control import IVScannerControl, IVScannerControlMigr
 from app.models.iv_option_observation import IVOptionObservation
 from app.models.iv_early_entry_alert import IVEarlyEntryAlertEvent, IVEarlyEntryCooldown  # noqa: F401 - register durable IV early-entry alert tables
 from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbox  # noqa: F401 - register alert notification outbox
+from app.models.iv_session_notice import IVSessionNotice  # noqa: F401 - register daily session notices
 from app.models.iv_constituent_basket_version import IVConstituentBasketVersion  # noqa: F401 - register isolated IV basket history table
 from app.market_data.client import MarketDataClient
 from app.market_data.dashboard_snapshot_cache import cached_snapshot
@@ -57,7 +59,11 @@ from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
 from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
-from app.scanner.early_impulse_shoonya_observer import early_impulse_observer
+from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
+from app.scanner.early_impulse_alerts import EarlyImpulseAlerts
+from app.scanner.early_impulse_health import EarlyImpulseHealth
+from app.notifications.telegram import TelegramConfig, TelegramNotifier
+from app.scanner.early_impulse_recovery import run_universe_reconcile
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
 from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot, configure_shared_index_runner_spot_snapshot, dashboard_exchange_health, build_dashboard_market_overview, _nse_market_is_open
@@ -65,13 +71,15 @@ from app.scanner.weekly_swing_scanner import router as weekly_swing_scanner_rout
 
 from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
 from app.scanner.iv_skew_flip.broker_iv import AngelOneBrokerIVCache
+from app.scanner.iv_skew_flip.iv_provenance import valid_persisted_native_iv
+from app.scanner.iv_skew_flip.model_iv_live import configured_model_iv_lane
 from app.scanner.iv_skew_flip.alerts import AlertCooldownStore
 from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_option_snapshot
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
 from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher, page_read_executor_snapshot
-from app.scanner.early_impulse_routes import router as early_impulse_router
+from app.scanner.early_impulse_routes import router as early_impulse_router, configure_shared_runner_adapter, page_snapshot as early_impulse_page_snapshot
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router, configure_live_generation as configure_vptx_live_generation
 from app.scanner.short_covering_long_unwinding.routes import router as positioning_router
 from app.scanner.short_covering_long_unwinding.option_projection import OptionProjectionPublisher
@@ -125,7 +133,39 @@ configure_shared_index_runner_health_snapshot(_shared_index_runner_health_snapsh
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
 provider_readiness_bridge = ProviderReadinessBridge()
-early_impulse_observer.configure_readiness(provider_readiness_bridge)
+_impulse_notifier = TelegramNotifier(TelegramConfig(
+    bot_token=settings.TELEGRAM_BOT_TOKEN, enabled=settings.TELEGRAM_ENABLED,
+))
+if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
+    from app.scanner.early_impulse_durable_delivery import DurableImpulseDelivery
+    early_impulse_alerts = DurableImpulseDelivery(
+        _impulse_notifier, settings.TELEGRAM_CHAT_ID,
+        path=environ.get("EARLY_IMPULSE_OUTBOX_PATH", ""),
+        confirmation_only=True,
+        session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
+    )
+else:
+    early_impulse_alerts = EarlyImpulseAlerts(_impulse_notifier, settings.TELEGRAM_CHAT_ID,
+        confirmation_only=True)
+early_impulse_health = EarlyImpulseHealth(early_impulse_alerts.offer_health)
+
+def _early_impulse_native_iv_values(stream_id, *, now_ns):
+    # Read existing immutable cache values only; do not start IV runtime or
+    # acquire the IV runtime lifecycle lock from an impulse snapshot.
+    runtime = iv_skew_flip_runtime
+    cache = runtime.broker_iv_cache if runtime is not None else None
+    return cache.research_values(stream_id,now_ns=now_ns) if cache is not None else ()
+
+early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
+    shared_index_market_data_runner,
+    confirmation_only=True,
+    on_signal=early_impulse_alerts.offer,
+    native_iv_reader=_early_impulse_native_iv_values,
+    alert_status=lambda: {**early_impulse_alerts.snapshot(), "health": early_impulse_health.snapshot()},
+    session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
+)
+configure_shared_runner_adapter(early_impulse_shared_adapter)
+configure_page_push_snapshot("early-impulse", early_impulse_page_snapshot)
 iv_skew_flip_runtime: IVSkewFlipRuntime | None = None
 _iv_default_on_migration_lock = threading.Lock()
 _iv_skew_flip_runtime_lock = threading.RLock()
@@ -235,6 +275,44 @@ async def _iv_scanner_recovery_loop() -> None:
             retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
 
 
+async def _early_impulse_recovery_loop() -> None:
+    """Auto-reconcile both isolated index consumers on the existing hub."""
+    delay = 1.0
+    while True:
+        try:
+            await run_universe_reconcile(early_impulse_shared_adapter)
+            delay = 1.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            app_logger.warning("Early Impulse hub recovery failed: {}", exc)
+            delay = min(60.0, max(5.0, delay * 2))
+        await asyncio.sleep(delay)
+
+
+async def _early_impulse_page_push_loop() -> None:
+    """Coalesce public snapshots off the market-data callback and event loop."""
+    previous = None
+    last_sent = 0.0
+    while True:
+        try:
+            payload = await asyncio.to_thread(early_impulse_page_snapshot)
+            early_impulse_health.observe(payload["status"].get("indices", {}),
+                market_open=_nse_market_is_open(datetime.now(timezone.utc)))
+            view = (payload["status"], payload["history"])
+            now = time_module.monotonic()
+            heartbeat = 2.0 if payload["status"]["scanner_active"] else 8.0
+            if view != previous or now - last_sent >= heartbeat:
+                if publish_page_update("early-impulse", "PATCH", payload):
+                    previous, last_sent = view, now
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            early_impulse_health.observe({}, market_open=_nse_market_is_open(datetime.now(timezone.utc)))
+            app_logger.warning("Early Impulse page push unavailable: {}", exc)
+        await asyncio.sleep(1.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.market_data.feed_owner_lease import acquire_feed_owner_lease
@@ -242,7 +320,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("shared feed snapshot export requires an exclusive owner lock")
     acquire_feed_owner_lease(settings.SHARED_INDEX_OWNER_LOCK)
     global _dashboard_snapshot_task, _event_loop_lag_task
-    global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
+    global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task, _early_impulse_recovery_task
     global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal
     app_logger.info(f"{settings.app_name} started successfully in {settings.environment} mode")
     if settings.PROVIDER_QUOTE_PARITY_ENABLED:
@@ -295,6 +373,11 @@ async def lifespan(app: FastAPI):
         _shared_index_runner_task = asyncio.create_task(_shared_index_market_data_recovery_loop())
     if _iv_scanner_recovery_task is None:
         _iv_scanner_recovery_task = asyncio.create_task(_iv_scanner_recovery_loop())
+    if _early_impulse_recovery_task is None:
+        early_impulse_alerts.start()
+        await asyncio.to_thread(early_impulse_shared_adapter.start)
+        _early_impulse_recovery_task = asyncio.create_task(_early_impulse_recovery_loop())
+    early_impulse_page_push_task = asyncio.create_task(_early_impulse_page_push_loop())
     if _weekly_swing_refresh_task is None:
         _weekly_swing_refresh_task = asyncio.create_task(weekly_swing_daily_refresh_loop())
     # IV market data is consumed exclusively from Shared Runner records; no
@@ -343,6 +426,18 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        early_impulse_page_push_task.cancel()
+        await asyncio.gather(early_impulse_page_push_task, return_exceptions=True)
+        if _early_impulse_recovery_task is not None:
+            _early_impulse_recovery_task.cancel()
+            await asyncio.gather(_early_impulse_recovery_task, return_exceptions=True)
+            _early_impulse_recovery_task = None
+        try:
+            await asyncio.to_thread(early_impulse_shared_adapter.stop)
+        except Exception:
+            app_logger.exception("Early Impulse hub consumer shutdown failed")
+        finally:
+            await asyncio.to_thread(early_impulse_alerts.stop)
         if feed_process_publisher is not None:
             if not await asyncio.to_thread(feed_process_publisher.stop):
                 app_logger.warning("Shared feed snapshot publisher did not retire within its shutdown budget")
@@ -747,6 +842,7 @@ async def dashboard_websocket(websocket: WebSocket):
 
 _iv_scanner_recovery_task: asyncio.Task | None = None
 _shared_index_runner_task: asyncio.Task | None = None
+_early_impulse_recovery_task: asyncio.Task | None = None
 _weekly_swing_refresh_task: asyncio.Task | None = None
 _contract_master_sync_task: asyncio.Task | None = None
 IST = ZoneInfo("Asia/Kolkata")
@@ -976,6 +1072,7 @@ def _start_iv_skew_flip_runtime():
             shared_runner=shared_index_market_data_runner,
             close_feed_manager=False,
             broker_iv_cache=AngelOneBrokerIVCache(client=MarketDataClient()),
+            model_iv_lane=configured_model_iv_lane(settings),
             observation_journal=shared_index_observation_journal,
         )
         runtime.set_page_update_callback(
@@ -1128,6 +1225,13 @@ def iv_early_entry_latest_alert(
         "next_cursor": next_cursor,
     }
 
+@app.get("/api/v1/scanner/common-daily-context")
+def scanner_common_daily_context():
+    """Read-only advisory context for any scanner; no live feed interaction."""
+    from app.scanner.common_daily_context import optional_status_context
+    return optional_status_context().get("daily_index_context",{"quality":"DISABLED"})
+
+
 @app.get("/api/v1/scanner/iv-skew-flip/status")
 def iv_skew_flip_status():
     enabled = _get_iv_scanner_enabled()
@@ -1171,7 +1275,12 @@ def iv_skew_flip_status():
     if runtime is not None:
         runtime = {**runtime, "spot_feed": {**(runtime.get("spot_feed") or {}), "transport": websocket}}
     sampled = datetime.now(timezone.utc)
-    return {"status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
+    from app.scanner.common_daily_context import optional_status_context, iv_status_evidence
+    now_ms=int(sampled.timestamp()*1000)
+    context=optional_status_context(now_ms)
+    if context:
+        context["daily_index_strategy_evidence"]=iv_status_evidence(runtime,now_ms)
+    return {**context, "status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
             "sampled_at_ms": int(sampled.timestamp() * 1000), "market_open": _nse_market_is_open(sampled),
             "page_push_publisher": page_push_publisher_snapshot(),
             "runner_status": runner_status, "runner_health": runner_health,
@@ -1290,8 +1399,7 @@ def iv_skew_flip_option_timeseries(
     active_tokens = active_runtime.active_option_tokens(stream_id, selected_expiry) if active_runtime is not None and callable(getattr(active_runtime, "active_option_tokens", None)) else frozenset()
     fresh_iv_tokens = {
         row.token for row in rows
-        if row.token in active_tokens and row.iv is not None and row.iv_source == "ANGEL_ONE"
-        and row.iv_timestamp_ns is not None
+        if row.token in active_tokens and valid_persisted_native_iv(row, now_ns)
         and 0 <= now_ns - int(row.iv_timestamp_ns) <= 90_000_000_000
     }
     iv_live_contracts = len(fresh_iv_tokens) if _nse_market_is_open(datetime.fromtimestamp(now_ns / 1e9, tz=timezone.utc)) else 0
@@ -1310,11 +1418,12 @@ def iv_skew_flip_option_timeseries(
             "timestamp_ns": row.source_timestamp_ns,
             "spot_timestamp_ns": row.spot_timestamp_ns if 0 < (row.spot_timestamp_ns or 0) <= now_ns else None,
             "spot_price": row.spot_price if 0 < (row.spot_timestamp_ns or 0) <= now_ns else None,
-            "iv": row.iv if row.iv_source == "ANGEL_ONE" and 0 < (row.iv_timestamp_ns or 0) <= now_ns else None,
-            "iv_timestamp_ns": row.iv_timestamp_ns if row.iv_source == "ANGEL_ONE" and row.iv is not None and 0 < (row.iv_timestamp_ns or 0) <= now_ns else None,
-            "iv_source": row.iv_source,
+            "iv": row.iv if valid_iv else None,
+            "iv_timestamp_ns": row.iv_timestamp_ns if valid_iv else None,
+            "iv_source": "ANGEL_ONE" if valid_iv else None,
         }
         for row in rows
+        for valid_iv in (valid_persisted_native_iv(row, now_ns),)
     ]
     return {
         "status": "ok",
@@ -1333,7 +1442,7 @@ def iv_skew_flip_option_timeseries(
 
 def _capture_iv_broker_option_snapshot(underlying: str = "NIFTY"):
     runtime = iv_skew_flip_runtime
-    if runtime is None or runtime.snapshot().get("status") != "RUNNING":
+    if runtime is None or runtime.lifecycle_status() != "RUNNING":
         raise RuntimeError("IV Scanner runner must be ON before broker option snapshot capture")
     symbol = str(underlying or "").strip().upper()
     stream_id = {"NIFTY": "NIFTY_WEEKLY", "BANKNIFTY": "BANKNIFTY_MONTHLY"}.get(symbol)
@@ -1348,34 +1457,56 @@ def _capture_iv_broker_option_snapshot(underlying: str = "NIFTY"):
     )
 
 
-def _iv_snapshot_saved_today(day, underlying: str = "NIFTY", expected_contracts: int = 22):
-    # An earlier manual fetch must not suppress the scheduled near-close snapshot.
-    start = datetime.combine(day, time(15, 27), tzinfo=IST).timestamp() * 1_000_000_000
-    end = datetime.combine(day, time.max, tzinfo=IST).timestamp() * 1_000_000_000
+def _iv_snapshot_saved_today(day, underlying: str = "NIFTY", expected_contracts: int | None = None):
+    # Only the exact current expiry and roster can complete the EOD capture.
+    # Distinct retired ATM tokens or missing/invalid Greeks cannot do so.
+    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
+    start = int(datetime.combine(day, time(15, 27), tzinfo=IST).timestamp() * 1_000_000_000)
+    end = min(time_module.time_ns(), int(datetime.combine(day, time.max, tzinfo=IST).timestamp() * 1_000_000_000))
     symbol = str(underlying or "").strip().upper()
+    stream_id = {"NIFTY": "NIFTY_WEEKLY", "BANKNIFTY": "BANKNIFTY_MONTHLY"}.get(symbol)
+    runtime = iv_skew_flip_runtime
+    if stream_id is None or runtime is None:
+        return False
+    try:
+        universe, _ = runtime.broker_snapshot_context(stream_id)
+    except RuntimeError:
+        return False
+    expiry = universe.expiry
+    tokens = runtime.active_option_tokens(stream_id, expiry)
+    expected = LOCKED_OPTION_CONTRACT_COUNTS[symbol]
+    if len(tokens) != expected or (expected_contracts is not None and expected_contracts != expected):
+        return False
     with SessionLocal() as db:
         received_iv_contracts = db.query(
             func.count(func.distinct(IVOptionObservation.token))
         ).filter(
             IVOptionObservation.underlying == symbol,
+            IVOptionObservation.expiry == expiry,
+            IVOptionObservation.token.in_(tokens),
             IVOptionObservation.iv_source == "ANGEL_ONE",
-            IVOptionObservation.iv.isnot(None),
-            IVOptionObservation.sampled_at_ns >= int(start),
-            IVOptionObservation.sampled_at_ns <= int(end),
+            IVOptionObservation.iv > 0,
+            IVOptionObservation.iv <= 500,
+            IVOptionObservation.iv_timestamp_ns >= start,
+            IVOptionObservation.iv_timestamp_ns <= end,
+            IVOptionObservation.iv_timestamp_ns <= IVOptionObservation.sampled_at_ns,
+            IVOptionObservation.sampled_at_ns >= start,
+            IVOptionObservation.sampled_at_ns <= end,
         ).scalar() or 0
-        return received_iv_contracts >= int(expected_contracts)
+        return received_iv_contracts == expected
 
 
 async def _iv_option_snapshot_daily_loop():
     """Persist bounded broker-IV snapshots independently for each active index chain."""
     last_attempt = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
     next_delay = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
-    expected_by_symbol = {"NIFTY": 22, "BANKNIFTY": 22}
+    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
+    expected_by_symbol = LOCKED_OPTION_CONTRACT_COUNTS
     while True:
         now = datetime.now(IST)
         current_time = now.time()
         runtime = iv_skew_flip_runtime
-        runner_on = runtime is not None and runtime.snapshot().get("status") == "RUNNING"
+        runner_on = runtime is not None and runtime.lifecycle_status() == "RUNNING"
         capture_window = time(9, 20) <= current_time <= time(15, 30, 20)
         if runner_on and capture_window:
             near_close = time(15, 28) <= current_time <= time(15, 30, 20)
@@ -1448,6 +1579,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
     if symbol not in {"NIFTY", "BANKNIFTY"}:
         raise HTTPException(status_code=422, detail="underlying must be NIFTY or BANKNIFTY")
     limit = max(1, min(int(limit), 2000))
+    now_ns = time_module.time_ns()
     try:
         with SessionLocal() as db:
             selected_expiry = str(expiry or "").strip()
@@ -1483,7 +1615,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 .filter(
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
                 .group_by(IVOptionObservation.token)
                 .subquery()
@@ -1498,7 +1630,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 .filter(
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
                 .order_by(IVOptionObservation.strike.asc(), IVOptionObservation.option_type.asc())
                 .limit(limit)
@@ -1509,13 +1641,12 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             # Multiple 1-second option ticks can reuse one 30-second Greeks
             # response. Deduplicate by the Greeks capture timestamp before
             # selecting the latest and prior snapshots for broker-IV deltas.
-            iv_capture_time = func.coalesce(
-                IVOptionObservation.iv_timestamp_ns,
-                IVOptionObservation.sampled_at_ns,
-            )
+            iv_capture_time = IVOptionObservation.iv_timestamp_ns
             distinct_iv_captures = (
                 db.query(
                     IVOptionObservation.token.label("token"),
+                    IVOptionObservation.strike.label("strike"),
+                    IVOptionObservation.option_type.label("option_type"),
                     iv_capture_time.label("capture_ns"),
                     func.max(IVOptionObservation.id).label("observation_id"),
                 )
@@ -1523,9 +1654,17 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
                     IVOptionObservation.iv_source == "ANGEL_ONE",
-                    IVOptionObservation.iv.isnot(None),
+                    IVOptionObservation.iv > 0,
+                    IVOptionObservation.iv <= 500,
+                    IVOptionObservation.iv_timestamp_ns > 0,
+                    IVOptionObservation.iv_timestamp_ns <= now_ns,
+                    IVOptionObservation.iv_timestamp_ns <= IVOptionObservation.sampled_at_ns,
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
-                .group_by(IVOptionObservation.token, iv_capture_time)
+                .group_by(
+                    IVOptionObservation.token, IVOptionObservation.strike,
+                    IVOptionObservation.option_type, iv_capture_time,
+                )
                 .subquery()
             )
             ranked_iv_captures = (
@@ -1533,7 +1672,10 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                     distinct_iv_captures.c.token.label("token"),
                     distinct_iv_captures.c.observation_id.label("observation_id"),
                     func.row_number().over(
-                        partition_by=distinct_iv_captures.c.token,
+                        partition_by=(
+                            distinct_iv_captures.c.token, distinct_iv_captures.c.strike,
+                            distinct_iv_captures.c.option_type,
+                        ),
                         order_by=distinct_iv_captures.c.capture_ns.desc(),
                     ).label("row_number"),
                 )
@@ -1551,8 +1693,12 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 .filter(ranked_iv_captures.c.row_number == 2)
                 .all()
             )
-            last_valid_iv_by_token = {row.token: row for row in latest_iv_rows}
-            prior_iv_by_token = {row.token: row for row in prior_iv_rows}
+            last_valid_iv_by_identity = {
+                (row.token, row.strike, row.option_type): row for row in latest_iv_rows
+            }
+            prior_iv_by_identity = {
+                (row.token, row.strike, row.option_type): row for row in prior_iv_rows
+            }
     except Exception as exc:
         app_logger.exception("IV option history read failed")
         raise HTTPException(
@@ -1561,8 +1707,11 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
         ) from exc
     metrics = []
     for row in rows:
-        iv_row = last_valid_iv_by_token.get(row.token)
-        prior_iv_row = prior_iv_by_token.get(row.token)
+        # Underlying and expiry were pinned by SQL; strike and side belong
+        # to the display row's identity, not just to a reused token.
+        identity = (row.token, row.strike, row.option_type)
+        iv_row = last_valid_iv_by_identity.get(identity)
+        prior_iv_row = prior_iv_by_identity.get(identity)
         metrics.append({
             "token": row.token,
             "underlying": row.underlying,
@@ -1572,7 +1721,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             "oi": row.oi,
             "volume": row.volume,
             "oi_live": False,
-            "oi_timestamp_ns": row.source_timestamp_ns if row.oi is not None else None,
+            "oi_timestamp_ns": row.oi_timestamp_ns if row.oi is not None else None,
             "oi_stale": row.oi is not None,
             "iv": iv_row.iv if iv_row is not None else None,
             "iv_source": "ANGEL_ONE" if iv_row is not None else None,
@@ -1583,18 +1732,14 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 and iv_row.iv is not None and prior_iv_row.iv is not None else None
             ),
             "iv_interval_seconds": (
-                round(((iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) - (prior_iv_row.iv_timestamp_ns or prior_iv_row.sampled_at_ns)) / 1_000_000_000, 2)
+                round((iv_row.iv_timestamp_ns - prior_iv_row.iv_timestamp_ns) / 1_000_000_000, 2)
                 if iv_row is not None and prior_iv_row is not None else None
             ),
             "iv_live": False,
             "iv_status": "LAST" if iv_row is not None else "UNAVAILABLE",
             "iv_source_timestamp_ns": iv_row.source_timestamp_ns if iv_row is not None else None,
-            "iv_timestamp_ns": (iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) if iv_row is not None else None,
-            "iv_input": (
-                "BROKER_NATIVE" if iv_row is not None and iv_row.iv_source == "ANGEL_ONE"
-                else ("BID_ASK_MIDPOINT" if iv_row is not None and iv_row.bid is not None and iv_row.ask is not None
-                      else ("LTP" if iv_row is not None and iv_row.ltp is not None else None))
-            ),
+            "iv_timestamp_ns": iv_row.iv_timestamp_ns if iv_row is not None else None,
+            "iv_input": "BROKER_NATIVE" if iv_row is not None else None,
             "mark": row.mark,
             "ltp": row.ltp,
             "source_timestamp_ns": row.source_timestamp_ns,

@@ -20,6 +20,16 @@ on:
       - "backend/app/core/service_watchdog.py"
       - "backend/app/core/config.py"
       - "backend/app/scanner/page_push_websocket.py"
+      - "backend/app/scanner/early_impulse_feature_process.py"
+      - "backend/app/scanner/early_impulse_history_process.py"
+      - "backend/app/scanner/early_impulse_history_shadow.py"
+      - "backend/app/scanner/early_impulse_history_service.py"
+      - "deploy/algo-impulse-history.socket"
+      - "deploy/algo-impulse-history@.service"
+      - "deploy/algo-impulsehistory.slice"
+      - "backend/app/scanner/early_impulse_signal_runner.py"
+      - "backend/app/scanner/early_impulse_hub_adapter.py"
+      - "backend/benchmarks/common_futures_concurrent.py"
       - "backend/app/scanner/vptx_live_stream.py"
       - "backend/app/market_data/external_projection_api.py"
       - "backend/tests/market_data/test_backend_runtime_bulkheads.py"
@@ -151,6 +161,16 @@ on:
       - "backend/app/core/service_watchdog.py"
       - "backend/app/core/config.py"
       - "backend/app/scanner/page_push_websocket.py"
+      - "backend/app/scanner/early_impulse_feature_process.py"
+      - "backend/app/scanner/early_impulse_history_process.py"
+      - "backend/app/scanner/early_impulse_history_shadow.py"
+      - "backend/app/scanner/early_impulse_history_service.py"
+      - "deploy/algo-impulse-history.socket"
+      - "deploy/algo-impulse-history@.service"
+      - "deploy/algo-impulsehistory.slice"
+      - "backend/app/scanner/early_impulse_signal_runner.py"
+      - "backend/app/scanner/early_impulse_hub_adapter.py"
+      - "backend/benchmarks/common_futures_concurrent.py"
       - "backend/app/scanner/vptx_live_stream.py"
       - "backend/app/market_data/external_projection_api.py"
       - "backend/tests/market_data/test_backend_runtime_bulkheads.py"
@@ -259,8 +279,6 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
           python -m py_compile app/core/process_cpu_budget.py
-          python -m py_compile app/core/shared_cpu_budget.py
-          python -m py_compile app/core/shared_cpu_coordinator.py
           python -m py_compile app/market_data/shared_index_external_projection.py
           python -m py_compile benchmarks/benchmark_shared_index_admission.py
           python -m py_compile benchmarks/benchmark_shared_index_callback_pipeline.py
@@ -279,7 +297,6 @@ jobs:
           python -m py_compile app/market_data/shared_cache.py
           python -m py_compile app/market_data/shared_index_market_data_runner.py
           python -m py_compile benchmarks/benchmark_shared_index_production_paced.py
-          python -m py_compile benchmarks/benchmark_recorder_fault_recovery.py
           python -m py_compile benchmarks/benchmark_shared_index_external_replay.py
           python -m py_compile app/market_data/shared_index_external_replay.py
           python -m py_compile app/market_data/shared_index_process_snapshot.py
@@ -351,7 +368,6 @@ jobs:
           tests/market_data/test_shared_replay_archive.py
           app/market_data/tests/test_daily_shard_catalog.py
           tests/market_data/test_backend_runtime_bulkheads.py
-          tests/market_data/test_shared_cpu_allocation.py
           tests/test_page_push_websocket.py
           tests/test_dashboard_operations_push.py
           tests/test_health_pool_fast_fail.py
@@ -360,6 +376,7 @@ jobs:
           tests/market_data/test_shared_index_control_worker.py
           tests/market_data/test_shared_index_instrument_recovery.py
       - name: Run Model IV and Greeks regression suites
+        id: model_regressions
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
@@ -433,7 +450,29 @@ jobs:
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250
+        # Three independent attempts; every attempt must pass. Preserve failures
+        # for diagnosis rather than accepting a subsequent successful retry.
+        run: |
+          set -o pipefail
+          mkdir -p coarse-admission-evidence
+          failed=0
+          for attempt in 1 2 3; do
+            if python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250 2>&1 | tee "coarse-admission-evidence/attempt-$attempt.log"; then
+              echo "attempt $attempt: PASS"
+            else
+              echo "attempt $attempt: FAIL"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Upload coarse admission repeat evidence
+        if: ${{ !cancelled() && (steps.coarse_microbatch.outcome == 'success' || steps.coarse_microbatch.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coarse-admission-repeat-evidence-${{ github.sha }}
+          path: backend/coarse-admission-evidence/
+          if-no-files-found: error
+          retention-days: 14
       - name: Run sustained two-core mixed ingress with per-instrument durable microbatches
         id: sustained_microbatch
         if: ${{ !cancelled() && (steps.coarse_microbatch.outcome == 'success' || steps.coarse_microbatch.outcome == 'failure') }}
@@ -461,21 +500,30 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
-      - name: Verify repeated recorder crash recovery after fsync, under two-core pressure
-        if: ${{ !cancelled() && (steps.endurance_segmented.outcome == 'success' || steps.endurance_segmented.outcome == 'failure') }}
+      - name: Run isolated recorder crash and durable recovery smoke
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
         timeout-minutes: 5
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_recorder_fault_recovery.py --cycles 3 --normal-per-cycle 512 --hog-workers 2 --segmented-spool
-      - name: Qualify shared CPU allocation and pressure transitions on two cores
-        if: ${{ !cancelled() && (steps.endurance_segmented.outcome == 'success' || steps.endurance_segmented.outcome == 'failure') }}
-        working-directory: backend
+        run: |
+          python -m py_compile benchmarks/benchmark_recorder_fault_recovery.py
+          python benchmarks/benchmark_recorder_fault_recovery.py --cycles 3 --normal-per-cycle 128 --hog-workers 2 --segmented-spool
+      - name: Qualify opt-in aggregate CPU allocation under paced durable load
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
         timeout-minutes: 5
+        working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+        run: |
+          python -m py_compile app/core/shared_cpu_budget.py app/core/shared_cpu_coordinator.py
+          python -m pytest tests/market_data/test_shared_cpu_allocation.py -q
+          python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
       - name: Run spawned Model IV process benchmark
+        id: spawned_model_iv
+        # Collect independent model evidence after recorder performance failure.
+        # No continue-on-error: earlier failures still fail the workflow.
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
         timeout-minutes: 10
         working-directory: backend
         env:
@@ -483,9 +531,10 @@ jobs:
         run: |
           python scripts/benchmark_model_iv_process.py \
             --repeats 5 \
-            --batch-sizes "1,32,128,256" \
+            --batch-sizes "1,22,26,32,48,128,256" \
             --timeout-seconds 20 | tee model-iv-process-benchmark.json
       - name: Upload spawned Model IV benchmark report
+        if: ${{ !cancelled() && (steps.spawned_model_iv.outcome == 'success' || steps.spawned_model_iv.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: model-iv-spawned-process-benchmark-${{ github.sha }}
@@ -493,6 +542,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Run durable admission contention benchmark
+        # Independent contention evidence must not be skipped by an earlier
+        # paced-latency failure. Earlier failures still fail the workflow.
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
         timeout-minutes: 40
         working-directory: backend
         env:

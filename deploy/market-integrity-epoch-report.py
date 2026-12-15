@@ -43,7 +43,7 @@ def analyze(raw):
             or doc["summary"].get("production_certified") is not False
             or not isinstance(doc.get("samples"), list) or not doc["samples"]):
         raise ValueError("INVALID_OBSERVATION")
-    if doc["schema_version"] >= 2 and not hex_string(doc.get("collector_sha256"), 64):
+    if doc["schema_version"] in (2, 3) and not hex_string(doc.get("collector_sha256"), 64):
         raise ValueError("MISSING_COLLECTOR_DIGEST")
     identity = doc.get("identity_start")
     same_identity = (isinstance(identity, dict) and identity == doc.get("identity_end")

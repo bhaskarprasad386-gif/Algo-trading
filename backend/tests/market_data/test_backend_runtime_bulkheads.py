@@ -311,7 +311,7 @@ def test_projection_cache_rejects_regressions_and_expiry(monkeypatch, tmp_path):
         frames = iter([api._Projection(b"{}", "owner", 2, now, now, True),
                        api._Projection(b"{}", "owner", 1, now, now, True),
                        api._Projection(b"{}", "owner", 3, 1, 1, True)])
-        monkeypatch.setattr(api, "_build_projection", lambda path: next(frames))
+        monkeypatch.setattr(cache._reader, "read", lambda: next(frames))
         await cache.refresh()
         assert cache.latest() is not None
         await cache.refresh()
@@ -460,3 +460,50 @@ def test_projection_shared_allocation_lease_released_on_shutdown(tmp_path, monke
     monkeypatch.setenv("SHARED_INDEX_PROJECTION_CPU_FRACTION", ".25")
     with pytest.raises(ValueError, match="does not match"):
         api.create_app(tmp_path / "feed.json")
+
+
+def test_projection_reader_reuses_only_identical_bytes_and_rechecks_owner(tmp_path, monkeypatch):
+    path = tmp_path / "feed.json"
+    publisher = FeedProcessSnapshotPublisher(_DataOnlyProjection(), path)
+    reader = api._ProjectionReader(path)
+    original_build = api._build_projection
+    original_validate = api._validate_owner_liveness
+    builds, validations = [], []
+
+    def build(*args, **kwargs):
+        builds.append(True)
+        return original_build(*args, **kwargs)
+
+    def validate(*args, **kwargs):
+        validations.append(True)
+        return original_validate(*args, **kwargs)
+
+    monkeypatch.setattr(api, "_build_projection", build)
+    monkeypatch.setattr(api, "_validate_owner_liveness", validate)
+    try:
+        assert publisher.publish_once()
+        first = reader.read()
+        second = reader.read()
+        assert second.body is first.body
+        assert second.sampled_ns >= first.sampled_ns
+        assert second.capture_ns == first.capture_ns
+        assert builds == [True] and validations == [True]
+
+        def dead_owner(*args, **kwargs):
+            raise ValueError("owner no longer live")
+        monkeypatch.setattr(api, "_validate_owner_liveness", dead_owner)
+        with pytest.raises(api.FeedSnapshotUnavailable):
+            reader.read()
+        assert reader.cached is None
+
+        monkeypatch.setattr(api, "_validate_owner_liveness", validate)
+        assert publisher.publish_once()
+        third = reader.read()
+        assert third.publication_sequence > first.publication_sequence
+        assert len(builds) == 2
+        path.write_bytes(b"corrupt")
+        with pytest.raises(api.FeedSnapshotUnavailable):
+            reader.read()
+        assert reader.cached is None
+    finally:
+        publisher.stop()

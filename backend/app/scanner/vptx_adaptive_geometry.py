@@ -14,7 +14,11 @@ def calibrate_geometry(slow, price):
     spreads = [t["ask"] - t["bid"] for t in slow if
                0 < t["bid"] <= t["ask"] and (t["ask"] - t["bid"]) / t["price"] <= .001]
     spread = median(spreads) if spreads else 0.0
-    unit = max(.05, typical, spread, price * .000005)
+    # Separate price noise from unusually wide execution friction.
+    price_unit = max(.05, typical, price * .000005)
+    spread_cap = 2.0 * price_unit
+    effective_spread = min(spread, spread_cap)
+    unit = max(price_unit, effective_spread)
     path = sum(moves)
     efficiency = min(1.0, abs(slow[-1]["price"] - slow[0]["price"]) / path) if path else 0.0
     dispersion = max(1.0, min(3.0, upper / typical)) if typical else 1.0
@@ -23,8 +27,14 @@ def calibrate_geometry(slow, price):
     margin_units = .25 + .25 * (1 - efficiency) + .15 * (dispersion - 1) / 2
     regime = ("LOW_ACTIVITY" if len(moving) < 6 else "DIRECTIONAL" if efficiency >= .75
               else "CHOPPY" if efficiency <= .35 else "MIXED")
+    # Protect against observed noisy excursions without moving the entry pivot
+    # or widening its no-chase budget. Directional reference stays unchanged.
+    invalidation_buffer = unit * (1 + .5 * (1-efficiency) * (dispersion-1))
     return {"regime": regime, "unit": unit, "pivot_margin": unit * margin_units,
+            "invalidation_buffer": invalidation_buffer,
             "typical_move": typical, "upper_move": upper, "typical_spread": spread,
+            "price_noise_unit": price_unit, "effective_geometry_spread": effective_spread,
+            "spread_geometry_cap": spread_cap, "spread_geometry_capped": spread > spread_cap,
             "path_efficiency": round(efficiency, 4), "movement_intervals": len(moving),
             "reference_intervals": len(moves), "valid_spread_observations": len(spreads)}
 

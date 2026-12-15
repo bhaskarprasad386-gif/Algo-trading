@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, timezone
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -32,6 +33,15 @@ FEED_GROUPS = tuple(f"{symbol}:{kind}" for symbol in ("NIFTY", "BANKNIFTY") for 
 SHA = re.compile(r"[0-9a-f]{40}")
 PHASES = ("baseline", "pressure", "recovery")
 SCHEMA_VERSION = 3
+
+
+def load_resource_evidence():
+    path = Path(__file__).with_name("market_resource_evidence.py")
+    spec = importlib.util.spec_from_file_location("market_resource_evidence", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 # Process-lifetime counters survive lane-local recovery. Queue snapshots alone
 # can look healthy after a retirement even though delivery errors accumulated.
@@ -70,11 +80,26 @@ RECORDER_COUNTERS = (
     "spool_appended", "append_ack_count", "sqlite_committed", "sqlite_duplicates",
     "spool_capacity_rejections", "replay_frames_read", "replay_pages_read",
     "recorder_errors", "append_queue_overflows", "checkpoint_writes",
+    "append_ack_timeout_count", "append_late_durable_count",
+    "append_cancelled_before_write_count", "spool_compaction_pressure_deferrals",
+    "batches", "append_fsync_count", "append_ack_total_ns", "append_fsync_total_ns",
+    "sqlite_commit_total_ns", "sqlite_commit_cpu_total_ns", "checkpoint_sync_total_ns",
+    "checkpoint_sync_cpu_total_ns", "replay_read_total_ns",
 )
+RECORDER_TIMING_GAUGES = (
+    "append_ack_max_ns", "append_fsync_max_ns", "append_queue_wait_max_ns",
+    "sqlite_commit_max_ns", "sqlite_commit_cpu_max_ns", "checkpoint_sync_max_ns",
+    "replay_read_max_ns", "identity_reservation_max_ns",
+)
+SPOOL_PHASES = ("encode", "append_lock_wait", "file_lock_wait", "write", "fsync")
+CHECKPOINT_METRICS = ("loads", "saves", "save_writes", "save_noops", "errors",
+                      "lock_wait_total_ns", "operation_total_ns")
 RECORDER_GAUGES = (
     "pending_bytes", "append_queue_depth", "append_in_flight",
     "append_queue_capacity", "append_oldest_pending_age_ns", "append_oldest_in_flight_age_ns",
-)
+    "sqlite_pending_bytes", "checkpoint_lag_bytes", "checkpoint_dirty_frames",
+    "checkpoint_dirty_age_ns",
+) + RECORDER_TIMING_GAUGES
 IPC_COUNTERS = (
     "ipc_admitted", "ipc_acked", "ipc_rejected", "ipc_cancelled_before_send",
     "ipc_uncertain", "ipc_ack_timeouts", "ipc_fault_wakeup_callbacks",
@@ -168,6 +193,68 @@ def roster_digest(value, expected):
     return hashlib.sha256(json.dumps(sorted(value), separators=(",", ":")).encode()).hexdigest()
 
 
+TELEGRAM_SYMBOLS = ("NIFTY", "BANKNIFTY")
+TELEGRAM_STATES = frozenset(("STARTING", "READY", "DISABLED", "WAITING_CONFIG",
+    "SENT", "FAILED", "RETRY", "UNCERTAIN", "SKIPPED", "LEASE_LOST", "ERROR", "UNKNOWN"))
+
+
+def extract_telegram(runtime):
+    """Expose only delivery readiness and outcome metadata, not alert content."""
+    delivery = obj(runtime.get("telegram_delivery"))
+    def item(value):
+        value = obj(value)
+        return {"status": enum(value.get("status"), TELEGRAM_STATES),
+                "last_attempt_ns": count(value.get("last_attempt_ns"))}
+    return {
+        "enabled": flag(runtime.get("telegram_alerts_enabled")),
+        "configured": flag(runtime.get("telegram_configured")),
+        "worker_alive": flag(delivery.get("worker_alive")),
+        "supported_underlyings_complete": exact_members(delivery.get("supported_underlyings"), TELEGRAM_SYMBOLS),
+        "provider_pause_until_ns": count(delivery.get("provider_pause_until_ns")),
+        "aggregate": item(delivery),
+        "by_underlying": {symbol: item(obj(delivery.get("by_underlying")).get(symbol))
+                          for symbol in TELEGRAM_SYMBOLS},
+    }
+
+
+def summarize_telegram(samples):
+    """Sampled last-outcome evidence, not a complete outbox audit."""
+    snapshots = [obj(obj(row.get("snapshot")).get("telegram")) for row in samples]
+    ready = sum(all(t.get(k) is True for k in
+                    ("enabled", "configured", "worker_alive", "supported_underlyings_complete"))
+                for t in snapshots)
+    begin_ns = samples[0]["wall_start_ms"] * 1_000_000 if samples else 0
+    results = {}
+    for symbol in TELEGRAM_SYMBOLS:
+        observed = {}
+        conflicts = set()
+        for row, snap in zip(samples, snapshots):
+            item = obj(obj(snap.get("by_underlying")).get(symbol))
+            attempt = count(item.get("last_attempt_ns"))
+            status = enum(item.get("status"), TELEGRAM_STATES)
+            if (attempt is None or status is None or
+                    not begin_ns <= attempt <= row["wall_end_ms"] * 1_000_000):
+                continue
+            if attempt in observed and observed[attempt] != status:
+                conflicts.add(attempt)
+            observed[attempt] = status
+        outcomes = {}
+        for attempt, status in observed.items():
+            if attempt not in conflicts:
+                outcomes[status] = outcomes.get(status, 0) + 1
+        results[symbol] = {
+            "sampled_distinct_attempts": len(observed),
+            "conflicting_attempts": len(conflicts),
+            "sampled_outcomes": outcomes,
+            "delivery_evidence": ("SENT_OBSERVED" if outcomes.get("SENT") else
+                                  "ATTEMPT_OBSERVED" if observed else "NO_NEW_ATTEMPT_OBSERVED"),
+        }
+    return {"ready_samples": ready, "total_samples": len(samples),
+            "readiness_complete": bool(samples) and ready == len(samples),
+            "by_underlying": results,
+            "note": "Last outcomes can be overwritten between samples. SENT means provider-reported send, not recipient read. No new attempt is not a delivery failure. Other scanners are not covered."}
+
+
 def extract(payload):
     """Allowlist diagnostics. Never include quotes, tokens, prices or error text."""
     payload = obj(payload)
@@ -237,6 +324,17 @@ def extract(payload):
             "admission_outstanding": count(adm.get("outstanding_depth")),
             "local_committed_sequence": count(notifications.get("local_committed_sequence")),
             "isolated_recorder": flag(recorder.get("process_isolated")),
+            # A cached spool snapshot is intentionally returned rather than
+            # blocking a health request behind append I/O. Never present that
+            # cached view as a current physical phase sample.
+            "spool_snapshot_consistent": flag(recorder.get("spool_snapshot_consistent")),
+            "spool_phases": {
+                phase: counters(obj(recorder.get("spool")), tuple(
+                    f"{phase}_{suffix}" for suffix in ("count", "total_ns", "max_ns")))
+                for phase in SPOOL_PHASES
+            } if recorder.get("spool_snapshot_consistent") is True else {},
+            "checkpoint_metrics": counters(
+                obj(obj(journal.get("consumer_checkpoints")).get("metrics")), CHECKPOINT_METRICS),
         },
         "refresh": {
             "status": enum(health.get("status"), STATUS_VALUES),
@@ -246,6 +344,8 @@ def extract(payload):
             "last_refresh_cycle_failed": flag(health.get("last_refresh_cycle_failed")),
         },
         "chains": {},
+        "telegram": extract_telegram(runtime),
+        "last_evaluation_ns": count(runtime.get("last_evaluation_ns")),
     }
     checks["option_denominator"] = result["feed"]["option_total"] == 48 and result["feed"]["option_fresh"] is not None and result["feed"]["option_fresh"] <= 48
     checks["feed_counter_present"] = all(result["feed"][key] is not None for key in FEED_COUNTERS)
@@ -374,10 +474,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch_status(timeout=5.0):
-    # Fixed loopback address, no credentials and no redirect following.
+def fetch_status(timeout=5.0, *, url=None):
+    # Resolve the default at call time; scanner paths are fixed loopback
+    # endpoints. Preserve the isolated HTTP contract test override.
     try:
-        request = Request(URL, headers={"Accept": "application/json", "User-Agent": "algo-integrity-evidence/1"}, method="GET")
+        request = Request(URL if url is None else url, headers={"Accept": "application/json", "User-Agent": "algo-integrity-evidence/1"}, method="GET")
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
             if response.status != 200:
                 return None, "HTTP_ERROR"
@@ -427,6 +528,227 @@ def read_identity(expected_sha):
             "main_pid": pid, "start_monotonic_us": start, "restarts": restarts}
 
 
+RESOURCE_SERVICES = (SERVICE, "algo-analytics.service", "algo-diagnostics.service")
+RESOURCE_FIELDS = ("cpu_usage_usec", "cpu_throttled_usec", "memory_bytes",
+                   "oom_kills", "io_read_bytes", "io_write_bytes")
+
+
+def _numeric_fields(path):
+    fields = {}
+    for line in path.read_text(encoding="ascii").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            fields[parts[0].rstrip(":")] = int(parts[1])
+    return fields
+
+
+def read_resources(pid, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup/system.slice"),
+                   filesystem=REPO):
+    """Fixed-size read-only Linux counters; never export process names or paths."""
+    stat = (proc / str(pid) / "stat").read_text(encoding="ascii")
+    # comm can contain spaces and parentheses; fields following its final
+    # closing parenthesis use the fixed Linux /proc/<pid>/stat layout.
+    tail = stat[stat.rindex(")") + 1:].split()
+    memory = _numeric_fields(proc / "meminfo")
+    space = os.statvfs(filesystem)
+    result = {
+        "process_start_ticks": int(tail[19]),
+        "process_cpu_ticks": int(tail[11]) + int(tail[12]),
+        "clock_ticks_per_second": int(os.sysconf("SC_CLK_TCK")),
+        "process_threads": int(tail[17]),
+        "process_rss_bytes": int(tail[21]) * int(os.sysconf("SC_PAGE_SIZE")),
+        "host_memory_total_bytes": memory["MemTotal"] * 1024,
+        "host_memory_available_bytes": memory["MemAvailable"] * 1024,
+        "host_swap_total_bytes": memory["SwapTotal"] * 1024,
+        "host_swap_free_bytes": memory["SwapFree"] * 1024,
+        "disk_total_bytes": space.f_blocks * space.f_frsize,
+        "disk_available_bytes": space.f_bavail * space.f_frsize,
+        "services": {},
+    }
+    for service in RESOURCE_SERVICES:
+        root = cgroups / service
+        try:
+            cpu = _numeric_fields(root / "cpu.stat")
+            events = _numeric_fields(root / "memory.events")
+            io = {"rbytes": 0, "wbytes": 0}
+            for line in (root / "io.stat").read_text(encoding="ascii").splitlines():
+                for item in line.split()[1:]:
+                    key, _, value = item.partition("=")
+                    if key in io:
+                        io[key] += int(value)
+            result["services"][service] = {
+                "cpu_usage_usec": cpu["usage_usec"],
+                "cpu_throttled_usec": cpu.get("throttled_usec", 0),
+                "memory_bytes": int((root / "memory.current").read_text(encoding="ascii")),
+                "oom_kills": events["oom_kill"],
+                "io_read_bytes": io["rbytes"], "io_write_bytes": io["wbytes"],
+            }
+        except (OSError, ValueError, KeyError):
+            result["services"][service] = None
+    return result
+
+
+def summarize_resources(samples):
+    """Sampled resource ranges, not event-level latency or a capacity SLA."""
+    if not any("resources" in row for row in samples):
+        return None
+    scalar = ("process_start_ticks", "process_cpu_ticks", "clock_ticks_per_second",
+              "process_threads", "process_rss_bytes", "host_memory_total_bytes",
+              "host_memory_available_bytes", "host_swap_total_bytes", "host_swap_free_bytes",
+              "disk_total_bytes", "disk_available_bytes")
+    rows = [(row, obj(row.get("resources"))) for row in samples]
+    valid = [(row, data) for row, data in rows if all(count(data.get(k)) is not None for k in scalar)
+             and data["clock_ticks_per_second"] > 0 and data["process_start_ticks"] > 0]
+    cpu_percent = []
+    identity_changed = False
+    for (before, a), (after, b) in zip(valid, valid[1:]):
+        elapsed = after["offset_seconds"] - before["offset_seconds"]
+        delta = b["process_cpu_ticks"] - a["process_cpu_ticks"]
+        if (a["process_start_ticks"] != b["process_start_ticks"]
+                or a["clock_ticks_per_second"] != b["clock_ticks_per_second"] or delta < 0):
+            identity_changed = True
+        elif elapsed > 0:
+            cpu_percent.append(round(100 * delta / b["clock_ticks_per_second"] / elapsed, 3))
+    def bounds(values):
+        return {"min": min(values), "max": max(values)} if values else None
+    services = {}
+    for service in RESOURCE_SERVICES:
+        observed = [obj(obj(data.get("services")).get(service)) for _, data in valid]
+        present = [v for v in observed if all(count(v.get(k)) is not None for k in RESOURCE_FIELDS)]
+        deltas = {}
+        for k in RESOURCE_FIELDS:
+            if k == "memory_bytes":
+                continue
+            seq = [v[k] for v in present]
+            deltas[k] = (seq[-1] - seq[0] if len(seq) == len(samples) and seq
+                         and all(b >= a for a, b in zip(seq, seq[1:])) else None)
+        services[service] = {"samples": len(present), "counter_deltas": deltas,
+                             "memory_bytes": bounds([v["memory_bytes"] for v in present])}
+    latency = [number(row.get("api_duration_ms")) for row in samples]
+    return {"complete": len(valid) == len(samples) and not identity_changed
+                        and all(v is not None for v in latency),
+            "samples": len(valid), "process_identity_changed": identity_changed,
+            "process_cpu_percent_one_core": bounds(cpu_percent),
+            "api_duration_ms": bounds([v for v in latency if v is not None]),
+            "gauges": {k: bounds([data[k] for _, data in valid])
+                       for k in scalar if k not in ("process_start_ticks", "process_cpu_ticks", "clock_ticks_per_second")},
+            "services": services,
+            "note": "CPU percent is interval-average relative to one core; service counters may be unavailable. No resource threshold certification."}
+
+
+SCANNER_PATHS = {
+    "EARLY_IMPULSE_PRO": "/api/v1/early-impulse/status",
+    "POSITIONING": "/api/v1/scanner/positioning/live",
+    "VPT_X": "/api/v1/scanner/vpt-x/live",
+}
+SCANNER_COUNTERS = ("evaluations", "aligned_evaluations", "generated_signals", "observer_errors",
+                    "input_faults", "publication_failures", "publication_faults",
+                    "over_budget_cycles", "background_faults", "cycles")
+SCANNER_TELEGRAM_COUNTERS = ("sent", "unknown", "rejected", "missed", "overflow", "rate_limited",
+                             "stream_restarts")
+SCANNER_STATUS = frozenset(("AUTO ON", "CHECK HEARTBEAT", "UNAVAILABLE", "TRACKING",
+    "PARTIAL_FRAME", "FEED_OBSERVED", "WAITING_FOR_FEED", "NO_DATA", "NO_LIVE_TICKS",
+    "CALCULATED", "DEGRADED", "CALCULATION_ERROR", "PUBLICATION_ERROR", "OK", "LIVE",
+    "READY", "WAITING_CONFIG", "DISABLED", "WAITING", "MARKET_CLOSED"))
+
+
+def scanner_identity(value):
+    if type(value) is int and value >= 0:
+        value = str(value)
+    if not isinstance(value, str) or not 0 < len(value) <= 128:
+        return None
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def extract_scanner(name, payload):
+    """Strict numeric/enum allowlist for independent read-only scanner views."""
+    data = obj(payload)
+    runner = obj(data.get("runner"))
+    perf = obj(data.get("performance"))
+    health = obj(data.get("runtime_health"))
+    telegram = obj(data.get("telegram"))
+    early = name == "EARLY_IMPULSE_PRO"
+    symbols = {}
+    for symbol in TELEGRAM_SYMBOLS:
+        matches = [row for row in data.get("symbols", []) if isinstance(row, dict)
+                   and row.get("underlying") == symbol] if isinstance(data.get("symbols"), list) else []
+        row = matches[0] if len(matches) == 1 else {}
+        symbols[symbol] = {"evaluations": count(row.get("evaluations")),
+                           "faults": count(row.get("faults")),
+                           "status": enum(row.get("status"), SCANNER_STATUS)}
+    return {
+        "status": enum(data.get("status") if early else data.get("runner_status"), SCANNER_STATUS),
+        "active": flag(data.get("scanner_active")),
+        "orders_off": data.get("order_routing_enabled") is False,
+        "owns_broker_websocket": flag(data.get("owns_broker_websocket")),
+        "time_freshness_gate": flag(data.get("time_freshness_gate")),
+        "worker_heartbeat_ok": flag(data.get("worker_heartbeat_ok")),
+        "source_heartbeat_ok": flag(data.get("source_heartbeat_ok")),
+        "generation_hash": scanner_identity(data.get("feed_epoch") if early else data.get("generation")),
+        "worker_instance_hash": scanner_identity(data.get("worker_instance")),
+        "published_at_ms": count(data.get("published_at_ms")),
+        "source_published_at_ms": count(data.get("source_published_at_ms")),
+        "counters": counters({**runner, **perf, **health,
+                             "observer_errors": data.get("observer_errors")}, SCANNER_COUNTERS),
+        "timing_ms": metrics({**perf, "processing_ms": data.get("processing_ms")},
+                             ("processing_ms", "cycle_cpu_ms", "previous_wall_ms",
+                              "previous_publish_ms", "previous_background_ms")),
+        "symbols": symbols,
+        "telegram": {"status": enum(telegram.get("status"), SCANNER_STATUS),
+                     "configured": flag(telegram.get("configured")),
+                     "stream_attached": flag(telegram.get("stream_attached")),
+                     "status_age_ms": count(telegram.get("status_age_ms")),
+                     "pending": count(telegram.get("pending")),
+                     "counters": counters(telegram, SCANNER_TELEGRAM_COUNTERS)},
+    }
+
+
+def fetch_scanner(name):
+    if name not in SCANNER_PATHS:
+        raise ValueError("UNKNOWN_SCANNER")
+    return fetch_status(timeout=1.0, url="http://127.0.0.1:8000" + SCANNER_PATHS[name])
+
+
+def summarize_scanners(samples):
+    """Separate observational evidence; do not change primary IV integrity gates."""
+    result = {}
+    for name in SCANNER_PATHS:
+        attempts = [obj(row.get("scanner_observation")) for row in samples
+                    if obj(row.get("scanner_observation")).get("name") == name]
+        snapshots = [obj(row.get("snapshot")) for row in attempts if row.get("error") is None]
+        def delta(values):
+            if (len(values) != len(attempts) or len(values) < 2 or any(v is None for v in values)
+                    or any(b < a for a, b in zip(values, values[1:]))):
+                return None
+            return values[-1] - values[0]
+        identities = [(v.get("generation_hash"), v.get("worker_instance_hash")) for v in snapshots]
+        stable = bool(identities) and all(v[0] is not None for v in identities) and len(set(identities)) == 1
+        counts = {key: delta([count(obj(v.get("counters")).get(key)) for v in snapshots])
+                  if stable else None for key in SCANNER_COUNTERS}
+        symbols = {symbol: delta([count(obj(obj(v.get("symbols")).get(symbol)).get("evaluations"))
+                                  for v in snapshots]) if stable else None for symbol in TELEGRAM_SYMBOLS}
+        # Delivery counters are process/outbox-specific, not per-underlying.
+        # A reset or a failed sample invalidates a whole-window delta.
+        telegram = {key: delta([count(obj(obj(v.get("telegram")).get("counters")).get(key))
+                                for v in snapshots]) if stable else None for key in SCANNER_TELEGRAM_COUNTERS}
+        timing = {}
+        for key in ("processing_ms", "cycle_cpu_ms", "previous_wall_ms", "previous_publish_ms", "previous_background_ms"):
+            values = [number(obj(v.get("timing_ms")).get(key)) for v in snapshots]
+            valid = [v for v in values if v is not None]
+            timing[key] = {"samples": len(valid), "max": max(valid) if valid else None}
+        result[name] = {"attempts": len(attempts), "successful_samples": len(snapshots),
+                        "active_samples": sum(v.get("active") is True for v in snapshots),
+                        "orders_off_samples": sum(v.get("orders_off") is True for v in snapshots),
+                        "no_owned_socket_samples": sum(v.get("owns_broker_websocket") is False for v in snapshots),
+                        "stable_observed_identity": stable, "counter_deltas": counts,
+                        "evaluation_deltas_by_symbol": symbols, "sampled_timing_ms": timing,
+                        "telegram_ready_samples": sum(obj(v.get("telegram")).get("configured") is True
+                            and obj(v.get("telegram")).get("status") == "READY" for v in snapshots),
+                        "telegram_counter_deltas": telegram,
+                        "note": "Sampled evidence only; missing/reset counters are null. No signal or send is required in a quiet window."}
+    return result
+
+
 def series(snapshot):
     """Flatten known counters/gauges without conflating sequence distance with row count."""
     counter = {"feed." + key: count(snapshot["feed"].get(key)) for key in FEED_COUNTERS}
@@ -459,6 +781,58 @@ def series(snapshot):
         add(gauge, name + ".option", {k: v for k, v in chain["option_feed"].items() if k != "status"})
         add(gauge, name + ".broker_iv", {k: v for k, v in chain["broker_iv"].items() if k != "status"})
     return counter, gauge
+
+
+def summarize_storage(samples, deltas):
+    """Window means from counter deltas; sampled maxima are lifetime maxima."""
+    def mean_ms(total, count_key):
+        elapsed, operations = deltas.get(total), deltas.get(count_key)
+        if elapsed is None or operations is None or operations <= 0:
+            return None
+        return round(elapsed / operations / 1e6, 6)
+
+    def observed_delta(values):
+        # Optional metrics may be unavailable in external recorder mode.
+        # Do not bridge missing endpoints or a reset.
+        if len(values) != len(samples) or not values or any(v is None for v in values):
+            return None
+        if any(b < a for a, b in zip(values, values[1:])):
+            return None
+        return values[-1] - values[0]
+
+    journals = [obj(obj(row.get("snapshot")).get("journal")) for row in samples]
+    consistent = sum(j.get("spool_snapshot_consistent") is True for j in journals)
+    phases = {}
+    for phase in SPOOL_PHASES:
+        rows = [obj(obj(j.get("spool_phases")).get(phase)) for j in journals]
+        counts = [count(row.get(phase + "_count")) for row in rows]
+        totals = [count(row.get(phase + "_total_ns")) for row in rows]
+        maxima = [count(row.get(phase + "_max_ns")) for row in rows]
+        n, elapsed = observed_delta(counts), observed_delta(totals)
+        phases[phase] = {
+            "samples_present": sum(a is not None and b is not None and c is not None
+                                   for a, b, c in zip(counts, totals, maxima)),
+            "window_count": n, "window_total_ns": elapsed,
+            "window_mean_ms": round(elapsed / n / 1e6, 6) if n and elapsed is not None else None,
+            "sampled_lifetime_max_ns": max((v for v in maxima if v is not None), default=None),
+        }
+    checkpoints = {
+        key: observed_delta([count(obj(j.get("checkpoint_metrics")).get(key)) for j in journals])
+        for key in CHECKPOINT_METRICS
+    }
+    return {
+        "recorder_window_mean_ms": {
+            "append_ack_per_record": mean_ms("journal.append_ack_total_ns", "journal.append_ack_count"),
+            "append_batch_elapsed": mean_ms("journal.append_fsync_total_ns", "journal.append_fsync_count"),
+            "sqlite_commit_per_batch": mean_ms("journal.sqlite_commit_total_ns", "journal.batches"),
+            "checkpoint_sync_per_write": mean_ms("journal.checkpoint_sync_total_ns", "journal.checkpoint_writes"),
+            "replay_read_per_page": mean_ms("journal.replay_read_total_ns", "journal.replay_pages_read"),
+        },
+        "spool_consistent_samples": consistent,
+        "spool_phase_evidence": phases,
+        "checkpoint_store_counter_deltas": checkpoints,
+        "note": "Append batch elapsed includes more than fsync. Physical spool phase means require complete consistent samples. Missing optional metrics are null, not zero. Lock wait is not proof of SQLite WAL contention. No event-level p99 is inferred.",
+    }
 
 
 def summarize(samples, *, duration, interval, identity_start, identity_end, interrupted=False):
@@ -562,7 +936,8 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     # Explicit discarded/failed/admission-drop counters are separately gated;
     # this is not a proof of exchange-level loss or adjacent-stage equality.
     critical = {"state.durable_admission_errors", "state.durable_admission_rejected",
-                "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows"}
+                "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows",
+                "journal.append_ack_timeout_count", "journal.append_late_durable_count"}
     critical.update("journal.ipc." + field for field in (
         "ipc_rejected", "ipc_cancelled_before_send", "ipc_uncertain", "ipc_ack_timeouts",
         "ipc_fault_wakeup_errors", "ipc_recovery_failures",
@@ -591,17 +966,55 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     # No moving counters means no live evidence even when a health flag is true.
     if not (deltas.get("feed.ticks_received") or 0) > 0:
         failures["NO_FEED_PROGRESS"] = 1
+    # Aggregate ingress can hide a stalled sibling. Require independent
+    # progress over the full observation window; do not reject individual
+    # ticks by age, demand identical adjacent-stage counts, or assume every
+    # instrument trades during every sample.
+    required_progress = ["state.durable_admitted_ticks", "journal.append_ack_count",
+                         "journal.sqlite_committed"]
+    required_progress.extend(f"lane.{lane}.{counter}"
+                             for lane in LANES for counter in ("accepted", "processed"))
+    required_progress.extend(f"callback.{group}.{counter}"
+                             for group in sorted(GROUPS)
+                             for counter in ("accepted_batches", "processed_batches"))
+    progress_missing = [key for key in required_progress if not (deltas.get(key) or 0) > 0]
+    if progress_missing:
+        failures["INDEPENDENT_PIPELINE_NO_PROGRESS"] = len(progress_missing)
     for name in STREAMS:
         if sampler_not_advanced[name]:
             failures[name + "_SAMPLER_NOT_ADVANCING"] = sampler_not_advanced[name]
         if not (deltas.get(name + ".consumer.projection_checkpoint_batches") or 0) > 0:
             failures[name + "_NO_PROJECTION_PROGRESS"] = 1
+    storage_summary = summarize_storage(samples, deltas)
+    telegram_summary = summarize_telegram(samples)
+    evaluations = [count(obj(row.get("snapshot")).get("last_evaluation_ns")) for row in samples]
+    valid_evaluations = [v for v in evaluations if v is not None]
+    resource_summary = summarize_resources(samples)
+    if resource_summary is not None and not resource_summary["complete"]:
+        failures["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
+    extended = None
+    if any("extended_resources" in row for row in samples):
+        extended = load_resource_evidence().summarize_resource_samples(
+            [{"resources": row.get("extended_resources")} for row in samples],
+            duration=duration, interval=interval, identity=identity_start)
+        if not extended["complete"]:
+            failures["EXTENDED_RESOURCE_EVIDENCE_INCOMPLETE"] = 1
     return {"observation_complete": not failures, "failed_checks": failures,
+            "extended_resource_evidence": extended,
+            "resource_evidence": resource_summary,
+            "storage_evidence": storage_summary,
+            "iv_telegram_evidence": telegram_summary,
+            "independent_scanner_evidence": summarize_scanners(samples),
+            "iv_evaluation_evidence": {"samples_present": len(valid_evaluations),
+                "distinct_sampled_evaluation_timestamps": len(set(valid_evaluations)),
+                "note": "Sampled IV evaluation timestamps, not complete strategy execution counts or latency."},
             "sample_count": len(samples), "counter_resets": sorted(resets), "counter_deltas": deltas,
             "missing_counter_samples": sorted(missing_counter_samples), "generation_changes": generation_changes,
             "expiry_rotations": rotations, "roster_changes": roster_changes,
             "sampler_nonadvancing_samples": sampler_not_advanced,
             "integrity_counter_increases": increases,
+            "independent_progress_deltas": {key: deltas.get(key) for key in required_progress},
+            "independent_progress_missing": progress_missing,
             "sampled_gauge_min": minima, "sampled_gauge_max": maxima,
             "production_certified": False,
             "notes": ["Observed gauges are sampled values, not event-level percentiles.",
@@ -609,366 +1022,9 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
                       "No automatic tolerance, strategy accuracy, pressure or production certification is inferred."]}
 
 
-# Fixed allowlist: never read process command lines, environments, broker
-# payloads or arbitrary filesystem paths. Inactive shadow roles are explicit.
-RESOURCE_UNITS = (
-    "algo-trading.service", "algo-analytics.service", "algo-vptx.service",
-    "algo-positioning.service", "algo-market-data.service",
-    "algo-market-data-api.service", "algo-cpu-coordinator.service",
-    "algo-diagnostics.service", "algo-frontend.service", "algo-background.slice",
-    "algo-external-replay@replay-a.service", "algo-external-replay@replay-b.service",
-)
-RESOURCE_PROPS = ("Id", "LoadState", "ActiveState", "MainPID", "ControlGroup",
-                  "ExecMainStartTimestampMonotonic", "NRestarts")
-CPU_FIELDS = ("usage_usec", "user_usec", "system_usec", "nr_periods", "nr_throttled", "throttled_usec")
-MEM_FIELDS = ("anon", "file", "kernel", "slab", "shmem", "sock")
-MEM_EVENTS = ("low", "high", "max", "oom", "oom_kill")
-HOST_MEM = ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")
-RESOURCE_READ_LIMIT = 65_536
-
-
-def bounded_text(path, limit=RESOURCE_READ_LIMIT):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError("resource file exceeds bound")
-    return raw.decode("ascii")
-
-
-def unsigned(value):
-    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
-        return count(int(value))
-    return None
-
-
-def parse_numeric_fields(raw, names):
-    fields = {}
-    for line in raw.splitlines():
-        parts = line.split()
-        if parts and parts[0] in names:
-            key = parts[0]
-            fields[key] = unsigned(parts[1]) if len(parts) == 2 and key not in fields else None
-    return {key: fields.get(key) for key in names}
-
-
-def parse_pressure(raw):
-    results = {}
-    for line in raw.splitlines():
-        parts = line.split()
-        if not parts or parts[0] not in ("some", "full"):
-            continue
-        kind = parts[0]
-        if kind in results:
-            raise ValueError("duplicate PSI row")
-        fields = {}
-        for part in parts[1:]:
-            key, sep, value = part.partition("=")
-            if not sep or key in fields:
-                raise ValueError("invalid PSI row")
-            fields[key] = value
-        avg = float(fields.get("avg10", "nan"))
-        total = unsigned(fields.get("total"))
-        if not math.isfinite(avg) or not 0 <= avg <= 100 or total is None:
-            raise ValueError("invalid PSI sample")
-        results[kind] = {"avg10_pct": avg, "total_usec": total}
-    if "some" not in results:
-        raise ValueError("missing PSI row")
-    return results
-
-
-def read_optional(path, parser):
-    try:
-        return parser(bounded_text(path))
-    except (OSError, ValueError, UnicodeError):
-        return None
-
-
-def read_limit(raw):
-    value = raw.strip()
-    if value == "max":
-        return "max"
-    parsed = unsigned(value)
-    if parsed is None:
-        raise ValueError("invalid cgroup limit")
-    return parsed
-
-
-def cpu_limit(raw):
-    parts = raw.split()
-    if len(parts) != 2:
-        raise ValueError("invalid cpu.max")
-    limit, period = read_limit(parts[0]), unsigned(parts[1])
-    if not period or limit == 0:
-        raise ValueError("invalid CPU quota")
-    return {"quota_usec": limit, "period_usec": period}
-
-
-def read_systemd_units():
-    # One bounded call per interval, including unloaded optional services.
-    result = subprocess.run(["systemctl", "show", "--no-pager", "--all",
-                             *("--property=" + key for key in RESOURCE_PROPS), *RESOURCE_UNITS],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            timeout=4, check=False)
-    if len(result.stdout) > RESOURCE_READ_LIMIT:
-        raise ValueError("systemd response exceeds bound")
-    rows = {}
-    for block in result.stdout.decode("ascii").split("\n\n"):
-        fields = {}
-        for line in block.splitlines():
-            key, sep, val = line.partition("=")
-            if sep and key in RESOURCE_PROPS:
-                if key in fields:
-                    raise ValueError("duplicate systemd property")
-                fields[key] = val
-        unit = fields.get("Id")
-        if unit in RESOURCE_UNITS:
-            if unit in rows:
-                raise ValueError("duplicate systemd unit")
-            rows[unit] = fields
-    return rows
-
-
-def cgroup_path(root, raw, unit):
-    # systemd ControlGroup is used only after strict confinement and exact
-    # unit-name validation. No arbitrary proc or cgroup paths are emitted.
-    if not isinstance(raw, str) or not raw.startswith("/") or len(raw) > 512:
-        raise ValueError("invalid cgroup path")
-    parts = raw[1:].split("/")
-    if not parts or parts[-1] != unit or any(
-            not re.fullmatch(r"[A-Za-z0-9_.@-]{1,160}", p) or p in (".", "..") for p in parts):
-        raise ValueError("invalid cgroup path")
-    resolved = (root / Path(*parts)).resolve(strict=True)
-    if root not in resolved.parents or resolved.name != unit or not resolved.is_dir():
-        raise ValueError("cgroup path escaped root")
-    return resolved
-
-
-def read_service_resources(unit, fields, root):
-    fields = obj(fields)
-    state = enum(fields.get("ActiveState"), {"active", "inactive", "failed", "activating", "deactivating", "reloading"})
-    loaded = enum(fields.get("LoadState"), {"loaded", "not-found", "masked", "error", "bad-setting", "stub"})
-    row = {"state": state, "load_state": loaded, "metrics": None, "identity": None}
-    if state != "active" or loaded != "loaded":
-        return row
-    try:
-        group = cgroup_path(root, fields.get("ControlGroup"), unit)
-        before = group.stat().st_ino
-        identity = {"inode": before}
-        if unit.endswith(".service"):
-            identity.update({
-                "main_pid": unsigned(fields.get("MainPID")),
-                "start_monotonic_us": unsigned(fields.get("ExecMainStartTimestampMonotonic")),
-                "restarts": unsigned(fields.get("NRestarts")),
-            })
-        # These are cgroup totals; memory.stat categories can overlap
-        # (shmem is included in file). Do not sum selected categories.
-        data = {
-            "cpu": read_optional(group / "cpu.stat", lambda raw: parse_numeric_fields(raw, CPU_FIELDS)),
-            "cpu_max": read_optional(group / "cpu.max", cpu_limit),
-            "memory": read_optional(group / "memory.stat", lambda raw: parse_numeric_fields(raw, MEM_FIELDS)),
-            "memory_events": read_optional(group / "memory.events", lambda raw: parse_numeric_fields(raw, MEM_EVENTS)),
-            **{key.replace(".", "_"): read_optional(group / key, read_limit)
-               for key in ("memory.current", "memory.peak", "memory.high", "memory.max",
-                           "memory.swap.current", "pids.current", "pids.max")},
-            "pressure": {kind: read_optional(group / (kind + ".pressure"), parse_pressure)
-                         for kind in ("cpu", "memory", "io")},
-        }
-        if before != group.stat().st_ino:
-            raise ValueError("cgroup identity changed while sampling")
-        row.update({"identity": identity, "metrics": data})
-    except (OSError, ValueError, UnicodeError):
-        pass
-    return row
-
-
-def read_host_resources(proc):
-    def mem(raw):
-        values = {}
-        for line in raw.splitlines():
-            words = line.split()
-            if words and words[0].rstrip(":") in HOST_MEM:
-                key = words[0].rstrip(":")
-                parsed = unsigned(words[1]) if len(words) == 3 and words[2] == "kB" else None
-                values[key] = parsed * 1024 if parsed is not None and key not in values else None
-        return {key: values.get(key) for key in HOST_MEM}
-    def cpu(raw):
-        lines = raw.splitlines()
-        row = lines[0].split() if lines else []
-        if len(row) < 9 or row[0] != "cpu":
-            raise ValueError("missing aggregate CPU time")
-        # Linux guest time already included in user/nice; don't count twice.
-        values = [unsigned(v) for v in row[1:9]]
-        if any(v is None for v in values):
-            raise ValueError("invalid aggregate CPU time")
-        return {"total_ticks": sum(values), "idle_ticks": values[3], "iowait_ticks": values[4],
-                "steal_ticks": values[7]}
-    return {
-        "logical_cpus": os.cpu_count(),
-        "memory": read_optional(proc / "meminfo", mem),
-        "cpu": read_optional(proc / "stat", cpu),
-        "pressure": {kind: read_optional(proc / "pressure" / kind, parse_pressure)
-                     for kind in ("cpu", "memory", "io")},
-        "vm": read_optional(proc / "vmstat", lambda raw: parse_numeric_fields(raw, ("pswpin", "pswpout", "oom_kill"))),
-    }
-
-
-def collect_resource_sample(*, cgroup_root=Path("/sys/fs/cgroup"), proc=Path("/proc"),
-                            unit_reader=read_systemd_units, clock=time.monotonic_ns):
-    started = clock()
-    try:
-        root = cgroup_root.resolve(strict=True)
-        units = unit_reader()
-        host = read_host_resources(proc)
-        services = {unit: read_service_resources(unit, units.get(unit), root) for unit in RESOURCE_UNITS}
-        return {"sample_monotonic_ns": started, "collection_ns": max(0, clock()-started),
-                "host": host, "units": services}
-    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
-        return {"sample_monotonic_ns": started, "collection_ns": max(0, clock()-started),
-                "host": None, "units": {}}
-
-
-def summarize_resource_samples(rows, *, duration=None, interval=None, identity=None):
-    """Rate from counter deltas, never from one ps snapshot or lifetime average."""
-    failures = {}
-    def fail(key):
-        failures[key] = failures.get(key, 0) + 1
-    resource = [obj(row.get("resources")) for row in rows]
-    stamps = [count(sample.get("sample_monotonic_ns")) for sample in resource]
-    if len(stamps) < 2 or any(stamp is None for stamp in stamps) or any(
-            b <= a for a, b in zip(stamps, stamps[1:])):
-        fail("RESOURCE_TIMELINE")
-    window_ns = stamps[-1]-stamps[0] if "RESOURCE_TIMELINE" not in failures else 0
-    if interval is not None and ("RESOURCE_TIMELINE" in failures or
-            window_ns < (duration-interval*1.5)*1e9 or
-            any(b-a > interval*2*1e9 for a,b in zip(stamps, stamps[1:]))):
-        fail("RESOURCE_WINDOW_INCOMPLETE")
-    if any(count(x.get("collection_ns")) is None or x["collection_ns"] > 8_000_000_000 for x in resource):
-        fail("RESOURCE_COLLECTION_DEADLINE")
-    def delta(values, key):
-        values = [count(v) for v in values]
-        if len(values) < 2 or any(v is None for v in values):
-            fail(key + ".missing")
-            return None
-        if any(b < a for a, b in zip(values, values[1:])):
-            fail(key + ".reset")
-            return None
-        return values[-1]-values[0]
-    def maximum(values):
-        return max((v for v in (number(x) for x in values) if v is not None), default=None)
-    host_rows = [obj(x.get("host")) for x in resource]
-    mem = [obj(x.get("memory")) for x in host_rows]
-    if any(not count(x.get("logical_cpus")) or any(count(m.get(k)) is None for k in HOST_MEM)
-           for x, m in zip(host_rows, mem)):
-        fail("HOST_MEMORY_OR_CPU_COUNT_MISSING")
-    host_cpu = [obj(x.get("cpu")) for x in host_rows]
-    totals = {key: delta([x.get(key) for x in host_cpu], "host."+key)
-              for key in ("total_ticks", "idle_ticks", "iowait_ticks", "steal_ticks")}
-    host_busy = None
-    if all(v is not None for v in totals.values()) and totals["total_ticks"] > 0:
-        host_busy = round(100 * (totals["total_ticks"]-totals["idle_ticks"]-totals["iowait_ticks"]) / totals["total_ticks"], 3)
-        if not 0 <= host_busy <= 100:
-            fail("HOST_CPU_DELTA_INCONSISTENT")
-            host_busy = None
-    vm = [obj(x.get("vm")) for x in host_rows]
-    vm_delta = {key: delta([x.get(key) for x in vm], "host."+key) for key in ("pswpin", "pswpout", "oom_kill")}
-    if (vm_delta.get("oom_kill") or 0) > 0:
-        fail("HOST_OOM_KILL_INCREASE")
-    def pressure_max(pressure_rows):
-        return {kind: {mode: maximum([obj(obj(p.get(kind)).get(mode)).get("avg10_pct")
-                                      for p in pressure_rows]) for mode in ("some", "full")}
-                for kind in ("cpu", "memory", "io")}
-    def missing_pressure(pressure_rows):
-        def valid_some(p, kind):
-            some = obj(obj(p.get(kind)).get("some"))
-            avg = number(some.get("avg10_pct"))
-            return avg is not None and 0 <= avg <= 100 and count(some.get("total_usec")) is not None
-        return {kind: sum(not valid_some(p, kind) for p in pressure_rows)
-                for kind in ("cpu", "memory", "io")}
-    host_pressure = [obj(x.get("pressure")) for x in host_rows]
-    host_missing_psi = missing_pressure(host_pressure)
-    if any(host_missing_psi.values()):
-        fail("HOST_PSI_MISSING")
-    available_mem = [count(x.get("MemAvailable")) for x in mem]
-    host_summary = {"cpu_busy_pct": host_busy, "cpu_tick_deltas": totals,
-                    "min_available_bytes": min((v for v in available_mem if v is not None), default=None),
-                    "swap_and_oom_deltas": vm_delta,
-                    "pressure_avg10_max_pct": pressure_max(host_pressure),
-                    "missing_psi_samples": host_missing_psi}
-    units = {}
-    for unit in RESOURCE_UNITS:
-        samples = [obj(obj(x.get("units")).get(unit)) for x in resource]
-        states = [x.get("state") for x in samples]
-        loads = [x.get("load_state") for x in samples]
-        if any(s not in ("active", "inactive", "failed", "activating", "deactivating", "reloading")
-               for s in states) or any(l not in ("loaded", "not-found", "masked", "error", "bad-setting", "stub") for l in loads):
-            fail(unit + ".missing_state")
-        if "failed" in states:
-            fail(unit + ".failed")
-        if unit == SERVICE and any(s != "active" for s in states):
-            fail(unit + ".required_active")
-        if "active" not in states:
-            units[unit] = {"state": states[-1] if states else None, "observed_active": False}
-            continue
-        if any(s != "active" or l != "loaded" for s, l in zip(states, loads)):
-            fail(unit + ".active_state_changed")
-        identities = [obj(x.get("identity")) for x in samples]
-        keys = ("inode", "main_pid", "start_monotonic_us", "restarts") if unit.endswith(".service") else ("inode",)
-        if any(any(count(i.get(k)) is None for k in keys)
-               or not count(i.get("inode"))
-               or (unit.endswith(".service") and (not count(i.get("main_pid")) or not count(i.get("start_monotonic_us"))))
-               for i in identities) or any(i != identities[0] for i in identities[1:]):
-            fail(unit + ".identity_changed_or_missing")
-        if unit == SERVICE and identity is not None:
-            expected = {k: identity.get(k) for k in ("main_pid", "start_monotonic_us", "restarts")}
-            if any(any(row.get(k) != v for k, v in expected.items()) for row in identities):
-                fail(unit + ".capture_identity_mismatch")
-        metrics_rows = [obj(x.get("metrics")) for x in samples]
-        cpu = [obj(x.get("cpu")) for x in metrics_rows]
-        events = [obj(x.get("memory_events")) for x in metrics_rows]
-        counters_delta = {key: delta([x.get(key) for x in cpu], unit+".cpu."+key) for key in CPU_FIELDS}
-        memory_delta = {key: delta([x.get(key) for x in events], unit+".memory."+key) for key in MEM_EVENTS}
-        if (memory_delta.get("oom") or 0) > 0 or (memory_delta.get("oom_kill") or 0) > 0:
-            fail(unit + ".oom_increase")
-        # Some kernels may have no memory.peak/swap account; report optional
-        # gauges honestly, but require current memory and anon/file attribution.
-        memory = [obj(x.get("memory")) for x in metrics_rows]
-        if any(any(count(x.get(k)) is None for k in ("anon", "file")) for x in memory):
-            fail(unit + ".memory_attribution_missing")
-        if any(any(count(x.get(k)) is None for k in ("memory_current", "pids_current")) for x in metrics_rows):
-            fail(unit + ".resource_gauge_missing")
-        limits = [{k: x.get(k) for k in ("cpu_max", "memory_high", "memory_max", "pids_max")} for x in metrics_rows]
-        if any(any(v is None for v in x.values()) for x in limits) or any(x != limits[0] for x in limits[1:]):
-            fail(unit + ".limits_changed_or_missing")
-        usage = counters_delta.get("usage_usec")
-        pressure = [obj(x.get("pressure")) for x in metrics_rows]
-        missing_psi = missing_pressure(pressure)
-        if any(missing_psi.values()):
-            fail(unit + ".psi_missing")
-        units[unit] = {"state": states[-1], "observed_active": True,
-                       "cpu_cores_mean": round(usage*1000/window_ns, 4) if usage is not None and window_ns else None,
-                       "cpu_deltas": counters_delta, "memory_event_deltas": memory_delta,
-                       "memory_bytes_max": maximum([x.get("memory_current") for x in metrics_rows]),
-                       "memory_anon_bytes_max": maximum([x.get("anon") for x in memory]),
-                       "memory_file_bytes_max": maximum([x.get("file") for x in memory]),
-                       "memory_kernel_bytes_max": maximum([x.get("kernel") for x in memory]),
-                       "pids_max_observed": maximum([x.get("pids_current") for x in metrics_rows]),
-                       "swap_bytes_max": maximum([x.get("memory_swap_current") for x in metrics_rows]),
-                       "pressure_avg10_max_pct": pressure_max(pressure),
-                       "missing_psi_samples": missing_psi,
-                       "local_limits": limits[-1]}
-    return {"complete": not failures, "failed_checks": failures, "sample_count": len(rows),
-            "window_seconds": window_ns / 1e9, "host": host_summary, "units": units,
-            "production_certified": False,
-            "notes": ["Resource maxima are sampled, not event percentiles.",
-                      "CPU cores mean uses cgroup usage/wall delta; parent and child cgroups overlap.",
-                      "file, shmem, kernel and slab can overlap; cgroup memory includes page cache.",
-                      "Missing PSI is unknown, not low pressure; no GIL or hard isolation inference."]}
-
-
 def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=read_identity,
             fetcher=fetch_status, monotonic=time.monotonic, wall_ns=time.time_ns, sleep=time.sleep,
-            resource_reader=None):
+            resource_reader=None, scanner_reader=None, extended_resource_reader=None):
     if not SHA.fullmatch(expected_sha) or phase not in PHASES or type(duration) is not int or not 900 <= duration <= 3600 or type(interval) is not int or not 10 <= interval <= 60:
         raise ValueError("INVALID_CAPTURE_CONFIGURATION")
     identity_start = identity_reader(expected_sha)
@@ -985,13 +1041,33 @@ def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=r
                 sleep(next_at - now)
             offset = monotonic() - start
             wall_start = wall_ns() // 1_000_000
+            api_start = monotonic()
             payload, error = fetcher()
+            api_duration_ms = round((monotonic() - api_start) * 1000, 3)
             wall_end = wall_ns() // 1_000_000
-            samples.append({"offset_seconds": round(offset, 6), "wall_start_ms": wall_start,
-                            "wall_end_ms": wall_end, "error": error,
-                            "snapshot": None if error else extract(payload)})
+            row = {"offset_seconds": round(offset, 6), "wall_start_ms": wall_start,
+                   "wall_end_ms": wall_end, "error": error,
+                   "snapshot": None if error else extract(payload)}
             if resource_reader is not None:
-                samples[-1]["resources"] = resource_reader()
+                row["api_duration_ms"] = api_duration_ms
+                try:
+                    row["resources"] = resource_reader(identity_start["main_pid"])
+                except (OSError, ValueError, KeyError, IndexError):
+                    row["resources"] = None
+            if extended_resource_reader is not None:
+                try:
+                    row["extended_resources"] = extended_resource_reader()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    row["extended_resources"] = None
+            if scanner_reader is not None and not error and isinstance(payload, dict) and payload.get("market_open") is True and payload.get("orders_enabled") is False:
+                name = tuple(SCANNER_PATHS)[len(samples) % len(SCANNER_PATHS)]
+                try:
+                    scanner_data, scanner_error = scanner_reader(name)
+                    row["scanner_observation"] = {"name": name, "error": scanner_error,
+                        "snapshot": None if scanner_error else extract_scanner(name, scanner_data)}
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    row["scanner_observation"] = {"name": name, "error": "SCANNER_READ_ERROR", "snapshot": None}
+            samples.append(row)
             if monotonic() >= end:
                 break
             if len(samples) == 1 and isinstance(payload, dict) and (payload.get("market_open") is False or payload.get("orders_enabled") is True):
@@ -1009,17 +1085,11 @@ def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=r
         identity_end = None
     report = summarize(samples, duration=duration, interval=interval,
                        identity_start=identity_start, identity_end=identity_end, interrupted=interrupted)
-    if resource_reader is not None:
-        report["resources"] = summarize_resource_samples(samples, duration=duration, interval=interval, identity=identity_start)
-        if not report["resources"]["complete"]:
-            report["failed_checks"]["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
-            report["observation_complete"] = False
     elapsed = monotonic() - start
     if elapsed < duration:
         report["failed_checks"]["PHASE_TOO_SHORT"] = 1
         report["observation_complete"] = False
     return {"schema_version": SCHEMA_VERSION, "evidence_kind": "market_hours_integrity_observation",
-            "resource_evidence_enabled": resource_reader is not None,
             "collector_sha256": collector_sha256(),
             "phase": phase, "expected_sha": expected_sha, "identity_start": identity_start,
             "identity_end": identity_end, "started_at": datetime.fromtimestamp(start_wall / 1e9, timezone.utc).isoformat(),
@@ -1037,7 +1107,8 @@ def aware_datetime(value):
 
 def collector_sha256():
     """Bind the evidence contract to the actual standalone collector bytes."""
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    script = Path(__file__)
+    return hashlib.sha256(script.read_bytes() + script.with_name("market_resource_evidence.py").read_bytes()).hexdigest()
 
 
 def valid_identity(identity, expected_sha):
@@ -1064,7 +1135,9 @@ def compare_captures(paths, expected_sha):
     prior_end = None
     failures = []
     phases = {}
-    resource_modes = []
+    extended_modes = set()
+    ipc_modes = set()
+    ipc_generations = set()
     for name, path in zip(PHASES, paths):
         with Path(path).open("rb") as stream:
             raw = stream.read(32_000_001)
@@ -1105,6 +1178,17 @@ def compare_captures(paths, expected_sha):
         rows = doc["samples"]
         if not isinstance(rows, list) or not 1 <= len(rows) <= 362:
             raise ValueError("INVALID_SAMPLE_LIST")
+        extended_modes.add(any("extended_resources" in row for row in rows))
+        for row in rows:
+            journal = obj(obj(row.get("snapshot")).get("journal"))
+            if not journal:
+                continue
+            isolated = journal.get("isolated_recorder") is True
+            ipc_modes.add(isolated)
+            if isolated:
+                generation = count(obj(obj(journal.get("ipc")).get("gauges")).get("process_generation"))
+                if generation is not None:
+                    ipc_generations.add(generation)
         start_ms, end_ms = started.timestamp() * 1000, ended.timestamp() * 1000
         for row in rows:
             offset = number(row.get("offset_seconds"))
@@ -1116,20 +1200,16 @@ def compare_captures(paths, expected_sha):
                 break
         computed = summarize(rows, duration=duration, interval=interval, identity_start=current,
                              identity_end=doc.get("identity_end"))
-        if type(doc.get("resource_evidence_enabled")) is not bool:
-            failures.append(name + "_MISSING_RESOURCE_EVIDENCE_MODE")
-        resource_modes.append(doc.get("resource_evidence_enabled") is True)
-        if resource_modes[-1]:
-            computed["resources"] = summarize_resource_samples(rows, duration=duration, interval=interval, identity=current)
-            if not computed["resources"]["complete"]:
-                computed["failed_checks"]["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
-                computed["observation_complete"] = False
         if not computed["observation_complete"] or doc.get("summary") != computed:
             failures.append(name + "_OBSERVATION_INCOMPLETE_OR_MISMATCH")
         phases[name] = {"sha256": digest, "bytes": len(raw), "sample_count": len(rows),
                         "recomputed_observation_complete": computed["observation_complete"]}
-    if any(resource_modes) and not all(resource_modes):
+    if len(extended_modes) != 1:
         failures.append("CROSS_PHASE_RESOURCE_EVIDENCE_MODE")
+    if len(ipc_modes) > 1:
+        failures.append("CROSS_PHASE_IPC_MODE")
+    if len(ipc_generations) > 1:
+        failures.append("CROSS_PHASE_IPC_GENERATION")
     return {"evidence_kind": "market_hours_integrity_comparison", "expected_sha": expected_sha,
             "schema_version": SCHEMA_VERSION, "collector_sha256": collector_sha256(),
             "phase_artifacts": phases, "failed_checks": sorted(set(failures)),
@@ -1144,7 +1224,6 @@ def main():
     mode.add_argument("--phase", choices=PHASES)
     mode.add_argument("--compare", nargs=3, type=Path, metavar=("BASELINE", "PRESSURE", "RECOVERY"),
                       help="offline comparison of captured phase JSON files")
-    parser.add_argument("--resource-evidence", action="store_true", help="include passive host and fixed service cgroup evidence")
     parser.add_argument("--duration-seconds", type=int, default=900)
     parser.add_argument("--interval-seconds", type=int, default=15)
     parser.add_argument("--output", type=Path, required=True, help="new local JSON evidence file; no overwrite")
@@ -1156,7 +1235,8 @@ def main():
             try:
                 report = (compare_captures(args.compare, args.expected_sha) if args.compare else
                           capture(args.expected_sha, args.phase, args.duration_seconds, args.interval_seconds,
-                                  resource_reader=collect_resource_sample if args.resource_evidence else None))
+                                  resource_reader=read_resources, scanner_reader=fetch_scanner,
+                                  extended_resource_reader=load_resource_evidence().collect_resource_sample))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 json.dump({"evidence_kind": "market_hours_integrity_observation", "status": "PRECONDITION_FAILED",
                            "production_certified": False}, stream)

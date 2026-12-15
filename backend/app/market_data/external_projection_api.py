@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -21,7 +21,8 @@ from app.core.bounded_read_executor import BoundedReadExecutor
 from app.core.process_cpu_budget import ProcessCPUBudget
 from app.core.runtime_admission import RuntimeAdmission, RuntimeAdmissionMiddleware
 from .shared_index_process_snapshot import (
-    HEARTBEAT_MAX_SECONDS, MAX_BYTES, read_feed_process_snapshot,
+    HEARTBEAT_MAX_SECONDS, MAX_BYTES, FeedSnapshotUnavailable, read_feed_process_snapshot,
+    _read_snapshot_bytes, _strict_json, _decode, _validate_owner_liveness,
 )
 
 MAX_SAMPLE_AGE_NS = 1_500_000_000
@@ -38,8 +39,9 @@ class _Projection:
     processing_ready: bool
 
 
-def _build_projection(path: Path) -> _Projection:
-    frame = read_feed_process_snapshot(path)
+def _build_projection(path: Path, *, frame=None) -> _Projection:
+    if frame is None:
+        frame = read_feed_process_snapshot(path)
     records = []
     for record in frame.records:
         data = record.as_dict(include_payload=False)
@@ -68,10 +70,54 @@ def _build_projection(path: Path) -> _Projection:
                        monotonic_ns(), frame.processing_ready)
 
 
+@dataclass(frozen=True)
+class _ValidatedProjection:
+    encoded: bytes
+    pid: int
+    start_ticks: int
+    boot_id: str
+    value: _Projection
+
+
+class _ProjectionReader:
+    """One immutable byte-identical mailbox cache, with live owner revalidation.
+
+    Like the replay-manifest reader, changed bytes must pass the full decoder.
+    No stale fallback, inode-only shortcut, or publication-sequence shortcut.
+    The single bounded executor owns this cache, not HTTP request handlers.
+    """
+    def __init__(self, path: Path):
+        self.path = path
+        self.cached: _ValidatedProjection | None = None
+
+    def read(self) -> _Projection:
+        try:
+            encoded = _read_snapshot_bytes(self.path)
+            cached = self.cached
+            if cached is not None and encoded == cached.encoded:
+                _validate_owner_liveness(cached.pid, cached.start_ticks, cached.boot_id,
+                                         cached.value.capture_ns, monotonic_ns(), MAX_OWNER_AGE_NS)
+                return replace(cached.value, sampled_ns=monotonic_ns())
+            raw = _strict_json(encoded)
+            frame = _decode(raw, now_ns=monotonic_ns(), heartbeat_max_ns=MAX_OWNER_AGE_NS)
+            value = _build_projection(self.path, frame=frame)
+            self.cached = _ValidatedProjection(encoded, frame.owner_pid,
+                                              raw["owner"]["start_ticks"],
+                                              raw["owner"]["boot_id"], value)
+            return value
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+            self.cached = None
+            raise FeedSnapshotUnavailable(f"feed process snapshot unavailable: {type(exc).__name__}") from exc
+        except Exception:
+            self.cached = None
+            raise
+
+
 class ProjectionCache:
     def __init__(self, path: Path):
         self.path = path
         self.executor = BoundedReadExecutor("external-api-projection", 1)
+        self._reader = _ProjectionReader(path)
         self.current: _Projection | None = None
         self._last_owner = None
         self._last_sequence = 0
@@ -81,7 +127,7 @@ class ProjectionCache:
 
     async def refresh(self):
         try:
-            value = await self.executor.run(_build_projection, self.path, timeout=.75)
+            value = await self.executor.run(self._reader.read, timeout=.75)
             if value.owner_instance == self._last_owner and (
                     value.publication_sequence < self._last_sequence
                     or value.capture_ns < self._last_capture):

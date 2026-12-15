@@ -158,7 +158,8 @@ class SQLiteArrivalSequenceCoordinator:
                         """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
                            VALUES(?,?,?)
                            ON CONFLICT(source,timeframe)
-                           DO UPDATE SET last_sequence=MAX(last_sequence, excluded.last_sequence)""",
+                           DO UPDATE SET last_sequence=MAX(last_sequence, excluded.last_sequence)
+                           WHERE arrival_sequence.last_sequence < excluded.last_sequence""",
                         (source, timeframe, minimum),
                     )
                     connection.commit()
@@ -187,6 +188,72 @@ class SQLiteArrivalSequenceCoordinator:
                 (source, timeframe),
             ).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def _reserve_durable_end(self, source: str, timeframe: str, count: int,
+                             *, phases: dict[str, float] | None = None) -> int:
+        """Advance one ledger namespace, committing before returning its end."""
+        maximum = (1 << 63) - 1
+        if count > maximum:
+            raise OverflowError("arrival sequence range exceeds SQLite integer limit")
+        # Only batch callers opt into this detail. Collect elapsed clocks
+        # locally; never invoke profiling callbacks inside either writer lock.
+        mutex_started = perf_counter() if phases is not None else None
+        with self._ledger_transaction() as connection:
+            if phases is not None:
+                phases["sequence_ledger_mutex_wait"] = perf_counter() - mutex_started
+                phase_started = perf_counter()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            finally:
+                if phases is not None:
+                    phases["sequence_ledger_begin"] = perf_counter() - phase_started
+            if phases is not None:
+                phase_started = perf_counter()
+            if sqlite3.sqlite_version_info >= (3, 35, 0):
+                # SQLite arithmetic otherwise promotes overflowing INTEGER
+                # values to REAL. Reject overflow rather than reuse a rounded ID.
+                with closing(connection.execute(
+                    """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                       VALUES(?,?,?)
+                       ON CONFLICT(source,timeframe) DO UPDATE
+                       SET last_sequence=arrival_sequence.last_sequence+excluded.last_sequence
+                       WHERE typeof(arrival_sequence.last_sequence)='integer'
+                         AND arrival_sequence.last_sequence BETWEEN 0 AND ?
+                       RETURNING last_sequence""",
+                    (source, timeframe, count, maximum - count),
+                )) as cursor:
+                    row = cursor.fetchone()
+                if row is None:
+                    raise OverflowError("arrival sequence ledger exhausted or invalid")
+                last_sequence = row[0]
+            else:
+                # Keep compatibility with pre-RETURNING SQLite deployments.
+                row = connection.execute(
+                    "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+                    (source, timeframe),
+                ).fetchone()
+                previous = row[0] if row is not None else 0
+                if type(previous) is not int or not 0 <= previous <= maximum - count:
+                    raise OverflowError("arrival sequence ledger exhausted or invalid")
+                last_sequence = previous + count
+                connection.execute(
+                    """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                       VALUES(?,?,?)
+                       ON CONFLICT(source,timeframe)
+                       DO UPDATE SET last_sequence=excluded.last_sequence""",
+                    (source, timeframe, last_sequence),
+                )
+            if type(last_sequence) is not int or not count <= last_sequence <= maximum:
+                raise OverflowError("arrival sequence ledger returned an invalid integer")
+            if phases is not None:
+                phases["sequence_ledger_statement"] = perf_counter() - phase_started
+                phase_started = perf_counter()
+            try:
+                connection.commit()
+            finally:
+                if phases is not None:
+                    phases["sequence_ledger_commit"] = perf_counter() - phase_started
+        return last_sequence
 
     def reserve_range(
         self,
@@ -228,24 +295,8 @@ class SQLiteArrivalSequenceCoordinator:
                 lock_wait_seconds = lock_acquired_at - lock_started
                 try:
                     allocator_started = perf_counter()
-                    with self._ledger_transaction() as connection:
-                        connection.execute("BEGIN IMMEDIATE")
-                        row = connection.execute(
-                            "SELECT last_sequence FROM arrival_sequence "
-                            "WHERE source=? AND timeframe=?",
-                            (source, timeframe),
-                        ).fetchone()
-                        previous = int(row[0]) if row else 0
-                        first_sequence = previous + 1
-                        last_sequence = previous + count
-                        connection.execute(
-                            """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
-                               VALUES(?,?,?)
-                               ON CONFLICT(source,timeframe)
-                               DO UPDATE SET last_sequence=excluded.last_sequence""",
-                            (source, timeframe, last_sequence),
-                        )
-                        connection.commit()
+                    last_sequence = self._reserve_durable_end(source, timeframe, count)
+                    first_sequence = last_sequence - count + 1
                     allocator_seconds = perf_counter() - allocator_started
                     reserved = tuple(range(first_sequence, last_sequence + 1))
                 finally:
@@ -288,23 +339,7 @@ class SQLiteArrivalSequenceCoordinator:
                 lock_wait_seconds = perf_counter() - lock_started
                 try:
                     allocator_started = perf_counter()
-                    with self._ledger_transaction() as connection:
-                        connection.execute("BEGIN IMMEDIATE")
-                        row = connection.execute(
-                            "SELECT last_sequence FROM arrival_sequence "
-                            "WHERE source=? AND timeframe=?",
-                            (source, timeframe),
-                        ).fetchone()
-                        previous = int(row[0]) if row else 0
-                        sequence = previous + 1
-                        connection.execute(
-                            """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
-                               VALUES(?,?,?)
-                               ON CONFLICT(source,timeframe)
-                               DO UPDATE SET last_sequence=excluded.last_sequence""",
-                            (source, timeframe, sequence),
-                        )
-                        connection.commit()
+                    sequence = self._reserve_durable_end(source, timeframe, 1)
                     allocator_seconds = perf_counter() - allocator_started
                     event_started = perf_counter()
                     try:
@@ -353,6 +388,7 @@ class SQLiteArrivalSequenceCoordinator:
         allocator_seconds: float | None = None
         event_seconds: float | None = None
         lock_hold_seconds: float | None = None
+        ledger_phases: dict[str, float] | None = {} if self._profile_callback is not None else None
         try:
             with self.lock_path.open("a+b") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -360,24 +396,8 @@ class SQLiteArrivalSequenceCoordinator:
                 lock_wait_seconds = lock_acquired_at - lock_started
                 try:
                     allocator_started = perf_counter()
-                    with self._ledger_transaction() as connection:
-                        connection.execute("BEGIN IMMEDIATE")
-                        row = connection.execute(
-                            "SELECT last_sequence FROM arrival_sequence "
-                            "WHERE source=? AND timeframe=?",
-                            (source, timeframe),
-                        ).fetchone()
-                        previous = int(row[0]) if row else 0
-                        first_sequence = previous + 1
-                        last_sequence = first_sequence + count - 1
-                        connection.execute(
-                            """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
-                               VALUES(?,?,?)
-                               ON CONFLICT(source,timeframe)
-                               DO UPDATE SET last_sequence=excluded.last_sequence""",
-                            (source, timeframe, last_sequence),
-                        )
-                        connection.commit()
+                    last_sequence = self._reserve_durable_end(source, timeframe, count, phases=ledger_phases)
+                    first_sequence = last_sequence - count + 1
                     allocator_seconds = perf_counter() - allocator_started
 
                     event_started = perf_counter()
@@ -400,4 +420,7 @@ class SQLiteArrivalSequenceCoordinator:
                 self._record_profile("event_operation", event_seconds)
             if lock_hold_seconds is not None:
                 self._record_profile("lock_hold", lock_hold_seconds)
+            if ledger_phases is not None:
+                for phase, elapsed in ledger_phases.items():
+                    self._record_profile(phase, elapsed)
 

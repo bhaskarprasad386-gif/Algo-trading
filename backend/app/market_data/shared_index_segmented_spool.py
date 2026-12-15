@@ -67,7 +67,8 @@ class SharedIndexSegmentedSpool:
         self._closed = False
         self._failed_error: str | None = None
         self._metrics = {"segment_rotations": 0, "segment_reclaims": 0,
-                         "segments_reclaimed": 0, "reclaimed_bytes": 0}
+                         "segments_reclaimed": 0, "reclaimed_bytes": 0,
+                          "reclaim_noop_fast_path_count": 0}
         for phase in ("encode", "append_lock_wait", "rollover", "write", "fsync", "reclaim"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"{phase}_{measure}"] = 0
@@ -171,14 +172,20 @@ class SharedIndexSegmentedSpool:
                 raise SpoolCorruptionError("segment shortened during read")
             offset += len(chunk)
             pending.extend(chunk)
+            # A cursor scans each chunk once; compact the consumed prefix
+            # only once instead of shifting the remaining bytes per frame.
+            base = offset - len(pending)
+            consumed = 0
             while True:
-                boundary = pending.find(b"\n")
+                boundary = pending.find(b"\n", consumed)
                 if boundary < 0:
                     break
-                begin = offset - len(pending)
-                raw = bytes(pending[:boundary])
-                del pending[:boundary + 1]
-                yield begin, offset - len(pending), SharedIndexDurableSpool._decode_frame(raw)
+                begin = base + consumed
+                raw = bytes(pending[consumed:boundary])
+                consumed = boundary + 1
+                yield begin, base + consumed, SharedIndexDurableSpool._decode_frame(raw)
+            if consumed:
+                del pending[:consumed]
             if len(pending) > cls.MAX_FRAME_BYTES:
                 raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
         if pending and not allow_torn_tail:
@@ -326,6 +333,12 @@ class SharedIndexSegmentedSpool:
     def append(self, payload):
         return self.append_many([payload])[0]
 
+    def at_verified_durable_end(self, offset: int) -> bool:
+        """Hint for a previously validated logical recorder cursor."""
+        with self._read_lock:
+            self._ensure_available_locked()
+            return offset == self._segments[-1].end
+
     def replay_with_offsets(self, *, after_offset: int = 0) -> Iterator[tuple[int, int, dict[str, Any]]]:
         if type(after_offset) is not int or after_offset < 0:
             raise ValueError("after_offset must be a non-negative integer")
@@ -382,14 +395,28 @@ class SharedIndexSegmentedSpool:
         """
         if type(checkpoint) is not int or checkpoint < 0:
             raise ValueError("invalid committed checkpoint")
+        # The common case is a checkpoint inside the first retained segment,
+        # or an active-only spool. Do not acquire the maintenance mutex or
+        # copy the segment inventory just to discover there is nothing to do.
+        # This is a point-in-time observation, not a cached watermark: a
+        # rollover can make the same checkpoint eligible on the next call.
+        with self._read_lock:
+            self._ensure_available_locked()
+            if not self._segments[0].start <= checkpoint <= self._segments[-1].end:
+                raise ValueError("checkpoint outside retained spool range")
+            if len(self._segments) == 1 or self._segments[0].end > checkpoint:
+                self._metrics["reclaim_noop_fast_path_count"] += 1
+                return 0
+        # Never hold the read lock while acquiring the maintenance mutex.
+        # Revalidate under the original lock order before making any changes.
         with self._maintenance_lock:
             with self._read_lock:
                 self._ensure_available_locked()
                 if not self._segments[0].start <= checkpoint <= self._segments[-1].end:
                     raise ValueError("checkpoint outside retained spool range")
                 retired = []
-                for seg in self._segments[:-1]:
-                    if seg.end > checkpoint:
+                for index, seg in enumerate(self._segments):
+                    if index == len(self._segments) - 1 or seg.end > checkpoint:
                         break
                     retired.append(seg)
                 if not retired:
