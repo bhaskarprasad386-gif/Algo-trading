@@ -217,3 +217,73 @@ def test_rejects_different_metric_coverage_between_phases(tmp_path):
         assert "feed.normalized_records_delivered" in str(exc)
     else:
         raise AssertionError("different phase metric coverage was accepted")
+
+
+def test_rejects_same_raw_artifact_reused_across_phases(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    manifest["phases"]["pressure"]["raw_artifacts"] = [
+        dict(manifest["phases"]["baseline"]["raw_artifacts"][0])
+    ]
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "reuses a raw artifact" in str(exc)
+    else:
+        raise AssertionError("reused phase artifact was accepted")
+
+
+def test_rejects_absolute_and_empty_raw_artifacts(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    artifact = manifest["phases"]["baseline"]["raw_artifacts"][0]
+    path = root / artifact["path"]
+    artifact["path"] = str(path)
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "relative path" in str(exc)
+    else:
+        raise AssertionError("absolute path was accepted")
+    artifact["path"] = path.name
+    path.write_bytes(b"")
+    artifact["size_bytes"] = 0
+    artifact["sha256"] = hashlib.sha256(b"").hexdigest()
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "non-empty raw artifact" in str(exc)
+    else:
+        raise AssertionError("empty raw capture was accepted")
+
+
+def test_rejects_single_sample_or_changed_sampling_interval(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    metric = manifest["phases"]["baseline"]["metrics"][0]
+    samples = metric["samples"]
+    metric["sampling_interval_seconds"] = 900
+    metric["samples"] = samples[:1]
+    metric["sample_count"] = 1
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "at least two observations" in str(exc)
+    else:
+        raise AssertionError("one sample was accepted as fifteen-minute coverage")
+    metric["sampling_interval_seconds"] = 60
+    metric["samples"] = samples
+    metric["sample_count"] = len(samples)
+    manifest["phases"]["recovery"]["metrics"][0]["sampling_interval_seconds"] = 120
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "sampling interval differs" in str(exc)
+    else:
+        raise AssertionError("changed sampling interval was accepted")
+
+
+def test_integrity_report_does_not_claim_policy_approval_or_raw_metric_recomputation(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    report = MODULE.validate_manifest(manifest, root, policy)
+    assert report["approved_policy_bytes_verified"] is True
+    assert report["owner_approval_authenticity_verified"] is False
+    assert report["metric_sample_values_recomputed_from_raw"] is False
+    assert report["production_latency_certified"] is False

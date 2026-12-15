@@ -27,6 +27,9 @@ KillMode=control-group
 # Independent hard service budgets. These do not move or alter the market-data
 # service cgroup. Confirm cgroup-v2 controller availability before enabling.
 CPUAccounting=yes
+# Prefer native market-data/Shared Runner work during host CPU contention.
+Nice=10
+CPUWeight=20
 CPUQuota=50%
 MemoryAccounting=yes
 MemoryMax=512M

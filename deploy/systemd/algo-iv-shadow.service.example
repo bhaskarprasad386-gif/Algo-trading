@@ -1,0 +1,41 @@
+# Qualification ONLY. Never install/enable as part of ordinary deployment.
+# Replace qualification paths explicitly. Provision read permissions for
+# algo-replay on the stamped journal/WAL, manifest and roster dictionary.
+# Do not give this account broker credentials or write access to source files.
+[Unit]
+Description=Independent IV shadow decision replay (qualification only)
+After=algo-market-data.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=algo-replay
+Group=algo-replay
+WorkingDirectory=/opt/Algo-Trading/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+StateDirectory=algo-iv-shadow
+StateDirectoryMode=0700
+ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.scanner.iv_skew_flip.external_sampler_worker --journal-path /var/lib/algo-feed-qualification/journal.sqlite3 --snapshot-path /run/algo-market-data/snapshot.json --roster-dictionary-directory /var/lib/algo-feed-qualification/rosters --checkpoint-directory /var/lib/algo-iv-shadow --shadow-only --cpu-budget-fraction 0.15 --page-size 32
+Restart=on-failure
+RestartSec=5
+WatchdogSec=30
+TimeoutStopSec=10
+KillMode=control-group
+Slice=algo-background.slice
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+CPUQuota=20%
+CPUWeight=20
+IOWeight=20
+MemoryMax=256M
+TasksMax=16
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+UMask=0077

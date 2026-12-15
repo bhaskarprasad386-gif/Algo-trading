@@ -1116,3 +1116,177 @@ def test_foreign_worker_result_does_not_retire_any_accepted_job():
     assert supervisor.snapshot()["outstanding_jobs"] == 1
     assert supervisor.snapshot()["worker_errors"] == 1
     supervisor.stop()
+
+
+@pytest.mark.parametrize("value", [0, -1, True, float("nan"), float("inf")])
+def test_watchdog_rejects_invalid_deadlines(value):
+    with pytest.raises(ValueError, match="job_wall_timeout_seconds"):
+        AnalyticsProcessBudget(job_wall_timeout_seconds=value, max_result_bytes=65536)
+
+
+def test_watchdog_recovers_alive_hung_worker_without_replay():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:delayed_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(queue_capacity=1, result_capacity=4,
+            memory_limit_bytes=1024*1024*1024, max_result_bytes=65536,
+            job_wall_timeout_seconds=.5, restart_limit=1, restart_backoff_seconds=0),
+    )
+    try:
+        assert supervisor.start()
+        first = supervisor._process
+        job = supervisor.submit({"delay_seconds": 30, "value": "wedged"})
+        assert job and supervisor.submit({"value": "blocked"}) is None
+        time.sleep(.55)
+        assert first.is_alive()  # CPU limits alone cannot detect sleeping work
+        assert supervisor.recover_if_needed()
+        assert not first.is_alive()
+        rows = supervisor.poll_results()
+        assert len(rows) == 1 and rows[0]["job_id"] == job
+        assert rows[0]["outcome"] == "unknown" and "not replayed" in rows[0]["error"]
+        snap = supervisor.snapshot()
+        assert snap["watchdog_timeouts"] == 1 and snap["restart_count"] == 1
+        assert snap["result_transport"] == "UNIX_SEQPACKET"
+        assert snap["outstanding_jobs"] == 0 and snap["worker_alive"]
+        new_job = supervisor.submit({"value": "recovered"})
+        assert new_job and new_job != job
+        deadline = time.monotonic() + 5
+        rows = []
+        while not rows and time.monotonic() < deadline:
+            rows = supervisor.poll_results()
+            if not rows:
+                time.sleep(.01)
+        assert len(rows) == 1 and rows[0]["job_id"] == new_job
+        assert rows[0]["ok"] and rows[0]["value"]["value"] == "recovered"
+        assert supervisor.poll_results() == []
+    finally:
+        supervisor.stop(timeout=.1)
+
+
+def test_watchdog_retains_ownership_after_failed_reap(monkeypatch):
+    from types import SimpleNamespace
+    supervisor = IsolatedAnalyticsProcessSupervisor("builtins:len", enabled=True,
+        budget=AnalyticsProcessBudget(job_wall_timeout_seconds=1, max_result_bytes=65536,
+            restart_limit=0, restart_backoff_seconds=0))
+    process = SimpleNamespace(pid=1234, is_alive=lambda: True)
+    supervisor._process = process
+    supervisor._started = True
+    supervisor._ever_started = True
+    supervisor._jobs, supervisor._results = queue.Queue(), queue.Queue()
+    supervisor._outstanding["old"] = time.monotonic()-2
+    def unreaped(*args, **kwargs):
+        raise RuntimeError("unreaped")
+    monkeypatch.setattr(supervisor_module, "_terminate_process_bounded", unreaped)
+    with pytest.raises(RuntimeError, match="unreaped"):
+        supervisor.recover_if_needed()
+    assert supervisor._process is process
+    assert supervisor.snapshot()["watchdog_quarantined"]
+    assert supervisor.start() is False and supervisor.submit({"new": 1}) is None
+    assert supervisor.snapshot()["outstanding_jobs"] == 1
+    monkeypatch.setattr(supervisor_module, "_terminate_process_bounded", lambda *a, **kw: None)
+    # Fault injection represents a verified reap on the second attempt.
+    process.is_alive = lambda: False
+    assert supervisor.recover_if_needed() is False
+    rows = supervisor.poll_results()
+    assert len(rows) == 1 and rows[0]["job_id"] == "old"
+    assert supervisor.snapshot()["watchdog_timeouts"] == 1
+    assert supervisor.snapshot()["restart_count"] == 0
+    assert not supervisor.snapshot()["watchdog_quarantined"]
+    supervisor.stop()
+
+
+def test_atomic_result_reader_never_waits_for_idle_or_dead_peer():
+    import socket
+    reader, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    packet_reader = supervisor_module._PacketResultReader(reader, 65536)
+    try:
+        with pytest.raises(queue.Empty):
+            packet_reader.get_nowait()
+        packet = b"x"*65536
+        assert sender.send(packet) == len(packet)
+        assert packet_reader.get_nowait() == packet
+        assert sender.send(b"y"*65537) == 65537
+        with pytest.raises(ValueError, match="oversized"):
+            packet_reader.get_nowait()
+        sender.close()
+        with pytest.raises(queue.Empty):
+            packet_reader.get_nowait()
+    finally:
+        sender.close()
+        packet_reader.close()
+
+
+@pytest.mark.parametrize("packet", [False, True])
+def test_startup_placement_never_blocks_submit_or_snapshot(monkeypatch, packet):
+    import concurrent.futures
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def place_child(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(supervisor_module, "_place_child_in_cgroup_v2", place_child)
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len", enabled=True, cgroup_path="/sys/fs/cgroup/worker",
+        budget=AnalyticsProcessBudget(memory_limit_bytes=1024**3, startup_timeout_seconds=5,
+            job_wall_timeout_seconds=10 if packet else None, max_result_bytes=65536),
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        startup = executor.submit(supervisor.start)
+        try:
+            assert entered.wait(5)
+            snapshot = executor.submit(supervisor.snapshot).result(timeout=1)
+            assert snapshot["starting"] is True
+            assert snapshot["started"] is False
+            assert snapshot["startup_stage"] == "cgroup_placement"
+            assert executor.submit(supervisor.submit, {"a": 1}).result(timeout=1) is None
+            # Concurrent start cannot allocate or publish another generation.
+            second = executor.submit(supervisor.start)
+            assert supervisor.snapshot()["startup_attempts"] == 1
+            release.set()
+            assert startup.result(timeout=5) is True
+            assert second.result(timeout=5) is True
+            snapshot = supervisor.snapshot()
+            assert snapshot["startup_attempts"] == 1
+            assert snapshot["startup_stage"] == "ready"
+            assert snapshot["startup_last_ms"] > 0
+            assert supervisor.submit({"a": 1}) is not None
+        finally:
+            release.set()
+            supervisor.stop(timeout=8)
+
+
+def test_unreaped_startup_generation_never_admits_work(monkeypatch):
+    def reject_placement(*args, **kwargs):
+        raise RuntimeError("placement failed")
+
+    def fail_reap(*args, **kwargs):
+        raise RuntimeError("simulated unreaped child")
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len", enabled=True, cgroup_path="/sys/fs/cgroup/worker",
+        budget=AnalyticsProcessBudget(memory_limit_bytes=1024**3, startup_timeout_seconds=5),
+    )
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(supervisor_module, "_place_child_in_cgroup_v2", reject_placement)
+            patcher.setattr(supervisor_module, "_terminate_process_bounded", fail_reap)
+            with pytest.raises(RuntimeError, match="could not be reaped"):
+                supervisor.start()
+            process = supervisor._process
+            assert process is not None and process.is_alive()
+            assert supervisor.start() is False
+            assert supervisor.recover_if_needed() is False
+            assert supervisor.submit({"a": 1}) is None
+            snapshot = supervisor.snapshot()
+            assert snapshot["started"] is False
+            assert snapshot["starting"] is False
+            assert snapshot["startup_stage"] == "cleanup_failed"
+            assert snapshot["startup_failures"] == 1
+            assert snapshot["startup_attempts"] == 1
+            assert supervisor._process is process
+    finally:
+        supervisor.stop(timeout=0.1)

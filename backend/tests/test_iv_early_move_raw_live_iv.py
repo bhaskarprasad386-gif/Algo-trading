@@ -50,3 +50,8 @@ def test_early_move_metrics_do_not_reuse_display_carried_iv_for_new_quote():
     assert second["raw_live_metrics"][0]["iv"] is None
     assert second["raw_live_metrics"][0]["iv_input"] is None
     assert second["raw_live_metrics"][0]["source_timestamp_ns"] == next_ns
+
+    compact = sampler.signal_snapshot()
+    assert compact["live_samples"] == second["live_samples"]
+    assert compact["raw_live_metrics"] == second["raw_live_metrics"]
+    assert "live_metrics" not in compact

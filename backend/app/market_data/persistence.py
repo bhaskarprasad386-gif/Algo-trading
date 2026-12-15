@@ -11,8 +11,8 @@ class MarketDataRepository(Protocol):
     def prune_shards_older_than(self,*,retention_days:int,today=None):...
     def close(self)->None:...
 class DailySQLiteMarketDataRepository:
-    def __init__(self,base_path:str,*,synchronous:str="NORMAL")->None:
-        self.catalog=DailyMarketDataShardCatalog(base_path,synchronous=synchronous);self._lock=Lock();self._batches=0;self._seen=0;self._inserted=0;self._latency=0.;self._max_latency=0.
+    def __init__(self,base_path:str,*,synchronous:str="NORMAL",shared_replay_receipts:bool=False)->None:
+        self.catalog=DailyMarketDataShardCatalog(base_path,synchronous=synchronous,shared_replay_receipts=shared_replay_receipts);self._lock=Lock();self._batches=0;self._seen=0;self._inserted=0;self._latency=0.;self._max_latency=0.
     def write_batch(self,records,*,ingested_at_ns=0):
         batch=tuple(records)
         if not batch:return 0
@@ -52,7 +52,7 @@ class DailySQLiteMarketDataRepository:
             self._latency += latency
             self._max_latency = max(self._max_latency, latency)
         return tuple(bool(value) for value in inserted)
-    def checkpoint(self,*,mode="PASSIVE"):return self.catalog.checkpoint(mode=mode)
+    def checkpoint(self,*,mode="PASSIVE",opened_only=False):return self.catalog.checkpoint(mode=mode,opened_only=opened_only)
     def prune_shards_older_than(self,*,retention_days:int,today=None):return self.catalog.prune_shards_older_than(retention_days=retention_days,today=today)
     def stats(self):
         with self._lock:return {"batches":self._batches,"records_seen":self._seen,"records_inserted":self._inserted,"duplicates":max(0,self._seen-self._inserted),"write_latency_ms":self._latency/self._batches if self._batches else 0.,"max_write_latency_ms":self._max_latency}

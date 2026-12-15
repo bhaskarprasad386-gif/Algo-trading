@@ -27,6 +27,7 @@ def _locked_nifty_test_contracts(expiry="2026-12-10"):
             token = "101" if offset == 0 and side == "CE" else f"NIFTY-{expiry}-{strike}-{side}"
             contracts.append(SimpleNamespace(
                 token=token, strike=strike, option_type=side, lot_size=65,
+                expiry=expiry, exchange="NFO", symbol=f"NIFTY{strike}{side}",
             ))
     return tuple(contracts)
 
@@ -598,6 +599,13 @@ def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
     runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
     contracts = _locked_nifty_test_contracts()
     runner.lifecycle = SimpleNamespace(option_descriptors=_locked_nifty_test_descriptors)
+    runner.strategy_universe_snapshot = lambda: {
+        "enabled": True, "initial_option_bootstrap_done": True,
+        "run_generation": 1, "option_descriptors": _locked_nifty_test_descriptors(),
+    }
+    # This fixture constructs only the consumer/roster contracts, not a
+    # running lifecycle. Supply the new narrow authoritative reader as well.
+    runner.strategy_option_roster_snapshot = runner.strategy_universe_snapshot
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
         underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
@@ -610,8 +618,15 @@ def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
         state = adapter.start(universe)
         assert state["delivery"] == "DURABLE_REPLAY_ATTACHED"
         hub.start()
-        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 2)
+        assert _wait(lambda: adapter.projection_batch() is not None)
+        page = adapter.projection_batch()
+        assert page is not None
+        assert len(page[1]) == 1
+        assert page[1][0].token == "101"
+        assert journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 0
         history = adapter.observation_history()
+        adapter.acknowledge_projection(page[0])
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 2)
         assert len(history) == 1
         assert history[0].token == "101"
         assert history[0].expiry == "2026-12-10"
@@ -654,6 +669,13 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
     runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
     contracts = _locked_nifty_test_contracts()
     runner.lifecycle = SimpleNamespace(option_descriptors=_locked_nifty_test_descriptors)
+    runner.strategy_universe_snapshot = lambda: {
+        "enabled": True, "initial_option_bootstrap_done": True,
+        "run_generation": 1, "option_descriptors": _locked_nifty_test_descriptors(),
+    }
+    # This fixture constructs only the consumer/roster contracts, not a
+    # running lifecycle. Supply the new narrow authoritative reader as well.
+    runner.strategy_option_roster_snapshot = runner.strategy_universe_snapshot
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
         underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
@@ -664,8 +686,15 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
     try:
         adapter.start(universe)
         hub.start()
-        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 1)
+        assert _wait(lambda: adapter.projection_batch() is not None)
+        page = adapter.projection_batch()
+        assert page is not None
+        assert len(page[1]) == 1
+        assert page[1][0].token == "101"
+        assert journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 0
         history = adapter.observation_history()
+        adapter.acknowledge_projection(page[0])
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 1)
         assert len(history) == 1
         assert history[0].timestamp_ns == 10_000_000
     finally:
@@ -1263,12 +1292,12 @@ def test_durable_shutdown_waits_for_inflight_record_and_restart_resumes_suffix()
 
 
 
-def test_durable_replay_scans_once_per_new_reservation_watermark_including_crash_gaps():
+def test_durable_replay_rate_limits_empty_scans_and_detects_new_reservation():
     from threading import Event
 
     # A reservation can survive a crash without a corresponding event row.
     # The first scan observes that gap; subsequent idle polls must not repeat
-    # the expensive per-instrument/per-shard query until the watermark changes.
+    # the expensive per-instrument/per-shard query within the rescan interval.
     journal = _MemoryReplayJournal()
     journal.reserved_watermark = 5
     delivered = Event()
@@ -1294,3 +1323,218 @@ def test_durable_replay_scans_once_per_new_reservation_watermark_including_crash
         assert state["last_empty_replay_watermark"] == 5
     finally:
         assert hub.stop(timeout=2.0)
+
+
+def test_durable_replay_rechecks_same_reservation_after_late_sqlite_commit():
+    journal = _MemoryReplayJournal()
+    journal.reserved_watermark = 5
+    delivered = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("late-commit", lambda record: delivered.set(), journal)
+    hub.start()
+    try:
+        assert _wait(lambda: journal.replay_calls == 1)
+        journal.rows.append(_journal_row(5, "late"))
+        # No new reservation and no producer wakeup: do not strand this row.
+        assert delivered.wait(3)
+        assert _wait(lambda: journal.load_consumer_checkpoint("late-commit") == 5)
+    finally:
+        assert hub.stop(timeout=2)
+
+
+def test_projection_checkpoint_waits_until_durable_batch_and_replays_cancelled_page():
+    journal = _MemoryReplayJournal([_journal_row(1, "a"), _journal_row(2, "b")])
+    entered, release = Event(), Event()
+    seen = []
+
+    def project(records, cancelled):
+        seen.append(tuple(record.instrument.token for record in records))
+        entered.set()
+        while not release.wait(0.01):
+            if cancelled():
+                raise RuntimeError("cancelled")
+
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("projection", lambda record: None, journal,
+                         page_size=2, projection_callback=project)
+    hub.start()
+    try:
+        assert entered.wait(2)
+        assert journal.load_consumer_checkpoint("projection") == 0
+        assert hub.stop(timeout=2)
+        assert journal.load_consumer_checkpoint("projection") == 0
+        entered.clear()
+        hub.start()
+        assert entered.wait(2)
+        release.set()
+        assert _wait(lambda: journal.load_consumer_checkpoint("projection") == 2)
+        assert seen == [("a", "b"), ("a", "b")]
+        assert hub.snapshot()["consumers"]["projection"]["checkpoint_mode"] == "DURABLE_PROJECTION"
+    finally:
+        release.set()
+        assert hub.stop(timeout=2)
+
+
+
+def test_blocked_checkpoint_registration_does_not_block_peer_publication():
+    from threading import Thread
+    import pytest
+
+    entered, release, peer_done, register_done = Event(), Event(), Event(), Event()
+    hub = SharedIndexConsumerHub()
+    hub.register("peer", lambda record: peer_done.set())
+    hub.start()
+    failures = []
+
+    class Journal:
+        def load_consumer_checkpoint(self, name):
+            entered.set()
+            assert release.wait(3.0)
+            return 17
+
+    def attach():
+        try:
+            hub.register_durable("bank", lambda record: None, Journal())
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            register_done.set()
+
+    worker = Thread(target=attach)
+    worker.start()
+    try:
+        assert entered.wait(1.0)
+        assert hub.snapshot()["checkpoint_operations_pending"] == ["bank"]
+        assert hub.publish("tick") == {"peer": True}
+        assert peer_done.wait(1.0)
+        with pytest.raises(ValueError, match="reserved"):
+            hub.register("bank", lambda record: None)
+        assert hub.unregister("bank") is False
+        assert not register_done.is_set()
+    finally:
+        release.set()
+        worker.join(2.0)
+        hub.stop()
+    assert not worker.is_alive()
+    assert len(failures) == 1
+    assert "registration invalidated" in str(failures[0])
+    assert "bank" not in hub.snapshot()["consumers"]
+    assert hub.snapshot()["checkpoint_operations_pending"] == []
+
+
+def test_blocked_checkpoint_recovery_cannot_resurrect_after_stop():
+    from threading import Thread
+
+    entered, release, peer_done = Event(), Event(), Event()
+    hub = SharedIndexConsumerHub()
+    hub.register("peer", lambda record: peer_done.set())
+
+    class Journal:
+        calls = 0
+
+        def load_consumer_checkpoint(self, name):
+            self.calls += 1
+            if self.calls > 1:
+                entered.set()
+                assert release.wait(3.0)
+            return 17
+
+    journal = Journal()
+    hub.register_durable("bank", lambda record: None, journal)
+    with hub._lock:
+        hub._consumers["bank"].failed = True
+    hub.start()
+    results = []
+    worker = Thread(target=lambda: results.append(hub.recover("bank")))
+    worker.start()
+    try:
+        assert entered.wait(1.0)
+        assert hub.recover("bank") is False
+        assert hub.publish("tick") == {"peer": True, "bank": False}
+        assert peer_done.wait(1.0)
+        assert hub.stop(timeout=1.0)
+        hub.start()
+    finally:
+        release.set()
+        worker.join(2.0)
+        hub.stop()
+    assert not worker.is_alive()
+    assert results == [False]
+    assert hub.snapshot()["consumers"]["bank"]["status"] == "FAILED"
+    assert hub.snapshot()["checkpoint_operations_pending"] == []
+
+
+def test_sequenced_projection_preserves_equal_time_identity_and_filtered_prefix():
+    from dataclasses import replace
+    from app.market_data.shared_admission_roster import AdmissionRosterStamp, FIELD
+    original = _journal_row(1,"a")
+    stamp = AdmissionRosterStamp.for_keys("b"*32,1,("NFO:NFO:a",))
+    payload = {**original.payload, "payload": {FIELD: {
+        "epoch":stamp.epoch,"revision":stamp.revision,"keys_sha256":stamp.keys_sha256,
+        "key_count":stamp.key_count,
+    }}}
+    first = replace(original,payload=payload)
+    second = replace(first,sequence=2,payload={**payload,"ltp":102.})
+    class Journal(_MemoryReplayJournal):
+        def try_external_replay_manifest(self):
+            return {"stream_id":"a"*32,"committed_sequence":3}
+    journal = Journal([first,second,_journal_row(3,"b")])
+    seen = []
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("sequenced",lambda _:None,journal,page_size=3,
+        projection_callback=lambda prefix,cancelled:seen.append(prefix),
+        record_filter=lambda record:record.instrument.token=="a",
+        sequenced_projection=True)
+    hub.start()
+    try:
+        assert _wait(lambda:journal.load_consumer_checkpoint("sequenced")==3)
+        assert len(seen)==1
+        prefix=seen[0]
+        assert prefix.stream_id=="a"*32 and prefix.after_sequence==0 and prefix.next_sequence==3
+        assert [o.sequence for o in prefix.observations]==[1,2]
+        assert [o.record.ltp for o in prefix.observations]==[101.,102.]
+        assert prefix.observations[0].record.timestamp_ns==prefix.observations[1].record.timestamp_ns
+        assert all(o.preflight_roster==stamp and not o.record.payload for o in prefix.observations)
+        assert hub.snapshot()["consumers"]["sequenced"]["checkpoint_mode"]=="DURABLE_SEQUENCE_PROJECTION"
+    finally:
+        assert hub.stop(timeout=2)
+
+
+def test_sequenced_projection_empty_prefix_and_manifest_failure_do_not_skip():
+    class Journal(_MemoryReplayJournal):
+        manifest = None
+        def try_external_replay_manifest(self):
+            return self.manifest
+    journal=Journal([_journal_row(1,"a")])
+    seen=[]
+    hub=SharedIndexConsumerHub()
+    hub.register_durable("sequenced",lambda _:None,journal,
+        projection_callback=lambda prefix,cancelled:seen.append(prefix),
+        record_filter=lambda _:False,sequenced_projection=True)
+    hub.start()
+    try:
+        assert _wait(lambda:hub.snapshot()["consumers"]["sequenced"]["status"]=="FAILED")
+        assert not seen and journal.load_consumer_checkpoint("sequenced")==0
+        journal.manifest={"stream_id":"a"*32,"committed_sequence":1}
+        assert hub.recover("sequenced")
+        assert _wait(lambda:journal.load_consumer_checkpoint("sequenced")==1)
+        assert len(seen)==1 and seen[0].observations==()
+        assert seen[0].next_sequence==1
+    finally:
+        assert hub.stop(timeout=2)
+
+
+def test_provider_tracker_capture_is_stable_and_public_snapshot_is_detached():
+    tracker = ProviderSequenceTracker()
+    tracker.observe("NIFTY","session",1)
+    tracker.observe("NIFTY","session",4)
+    capture = tracker._capture_snapshot()
+    tracker.observe("NIFTY","session",5)
+    tracker.observe("NIFTY","session",8)
+    before = tracker._detach_snapshot(capture)
+    assert before["latest_by_instrument"]["NIFTY"]["current"] == 4
+    assert before["last_gaps_by_instrument"]["NIFTY"]["current"] == 4
+    before["latest_by_instrument"]["NIFTY"]["current"] = 999
+    before["last_gaps_by_instrument"]["NIFTY"]["current"] = 999
+    assert tracker.snapshot()["latest_by_instrument"]["NIFTY"]["current"] == 8
+    assert tracker._detach_snapshot(capture)["last_gaps_by_instrument"]["NIFTY"]["current"] == 4

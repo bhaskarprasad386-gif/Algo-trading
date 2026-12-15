@@ -27,3 +27,119 @@ def test_iv_recovery_reads_saved_control_state_off_event_loop(monkeypatch):
     assert calls == [
         (main._get_iv_scanner_enabled, "iv-scanner-control-state-read")
     ]
+
+
+def test_owned_recovery_step_runs_off_loop_and_cancellation_waits_for_completion():
+    from threading import Event, get_ident
+
+    entered = Event()
+    release = Event()
+    finished = Event()
+    worker_ids = []
+
+    def blocked_start():
+        worker_ids.append(get_ident())
+        entered.set()
+        try:
+            assert release.wait(timeout=4.0)
+        finally:
+            finished.set()
+        return True
+
+    async def scenario():
+        loop_thread = get_ident()
+        task = asyncio.create_task(main._await_owned_recovery_step(blocked_start))
+        try:
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while not entered.is_set() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.005)
+            assert entered.is_set()
+            assert worker_ids != [loop_thread]
+            # The actual liveness coroutine remains responsive while startup
+            # is blocked, rather than waiting for the worker to release a lock.
+            assert (await asyncio.wait_for(main.health_liveness_check(), 0.2))["status"] == "ok"
+            task.cancel()
+            await asyncio.sleep(0.02)
+            assert not task.done()
+            assert not finished.is_set()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert finished.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_iv_recovery_dispatches_mutating_step_through_owned_worker(monkeypatch):
+    calls = []
+
+    async def fake_daemon(function, *, thread_name):
+        assert function is main._get_iv_scanner_enabled
+        return True
+
+    async def fake_owned(function, *args):
+        calls.append((function, args))
+        return True
+
+    async def cancel_sleep(_seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(main, "run_blocking_daemon", fake_daemon)
+    monkeypatch.setattr(main, "_await_owned_recovery_step", fake_owned)
+    monkeypatch.setattr(main.asyncio, "sleep", cancel_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main._iv_scanner_recovery_loop())
+    assert calls == [(main._iv_scanner_recovery_step, ())]
+
+
+@pytest.mark.parametrize("states,retry_result,expected", [
+    ([False], False, (False, False)),
+    ([True], True, (True, True)),
+    ([True, False], False, (False, False)),
+    ([True, True], False, (True, False)),
+])
+def test_recorder_recovery_preserves_existing_reset_contract(states, retry_result, expected):
+    class Journal:
+        def __init__(self):
+            self.states = iter(states)
+            self.retries = 0
+
+        def snapshot(self):
+            return {"recorder": {"failed": next(self.states)}}
+
+        def retry_spool_recorder(self):
+            self.retries += 1
+            return retry_result
+
+    journal = Journal()
+    assert main._recover_shared_index_recorder(journal) == expected
+    assert journal.retries == int(states[0])
+
+
+def test_running_iv_recovery_poll_does_not_build_full_snapshot(monkeypatch):
+    class RunningRuntime:
+        def lifecycle_status(self):
+            return "RUNNING"
+
+        def snapshot(self):
+            raise AssertionError("recovery poll must not build full option/history snapshot")
+
+    monkeypatch.setattr(main, "iv_skew_flip_runtime", RunningRuntime())
+    assert main._iv_scanner_recovery_step() is False
+
+
+def test_iv_lifecycle_status_preserves_existing_snapshot_flags():
+    from threading import RLock
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    runtime = object.__new__(IVSkewFlipRuntime)
+    runtime._lock = RLock()
+    runtime._started = False
+    runtime._stopping = False
+    assert runtime.lifecycle_status() == "STOPPED"
+    runtime._started = True
+    assert runtime.lifecycle_status() == "RUNNING"
+    runtime._stopping = True
+    assert runtime.lifecycle_status() == "STOPPING"

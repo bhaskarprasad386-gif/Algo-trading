@@ -55,6 +55,8 @@ class SharedIndexInstrumentRecoverySupervisor:
             "resubscribe_sent": 0,
             "resubscribe_failures": 0,
             "live_observation_resumed": 0,
+            "pre_resubscribe_observations_ignored": 0,
+            "unverifiable_receive_time_ignored": 0,
         }
 
     def start(self) -> None:
@@ -154,9 +156,10 @@ class SharedIndexInstrumentRecoverySupervisor:
                     self._metrics["snapshot_failures"] += 1
             else:
                 self._wait_for_snapshot_slot()
-                snapshot = self._snapshot_provider(descriptor)
-                if not isinstance(snapshot, dict) or snapshot.get("status") != "SNAPSHOT_RECEIVED":
+                candidate = self._snapshot_provider(descriptor)
+                if not isinstance(candidate, dict) or candidate.get("status") != "SNAPSHOT_RECEIVED":
                     raise RuntimeError("snapshot provider returned no confirmed FULL quote")
+                snapshot = candidate
                 with self._lock:
                     self._metrics["snapshot_successes"] += 1
         except Exception as exc:
@@ -171,7 +174,7 @@ class SharedIndexInstrumentRecoverySupervisor:
         with self._lock:
             state = self._by_instrument[name]
             state.update({
-                "status": "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION",
+                "status": "RESUBSCRIBE_PENDING",
                 "snapshot_status": snapshot_status,
                 "snapshot": snapshot,
                 "snapshot_error": snapshot_error,
@@ -190,10 +193,10 @@ class SharedIndexInstrumentRecoverySupervisor:
             with self._lock:
                 self._metrics["resubscribe_sent"] += 1
                 state = self._by_instrument[name]
-                if state.get("status") == "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION":
-                    state["status"] = "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION"
+                state["status"] = "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION"
                 state["resubscribe"] = resubscribe_result
-                state["updated_at_ns"] = self._clock_ns()
+                state["resubscribe_completed_at_ns"] = self._clock_ns()
+                state["updated_at_ns"] = state["resubscribe_completed_at_ns"]
         except Exception as exc:
             resubscribe_error = f"{type(exc).__name__}: {exc}"[:240]
             with self._lock:
@@ -249,6 +252,16 @@ class SharedIndexInstrumentRecoverySupervisor:
             # It is not evidence of post-recovery continuity.
             if sequence_status == "GAP":
                 state["gap_trigger_event_observed_after_resubscribe"] = True
+                return
+            # A queued frame received before completion of the resubscribe
+            # is not evidence of recovery, even if processed afterwards.
+            received = getattr(record, "received_at_wall_ns", None)
+            completed = state.get("resubscribe_completed_at_ns")
+            if type(received) is not int or received <= 0 or type(completed) is not int:
+                self._metrics["unverifiable_receive_time_ignored"] += 1
+                return
+            if received <= completed or received > self._clock_ns():
+                self._metrics["pre_resubscribe_observations_ignored"] += 1
                 return
             state["last_live_sequence_status"] = sequence_status
             state["last_live_observation_at_ns"] = self._clock_ns()

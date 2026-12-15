@@ -36,14 +36,17 @@ def _record_date(timestamp_ns: int) -> date:
 class DailyMarketDataShardCatalog:
     """Route new records to daily SQLite shards while reading legacy + shards."""
 
-    def __init__(self, base_path: str | Path, *, synchronous: str = "NORMAL") -> None:
+    def __init__(self, base_path: str | Path, *, synchronous: str = "NORMAL",
+                 shared_replay_receipts: bool = False) -> None:
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
             raise ValueError("synchronous must be NORMAL or FULL")
         self._synchronous = synchronous
+        self._shared_replay_receipts = shared_replay_receipts
         self.base_path = Path(base_path)
         self.base_path.parent.mkdir(parents=True, exist_ok=True)
         self._catalogs: dict[Path, HistoricalCatalog] = {}
+        self._receipt_floors: dict[str, int | None] = {}
         self._catalog_lock = RLock()
         # Replay repeatedly asks for the same unfiltered stream instrument set.
         # Cache only that stable discovery result; filtered historical queries
@@ -53,7 +56,9 @@ class DailyMarketDataShardCatalog:
         self._instrument_shard_cache: dict[
             tuple[str, str], dict[str, tuple[HistoricalCatalog, ...]]
         ] = {}
-        self._legacy = HistoricalCatalog(str(self.base_path)) if self.base_path.exists() else None
+        self._legacy = HistoricalCatalog(str(self.base_path), shared_replay_receipts=shared_replay_receipts) if self.base_path.exists() else None
+        if self._legacy is not None and shared_replay_receipts:
+            self._receipt_floors[self.base_path.name] = self._legacy.shared_replay_proof_floor
 
     @classmethod
     def read_source_summary(
@@ -162,9 +167,25 @@ class DailyMarketDataShardCatalog:
         with self._catalog_lock:
             catalog = self._catalogs.get(path)
             if catalog is None:
-                catalog = HistoricalCatalog(str(path), synchronous=self._synchronous)
+                catalog = HistoricalCatalog(str(path), synchronous=self._synchronous,
+                                            shared_replay_receipts=self._shared_replay_receipts)
                 self._catalogs[path] = catalog
+                if self._shared_replay_receipts:
+                    self._receipt_floors[path.name] = catalog.shared_replay_proof_floor
             return catalog
+
+    def prepare_shared_replay_shard(self, trading_date):
+        """Open the canonical writer shard before committing its roster intent."""
+        path = shard_path(self.base_path, trading_date)
+        catalog = self._open(path)
+        maximum = catalog.max_sequence_for_stream(source="shared-index-runner", timeframe="tick")
+        return path.resolve(), catalog.shared_replay_proof_floor, maximum
+
+    def shared_replay_proof_floor(self, path: Path) -> int | None:
+        # Called only for already-open writer shards. No SQL in the hot
+        # manifest publisher or on the callback thread.
+        with self._catalog_lock:
+            return self._receipt_floors.get(path.name)
 
     def _catalogs_for_read(self) -> tuple[HistoricalCatalog, ...]:
         catalogs: list[HistoricalCatalog] = []
@@ -208,7 +229,8 @@ class DailyMarketDataShardCatalog:
                 known_catalogs = cached.get(record.instrument, ())
                 if not any(Path(catalog.path) == expected_path for catalog in known_catalogs):
                     self._instrument_shard_cache.pop(key, None)
-                    break
+                    # Continue: another source/timeframe in this batch may
+                    # independently need its presence map invalidated.
 
     @staticmethod
     def _group_by_day(records: Iterable[HistoricalRecord]) -> dict[date, list[HistoricalRecord]]:
@@ -277,14 +299,26 @@ class DailyMarketDataShardCatalog:
         results: list[bool] = []
         run: list[tuple[HistoricalRecord, int, str | None, int | None, int]] = []
         run_date = None
+        # Exact source timestamps can repeat across many instruments. Keep
+        # only per-call memoization; no cross-batch filesystem identity or
+        # rounding of source timestamps, and do not regroup noncontiguous runs.
+        dates = {}
+        paths = {}
+        def path_for(day):
+            if day not in paths:
+                paths[day] = shard_path(self.base_path, day)
+            return paths[day]
         for item in items:
             record = item[0]
             if not isinstance(record, HistoricalRecord):
                 raise TypeError("record must be a HistoricalRecord")
-            item_date = _record_date(record.timestamp_ns)
+            stamp = record.timestamp_ns
+            if stamp not in dates:
+                dates[stamp] = _record_date(stamp)
+            item_date = dates[stamp]
             if run and item_date != run_date:
                 results.extend(
-                    self._open(shard_path(self.base_path, run_date))
+                    self._open(path_for(run_date))
                     .ingest_observations_if_identity_absent_batch(run)
                 )
                 run = []
@@ -293,7 +327,7 @@ class DailyMarketDataShardCatalog:
             run.append(item)
         if run:
             results.extend(
-                self._open(shard_path(self.base_path, run_date))
+                self._open(path_for(run_date))
                 .ingest_observations_if_identity_absent_batch(run)
             )
         if any(results):
@@ -381,6 +415,13 @@ class DailyMarketDataShardCatalog:
             "record_count": record_count,
             "instruments": len(instruments),
             "latest_timestamp_ns": latest_timestamp_ns,
+        }
+
+    def shard_sequence_watermarks(self, *, source: str, timeframe: str) -> dict[Path, int]:
+        """Owner startup baseline; one bounded metadata value per relevant shard."""
+        return {
+            Path(catalog.path): catalog.max_sequence_for_stream(source=source, timeframe=timeframe)
+            for catalog in self._catalogs_for_read()
         }
 
     def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
@@ -545,14 +586,55 @@ class DailyMarketDataShardCatalog:
                     gaps.append(Gap(instrument, timeframe, previous + interval_ns, current - interval_ns))
         return tuple(gaps)
 
-    def checkpoint(self, *, mode: str = "PASSIVE") -> tuple[int, int, int]:
-        rows = [catalog.checkpoint(mode=mode) for catalog in self._catalogs_for_read()]
+    def _opened_catalogs(self) -> tuple[HistoricalCatalog, ...]:
+        """Snapshot owned handles without discovering or opening disk shards."""
+        with self._catalog_lock:
+            catalogs = (() if self._legacy is None else (self._legacy,)) + tuple(self._catalogs.values())
+            return tuple({id(catalog): catalog for catalog in catalogs}.values())
+
+    def checkpoint(self, *, mode: str = "PASSIVE", opened_only: bool = False) -> tuple[int, int, int]:
+        # Explicit maintenance retains all-shard discovery. Shutdown of a
+        # drained owner has no reason to open untouched historical files.
+        catalogs = self._opened_catalogs() if opened_only else self._catalogs_for_read()
+        rows = [catalog.checkpoint(mode=mode) for catalog in catalogs]
         return rows[-1] if rows else (0, 0, 0)
 
+    def _guard_shared_replay_retention(self, candidate: Path | None = None) -> None:
+        """A sealed archive is not permission to remove registered history.
+
+        Guard even when this catalog was constructed by an older/default
+        caller without the opt-in writer flag. No unlink of roster-enrolled
+        history until an explicit archive-reader handoff protocol exists.
+        """
+        if self._shared_replay_receipts:
+            raise RuntimeError("shared replay retention is protected")
+        ledger = self.base_path.with_name(f"{self.base_path.stem}_arrival_sequence.sqlite3")
+        if ledger.exists() or ledger.is_symlink():
+            from .shared_replay_roster import META, ROSTER, ARCHIVES
+            db = sqlite3.connect(ledger.absolute().as_uri() + "?mode=ro", uri=True, timeout=.2)
+            try:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name IN (?,?,?) LIMIT 1",
+                              (META, ROSTER, ARCHIVES)).fetchone():
+                    raise RuntimeError("shared replay retention is protected by durable roster")
+            finally:
+                db.close()
+        # A persisted receipt trigger independently prevents accidental
+        # deletion even if the arrival ledger was lost or moved.
+        if candidate is not None:
+            from app.backtesting.shared_replay_receipts import META, RECEIPTS, TRIGGER
+            db = sqlite3.connect(candidate.absolute().as_uri() + "?mode=ro", uri=True, timeout=.2)
+            try:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name IN (?,?,?) LIMIT 1",
+                              (META, RECEIPTS, TRIGGER)).fetchone():
+                    raise RuntimeError("shared replay receipt history is protected")
+            finally:
+                db.close()
+
     def prune_shards_older_than(self, *, retention_days: int, today: date | None = None) -> tuple[Path, ...]:
-        """Delete daily shards outside the rolling retention window."""
+        """Delete unprotected daily shards outside the rolling retention window."""
         if retention_days < 1:
             raise ValueError("retention_days must be at least 1")
+        self._guard_shared_replay_retention()
         current_date = today or datetime.now(IST).date()
         cutoff = current_date - timedelta(days=retention_days - 1)
         removed: list[Path] = []
@@ -570,7 +652,9 @@ class DailyMarketDataShardCatalog:
             # concurrent discovery can cache names from a shard while it is
             # being removed, leaving stale identities until the next write.
             with self._catalog_lock:
+                self._guard_shared_replay_retention(path)
                 catalog = self._catalogs.pop(path, None)
+                self._receipt_floors.pop(path.name, None)
                 if catalog is not None:
                     catalog.close()
                 for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
@@ -625,13 +709,18 @@ class DailyMarketDataShardCatalog:
         return tuple(sorted(self.base_path.parent.glob(f"{self.base_path.stem}_????_??_??{self.base_path.suffix or SHARD_SUFFIX}")))
 
     def close(self) -> None:
-        seen: set[int] = set()
-        for catalog in self._catalogs_for_read():
-            marker = id(catalog)
-            if marker in seen:
-                continue
-            seen.add(marker)
-            catalog.close()
+        # The caller drains/serializes writers before close. Do not discover
+        # unopened shards, create schemas, or trigger their WAL maintenance.
         with self._catalog_lock:
-            self._catalogs.clear()
-            self._legacy = None
+            for catalog in self._opened_catalogs():
+                catalog.close()
+                # Retire each successfully closed handle, so a later failure
+                # does not leave a closed connection in the retry inventory.
+                if self._legacy is catalog:
+                    self._legacy = None
+                for path in tuple(self._catalogs):
+                    if self._catalogs[path] is catalog:
+                        del self._catalogs[path]
+            self._instrument_cache.clear()
+            self._instrument_shard_cache.clear()
+            self._receipt_floors.clear()

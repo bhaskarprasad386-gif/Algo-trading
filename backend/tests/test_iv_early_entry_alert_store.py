@@ -195,6 +195,8 @@ def test_notification_waits_for_configuration_without_fake_sent_status():
         now_ns=candidate().observed_at_ns, sender=None, configured=False,
     )
     assert waiting["status"] == "WAITING_CONFIG"
+    assert waiting["underlying"] == candidate().underlying
+    assert waiting["event_id"] == result["event_id"]
     assert store.latest()[0]["delivery_status"] == "WAITING_CONFIG"
 
 
@@ -266,6 +268,8 @@ def test_notification_worker_marks_expired_in_flight_delivery_uncertain():
         configured=True,
     )
     assert recovered["status"] == "UNCERTAIN"
+    assert recovered["underlying"] == candidate().underlying
+    assert recovered["event_id"] == result["event_id"]
     assert delivered == []
     session = store.session_factory()
     try:
@@ -851,7 +855,15 @@ def test_telegram_outbox_payload_carries_source_change_timestamps():
         base.spot, base.premium, base.iv_change_points, base.volume_ratio,
         base.reason, metadata,
     )
-    store.record(with_metadata)
+    recorded = store.record(with_metadata)
+    assert recorded["accepted"]
+    import json
+    with store.session_factory() as session:
+        row = session.get(IVEarlyEntryAlertEvent, recorded["event_id"])
+        assert json.loads(row.metadata_json)["_setup_fingerprint"] == recorded["setup_fingerprint"]
+        outbox = session.query(IVEarlyEntryNotificationOutbox).one()
+        assert json.loads(outbox.payload_json)["metadata"] == metadata
+    assert with_metadata.metadata == metadata
     delivered = []
     worker = TelegramOutboxWorker(store.session_factory)
     result = worker.process_one(
@@ -1069,3 +1081,340 @@ def test_oi_wall_setup_fingerprint_changes_with_rejection_candle():
         }},
     )
     assert AlertCooldownStore.setup_fingerprint(first) != AlertCooldownStore.setup_fingerprint(second)
+
+
+def test_production_dispatch_rejects_previous_session_before_lifecycle_sweep():
+    from dataclasses import replace
+    store = make_store()
+    prior = datetime(2026,11,11,14,tzinfo=ZoneInfo("Asia/Kolkata"))
+    today = datetime(2026,11,12,9,20,tzinfo=ZoneInfo("Asia/Kolkata"))
+    store.record(replace(candidate(), observed_at_ns=int(prior.timestamp())*10**9))
+    worker = TelegramOutboxWorker(store.session_factory, enforce_session_identity=True)
+    sent=[]
+    result=worker.process_one(now_ns=int(today.timestamp())*10**9,sender=sent.append,configured=True)
+    assert result["status"]=="SKIPPED" and result["error"]=="PRIOR_SESSION_ALERT"
+    assert not sent and store.latest()[0]["state"]=="EXPIRED"
+
+
+def test_production_same_session_old_observation_remains_deliverable_without_age_gate():
+    from dataclasses import replace
+    store=make_store()
+    observed=datetime(2026,11,12,9,15,tzinfo=ZoneInfo("Asia/Kolkata"))
+    now=datetime(2026,11,12,14,55,tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamp=int(observed.timestamp())*10**9
+    store.record(replace(candidate(),observed_at_ns=stamp,metadata={"checks":{"change_timestamps_ns":{"ce_quote":stamp}}}))
+    sent=[]
+    worker=TelegramOutboxWorker(store.session_factory,enforce_session_identity=True)
+    assert worker.process_one(now_ns=int(now.timestamp())*10**9,sender=sent.append,configured=True)["status"]=="SENT"
+    assert len(sent)==1
+
+
+def test_waiting_config_does_not_exhaust_real_attempt_budget_and_payload_corruption_is_terminal():
+    store=make_store()
+    base=candidate().observed_at_ns
+    store.record(candidate())
+    worker=TelegramOutboxWorker(store.session_factory,max_attempts=1)
+    for i in range(4):
+        assert worker.process_one(now_ns=base+i*60*10**9,sender=None,configured=False)["status"]=="WAITING_CONFIG"
+    with store.session_factory() as db:
+        row=db.query(IVEarlyEntryNotificationOutbox).one()
+        assert row.attempts==0
+        row.payload_json='{"event_id":999,"underlying":"BANKNIFTY"}'
+        db.commit()
+    sent=[]
+    result=worker.process_one(now_ns=base+4*60*10**9,sender=sent.append,configured=True)
+    assert result["status"]=="FAILED" and result["error"]=="INVALID_NOTIFICATION_PAYLOAD"
+    assert not sent
+    assert store.latest()[0]["delivery_status"]=="FAILED"
+
+
+def test_final_delivery_cas_fences_owner_change_between_original_read_and_update():
+    from sqlalchemy import event as sql_event
+
+    store=make_store()
+    store.record(candidate())
+    worker=TelegramOutboxWorker(store.session_factory)
+    engine=store.session_factory.kw["bind"]
+    intercepted=[]
+    def swap_before_update(conn,cursor,statement,parameters,context,executemany):
+        # Simulate an owner change after finalization reads IN_FLIGHT, but
+        # immediately before its actual DB UPDATE. The SQL CAS must lose.
+        if statement.startswith("UPDATE iv_early_entry_notification_outbox SET") and "RETURNING" in statement and not intercepted:
+            intercepted.append(True)
+            cursor.execute("UPDATE iv_early_entry_notification_outbox SET lease_token='new-owner' WHERE status='IN_FLIGHT'")
+    def sender(_):
+        sql_event.listen(engine,"before_cursor_execute",swap_before_update)
+    try:
+        result=worker.process_one(now_ns=candidate().observed_at_ns,sender=sender,configured=True)
+    finally:
+        sql_event.remove(engine,"before_cursor_execute",swap_before_update)
+    assert intercepted and result["status"]=="LEASE_LOST"
+    with store.session_factory() as db:
+        row=db.query(IVEarlyEntryNotificationOutbox).one()
+        assert row.status=="IN_FLIGHT" and row.lease_token=="new-owner"
+        assert db.get(IVEarlyEntryAlertEvent,row.event_id).delivery_status=="PENDING"
+
+
+def test_same_spot_one_bar_roll_does_not_manufacture_duplicate_momentum_alert():
+    from dataclasses import replace
+    store = make_store()
+    base = candidate()
+    def setup(first, offset, spot):
+        return replace(base, observed_at_ns=base.observed_at_ns + offset, spot=spot,
+            metadata={"checks": {"history_timestamps_ns": {"spot_bars": list(range(first, first+15))}}})
+    assert store.record(setup(100, 0, base.spot))["accepted"] is True
+    duplicate = store.record(setup(101, 3_000_000_000, base.spot))
+    assert duplicate["accepted"] is False
+    assert duplicate["reason"] == "DUPLICATE_SETUP"
+    assert store.record(setup(101, 4_000_000_000, base.spot + 1))["accepted"] is True
+
+
+def test_directional_episode_dedup_across_strikes_and_restart():
+    from dataclasses import replace
+    store = make_store()
+    base = candidate()
+    metadata = {"_directional_episode_claim": True, "checks": {
+        "history_timestamps_ns": {"spot_bars": list(range(100,115))}}}
+    first = replace(base, metadata=metadata)
+    assert store.record(first)["accepted"] is True
+    restarted = AlertCooldownStore(store.session_factory)
+    second = replace(first, strike=25050.0, observed_at_ns=base.observed_at_ns+1)
+    result = restarted.record(second)
+    assert result["accepted"] is False
+    assert result["reason"] == "DUPLICATE_DIRECTIONAL_EPISODE"
+    assert len(store.latest()) == 1
+    with store.session_factory() as session:
+        assert session.query(IVEarlyEntryNotificationOutbox).count() == 1
+        assert session.get(IVEarlyEntryCooldown, store.key(second)) is None
+
+
+def test_directional_episode_preserves_independent_windows_but_requires_reversal_evidence():
+    from dataclasses import replace
+    store = make_store()
+    stamp = int(datetime(2026, 12, 11, 11, 50, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()) * 10**9
+    base = replace(candidate(stamp), expiry="2026-12-15")
+    def marked(first, **kwargs):
+        return replace(base, metadata={"_directional_episode_claim": True, "checks": {
+            "history_timestamps_ns": {"spot_bars": list(range(first,first+15))}}}, **kwargs)
+    first = store.record(marked(100))
+    assert first["accepted"] is True
+    opposite = marked(100, strike=25050.0, direction="BEARISH", option_type="PE",
+                      observed_at_ns=stamp+10**9)
+    rejected = store.record(opposite)
+    assert rejected["accepted"] is False
+    assert rejected["reason"] == "REVERSAL_EVIDENCE_UNAVAILABLE"
+    # Rejecting a direction must not leave a contract or episode claim,
+    # invalidate the original signal, or enqueue a Telegram alert.
+    with store.session_factory() as session:
+        assert session.get(IVEarlyEntryCooldown, store.key(opposite)) is None
+        assert session.get(IVEarlyEntryCooldown, store._directional_episode_key(opposite)) is None
+        assert session.get(IVEarlyEntryAlertEvent, first["event_id"]).state == "EARLY_ENTRY"
+        assert session.query(IVEarlyEntryNotificationOutbox).count() == 1
+    assert store.record(marked(100, strike=64600, underlying="BANKNIFTY",
+                               expiry="2026-12-29", spot=64600.0,
+                               direction="BEARISH", option_type="PE"))["accepted"] is True
+    assert store.record(marked(200, strike=25050.0,
+                               observed_at_ns=stamp+2*10**9))["accepted"] is True
+    assert len(store.latest()) == 3
+
+
+def _structural_episode(base, first, low=24990, high=25010, **changes):
+    from dataclasses import replace
+    return replace(base, metadata={"_directional_episode_claim": True, "checks": {
+        "history_timestamps_ns": {"spot_bars": list(range(first,first+15))},
+        "consolidation_geometry": {"low": low, "high": high}}}, **changes)
+
+
+def test_overlapping_directional_window_with_unchanged_corridor_is_suppressed():
+    store = make_store()
+    base = candidate()
+    first = _structural_episode(base,100)
+    assert store.record(first)["accepted"]
+    # Another strike, new completed candle and changed spot, but same corridor.
+    second = _structural_episode(base,101,strike=25050.0,spot=25002.0,
+                                 observed_at_ns=base.observed_at_ns+1)
+    result = AlertCooldownStore(store.session_factory).record(second)
+    assert not result["accepted"]
+    assert result["reason"] == "OVERLAPPING_DIRECTIONAL_EPISODE"
+    with store.session_factory() as session:
+        assert session.query(IVEarlyEntryNotificationOutbox).count() == 1
+        assert session.get(IVEarlyEntryCooldown, store.key(second)) is None
+
+
+def test_structural_episode_rearms_on_changed_corridor_or_disjoint_window():
+    store = make_store()
+    base = candidate()
+    assert store.record(_structural_episode(base,100))["accepted"]
+    assert store.record(_structural_episode(base,101,low=24985,strike=25050.0,
+        observed_at_ns=base.observed_at_ns+1))["accepted"]
+    assert store.record(_structural_episode(base,200,low=24985,strike=25100.0,
+        observed_at_ns=base.observed_at_ns+2))["accepted"]
+
+
+def test_invalidated_structural_episode_allows_new_window():
+    store = make_store()
+    base = candidate()
+    first = store.record(_structural_episode(base,100))
+    assert store.transition(first["event_id"], AlertState.INVALIDATED, reason="structure broke")
+    assert store.record(_structural_episode(base,101,strike=25050.0,
+        observed_at_ns=base.observed_at_ns+1))["accepted"]
+
+
+def test_momentum_direction_gate_persists_across_restart_and_allows_boundary_break():
+    from dataclasses import replace
+    start=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def signal(stamp,direction,spot,*,source=None):
+        return replace(candidate(stamp),expiry="2026-12-15",
+            direction=direction,option_type="CE" if direction=="BULLISH" else "PE",
+            spot=spot,metadata={"_directional_episode_claim":True,
+                "checks":{"history_timestamps_ns":{"spot_bars":[stamp-(15-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":24990,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                    "spot":spot,"spot_timestamp_ns":stamp if source is None else source}})
+    store=make_store()
+    first=store.record(signal(start,"BULLISH",25000))
+    assert first["accepted"]
+    restarted=AlertCooldownStore(store.session_factory)
+    assert restarted.record(signal(start+362*10**9,"BEARISH",25005))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert restarted.record(signal(start+363*10**9,"BEARISH",24989,source=start))["reason"]=="REVERSAL_EVIDENCE_UNAVAILABLE"
+    assert len(restarted.latest())==1
+    flip=restarted.record(signal(start+364*10**9,"BEARISH",24989))
+    assert flip["accepted"]
+    history=restarted.latest()
+    assert history[0]["direction"]=="BEARISH"
+    assert history[1]["state"]=="INVALIDATED" and history[1]["delivery_status"]=="SKIPPED"
+    assert restarted.record(signal(start+365*10**9,"BULLISH",25005))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert restarted.record(signal(start+366*10**9,"BULLISH",25011))["accepted"]
+
+
+def test_direction_gate_does_not_share_state_across_indices():
+    from dataclasses import replace
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    first=replace(candidate(stamp),expiry="2026-12-15",
+        metadata={"_directional_episode_claim":True})
+    store=make_store()
+    assert store.record(first)["accepted"]
+    assert store.record(replace(first,underlying="BANKNIFTY",direction="BEARISH",option_type="PE"))["accepted"]
+
+
+def test_cross_strategy_direction_protection_uses_original_setup_boundary():
+    from dataclasses import replace
+    start=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def make(stamp, strategy, direction, spot):
+        return replace(candidate(stamp),expiry="2026-12-15",strategy=strategy,
+            direction=direction,option_type="CE" if direction=="BULLISH" else "PE",
+            spot=spot,metadata={"_directional_publication_guard":True,
+                "wall_strike":25010,
+                "checks":{"history_timestamps_ns":{"spot_bars":[stamp-(15-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":24990,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                    "spot":spot,"spot_timestamp_ns":stamp}})
+    store=make_store()
+    assert store.record(make(start,"IV_VOLUME_MOMENTUM","BULLISH",25000))["accepted"]
+    assert store.record(make(start+10**9,"OI_WALL_REJECTION","BEARISH",25000))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert store.record(make(start+2*10**9,"OI_WALL_REJECTION","BEARISH",24989))["accepted"]
+    assert store.record(make(start+3*10**9,"IV_VOLUME_MOMENTUM","BULLISH",25009))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert store.record(make(start+4*10**9,"IV_VOLUME_MOMENTUM","BULLISH",25011))["accepted"]
+    assert [r["state"] for r in store.latest()] == ["EARLY_ENTRY","INVALIDATED","INVALIDATED"]
+
+
+def test_concurrent_opposite_direction_first_publications_are_serialized(tmp_path):
+    from dataclasses import replace
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    engine=create_engine("sqlite:///"+str(tmp_path/"directions.db"),
+                         connect_args={"timeout":10})
+    Base.metadata.create_all(engine,tables=[IVEarlyEntryAlertEvent.__table__,
+        IVEarlyEntryCooldown.__table__,IVEarlyEntryNotificationOutbox.__table__])
+    factory=sessionmaker(bind=engine,expire_on_commit=False)
+    gate=Barrier(2)
+    metadata={"_directional_publication_guard":True,
+        "checks":{"history_timestamps_ns":{"spot_bars":[stamp-(15-i)*60*10**9 for i in range(15)]},
+                  "consolidation_geometry":{"low":24990,"high":25010}},
+        "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+            "spot":25000,"spot_timestamp_ns":stamp}}
+    def publish(direction):
+        event=replace(candidate(stamp),expiry="2026-12-15",direction=direction,
+                      option_type="CE" if direction=="BULLISH" else "PE",metadata=metadata)
+        gate.wait(timeout=5)
+        return AlertCooldownStore(factory).record(event)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(publish,("BULLISH","BEARISH")))
+        assert sum(bool(r["accepted"]) for r in results)==1
+        assert len(AlertCooldownStore(factory).latest())==1
+        with factory() as session:
+            assert session.query(IVEarlyEntryNotificationOutbox).count()==1
+    finally:
+        engine.dispose()
+
+
+def test_older_active_setup_is_not_hidden_by_latest_invalidated_event():
+    from dataclasses import replace
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def setup(offset,direction,spot,low=24990,strike=25000):
+        now=stamp+offset*10**9
+        return replace(candidate(now,strike),expiry="2026-12-15",direction=direction,
+            option_type="CE" if direction=="BULLISH" else "PE",spot=spot,
+            metadata={"_directional_publication_guard":True,
+                "checks":{"history_timestamps_ns":{"spot_bars":[now-(15-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":low,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                                    "spot":spot,"spot_timestamp_ns":now}})
+    store=make_store()
+    first=store.record(setup(0,"BULLISH",25000,low=24980))
+    second=store.record(setup(1,"BULLISH",25000,strike=25050))
+    assert first["accepted"] and second["accepted"]
+    assert store.transition(second["event_id"],AlertState.INVALIDATED,reason="independent invalidation")
+    blocked=store.record(setup(2,"BEARISH",24985))
+    assert blocked["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert store.record(setup(3,"BEARISH",24979))["accepted"]
+
+
+def test_all_opposite_boundaries_validate_before_atomic_invalidation():
+    from dataclasses import replace
+    import json
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def setup(offset,direction,spot,low,strike):
+        now=stamp+offset*10**9
+        return replace(candidate(now,strike),expiry="2026-12-15",direction=direction,
+            option_type="CE" if direction=="BULLISH" else "PE",spot=spot,
+            metadata={"_directional_publication_guard":True,
+                "checks":{"history_timestamps_ns":{"spot_bars":[now-(15-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":low,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                                    "spot":spot,"spot_timestamp_ns":now}})
+    store=make_store()
+    first=store.record(setup(0,"BULLISH",25000,24990,25000))
+    second=store.record(setup(1,"BULLISH",25000,24980,25050))
+    assert first["accepted"] and second["accepted"]
+    assert store.record(setup(2,"BEARISH",24985,24970,25100))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert all(row["state"]=="EARLY_ENTRY" for row in store.latest())
+    flip=store.record(setup(3,"BEARISH",24979,24970,25100))
+    assert flip["accepted"]
+    assert [row["state"] for row in store.latest()]==["EARLY_ENTRY","INVALIDATED","INVALIDATED"]
+    with store.session_factory() as session:
+        payload=json.loads(session.query(IVEarlyEntryNotificationOutbox).filter_by(event_id=flip["event_id"]).one().payload_json)
+        evidence=payload["metadata"]["directional_reversal_evidence"]
+        assert {r["event_id"] for r in evidence["invalidated_setups"]}=={first["event_id"],second["event_id"]}
+        assert evidence["spot"]==24979
+        assert session.query(IVEarlyEntryNotificationOutbox).filter_by(status="SKIPPED").count()==2
+
+
+def test_reversal_uses_exchange_source_order_not_previous_evaluation_clock():
+    from dataclasses import replace
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def setup(offset,direction,spot,source):
+        now=stamp+offset*10**9
+        return replace(candidate(now),expiry="2026-12-15",direction=direction,
+            option_type="CE" if direction=="BULLISH" else "PE",spot=spot,
+            metadata={"_directional_publication_guard":True,
+                "checks":{"history_timestamps_ns":{"spot_bars":[stamp-(16-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":24990,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                                    "spot":spot,"spot_timestamp_ns":source}})
+    store=make_store()
+    assert store.record(setup(0,"BULLISH",25000,stamp-5*10**9))["accepted"]
+    assert store.record(setup(1,"BEARISH",24989,stamp-5*10**9))["reason"]=="REVERSAL_EVIDENCE_UNAVAILABLE"
+    assert store.record(setup(2,"BEARISH",24989,stamp-6*10**9))["reason"]=="REVERSAL_EVIDENCE_UNAVAILABLE"
+    # New source tick is still older than prior local alert processing time.
+    assert store.record(setup(3,"BEARISH",24989,stamp-2*10**9))["accepted"]

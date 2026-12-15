@@ -4,8 +4,9 @@ from app.market_data import routes
 
 
 @pytest.fixture(autouse=True)
-def reset_dashboard_route_caches():
+def reset_dashboard_route_caches(monkeypatch):
     """Keep endpoint-cache behavior isolated across route tests."""
+    monkeypatch.setattr(routes, "_shared_index_runner_spot_provider", None)
     routes._LIVE_PERSISTED_SUMMARY_CACHE.clear()
     for endpoint in (routes.get_market_overview, routes.get_live_data_health, routes.get_common_feed_health):
         endpoint.snapshot_cache.clear()
@@ -333,3 +334,15 @@ def test_live_health_keeps_runtime_feed_available_when_persisted_shards_fail(mon
     assert result["persisted_summary"]["status"] == "UNAVAILABLE"
     assert result["runtime_feed"]["status"] == "NO_DATA"
     assert len(runtime_reads) == 1
+
+@pytest.mark.parametrize("market_open,age,expected", [(False, 0.1, "LAST_KNOWN"), (True, -1.0, "LAST_KNOWN"), (True, 6.0, "LAST_KNOWN"), (True, 0.1, "LIVE")])
+def test_dashboard_overview_spot_only_provider(monkeypatch, market_open, age, expected):
+    monkeypatch.setattr(routes, "_shared_index_runner_spot_provider", lambda: {
+        "enabled": True,
+        "records": [{"underlying": "NIFTY", "instrument_type": "index", "ltp": 24000.0, "close": 23900.0, "feed_age_seconds": age}],
+    })
+    monkeypatch.setattr(routes, "_shared_index_runner_snapshot_provider", lambda: pytest.fail("must not decorate IV for overview"))
+    monkeypatch.setattr(routes, "_nse_market_is_open", lambda now: market_open)
+    result = routes.get_market_overview()
+    assert result["indices"][0]["status"] == expected
+    assert result["checked_at"]

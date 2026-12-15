@@ -83,6 +83,9 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
     raw_count = 0
     sample_count = 0
     expected_metric_names: set[str] | None = None
+    expected_metric_intervals: dict[str, float] = {}
+    seen_artifact_paths: set[Path] = set()
+    seen_artifact_inodes: set[tuple[int, int]] = set()
 
     root = evidence_root.resolve(strict=True)
     for name in PHASES:
@@ -119,16 +122,22 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
             if not isinstance(artifact, dict):
                 fail(f"{field} must be an object")
             rel = artifact.get("path")
-            if not isinstance(rel, str) or not rel.strip():
+            if not isinstance(rel, str) or not rel.strip() or Path(rel).is_absolute():
                 fail(f"{field}.path must be a relative path")
             candidate = (root / rel).resolve(strict=True)
             if candidate != root and root not in candidate.parents:
                 fail(f"{field}.path escapes evidence root")
             if not candidate.is_file():
                 fail(f"{field}.path must reference a regular file")
+            stat = candidate.stat()
+            inode = stat.st_dev, stat.st_ino
+            if candidate in seen_artifact_paths or inode in seen_artifact_inodes:
+                fail(f"{field}.path reuses a raw artifact within or across phases")
+            seen_artifact_paths.add(candidate)
+            seen_artifact_inodes.add(inode)
             size = artifact.get("size_bytes")
-            if type(size) is not int or size < 0 or candidate.stat().st_size != size:
-                fail(f"{field}.size_bytes does not match raw artifact")
+            if type(size) is not int or size <= 0 or stat.st_size != size:
+                fail(f"{field}.size_bytes must match a non-empty raw artifact")
             digest = artifact.get("sha256")
             if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
                 fail(f"{field}.sha256 must be a lowercase SHA-256 digest")
@@ -149,9 +158,12 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
                 fail(f"{field}.name must be non-empty and unique within phase")
             seen_names.add(metric_name)
             interval = positive_number(metric.get("sampling_interval_seconds"), f"{field}.sampling_interval_seconds")
+            prior_interval = expected_metric_intervals.setdefault(metric_name, interval)
+            if interval != prior_interval:
+                fail(f"{field} sampling interval differs from baseline")
             samples = metric.get("samples")
-            if not isinstance(samples, list) or not samples:
-                fail(f"{field}.samples must be non-empty")
+            if not isinstance(samples, list) or len(samples) < 2:
+                fail(f"{field}.samples must contain at least two observations")
             for sample_index, sample in enumerate(samples):
                 sample_field = f"{field}.samples[{sample_index}]"
                 if not isinstance(sample, dict):
@@ -160,7 +172,7 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
                 if (isinstance(value, bool) or not isinstance(value, (int, float))
                         or not math.isfinite(float(value))):
                     fail(f"{sample_field}.value must be a finite number")
-            times = [timestamp(item["timestamp"],
+            times = [timestamp(item.get("timestamp"),
                                f"{field}.samples[{i}].timestamp")
                      for i, item in enumerate(samples)]
             if any(t.utcoffset() != started.utcoffset() for t in times):
@@ -208,6 +220,9 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
         "raw_artifact_count": raw_count,
         "metric_sample_count": sample_count,
         "approved_policy_sha256": policy_digest,
+        "approved_policy_bytes_verified": True,
+        "owner_approval_authenticity_verified": False,
+        "metric_sample_values_recomputed_from_raw": False,
         "note": "Integrity validation is not performance acceptance or production certification.",
     }
 
@@ -226,7 +241,7 @@ def main() -> int:
             manifest, Path(args.evidence_root),
             Path(args.approved_policy) if args.approved_policy else None,
         )
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, ValueError, OverflowError, TypeError) as exc:
         print(json.dumps({"status": "INVALID_OR_INCOMPLETE", "error": str(exc)}, indent=2), file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, sort_keys=True))

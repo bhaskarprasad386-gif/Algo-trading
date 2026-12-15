@@ -54,3 +54,17 @@ def test_flip_uses_last_valid_broker_iv_capture_on_both_atm_sides():
     retained = evaluate_flip(stale, 26000, now, now_ns, config, previous_atm_diff=-0.2)
     assert retained.status in {"SIGNAL", "NEUTRAL"}
     assert retained.value is not None
+
+
+def test_native_skew_requires_valid_atm_iv_and_never_accepts_future_capture():
+    from dataclasses import replace
+    now_ns = 2_000_000_000_000
+    now = datetime(2026,11,28,tzinfo=timezone.utc)
+    config = ScannerConfig("NIFTY","WEEKLY",.8,-.8)
+    quotes = tuple(quote(strike,side,.2 if side=="CE" else .15,now_ns)
+                   for strike in (25900,25950,26000,26050,26100) for side in ("CE","PE"))
+    assert evaluate_skew(quotes,26000,now,now_ns,config).status=="SIGNAL"
+    for bad in (replace(quotes[4],broker_iv=None),replace(quotes[4],iv_timestamp_ns=now_ns+1)):
+        malformed = quotes[:4]+(bad,)+quotes[5:]
+        assert evaluate_skew(malformed,26000,now,now_ns,config).status=="WAITING"
+        assert evaluate_flip(malformed,26000,now,now_ns,config,-.2).status=="WAITING"

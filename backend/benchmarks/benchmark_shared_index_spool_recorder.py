@@ -19,6 +19,7 @@ from app.market_data.contracts import (
 )
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
 
 def percentile(values: list[int], fraction: float) -> float:
@@ -59,8 +60,7 @@ def run(events_per_lane: int) -> dict:
             str(root / "observations.sqlite3"),
             spool_path=str(root / "observations.spool"),
             spool_max_bytes=512 * 1024 * 1024,
-            spool_batch_size=64,
-            spool_batch_wait_seconds=0.002,
+            spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
         )
         journal.start()
         state = SharedIndexMarketDataState(admit=journal.admit)
@@ -96,6 +96,7 @@ def run(events_per_lane: int) -> dict:
                 worker.start()
             for worker in workers:
                 worker.join()
+            live_elapsed = time.perf_counter() - started
             if errors:
                 raise RuntimeError("; ".join(errors))
             total = events_per_lane * 3
@@ -124,6 +125,18 @@ def run(events_per_lane: int) -> dict:
                 "reconciled_events": committed,
                 "elapsed_seconds": round(elapsed, 6),
                 "live_state_events_per_second": round(total / elapsed, 2),
+                "producer_elapsed_seconds": round(live_elapsed, 6),
+                "recorder_drain_elapsed_seconds": round(max(0.0, elapsed - live_elapsed), 6),
+                "producer_events_per_second": round(total / live_elapsed, 2),
+                "lane_callback_latency_ms": {
+                    lane: {
+                        "p50": round(percentile(latencies[index], 0.50), 4),
+                        "p95": round(percentile(latencies[index], 0.95), 4),
+                        "p99": round(percentile(latencies[index], 0.99), 4),
+                        "max": round(max(latencies[index], default=0) / 1_000_000.0, 4),
+                    }
+                    for index, lane in enumerate(lanes)
+                },
                 "live_callback_latency_ms": {
                     "p50": round(percentile(all_latencies, 0.50), 4),
                     "p95": round(percentile(all_latencies, 0.95), 4),

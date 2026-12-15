@@ -133,7 +133,7 @@ def build_volatility_surface(
             raise ValueError(f"observation {index} option_type must be CE or PE")
         strike = _finite_positive("strike", row.get("strike"))
         iv = _finite_positive("implied_volatility", row.get("implied_volatility"))
-        key = (expiry, strike, option_type)
+        key = (parsed_expiry.isoformat(), strike, option_type)
         if key in seen:
             raise ValueError("duplicate expiry/strike/option_type surface point")
         seen.add(key)

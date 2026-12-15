@@ -237,3 +237,21 @@ def test_strategy_b_accepts_delayed_but_ordered_entry_quote():
         entry_quote=entry, direction="BULLISH",
     )
     assert result.state == AlertState.EARLY_ENTRY
+
+
+def test_strategy_b_accepts_native_iv_with_independent_capture_time():
+    from dataclasses import replace
+    now = 1_800_000_000 * NS
+    def native(row):
+        return replace(row, iv_input="BROKER_NATIVE", iv_source="ANGEL_ONE",
+                       iv_timestamp_ns=row.source_timestamp_ns-120*NS)
+    wall = [native(wall_observation(token="PE25000", option_type="PE", ts=now-(2-i)*60*NS,
+        strike=25000, iv=[12.0, 11.95, 11.80][i], oi=[10000, 10100, 10300][i])) for i in range(3)]
+    bars = [SpotBar(now-60*NS, 24990, 25002, 24980, 24995),
+            SpotBar(now, 24990, 25010, 24988, 25005)]
+    entry = native(wall_observation(token="CE25000", option_type="CE", ts=now,
+        strike=25000, iv=12.1, oi=9000))
+    entry = replace(entry, bid=99.0, ask=101.0, ltp=100.0)
+    result = evaluate_strategy_b(now_ns=now, expiry="2026-11-19", spot_bars=bars,
+        ce_wall_history=[], pe_wall_history=wall, entry_quote=entry, direction="BULLISH")
+    assert result.state == AlertState.EARLY_ENTRY

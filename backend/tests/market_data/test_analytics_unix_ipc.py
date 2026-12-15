@@ -318,3 +318,122 @@ def test_peer_cgroup_check_fails_closed_when_kernel_pidfd_option_is_unavailable(
     assert not _peer_in_allowed_cgroup(
         UnsupportedPeer(), os.getpid(), _current_unified_cgroup()
     )
+
+
+class _PacketConnection:
+    def __init__(self, packet, uid=123, flags=0):
+        self.packet = packet
+        self.uid = uid
+        self.flags = flags
+        self.sent = []
+        self.reads = 0
+        self.closed = False
+
+    def settimeout(self, _timeout):
+        pass
+
+    def setblocking(self, _blocking):
+        pass
+
+    def connect(self, _path):
+        pass
+
+    def connect_ex(self, _path):
+        return 0
+
+    def getsockopt(self, *_args):
+        return struct.pack("3i", 100, self.uid, 100)
+
+    def recvmsg(self, _size):
+        self.reads += 1
+        return self.packet, [], self.flags, None
+
+    def send(self, packet):
+        self.sent.append(packet)
+        return len(packet)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("response,uid,flags,accepted", [
+    (b'{"version":2,"job_id":"j","status":"READY","value":{}}',123,0,True),
+    (b'{"version":2,"job_id":"j","status":"UNKNOWN"}',123,0,True),
+    (b'{"version":2.0,"job_id":"j","status":"READY"}',123,0,False),
+    (b'{"version":2,"job_id":"other","status":"READY"}',123,0,False),
+    (b'{"version":2,"job_id":"j","status":[]}',123,0,False),
+    (b'{"version":2,"job_id":"j","status":"READY","value":NaN}',123,0,False),
+    (b'{"version":2,"job_id":"j","status":"READY"}',124,0,False),
+    (b'{"version":2,"job_id":"j","status":"READY"}',123,socket.MSG_TRUNC,False),
+    (b'x'*1025,123,0,False),
+])
+def test_result_client_packet_fencing(monkeypatch, response, uid, flags, accepted):
+    import json
+    connection = _PacketConnection(response, uid, flags)
+    monkeypatch.setattr(socket, "socket", lambda *_: connection)
+    client = UnixAnalyticsClient("/unused", expected_server_uid=123, max_message_bytes=1024)
+    assert (client.request_result("j") is not None) == accepted
+    assert connection.closed
+    if uid != 123:
+        assert not connection.sent and connection.reads == 0
+    else:
+        assert json.loads(connection.sent[0]) == {"version":2,"operation":"result","job_id":"j"}
+
+
+def test_result_server_authentication_opt_in_and_v1_compatibility(monkeypatch):
+    import json
+
+    class Listener:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def settimeout(self, _timeout):
+            pass
+
+        def accept(self):
+            return self.connection, None
+
+    server = UnixAnalyticsServer("/unused", allowed_client_uid=123, allowed_client_cgroup="/unit/test")
+    reader_calls = []
+    def reader(job_id):
+        reader_calls.append(job_id)
+        return {"status": "READY", "value": {"test": 1}}
+
+    def receive(packet, *, uid=123, peer_allowed=True, enabled=True):
+        connection = _PacketConnection(json.dumps(packet).encode(), uid)
+        monkeypatch.setattr("app.analytics.unix_ipc._peer_in_allowed_cgroup", lambda *_: peer_allowed)
+        server._socket = Listener(connection)
+        message = server.receive_one(result_reader=reader if enabled else None)
+        assert connection.closed
+        return message, connection
+
+    lookup = {"version":2,"operation":"result","job_id":"j"}
+    for kwargs in ({"uid":124},{"peer_allowed":False},{"enabled":False}):
+        message, connection = receive(lookup, **kwargs)
+        assert message is None and not connection.sent and not reader_calls
+        if "enabled" not in kwargs:
+            assert connection.reads == 0
+    message, connection = receive(lookup)
+    assert message is None and reader_calls == ["j"]
+    assert json.loads(connection.sent[0]) == {"version":2,"job_id":"j","status":"READY","value":{"test":1}}
+    submit = {"version":2,"operation":"submit","job_id":"j","payload":{"test":1}}
+    assert receive(submit)[0] == submit
+    assert receive(submit, enabled=False)[0] is None
+    legacy = {"version":1,"job_id":"j","payload":{"test":1}}
+    assert receive(legacy,enabled=False)[0] == legacy
+    assert receive(legacy)[0] == legacy
+    assert receive({**lookup,"payload":{}})[0] is None
+    assert reader_calls == ["j"]
+
+
+def test_result_client_submission_preserves_legacy_envelope(monkeypatch):
+    import json
+    connection = _PacketConnection(b"")
+    monkeypatch.setattr(socket, "socket", lambda *_: connection)
+    client = UnixAnalyticsClient("/unused", expected_server_uid=123)
+    assert client.submit({"x":1},job_id="legacy") == "legacy"
+    assert client.submit_with_result({"x":2},job_id="model") == "model"
+    assert [json.loads(packet) for packet in connection.sent] == [
+        {"version":1,"job_id":"legacy","payload":{"x":1}},
+        {"version":2,"job_id":"model","payload":{"x":2},"operation":"submit"},
+    ]

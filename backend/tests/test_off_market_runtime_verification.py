@@ -153,6 +153,66 @@ def test_offmarket_remote_verification_has_one_bounded_ssh_execution():
     assert "'timeout 120s bash -s'" in workflow
     assert "VPS_SSH_ATTEMPT=" not in workflow
 
+
+def test_offmarket_current_angel_health_contract_and_error_fencing(tmp_path):
+    import copy
+    import json
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    workflow = (
+        Path(__file__).resolve().parents[2] / ".github" / "workflows"
+        / "offmarket-runtime-verification.yml"
+    ).read_text()
+    remote = workflow.split("REMOTE_SCRIPT=$(cat <<'REMOTE'", 1)[1].split("\n          REMOTE", 1)[0]
+    assert "/api/v1/market-data/shoonya-health" not in remote
+    assert "RUNTIME_REVISION_MISMATCH" in remote
+    assert "OFFMARKET_HTTP_FAILED=$endpoint" in remote
+    assert remote.index('echo "SQLITE_QUICK_CHECK=PASS"') < remote.index('echo "OFFMARKET_RUNTIME_RESULT=PASS"')
+    code = textwrap.dedent(remote.split('python3 - "$work" <<\'PY\'\n', 1)[1].split("\n          PY", 1)[0])
+    good = {
+        "health": {"status": "ok"},
+        "live-health": {"market_session": "CLOSED", "live_orders": "OFF", "source": "angelone-live-1s"},
+        "common-feed": {
+            "status": "success", "initialized": True, "live_orders": "OFF",
+            "owner": "SharedIndexMarketDataRunner", "universe": ["NIFTY", "BANKNIFTY"],
+            "feed": {"ticks_received": 10, "active_instruments": 52,
+                     "socket_groups": 3, "delivery_errors": 0,
+                     "required_socket_groups": ["3:0", "3:1", "3:2"],
+                     "socket_health_by_group": {},
+                     "consumers": ["shared-index-market-data:spot", "shared-index-market-data:futures",
+                                   "shared-index-market-data:options"]},
+        },
+    }
+
+    def verify(values):
+        for name, value in values.items():
+            (tmp_path / (name + ".json")).write_text(json.dumps(value))
+        return subprocess.run([sys.executable, "-c", code, str(tmp_path)], text=True, capture_output=True)
+
+    passed = verify(good)
+    assert passed.returncode == 0, passed.stderr
+    assert "ANGEL_SHARED_FEED_SCOPE=PASS" in passed.stdout
+    for section, field, value in (
+        ("live-health", "market_session", "OPEN"),
+        ("live-health", "live_orders", "ON"),
+        ("live-health", "source", "shoonya-live"),
+        ("common-feed", "owner", "OtherRunner"),
+        ("common-feed", "universe", ["NIFTY", "MCX"]),
+        ("common-feed", "live_orders", "ON"),
+    ):
+        bad = copy.deepcopy(good)
+        bad[section][field] = value
+        assert verify(bad).returncode != 0, (section, field)
+    for field, value in (("socket_groups", 4), ("active_instruments", 53),
+                         ("ticks_received", True), ("consumers", ["other"]),
+                         ("required_socket_groups", ["3:0", "3:1", "3:1"])):
+        bad = copy.deepcopy(good)
+        bad["common-feed"]["feed"][field] = value
+        assert verify(bad).returncode != 0, field
+
 def test_cached_snapshot_replay_preserves_provider_provenance(monkeypatch):
     import app.market_data.common_strategy_feed as feed_module
 
@@ -211,3 +271,4 @@ def test_cached_snapshot_replay_omits_invalid_optional_provenance():
     assert record.provider_sequence_number is None
     assert record.provider_session_id is None
     assert record.received_at_wall_ns is None
+

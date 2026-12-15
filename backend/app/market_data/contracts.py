@@ -16,6 +16,13 @@ class InstrumentType(str, Enum):
     OPTION = "option"
     COMMODITY = "commodity"
 
+class NormalizedCallbackDisposition(Enum):
+    """Explicit non-delivery result from a normalized consumer callback."""
+
+    EXACT_DUPLICATE_REJECTED = "EXACT_DUPLICATE_REJECTED"
+    LANE_FENCED_REJECTED = "LANE_FENCED_REJECTED"
+
+
 class OptionType(str, Enum):
     CALL = "CE"
     PUT = "PE"
@@ -69,6 +76,7 @@ class MarketDataRecord:
     payload: Mapping[str, Any] = field(default_factory=dict)
     # Local wall-clock callback identity; distinct from broker exchange time.
     received_at_wall_ns: int | None = None
+    expiry_type: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument, InstrumentKey):
@@ -140,7 +148,7 @@ class MarketDataRecord:
             and self.bid > 0 and self.ask > 0 and self.bid <= self.ask
         )
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self, *, include_payload: bool = True) -> dict[str, Any]:
         result = {
             "exchange": self.instrument.exchange,
             "segment": self.instrument.segment,
@@ -167,10 +175,13 @@ class MarketDataRecord:
             "close": self.close,
             "underlying": self.underlying,
             "expiry": self.expiry,
+            "expiry_type": self.expiry_type,
             "strike": self.strike,
             "option_type": self.option_type.value if self.option_type else None,
             "lot_size": self.lot_size,
             "tick_size": self.tick_size,
         }
-        result["payload"] = dict(self.payload)
+        if include_payload:
+            result["payload"] = dict(self.payload)
         return result
+

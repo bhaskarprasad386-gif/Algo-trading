@@ -34,3 +34,16 @@ def degraded_event_transport_lanes(transport: object) -> dict[str, str]:
     for lane in unexpected:
         degraded[f"unexpected:{lane}"] = "UNEXPECTED_LANE"
     return degraded
+
+
+def lane_local_recovery_eligible(degraded: dict[str, str]) -> bool:
+    """Only known worker/lane faults are eligible for in-place retirement.
+
+    Missing ownership, malformed snapshots or shared storage faults still
+    require the existing serialized global lifecycle recovery.
+    """
+    from .shared_index_event_transport import LANE_RECOVERY_STATUSES
+    return bool(degraded) and all(
+        lane in EXPECTED_EVENT_LANES and status in LANE_RECOVERY_STATUSES
+        for lane, status in degraded.items()
+    )
