@@ -71,6 +71,7 @@ def capture(context, generation, cursor, tip):
         return None
     return {"generation": generation, "ordinal": cursor["ordinal"],
             "anchor": anchor, "bucket": c.bucket, "close": c.close,
+            "observed_session_bridge": context.observed_session_bridge,
             "closes": list(c.closes), "widths": list(c.widths),
             "seed": [list(pair) for pair in c.seed],
             "avg": list(c.avg) if c.avg is not None else None}
@@ -89,7 +90,7 @@ def _pair(values):
     return tuple(values)
 
 
-def restore(entry, generation, ring, tip):
+def restore(entry, generation, ring, tip, *, allow_session_change=False):
     """Return a new context or None. No historical entry/episode survives."""
     try:
         if not isinstance(entry, dict) or entry["generation"] != generation or not ring:
@@ -121,6 +122,9 @@ def restore(entry, generation, ring, tip):
                 or (widths and len(closes) != BB_PERIOD)
                 or (len(closes) == BB_PERIOD and not widths)):
             return None
+        prior_bridge = entry.get("observed_session_bridge", False)
+        if type(prior_bridge) is not bool:
+            return None
         a = AdvancedEntry()
         c = a.candle
         c.bucket, c.close = entry["bucket"], entry["close"]
@@ -129,9 +133,18 @@ def restore(entry, generation, ring, tip):
         c.seed, c.avg = seed, avg
         a.observe(c.close, anchor[5])
         previous = anchor
+        # Accepted continuity is NOT proof of exchange tick completeness.
+        # For a live reconnect bridge only, permit exactly one new provider
+        # session for the same contract, same producer and source day.
+        bridged = False
         for i, row in enumerate(ring[start+1:], start=ordinal+1):
             sig = signature(row)
-            if (row["ordinal"] != i or sig[:2] != anchor[:2] or
+            if sig[1] != previous[1]:
+                if (not allow_session_change or bridged or not sig[1]
+                        or sig[1] != tip.get("session")):
+                    return None
+                bridged = True
+            if (row["ordinal"] != i or sig[0] != anchor[0] or not sig[1] or
                     source_day(sig[5]) != source_day(anchor[5]) or
                     sig[2:5] <= previous[2:5] or sig[5] < previous[5] or
                     not finite(sig[6]) or sig[6] <= 0):
@@ -141,7 +154,9 @@ def restore(entry, generation, ring, tip):
         # Indicator accumulators are sufficient for restart warmup. Reversal
         # episodes and lifecycle state must originate after restart.
         c.memory.clear()
-        a.recovery_status = "RESTORED_CONTIGUOUS_INDICATORS"
+        a.observed_session_bridge = prior_bridge or bridged
+        a.recovery_status = ("BRIDGED_ACCEPTED_OBSERVATIONS_ONLY" if bridged
+                             else "RESTORED_CONTIGUOUS_INDICATORS")
         a.bootstrap_observations = len(ring)-start
         return a
     except (ValueError, KeyError, TypeError, IndexError, OverflowError, RecursionError):

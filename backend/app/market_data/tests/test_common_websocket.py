@@ -8,7 +8,7 @@ from app.market_data.common_websocket import (
 from app.market_data.websocket import MarketDataWebSocket
 from app.market_data.contracts import InstrumentKey, NormalizedCallbackDisposition
 from app.market_data.registry import InstrumentDescriptor, InstrumentRegistry
-from threading import Event, Thread
+from threading import Event, Thread, local
 import time
 
 
@@ -776,6 +776,12 @@ class LateSuccessfulConnectSocket(FakeSocket):
     attempts = 0
     release_first_connect = Event()
     late_connect_finished = Event()
+    late_close_finished = Event()
+
+    def close(self):
+        super().close()
+        if self is type(self).instances[0] and type(self).late_connect_finished.is_set():
+            type(self).late_close_finished.set()
 
     def connect(self, **kwargs):
         self.connect_calls.append(kwargs)
@@ -796,22 +802,54 @@ def test_late_successful_connect_is_closed_after_recovery_replaces_socket():
     LateSuccessfulConnectSocket.attempts = 0
     LateSuccessfulConnectSocket.release_first_connect.clear()
     LateSuccessfulConnectSocket.late_connect_finished.clear()
+    LateSuccessfulConnectSocket.late_close_finished.clear()
     manager = CommonWebSocketManager(registry, socket_factory=LateSuccessfulConnectSocket)
     manager._connect_call_wait_seconds = 0.05
     manager._connect_timeout_seconds = 1.0
     manager._recovery_interval_seconds = 60.0
-    reconcile_calls = []
+    # A stale-close watcher and a late-handshake-close watcher can each
+    # request reconciliation. Measure effective reconciliation inside the
+    # production generation deduplication, not wrapper invocation attempts.
+    effective_reconciles = []
+    handoffs = {"stale_recovery": Event(), "late_connect_success": Event()}
+    context = local()
     original_reconcile_after_retirement = manager._reconcile_after_retirement
+    original_reconcile = manager._reconcile
+    original_close_tracked = manager._close_socket_tracked
+
+    def track_close(socket, **kwargs):
+        event = handoffs.get(kwargs.get("reason"))
+        callback = kwargs.get("on_finished")
+        if event is not None and callback is not None:
+            def finish():
+                try:
+                    callback()
+                finally:
+                    event.set()
+            kwargs["on_finished"] = finish
+        return original_close_tracked(socket, **kwargs)
 
     def track_reconcile(group, generation=None):
-        reconcile_calls.append(group)
-        original_reconcile_after_retirement(group, generation)
+        context.retirement = (group, generation)
+        try:
+            original_reconcile_after_retirement(group, generation)
+        finally:
+            context.retirement = None
+
+    def track_effective_reconcile(*args, **kwargs):
+        retirement = getattr(context, "retirement", None)
+        if retirement is not None:
+            effective_reconciles.append(retirement)
+        return original_reconcile(*args, **kwargs)
 
     manager._reconcile_after_retirement = track_reconcile
+    manager._reconcile = track_effective_reconcile
+    manager._close_socket_tracked = track_close
     try:
         manager.subscribe("cash", [d.key])
         original = LateSuccessfulConnectSocket.instances[0]
         with manager._lock:
+            generation = manager._socket_generation[SocketGroup(1, 0)]
             manager._socket_created_at[SocketGroup(1, 0)] -= 2.0
         assert manager.recover_disconnected(min_age_seconds=0.0) == 1
         replacement = manager._sockets[SocketGroup(1, 0)]
@@ -819,16 +857,19 @@ def test_late_successful_connect_is_closed_after_recovery_replaces_socket():
 
         LateSuccessfulConnectSocket.release_first_connect.set()
         assert LateSuccessfulConnectSocket.late_connect_finished.wait(timeout=1.0)
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and not reconcile_calls:
-            time.sleep(0.01)
-        assert reconcile_calls == [SocketGroup(1, 0)], (
-            "a fast close of a late successful handshake must trigger reconciliation "
-            "without waiting for the periodic recovery supervisor"
+        assert LateSuccessfulConnectSocket.late_close_finished.wait(timeout=1.0), (
+            "a late successful handshake must be physically closed again"
         )
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and original.connected:
-            time.sleep(0.01)
+        assert handoffs["late_connect_success"].wait(timeout=1.0), (
+            "late retirement must complete its reconciliation handoff without "
+            "waiting for the periodic recovery supervisor"
+        )
+        assert handoffs["stale_recovery"].wait(timeout=1.0), (
+            "initial stale retirement must also finish"
+        )
+        assert effective_reconciles == [(SocketGroup(1, 0), generation)], (
+            "retirement reconciliation must execute exactly once per generation"
+        )
         assert original.closed is True
         assert original.connected is False
         deadline = time.monotonic() + 1.0

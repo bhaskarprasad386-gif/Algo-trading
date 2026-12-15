@@ -1,7 +1,7 @@
 """Internal durable-admission handoff; only lane workers may resume state work."""
 from __future__ import annotations
 
-from threading import Condition
+from threading import Event, Lock
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -24,10 +24,21 @@ def notify_admission_wakeups(wakeups: list[Callable[[], None]]) -> None:
     their order and force a flush of any pending lane notifications.
     """
     grouped: dict[Callable, list[Any]] = {}
+    first_error: BaseException | None = None
+
+    def attempt(target, *args) -> None:
+        nonlocal first_error
+        try:
+            target(*args)
+        except BaseException as exc:
+            # A broken scheduler must not strand unrelated lane wakeups.
+            # The owner still observes the original failure after dispatch.
+            if first_error is None:
+                first_error = exc
 
     def flush() -> None:
         for target, work in grouped.items():
-            target(tuple(work))
+            attempt(target, tuple(work))
         grouped.clear()
 
     for wakeup in wakeups:
@@ -35,8 +46,10 @@ def notify_admission_wakeups(wakeups: list[Callable[[], None]]) -> None:
             grouped.setdefault(wakeup.target, []).append(wakeup.work)
         else:
             flush()
-            wakeup()
+            attempt(wakeup)
     flush()
+    if first_error is not None:
+        raise first_error
 
 
 class AdmissionTicket:
@@ -49,26 +62,39 @@ class AdmissionTicket:
     """
 
     def __init__(self):
-        self._condition = Condition()
+        # Most receipts are scheduler-only continuations: allocate no
+        # condition/event until a synchronous result caller actually waits.
+        self._lock = Lock()
+        self._waiter: Event | None = None
         self._finished = False
         self._error: Exception | None = None
         self._wakeup: Callable[[], None] | None = None
         self._registered = False
 
     def done(self) -> bool:
-        with self._condition:
+        with self._lock:
             return self._finished
 
     def result(self, timeout: float | None = None) -> tuple[bool, int | None]:
-        with self._condition:
-            if not self._condition.wait_for(lambda: self._finished, timeout=timeout):
+        with self._lock:
+            if not self._finished:
+                if self._waiter is None:
+                    self._waiter = Event()
+                waiter = self._waiter
+            else:
+                if self._error is not None:
+                    raise self._error
+                return True, None
+        waiter.wait(timeout)
+        with self._lock:
+            if not self._finished:
                 raise TimeoutError("durable admission receipt is not terminal")
             if self._error is not None:
                 raise self._error
             return True, None
 
     def _notify_when_done(self, notify: Callable[[], None]) -> None:
-        with self._condition:
+        with self._lock:
             if self._registered:
                 raise RuntimeError("durable receipt already has a scheduler")
             self._registered = True
@@ -84,13 +110,15 @@ class AdmissionTicket:
         A registration racing settlement either obtains this callback or observes
         the terminal receipt and notifies inline, never both.
         """
-        with self._condition:
+        with self._lock:
             if self._finished:
                 raise RuntimeError("durable admission receipt already terminal")
             self._finished = True
             self._error = error
             wakeup, self._wakeup = self._wakeup, None
-            self._condition.notify_all()
+            waiter, self._waiter = self._waiter, None
+        if waiter is not None:
+            waiter.set()
         return wakeup
 
     def _resolve(self, error: Exception | None = None) -> None:

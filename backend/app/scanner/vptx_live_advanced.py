@@ -18,6 +18,7 @@ class AdvancedEntry:
         self.latest={}
         self.bootstrap_observations=0
         self.recovery_status="OBSERVED_TAPE_BOOTSTRAP"
+        self.observed_session_bridge=False
 
     def observe(self,price,source_ms):
         # No age gate. A regressed source clock cannot manufacture a
@@ -27,6 +28,7 @@ class AdvancedEntry:
             self.candle=CandleContext()
             self.bootstrap_observations=0
             self.recovery_status="SOURCE_BOUNDARY_RESET"
+            self.observed_session_bridge=False
         self.last_source_ms=source_ms
         self.latest=self.candle.observe(price,source_ms)
 
@@ -47,6 +49,8 @@ class AdvancedEntry:
                 "minimum_completed_candles":BB_PERIOD+MIN_BASELINE-1,
                 "bootstrap_observations":self.bootstrap_observations,
                 "recovery_status":self.recovery_status,
+                "indicator_coverage":("ACCEPTED_OBSERVATIONS_ACROSS_SESSION_BOUNDARY"
+                    if self.observed_session_bridge else "OBSERVED_SESSION_ONLY"),
                 "rsi":self.latest.get("rsi"),"bb_width":self.latest.get("bb_width"),
                 "baseline":self.latest.get("baseline"),
                 "elevated":self.latest.get("elevated",False),

@@ -17,12 +17,15 @@ from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, 
 from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, MIN_TICKS
 from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
+from app.scanner.vptx_cross_market_entry import aligned_entry_context, directional_entry_context
 from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, write_snapshot
 from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_daily_context import DailyContextReader
 from app.scanner.vptx_daily_rejection import DailyRejection
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 from app.scanner.vptx_live_advanced import AdvancedEntry, source_day
+from app.scanner.vptx_futures_intelligence import ReversalPressure, apply_reversal_pressure
+from app.scanner.common_futures_projection import pressure_projection
 from app.scanner import vptx_candle_checkpoint as candle_checkpoint
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
@@ -200,11 +203,16 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False):
+    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False, futures_intelligence=False):
         self.advanced_entry=advanced_entry
+        self.futures_intelligence = futures_intelligence
+        self.futures_pressure = {}
         self.advanced_context={}
         self.advanced_daily={}
         self.advanced_checkpoint_seeds={}
+        self.advanced_reconnect_seeds={}
+        self.advanced_reset_reason={}
+        self.prior_arrival_cursors={}
         # Reference mode is for offline differential replay only. Production
         # always uses incremental storage and the exact live metric subset.
         self.tape_type = FullRebuildTape if reference else IncrementalTape
@@ -237,7 +245,11 @@ class LiveScanner:
         self.input_status = "AWAITING_FRAME"
         self.last_step_idle = False
 
-    def reset(self, symbol):
+    def reset(self, symbol, reason="SYMBOL_RESET"):
+        self.futures_pressure.pop(symbol, None)
+        if self.advanced_entry:
+            self.advanced_reset_reason[symbol] = reason
+        self.advanced_reconnect_seeds.pop(symbol,None)
         self.advanced_context.pop(symbol,None)
         self.advanced_daily.pop(symbol,None)
         self.epoch.pop(symbol, None)
@@ -247,6 +259,20 @@ class LiveScanner:
         self.recent_alerts.pop(symbol, None)
         self.warning_episodes.pop(symbol, None)
         self.last_view.pop(symbol, None)
+
+    def _reconnect_seed(self, symbol, generation):
+        # Called only at a boundary, not on the per-tick calculation path.
+        # Snapshot the previous accepted cursor before ArrivalRecovery fences it.
+        saved = self.advanced_reconnect_seeds.get(symbol)
+        if saved is not None:
+            return saved if saved["generation"] == generation else None
+        old = self.epoch.get(symbol)
+        tapes = self.seen.get(symbol)
+        prior = self.prior_arrival_cursors.get((symbol,"future"))
+        if not old or old[0] != generation or not tapes or not tapes[0].rows or not prior:
+            return None
+        return candle_checkpoint.capture(self.advanced_context.get(symbol), generation,
+                                         prior[1], tapes[0].rows[-1])
 
     def held(self, symbol, now_ms, reason):
         # Hide active candidates while transport integrity is unknown, but
@@ -266,10 +292,24 @@ class LiveScanner:
                 "arrival_recovery": self.recovery.snapshot(symbol)}
 
     def waiting(self, symbol, status, reason, *, tick_count=0, quote_age_ms=None, feed_connected=False):
-        self.reset(symbol)
+        self.reset(symbol, reason)
         return {"underlying": symbol, "status": status, "reason": reason, "tick_count": tick_count,
                 "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [], "recent_alerts": [],
                 "evaluations": self.evaluations[symbol]}
+
+    def _distinct_rearm(self, candidate, retired):
+        return bool(retired and
+            abs(candidate["extreme_price"]-retired["extreme_price"]) >= max(candidate["unit"],retired["unit"]) and
+            abs(candidate["micro_pivot"]-retired["micro_pivot"]) >= max(candidate["unit"],retired["unit"]))
+
+    def _armed_entry_reason(self, candidate, anchor, current, side):
+        if (candidate["control_shift"] and
+                current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
+            return "BASELINE_ARMED"
+        if (self.futures_intelligence and candidate.get("common_control_shift") is True
+                and current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
+            return "COMMON_FUTURES_CONTROL_SHIFT"
+        return None
 
     def _lifecycle(self, symbol, candidate, now_ms, stamp, *, event_key=None, transition=True, entry_evidence=True, notify=True):
         side = 1 if candidate["direction"] == "BUY" else -1
@@ -284,9 +324,7 @@ class LiveScanner:
         event_key = event_key if event_key is not None else stamp
         terminal = {"INVALIDATED", "EXPIRED", "MISSED"}
         retired = (prior.get("retired_anchor") or prior.get("anchor")) if prior else None
-        fresh_structure = bool(retired and
-            abs(candidate["extreme_price"]-retired["extreme_price"]) >= max(candidate["unit"],retired["unit"]) and
-            abs(candidate["micro_pivot"]-retired["micro_pivot"]) >= max(candidate["unit"],retired["unit"]))
+        fresh_structure = self._distinct_rearm(candidate, retired)
         lifecycle_reason = None
         direct = candidate.get("advanced_anchor") if self.advanced_entry else None
         direct_distinct = (not retired or (direct is not None and
@@ -308,11 +346,12 @@ class LiveScanner:
             elif late and transition:
                 state = "MISSED"
                 lifecycle_reason = "NO_CHASE_BOUNDARY"
-            elif (candidate["control_shift"] and entry_evidence and transition
-                  and event_key != anchor["armed_event_key"]
-                  and current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
+            elif (entry_evidence and transition and event_key != anchor["armed_event_key"]
+                  and (entry_reason := self._armed_entry_reason(candidate, anchor, current, side)) is not None):
                 state = "TRIGGERED"
                 entry_at, entry_price = stamp, candidate["price"]
+                if entry_reason != "BASELINE_ARMED":
+                    lifecycle_reason = entry_reason
             else:
                 state = "ARMED"
         elif direct is not None and direct_distinct and transition and entry_evidence:
@@ -329,9 +368,7 @@ class LiveScanner:
             state = prior["status"]
             anchor = prior.get("anchor")
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
-        elif prior and prior.get("retired_anchor") and candidate["setup_ready"] and transition and entry_evidence and (
-                abs(candidate["extreme_price"]-prior["retired_anchor"]["extreme_price"]) < max(candidate["unit"], prior["retired_anchor"]["unit"]) or
-                abs(candidate["micro_pivot"]-prior["retired_anchor"]["micro_pivot"]) < max(candidate["unit"], prior["retired_anchor"]["unit"])):
+        elif prior and prior.get("retired_anchor") and candidate["setup_ready"] and transition and entry_evidence and not self._distinct_rearm(candidate, prior["retired_anchor"]):
             # A transient loss of qualification is not a new price structure.
             state = "WATCH"
             lifecycle_reason = "STRUCTURAL_RESET_PENDING"
@@ -350,6 +387,34 @@ class LiveScanner:
                 anchor["armed_at_ms"] = stamp
                 anchor["armed_event_key"] = event_key
                 anchor["armed_pressure"] = candidate.get("pressure")
+        # Shadow-only causal revalidation of the frozen pre-arm geometry.
+        # Track observed forward price, not rolling extrema that may include
+        # pre-arm observations or historical revisions. Freeze at entry.
+        revalidation = None
+        if prior and prior["status"] == "ARMED" and anchor is not None:
+            previous = prior.get("armed_revalidation") or {}
+            extension = previous.get("adverse_extension", 0.0)
+            if transition and event_key != anchor["armed_event_key"]:
+                extension = max(extension, side * (anchor["extreme_price"] - candidate["price"]))
+            revalidation = {
+                "adverse_extension": extension,
+                "extension_units": extension / anchor["unit"],
+                "extreme_extended": extension > 0,
+                "material_retest": extension >= anchor["unit"],
+            }
+            if state == "TRIGGERED":
+                components = candidate.get("components", {})
+                pivot = candidate.get("direct_pivot")
+                revalidation.update({
+                    "pattern_geometry_at_entry": bool(components["pattern_geometry"]) if "pattern_geometry" in components else None,
+                    "adverse_impulse_at_entry": bool(components["adverse_impulse"]) if "adverse_impulse" in components else None,
+                    "current_prior_pivot_reclaimed": current > side * pivot if pivot is not None else None,
+                })
+        elif state == "ARMED":
+            revalidation = {"adverse_extension": 0.0, "extension_units": 0.0,
+                            "extreme_extended": False, "material_retest": False}
+        elif prior and prior["status"] in {"TRIGGERED", "EXPANSION"}:
+            revalidation = prior.get("armed_revalidation")
         started = prior["started_ms"] if prior and prior["status"] == state else now_ms
         signal_id = prior["signal_id"] if prior and prior["status"] == state else f"{symbol}:{key[0]}:{key[1]}:{event_key}:{state}"
         # Keep the exact warning identity on the frozen anchor so the
@@ -380,6 +445,32 @@ class LiveScanner:
                 "started_ms": started,
                 "updated_at": datetime.fromtimestamp(stamp / 1000, IST).isoformat(),
                 "source": SOURCE, "flow_quality": "INFERRED_TRADE_VOLUME"}
+        if revalidation is not None:
+            item["armed_revalidation"] = revalidation
+        # Preserve the last actual failed entry decision independently of
+        # today's rolling WATCH evidence. Keep one bounded record per detector
+        # and direction, scoped to the existing contract/session lifecycle.
+        last_missed = prior.get("last_missed_entry") if prior else None
+        if (transition and state in {"MISSED", "INVALIDATED"} and entry_at is None
+                and (not prior or prior["status"] != state)):
+            geometry = anchor if anchor is not None else candidate
+            pressure = candidate.get("pressure") or {}
+            last_missed = {
+                "status": state, "reason": lifecycle_reason,
+                "source_at_ms": stamp, "observed_at_ms": now_ms,
+                "event_key": str(event_key), "reference_price": candidate["price"],
+                "micro_pivot": geometry["micro_pivot"], "entry_limit": geometry["entry_limit"],
+                "invalidation_price": geometry["invalidation_price"], "unit": geometry["unit"],
+                "pivot_margin": geometry.get("pivot_margin", .25 * geometry["unit"]),
+                "control_transfer": bool(candidate["control_shift"]),
+                "quote_evidence": bool(entry_evidence),
+                "slow_flow_coverage": pressure.get("slow_flow_coverage"),
+                "micro_flow_coverage": pressure.get("micro_flow_coverage"),
+                "latest_favorable_volume": pressure.get("latest_favorable_volume"),
+                "advanced_entry_blocker": candidate.get("advanced_entry_blocker"),
+            }
+        if last_missed is not None:
+            item["last_missed_entry"] = last_missed
         if state == "ARMED":
             item["entry_blockers"] = [reason for reason, passed in (
                 ("CONTROL_TRANSFER", candidate["control_shift"]),
@@ -400,9 +491,13 @@ class LiveScanner:
                                 "entry_limit": item["entry_limit"],
                                 "pressure": candidate.get("pressure"),
                                 "invalidation_price": item["invalidation_price"]}
+                if revalidation is not None:
+                    alert["armed_revalidation"] = dict(revalidation)
                 history.append(alert)
                 if notify and transition:
                     self._publish_notification(symbol, alert, event_key)
+        if prior and prior["status"] in {"TRIGGERED", "EXPANSION"} and "entry_cross_market" in prior:
+            item["entry_cross_market"] = prior["entry_cross_market"]
         store[key] = item
         return item
 
@@ -464,6 +559,7 @@ class LiveScanner:
         raw_fut, raw_spot = bundle.get("future", []), bundle.get("index", [])
         fut, spot = same_epoch_suffix(raw_fut), same_epoch_suffix(raw_spot)
         if not fut:
+            seed = self._reconnect_seed(symbol, frame["generation"]) if self.advanced_entry else None
             # Spot is independently observable even before the first future.
             # Retain its price/context, without manufacturing reversal signals.
             if spot:
@@ -475,18 +571,28 @@ class LiveScanner:
                 self.observations[symbol] += len(additions)
                 self.evaluations[symbol] += len(additions)
                 self.spot_only[symbol] = {observation_key(r): r for r in spot}
-                self.reset(symbol)
+                self.reset(symbol, "FUTURES_NOT_AVAILABLE")
+                if seed is not None:
+                    self.advanced_reconnect_seeds[symbol] = seed
                 return {"underlying": symbol, "status": "WARMING_UP", "reason": "FUTURES_NOT_AVAILABLE",
                         "feed_connected": True, "spot_price": spot[-1]["price"],
                         "spot_age_ms": now_ms - timestamp(spot[-1]), "candidates": [], "recent_alerts": [],
                         "observations": self.observations[symbol], "evaluations": self.evaluations[symbol],
                         "arrival_recovery": self.recovery.snapshot(symbol), "tick_count": 0}
-            return self.waiting(symbol, "NO_LIVE_TICKS", "NO_CALCULABLE_FUTURES_PRICE")
+            result = self.waiting(symbol, "NO_LIVE_TICKS", "NO_CALCULABLE_FUTURES_PRICE")
+            if seed is not None:
+                self.advanced_reconnect_seeds[symbol] = seed
+            return result
         # Only identity/rollover boundaries reset setup; spot is contextual
         # evidence, not a clock-alignment gate on futures calculations.
         epoch = (frame["generation"], fut[-1].get("key"), fut[-1].get("session"))
+        bridge_seed = None
         if self.epoch.get(symbol) != epoch:
-            self.reset(symbol)
+            old = self.epoch.get(symbol)
+            if self.advanced_entry:
+                bridge_seed = self._reconnect_seed(symbol, frame["generation"])
+            self.reset(symbol, "FUTURES_IDENTITY_CHANGED" if old or bridge_seed else
+                       self.advanced_reset_reason.get(symbol, "INITIAL_BOOTSTRAP"))
             self.epoch[symbol] = epoch
         current = {observation_key(r): r for r in fut}
         spot_current = {observation_key(r): r for r in spot}
@@ -521,8 +627,11 @@ class LiveScanner:
             # Reset only the affected setup, not observations or calculations.
             # A clock gap alone never resets any setup.
             self.states.pop(symbol, None)
+            self.futures_pressure.pop(symbol, None)
             self.advanced_context.pop(symbol,None)
             self.advanced_daily.pop(symbol,None)
+            self.advanced_reset_reason[symbol] = "ACCEPTED_FUTURES_GAP"
+            bridge_seed = None
 
         def make_tape(rows, future=False):
             return self.tape_type(rows, key=observation_key, classifier=classify_interval if future else None,
@@ -534,7 +643,16 @@ class LiveScanner:
             # can arm a new live setup, never backdate alerts from old prefixes.
             working_fut, working_spot = make_tape(fut, True), make_tape(spot)
             seed = self.advanced_checkpoint_seeds.pop(symbol, None)
-            if self.advanced_entry and seed is not None:
+            if bridge_seed is not None:
+                restored = candle_checkpoint.restore(bridge_seed, frame["generation"],
+                    frame.get("arrivals", {}).get(symbol, {}).get("future", []), fut[-1],
+                    allow_session_change=True)
+                if restored is not None:
+                    self.advanced_context[symbol] = restored
+                    self.advanced_reset_reason[symbol] = restored.recovery_status
+                else:
+                    self.advanced_reset_reason[symbol] = "RECONNECT_CONTINUITY_UNPROVEN"
+            if self.advanced_entry and seed is not None and symbol not in self.advanced_context:
                 restored = candle_checkpoint.restore(seed, frame["generation"],
                     frame.get("arrivals", {}).get(symbol, {}).get("future", []), fut[-1])
                 if restored is not None:
@@ -594,7 +712,8 @@ class LiveScanner:
         self.previous[symbol] = result
         fut, spot = working_fut.rows, working_spot.rows
         context = self.advanced_context.get(symbol)
-        diagnostics = {"advanced_context": context.snapshot()} if context is not None else {}
+        diagnostics = {"advanced_context": {**context.snapshot(),
+                       "last_reset_reason": self.advanced_reset_reason.get(symbol)}} if context is not None else {}
         return {**result, **diagnostics, "quote_age_ms": now_ms - timestamp(fut[-1]),
                 "spot_age_ms": now_ms - timestamp(spot[-1]) if spot else None,
                 "observations": self.observations[symbol], "history_revisions": self.revisions[symbol],
@@ -639,6 +758,11 @@ class LiveScanner:
                           "PARTIAL_HISTORICAL_FLOW" if coverage < .6 else None,
                 "layers": self._features(fut_tape.rows, spot_tape.rows, ticks, coverage)}
 
+    # Default live evaluator is unchanged. Detached replay subclasses may
+    # substitute a causal research policy without a runtime switch.
+    def _entry_candidates(self, ticks):
+        return early_candidates(ticks)
+
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
         fut, spot = fut_tape.rows, spot_tape.rows
         ticks, coverage = (fut_tape.intervals, 1.0) if self.defer_projection else fut_tape.classified()
@@ -652,6 +776,14 @@ class LiveScanner:
         candidates = []
         features = {}
         advanced = None
+        pressure = None
+        if self.futures_intelligence and transition:
+            lane = self.futures_pressure.get(symbol)
+            if lane is None:
+                lane = self.futures_pressure[symbol] = ReversalPressure()
+            # Bootstrap seeds only the latest point. A historical revision never
+            # advances the live pressure lane or generates an alternate entry.
+            pressure = lane.observe(symbol, self.epoch[symbol][0], last, spot[-1] if spot else None)
         if self.advanced_entry and transition:
             advanced = self.advanced_context.get(symbol)
             if advanced is None:
@@ -667,7 +799,7 @@ class LiveScanner:
                 features = self._features(fut, spot, ticks, coverage)
             event_key = str(observation_key(last))
             prior_ids = {c["signal_id"] for c in self.states.get(symbol, {}).values()}
-            raw_candidates = early_candidates(ticks)
+            raw_candidates = self._entry_candidates(ticks)
             if advanced is not None and notify and evidence:
                 daily = self.advanced_daily.get(symbol)
                 daily_view = daily[1] if daily and daily[0]<=stamp and source_day(daily[0])==source_day(stamp) else None
@@ -677,11 +809,28 @@ class LiveScanner:
                            "NON_FORWARD_OBSERVATION" if not transition else "QUOTE_EVIDENCE_UNAVAILABLE")
                 for c in raw_candidates:
                     c["advanced_entry_blocker"] = blocker
+            projection = pressure_projection(pressure) if pressure is not None else None
             for c in raw_candidates:
+                pressure_ok = (apply_reversal_pressure(c, pressure, projection=projection)
+                               if self.futures_intelligence and notify and transition else True)
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
                                   event_key=event_key, transition=transition,
-                                  entry_evidence=evidence, notify=False))
+                                  entry_evidence=evidence and pressure_ok, notify=False))
             if notify and transition:
+                # Cross-market evidence is captured only at actual new entry,
+                # never retroactively from subsequent spot arrivals.
+                entries = [c for c in candidates if c["status"] == "TRIGGERED"
+                           and c["signal_id"] not in prior_ids]
+                if entries:
+                    context = aligned_entry_context(fut, spot)
+                    history = self.recent_alerts.get(symbol, ())
+                    for c in entries:
+                        audit = directional_entry_context(context, c["direction"], c["anchor"]["unit"])
+                        c["entry_cross_market"] = audit
+                        for event in reversed(history):
+                            if event["signal_id"] == c["signal_id"]:
+                                event["entry_cross_market"] = dict(audit)
+                                break
                 self._notify_transitions(symbol, candidates, prior_ids, now_ms, stamp, event_key)
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
         self.evaluations[symbol] += 1
@@ -777,7 +926,7 @@ class LiveScanner:
                                 for s in SYMBOLS))
             if generation != self.recovery.generation or not frame["enabled"]:
                 for symbol in SYMBOLS:
-                    self.reset(symbol)
+                    self.reset(symbol, "PRODUCER_GENERATION_CHANGED" if frame["enabled"] else "SOURCE_DISABLED")
                 self.spot_only.clear()
                 self.recovery.fence(generation)
             if not frame["enabled"]:
@@ -789,6 +938,7 @@ class LiveScanner:
             else:
                 invalid = invalid_symbols(frame)
                 self.input_status = "PARTIAL_FRAME" if invalid else "OK"
+                self.prior_arrival_cursors = dict(self.recovery.cursors) if self.advanced_entry else {}
                 self.arrival_events = self.recovery.observe(frame, invalid=invalid)
                 states = []
                 for symbol in SYMBOLS:
@@ -828,6 +978,7 @@ class LiveScanner:
                                         "events": list(self.notification_events)},
                 "scanner_only": True, "order_routing_enabled": False,
                 "advanced_entry_enabled": self.advanced_entry,
+                "futures_intelligence_enabled": self.futures_intelligence,
                 "owns_broker_websocket": False, "subscription_enabled": False}
 
 
@@ -848,8 +999,8 @@ def notify_systemd(message: str):
 
 class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
-    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None):
-        self.scanner = LiveScanner(advanced_entry=advanced_entry)
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False):
+        self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence)
         self.checkpoint_path = checkpoint_path if advanced_entry else None
         self.checkpoint_next = 0.0
         self.checkpoint_saved = None
@@ -979,6 +1130,7 @@ def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
     runtime = WorkerRuntime(feed_path, result_path,
                             daily_context=DailyContextReader() if (os.environ.get("VPTX_DAILY_CONTEXT") == "1" or os.environ.get("INDEX_DAILY_CONTEXT") == "1") else None,
                             advanced_entry=os.environ.get("VPTX_ADVANCED_ENTRY") == "1",
+                            futures_intelligence=os.environ.get("VPTX_FUTURES_INTELLIGENCE") == "1",
                             checkpoint_path=candle_checkpoint.PATH)
     while True:
         started = time.monotonic()

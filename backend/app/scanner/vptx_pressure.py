@@ -77,8 +77,6 @@ def directional_pressure(slow, fast, micro, side, unit, *, windows=None):
     # An adverse attack has gained little new ground despite repeated trades.
     fp = [side * t["price"] for t in fast]
     # A bounce must not erase adverse ground reached inside the window.
-    # Measure the maximum excursion from its first observed price, not the
-    # terminal net change. Keep absorption and control transfer independent.
     adverse_excursion = max(0.0, fp[0] - min(fp))
     failed_continuation = absorbed and adverse_excursion <= 1.5 * unit
     return {

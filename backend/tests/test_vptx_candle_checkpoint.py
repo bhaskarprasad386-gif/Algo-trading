@@ -116,3 +116,96 @@ def test_checkpoint_write_failure_does_not_block_live_publication(tmp_path):
     assert runtime.cycle(NOW)
     assert result.exists()
     assert runtime.checkpoint_failures==1
+
+
+def reconnect_rows():
+    rows, entry = setup()
+    for r in rows[30:]:
+        r["session"] = "provider:3:2:2"
+    return rows, entry
+
+
+def test_explicit_reconnect_bridge_preserves_only_observed_indicators():
+    rows, entry = reconnect_rows()
+    assert cp.restore(entry, "generation", rows, rows[-1]) is None
+    restored = cp.restore(entry, "generation", rows, rows[-1], allow_session_change=True)
+    assert restored is not None
+    assert restored.snapshot()["status"] == "READY"
+    assert restored.recovery_status == "BRIDGED_ACCEPTED_OBSERVATIONS_ONLY"
+    assert restored.candle.memory == {}
+    continuous = AdvancedEntry()
+    for r in rows:
+        continuous.observe(r["price"], cp.source_ms(r))
+    assert restored.latest == continuous.latest
+    saved = cp.capture(restored, "generation", rows[-1], rows[-1])
+    again = cp.restore(saved, "generation", rows, rows[-1])
+    assert again.snapshot()["indicator_coverage"] == "ACCEPTED_OBSERVATIONS_ACROSS_SESSION_BOUNDARY"
+
+
+@pytest.mark.parametrize("fault", ["gap", "eviction", "contract", "generation", "day", "clock", "third_session", "return_old_session", "bad_price"])
+def test_reconnect_bridge_rejects_unproven_continuity(fault):
+    rows, entry = reconnect_rows()
+    generation = "generation"
+    if fault == "gap":
+        del rows[31]
+    elif fault == "eviction":
+        rows = rows[30:]
+    elif fault == "contract":
+        rows[-1]["key"] = "different"
+    elif fault == "generation":
+        generation = "different"
+    elif fault == "day":
+        rows[-1]["timestamp_ns"] += 86_400_000_000_000
+    elif fault == "clock":
+        rows[31]["timestamp_ns"] = rows[30]["timestamp_ns"]-1
+    elif fault == "third_session":
+        rows[31]["session"] = "provider:3:2:3"
+    elif fault == "return_old_session":
+        rows[31]["session"] = rows[29]["session"]
+    else:
+        rows[31]["price"] = None
+    assert cp.restore(entry, generation, rows, rows[-1], allow_session_change=True) is None
+
+
+@pytest.mark.parametrize("empty_intermediate", [False, True])
+def test_live_worker_reconnect_bridge_preserves_readiness_without_backdated_alert(empty_intermediate):
+    from app.scanner.vptx_live_worker import LiveScanner
+    rows, _ = reconnect_rows()
+    scanner = LiveScanner(advanced_entry=True)
+    first = frame(NOW)
+    first["arrivals"] = {"NIFTY":{"future":rows[:30]}}
+    first["tapes"]["NIFTY"]["future"] = rows[:30]
+    result = scanner.step(first, cp.source_ms(rows[29]))
+    assert state(result)["advanced_context"]["status"] == "READY"
+    if empty_intermediate:
+        empty = deepcopy(first)
+        empty["tapes"]["NIFTY"]["future"] = []
+        empty["arrivals"]["NIFTY"]["future"] = []
+        scanner.step(empty, cp.source_ms(rows[29]))
+        assert "NIFTY" in scanner.advanced_reconnect_seeds
+    second = deepcopy(first)
+    second["arrivals"]["NIFTY"]["future"] = rows
+    second["tapes"]["NIFTY"]["future"] = rows
+    result = scanner.step(second, cp.source_ms(rows[-1]))
+    c = state(result)["advanced_context"]
+    assert c["status"] == "READY"
+    assert c["recovery_status"] == "BRIDGED_ACCEPTED_OBSERVATIONS_ONLY"
+    assert scanner.advanced_context["NIFTY"].candle.memory == {}
+    assert result["notification_stream"]["last_ordinal"] == 0
+    assert result["order_routing_enabled"] is False
+
+
+def test_live_worker_reconnect_missing_anchor_rewarms():
+    from app.scanner.vptx_live_worker import LiveScanner
+    rows, _ = reconnect_rows()
+    scanner = LiveScanner(advanced_entry=True)
+    first = frame(NOW)
+    first["arrivals"] = {"NIFTY":{"future":rows[:30]}}
+    first["tapes"]["NIFTY"]["future"] = rows[:30]
+    scanner.step(first, cp.source_ms(rows[29]))
+    second = deepcopy(first)
+    second["arrivals"]["NIFTY"]["future"] = rows[30:]
+    second["tapes"]["NIFTY"]["future"] = rows[30:]
+    c = state(scanner.step(second, cp.source_ms(rows[-1])))["advanced_context"]
+    assert c["status"] == "WARMING_UP"
+    assert c["last_reset_reason"] == "RECONNECT_CONTINUITY_UNPROVEN"

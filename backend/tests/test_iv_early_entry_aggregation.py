@@ -252,3 +252,43 @@ def test_dedicated_spot_journal_restores_with_empty_options():
     agg = SourceMinuteAggregator()
     assert agg.restore_sampler_history(Sampler(), ("missing",), now_ns=now) == 0
     assert agg.spot_bars(now_ns=now)[0].close == 25001.0
+
+
+def test_completed_bars_cache_reuses_only_unchanged_completed_buckets():
+    base = 1_800_000_000_000_000_000
+    minute = NS_PER_MINUTE
+    agg = SourceMinuteAggregator(retention_minutes=15)
+    agg.ingest([], Spot(25000, base+1), now_ns=base+minute+1)
+    first = agg.spot_bars(now_ns=base+minute+1)
+    assert len(first)==1
+    assert agg.spot_bars(now_ns=base+minute+2) is first
+    # Delayed source advance updates a completed bar, not the current minute.
+    agg.ingest([], Spot(25010, base+2), now_ns=base+minute+3)
+    corrected = agg.spot_bars(now_ns=base+minute+3)
+    assert corrected is not first and corrected[0].high==25010
+    assert corrected[0].close==25010 and first[0].close==25000
+    # Partial minute updates must not invalidate completed history.
+    agg.ingest([], Spot(25020, base+minute+4), now_ns=base+minute+4)
+    assert agg.spot_bars(now_ns=base+minute+4) is corrected
+    next_bars = agg.spot_bars(now_ns=base+2*minute)
+    assert len(next_bars)==2 and next_bars[1].close==25020
+    # Backward evaluation clock and forward retention must recompute.
+    assert agg.spot_bars(now_ns=base+minute)==corrected
+    agg.ingest([], None, now_ns=base+16*minute)
+    assert len(agg.spot_bars(now_ns=base+16*minute))==1
+    assert agg.spot_bars(now_ns=base+16*minute)[0].close==25020
+
+
+def test_pre_normalized_observations_are_reused_without_losing_same_key_updates():
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts.data_adapter import option_observation
+    base = 1_800_000_000_000_000_000
+    agg = SourceMinuteAggregator()
+    row = option_observation(Sample(sampled_at_ns=base, source_timestamp_ns=base-1,
+                                   oi_timestamp_ns=base-1, spot_timestamp_ns=base-1))
+    agg.ingest_observations((row,), None, now_ns=base)
+    assert agg.option_history("123", now_ns=base)[0] is row
+    updated = replace(row, iv=13.0, iv_timestamp_ns=base+1)
+    agg.ingest_observations((updated,), None, now_ns=base+1)
+    assert agg.option_history("123", now_ns=base+1)==(updated,)
+    assert agg.option_history("123", now_ns=base+1)[0] is updated
