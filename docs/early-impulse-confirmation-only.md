@@ -240,3 +240,23 @@ observations, not certified exchange candles. Calculation is bounded;
 aggregation happens on status snapshot. Core generation/plan changes
 clear the observer. No live gate, persistence, backfill or replay parity
 is claimed. Benchmark and recorded-market qualification remain required.
+
+
+## Unified research replay (no new decision authority)
+Paired manifest segments may specify `research_option_roster`: a list of
+objects with exact canonical `key`, `symbol`, `strike`, and `side` (CE/PE).
+The existing `option_pair` supplies the ATM, expiry, and expiry family.
+Only complete distinct pairs inside the selected index window are accepted;
+the roster must include the exact selected ATM pair. Supply the actual
+observed active roster, not inferred strikes or placeholder tokens.
+The immutable replay reuses the option breadth shadow and intraday observer
+in durable arrival order. Existing confirmation-only candidate/entry
+admission is unchanged. Reports separately count eligible and admitted
+observations with aligned/opposite/missing breadth, expanding/non-expanding
+completed bands, futures VWAP-proxy alignment, and opening-range target room.
+A missing native IV receipt is explicitly unavailable. This is an
+observational overlap report, not a counterfactual outcome for a new gate.
+A zero-signal report is not qualification. No session or roster state is
+inferred across journal boundaries. Actual recorded journals, prior-session
+context and explicit chronological development/holdout segments are still
+required; native-IV receipt replay and unified gate calibration remain open.
