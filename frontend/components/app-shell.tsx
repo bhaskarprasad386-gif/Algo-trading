@@ -2,33 +2,25 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Activity, Bell, ChartNoAxesCombined, Home, Menu, Settings2, ShieldCheck, X } from "lucide-react";
+import { Activity, Bell, ChartNoAxesCombined, Home, Menu, Settings2, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { themeOptions, useTheme, type ThemeName } from "@/components/theme-provider";
 import { PagePushProvider } from "@/components/page-push-provider";
 
 const nav = [
   { href: "/", label: "Dashboard", icon: Home },
-  { href: "/scanner", label: "Cash Future", icon: Activity },
-  { href: "/strategies/calendar-spread", label: "Calendar Scanner", icon: Activity },
-  { href: "/strategies/synthetic-arbitrage", label: "Synthetic Scanner", icon: Activity },
-  { href: "/strategies/iv-skew-flip", label: "IV Skew / IV Flip", icon: Activity },
-  { href: "/strategies/box-spread", label: "Box Scanner", icon: Activity },
-  { href: "/strategies/credit-butterfly-condor/weekly", label: "Weekly Credit Butterfly / Condor", icon: Activity },
-  { href: "/strategies/credit-butterfly-condor/monthly", label: "Monthly Credit Butterfly / Condor", icon: Activity },
-  { href: "/strategies/box-spread-paper", label: "Box Paper Trading", icon: ShieldCheck },
-  { href: "/strategies/custom-strategy", label: "Custom Scanner", icon: Activity },
-  { href: "/strategies/weekly-swing", label: "Weekly Swing", icon: ChartNoAxesCombined },
+  { href: "/strategies/early-impulse", label: "Early Impulse Pro", icon: Activity },
+  { href: "/strategies/short-covering-long-unwinding", label: "Four-regime Positioning", icon: Activity },
+  { href: "/strategies/vpt-x", label: "VPT-X Reversal Scanner", icon: Activity },
+  { href: "/strategies/bi-directional-microstructure", label: "Bi-Directional System", icon: Activity },
+  { href: "/strategies/iv-skew-flip", label: "Volatility Pulse Pro", icon: Activity },
   { href: "/custom-alert", label: "Custom Alert", icon: Bell },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const pageChannel = (pathname === "/strategies/box-spread" || pathname.startsWith("/strategies/box-spread/") || pathname === "/strategies/box-spread-paper" || pathname.startsWith("/strategies/box-spread-paper/")) ? "box-spread"
-    : pathname.startsWith("/strategies/iv-skew-flip") ? "iv-skew-flip"
-    : pathname.startsWith("/strategies/credit-butterfly-condor/weekly") ? "credit-butterfly-condor-weekly"
-    : pathname.startsWith("/strategies/credit-butterfly-condor/monthly") ? "credit-butterfly-condor-monthly"
-    : null;
+  const pageChannel = pathname.startsWith("/strategies/iv-skew-flip") ? "iv-skew-flip"
+    : pathname.startsWith("/strategies/early-impulse") ? "early-impulse" : null;
   const [mobileOpen, setMobileOpen] = useState(false);
   const { theme, setTheme } = useTheme();
 
@@ -119,3 +111,4 @@ function Navigation({ pathname, onNavigate }: { pathname: string; onNavigate?: (
     </nav>
   );
 }
+

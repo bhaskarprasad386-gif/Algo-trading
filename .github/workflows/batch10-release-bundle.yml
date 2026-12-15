@@ -1,0 +1,32 @@
+name: Batch 10 Release Evidence Bundle (Offline)
+
+on:
+  pull_request:
+    paths:
+      - 'backend/scripts/validate_batch10_release_bundle.py'
+      - 'backend/scripts/validate_batch10_raw_evidence.py'
+      - 'backend/scripts/validate_analytics_vps_certification.py'
+      - 'backend/tests/market_data/test_batch10_release_bundle.py'
+      - 'backend/tests/test_market_hours_integrity_probe.py'
+      - 'deploy/market-hours-integrity-probe.py'
+      - '.github/workflows/batch10-release-bundle.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Execute offline evidence regressions
+        run: |
+          python -m unittest discover -s backend/tests/market_data -p test_batch10_release_bundle.py
+          python -m unittest discover -s backend/tests -p test_market_hours_integrity_probe.py

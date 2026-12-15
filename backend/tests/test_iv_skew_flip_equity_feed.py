@@ -65,7 +65,7 @@ def test_equity_feed_subscribes_only_its_weighted_nse_cash_basket():
     assert adapter.snapshot()["status"] == "WAITING_FOR_TICKS"
 
 
-def test_equity_feed_requires_every_basket_member_fresh_before_signals():
+def test_equity_feed_requires_every_basket_member_available_before_signals():
     adapter, feed = make_adapter()
     send(feed, feed.descriptors[0])
     state = adapter.snapshot()
@@ -79,13 +79,16 @@ def test_equity_feed_requires_every_basket_member_fresh_before_signals():
     assert state["quotes"]["HDFCBANK"]["bid"] == 99.9
 
 
-def test_equity_feed_rejects_stale_out_of_order_and_missing_source_timestamp():
+def test_equity_feed_keeps_last_valid_tick_but_rejects_out_of_order_and_missing_source_timestamp():
     adapter, feed = make_adapter()
     descriptor = feed.descriptors[0]
     send(feed, descriptor, ts=1_000_000_000)
     send(feed, descriptor, ts=6_000_000_000, ltp=90.0)
     send(feed, descriptor, ts=10_000_000_000, payload={})
-    assert adapter.snapshot()["status"] == "STALE"
+    state = adapter.snapshot()
+    assert state["quotes"]["HDFCBANK"]["ltp"] == 90.0
+    assert state["signals_allowed"] is False  # ICICIBANK is genuinely missing
+    assert state["missing_symbols"] == ["ICICIBANK"]
 
 
 def test_equity_feed_rejects_invalid_basket_entries():
