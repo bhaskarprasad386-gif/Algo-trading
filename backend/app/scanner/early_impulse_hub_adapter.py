@@ -94,7 +94,7 @@ def _make_plan(universe: dict, specs: dict[str, tuple[str, str]], *, breadth_sha
 
 class EarlyImpulseHubAdapter:
     """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
-    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True, impulse_lifecycle=False, confirmation_only=None):
+    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True, impulse_lifecycle=False, confirmation_only=None, native_iv_reader=None):
         self.runner = runner
         self.consumer_name = consumer_name
         self._on_signal = on_signal
@@ -107,6 +107,7 @@ class EarlyImpulseHubAdapter:
         self._early_warnings = not self._confirmation_only and environ.get("EARLY_IMPULSE_EARLY_WARNINGS") == "1"
         self._breadth_enabled = self._confirmation_only and environ.get("EARLY_IMPULSE_OPTION_BREADTH_SHADOW") == "1"
         self._breadth_shadow = None
+        self._native_iv_reader = native_iv_reader
         self._shadow_enabled = environ.get("EARLY_IMPULSE_HISTORY_SHADOW") == "1"
         self._shadow_service = environ.get("EARLY_IMPULSE_HISTORY_SERVICE") == "1"
         self._shadow = None
@@ -496,6 +497,25 @@ class EarlyImpulseHubAdapter:
             self._detach()
         return self.snapshot()
 
+    def _breadth_evidence_locked(self, current):
+        shadow=self._breadth_shadow
+        if not current or shadow is None:
+            return None
+        wall=time_ns()
+        result=shadow.snapshot(wall)
+        from .early_impulse_iv_structure import native_iv_structure
+        values=()
+        if self._native_iv_reader is not None:
+            try:
+                stream="NIFTY_WEEKLY" if shadow.underlying=="NIFTY" else "BANKNIFTY_MONTHLY"
+                values=self._native_iv_reader(stream,now_ns=wall)
+            except (RuntimeError,ValueError,TypeError,AttributeError):
+                result["native_iv_read_error"]=True
+        result["native_iv_structure"]=native_iv_structure(
+            values,tuple(shadow.identities.values()),underlying=shadow.underlying,
+            expiry=shadow.expiry,atm=shadow.atm,wall_ns=wall)
+        return result
+
     def snapshot(self) -> dict:
         hub = self._hub()
         lane = hub.get("consumers", {}).get(self.consumer_name, {})
@@ -540,7 +560,7 @@ class EarlyImpulseHubAdapter:
                 "alert_callback_errors": self._alert_callback_errors,
                 "option_breadth_shadow": {"enabled":self._breadth_enabled,
                     "live_alert_authority":False,
-                    "evidence":self._breadth_shadow.snapshot(time_ns()) if current and self._breadth_shadow is not None else None},
+                    "evidence":self._breadth_evidence_locked(current)},
                 "history_shadow": {
                     "enabled": self._shadow_enabled,
                     "transport": "SYSTEMD_SOCKET" if self._shadow_service else "LOCAL_SUBPROCESS",
