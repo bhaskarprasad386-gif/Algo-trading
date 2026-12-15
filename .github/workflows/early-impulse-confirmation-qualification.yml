@@ -32,7 +32,7 @@ jobs:
         run: |
           mkdir -p benchmark-results
           git rev-parse HEAD > benchmark-results/confirmation-identity.txt
-          python -m pytest --import-mode=importlib -q tests/test_early_impulse_confirmation*.py tests/test_early_impulse_policy_boundaries.py tests/test_early_impulse_quality.py tests/test_early_impulse_structure.py tests/test_early_impulse_acceptance.py
+          python -m pytest --import-mode=importlib -q tests/test_early_impulse_confirmation*.py tests/test_early_impulse_policy_boundaries.py tests/test_early_impulse_quality.py tests/test_early_impulse_structure.py tests/test_early_impulse_acceptance.py tests/test_early_impulse_hub_adapter.py
       - name: Paired offline runner benchmark
         shell: bash
         run: |
