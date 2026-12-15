@@ -27,6 +27,7 @@ class OptionReleaseTracker:
         self.last_response=None
         self.last_sample_ns=0
         self.sampled=0
+        self.episode_side=None
 
     def observe_breadth(self,report,received):
         if type(received) is not int or received<=self.last_sample_ns:
@@ -35,6 +36,7 @@ class OptionReleaseTracker:
         self.sampled+=1
         if report.get("state")!="DIRECTIONAL":
             self.previous=None
+            self.episode_side=None
             self.migration={"state":"UNAVAILABLE"}
             return
         interval=report.get("common_source_interval")
@@ -58,20 +60,21 @@ class OptionReleaseTracker:
                             "centroid_shift_points":shift,
                             "directional_shift_points":shift if side=="BUY" else -shift,
                             "coverage_strikes":len(coverage)}
-        elif prior and current[1]<=prior[1]:
+        elif prior and current[0]<prior[1]:
             # Polling the same source evidence must not manufacture migration.
             self.previous=prior
             self.migration={"state":"NO_NEW_SOURCE_FRAME"}
             return
         f=self.future
-        if (f is None or f[0]>=received or f[1]>current[1]
-                or source_day(f[1])!=source_day(current[1])):
+        if (f is None or f[0]>=received or not current[0]<=f[1]<=current[1]
+                or source_day(f[1])!=source_day(current[1]) or self.episode_side==side):
             return
         if self.pending is not None:
             if self.pending[0]==side:
                 return
             self.counts["replaced"]+=1
         self.pending=(side,received,current[1],f[2])
+        self.episode_side=side
 
     def observe_future(self,record):
         ns,source,price=(record.received_at_monotonic_ns,record.exchange_timestamp_ns,record.ltp)
