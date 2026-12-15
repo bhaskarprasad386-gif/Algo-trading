@@ -14,11 +14,7 @@ def calibrate_geometry(slow, price):
     spreads = [t["ask"] - t["bid"] for t in slow if
                0 < t["bid"] <= t["ask"] and (t["ask"] - t["bid"]) / t["price"] <= .001]
     spread = median(spreads) if spreads else 0.0
-    # Structural price movement and execution friction are different evidence.
-    # A valid but unusually wide book must not inflate every reversal threshold
-    # without bound. Preserve the legacy unit in normal conditions; cap only
-    # the spread contribution at twice the observed price noise. This is a
-    # conservative engineering bound, not a market-calibrated optimum.
+    # Separate price noise from unusually wide execution friction.
     price_unit = max(.05, typical, price * .000005)
     spread_cap = 2.0 * price_unit
     effective_spread = min(spread, spread_cap)

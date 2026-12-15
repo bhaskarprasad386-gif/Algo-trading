@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 LANES = tuple((s, k) for s in ("NIFTY", "BANKNIFTY") for k in ("index", "future"))
 RING_CAPACITY = 512
 PAGE_SIZE = 32
+ANCHOR_PAGE_SIZE = 128
 MAX_PENDING = 24
 CONTEXT_COUNT = 180
 IST = ZoneInfo("Asia/Kolkata")
@@ -114,15 +115,38 @@ class ReadOnlyJournal:
         finally:
             db.close()
 
-    def anchor(self, row):
+    def anchor_page(self, row, after_sequence=0):
+        """Return (exact anchor, next search cursor) using bounded indexed pages.
+
+        Coarse exchange timestamps can contain more than 128 observations.
+        Advance over every full candidate page, not just the initial prefix.
+        Use the minimum full-page tail across shards so no unseen candidate
+        can be skipped. Exhaustion resets the cursor for a later retry when
+        the asynchronously committed journal catches up.
+        """
+        if type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("invalid anchor search cursor")
+        full_tails = []
         for path in self._anchor_paths(row):
             rows = self._query(path, """SELECT sequence, timestamp_ns, payload_json FROM data_catalog
                 WHERE source=? AND instrument=? AND timeframe='tick' AND timestamp_ns=?
-                ORDER BY sequence LIMIT 128""", (JOURNAL_SOURCE, row["key"], row["canonical_ns"]))
+                AND sequence>? ORDER BY sequence LIMIT ?""",
+                (JOURNAL_SOURCE, row["key"], row["canonical_ns"], after_sequence, ANCHOR_PAGE_SIZE))
+            prior = after_sequence
             for seq, stamp, raw in rows:
-                if type(seq) is int and seq > 0 and identity(_compact_payload(row["key"], stamp, json.loads(raw))) == identity(row):
-                    return seq
-        return None
+                if type(seq) is not int or seq <= prior:
+                    raise ValueError("invalid anchor candidate sequence")
+                prior = seq
+                if identity(_compact_payload(row["key"], stamp, json.loads(raw))) == identity(row):
+                    return seq, 0
+            if len(rows) == ANCHOR_PAGE_SIZE:
+                full_tails.append(prior)
+        return None, min(full_tails, default=0)
+
+    def anchor(self, row):
+        # Compatibility for callers requesting only one bounded lookup.
+        # Gap recovery retains the continuation cursor between worker cycles.
+        return self.anchor_page(row)[0]
 
     def page(self, path, key, after, through):
         return self._query(path, """SELECT sequence,timestamp_ns,payload_json FROM data_catalog
@@ -140,7 +164,12 @@ class Gap:
     context: list
     lower: int | None = None
     upper: int | None = None
+    lower_search_after: int = 0
+    upper_search_after: int = 0
     paths: deque = field(default_factory=deque)
+    shards: tuple = ()
+    page_rows: list = field(default_factory=list)
+    page_more: bool = False
     cursor: int = 0
     count: int = 0
     mismatch: bool = False
@@ -256,37 +285,29 @@ class ArrivalRecovery:
         try:
             journal = self.journal_factory(frame["journal_path"])
             if job.lower is None:
-                job.lower = journal.anchor(job.before)
+                page = getattr(journal, "anchor_page", None)
+                if callable(page):
+                    job.lower, job.lower_search_after = page(job.before, job.lower_search_after)
+                else:
+                    job.lower = journal.anchor(job.before)
                 stats["status"] = "WAITING_FOR_JOURNAL_ANCHOR"
             elif job.upper is None:
-                job.upper = journal.anchor(job.after)
+                page = getattr(journal, "anchor_page", None)
+                if callable(page):
+                    job.upper, job.upper_search_after = page(job.after, job.upper_search_after)
+                else:
+                    job.upper = journal.anchor(job.after)
                 if job.upper is not None:
                     if job.upper <= job.lower:
                         raise ValueError("journal anchor sequence regression")
                     # Active anchor shards first; still examine older shards
                     # since delayed records can have earlier source dates.
                     priority = (*journal._anchor_paths(job.before), *journal._anchor_paths(job.after))
-                    job.paths = deque(dict.fromkeys((*priority, *journal.paths())))
+                    job.shards = tuple(dict.fromkeys((*priority, *journal.paths())))
+                    job.paths = deque(job.shards)
                     job.cursor = job.lower
             elif job.paths:
-                path = job.paths[0]
-                rows = journal.page(path, job.before["key"], job.cursor, job.upper)
-                # The journal is admission-before-live-state. Its count must
-                # match the exact accepted ordinal gap before declaring interval coverage.
-                for sequence, stamp, raw in rows:
-                    row = _compact_payload(job.before["key"], stamp, json.loads(raw))
-                    job.cursor = sequence
-                    if self.epoch_fn(row) != self.epoch_fn(job.before):
-                        job.mismatch = True
-                        continue
-                    job.count += 1
-                    if self.strict_count and job.count > job.expected:
-                        raise ValueError("journal count already exceeds accepted gap")
-                    job.last_evidence = calculate(job, row)
-                    stats["replayed"] += 1
-                if len(rows) < PAGE_SIZE:
-                    job.paths.popleft()
-                    job.cursor = job.lower
+                self._recover_ordered_page(journal, job, stats, calculate)
                 stats["status"] = "RECOVERING"
             else:
                 retry = False
@@ -308,6 +329,56 @@ class ArrivalRecovery:
         finally:
             if retry:
                 self.pending.append(job)
+
+    def _recover_ordered_page(self, journal, job, stats, calculate):
+        """Merge the next bounded global sequence page across all shards.
+
+        Each turn makes one indexed read. Keep only the smallest PAGE_SIZE
+        candidates, irrespective of source-date shard order. All shards must
+        contribute before any candidate is calculated. Full pages are revisited
+        from the global cursor, never a per-shard cursor that could skip rows.
+        """
+        path = job.paths[0]
+        rows = journal.page(path, job.before["key"], job.cursor, job.upper)
+        if len(rows) > PAGE_SIZE:
+            raise ValueError("journal returned oversized recovery page")
+        prior = job.cursor
+        for sequence, _stamp, _raw in rows:
+            if type(sequence) is not int or not prior < sequence < job.upper:
+                raise ValueError("invalid recovery page sequence")
+            prior = sequence
+
+        merged = sorted((*job.page_rows, *rows), key=lambda entry: entry[0])
+        if any(a[0] == b[0] for a, b in zip(merged, merged[1:])):
+            raise ValueError("duplicate cross-shard recovery sequence")
+        job.page_more = job.page_more or len(rows) == PAGE_SIZE or len(merged) > PAGE_SIZE
+        job.page_rows = merged[:PAGE_SIZE]
+        job.paths.popleft()
+        if job.paths:
+            return
+
+        # No calculation on a partial shard scan. A read retry therefore
+        # cannot duplicate work already applied to the private recovery state.
+        # Callback I/O failures are integrity failures, not retryable reads:
+        # a callback may have changed private context before raising.
+        for sequence, stamp, raw in job.page_rows:
+            row = _compact_payload(job.before["key"], stamp, json.loads(raw))
+            job.cursor = sequence
+            if self.epoch_fn(row) != self.epoch_fn(job.before):
+                job.mismatch = True
+                continue
+            job.count += 1
+            if self.strict_count and job.count > job.expected:
+                raise ValueError("journal count already exceeds accepted gap")
+            try:
+                job.last_evidence = calculate(job, row)
+            except (OSError, sqlite3.Error) as exc:
+                raise ValueError("recovery calculation failed") from exc
+            stats["replayed"] += 1
+        job.page_rows.clear()
+        if job.page_more:
+            job.paths = deque(job.shards)
+        job.page_more = False
 
     def calculation_failed(self, symbol, events):
         for lane in (lane for lane in LANES if lane[0] == symbol):

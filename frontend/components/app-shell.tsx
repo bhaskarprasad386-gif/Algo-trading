@@ -20,7 +20,7 @@ const nav = [
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const pageChannel = pathname.startsWith("/strategies/iv-skew-flip") ? "iv-skew-flip"
-    : null;
+    : pathname.startsWith("/strategies/early-impulse") ? "early-impulse" : null;
   const [mobileOpen, setMobileOpen] = useState(false);
   const { theme, setTheme } = useTheme();
 
@@ -111,3 +111,4 @@ function Navigation({ pathname, onNavigate }: { pathname: string; onNavigate?: (
     </nav>
   );
 }
+

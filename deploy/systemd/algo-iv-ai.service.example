@@ -1,0 +1,54 @@
+# Example only. Not installed or enabled by normal deployment.
+# Create dedicated algo-iv-ai user/group and root-owned pinned artifacts first.
+[Unit]
+Description=Isolated IV AI shadow inference (no alert authority)
+After=local-fs.target
+StartLimitIntervalSec=120
+StartLimitBurst=2
+
+[Service]
+Type=simple
+User=algo-iv-ai
+Group=algo-iv-ai-ipc
+WorkingDirectory=/opt/algo-trading/backend/research/iv_ai
+Environment=PYTHONPATH=/opt/algo-trading/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+EnvironmentFile=/etc/algo-iv-ai/shadow.env
+ExecStart=/opt/algo-iv-ai/venv/bin/python /opt/algo-trading/backend/research/iv_ai/shadow_service.py
+RuntimeDirectory=algo-iv-ai
+RuntimeDirectoryMode=0750
+UMask=0007
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=control-group
+Nice=15
+CPUAccounting=yes
+CPUWeight=10
+CPUQuota=25%
+MemoryAccounting=yes
+MemoryMax=512M
+TasksMax=16
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+Delegate=cpu memory
+ProtectControlGroups=no
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/run/algo-iv-ai
+
+[Install]
+WantedBy=multi-user.target

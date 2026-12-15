@@ -8,7 +8,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right, insort_right
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .data_adapter import contract_identity, option_observation
 from .models import OptionObservation, SpotBar
@@ -36,15 +36,21 @@ class SourceMinuteAggregator:
         self._oi_keys: dict[str, list[tuple[int, int]]] = defaultdict(list)
         self._spots: dict[int, _SpotBucket] = {}
         self._last_spot_source_ns = 0
+        self._completed_bars_minute: int | None = None
+        self._completed_bars: tuple[SpotBar, ...] = ()
 
     @staticmethod
     def _minute(timestamp_ns: int) -> int:
         return timestamp_ns // NS_PER_MINUTE * NS_PER_MINUTE
 
     def ingest(self, samples: tuple[Any, ...] | list[Any], spot: Any, *, now_ns: int) -> None:
+        self.ingest_observations((option_observation(sample) for sample in samples),
+                                 spot, now_ns=now_ns)
+
+    def ingest_observations(self, rows: Iterable[OptionObservation], spot: Any, *, now_ns: int) -> None:
+        """Reuse already normalized immutable rows within one evaluation."""
         cutoff = now_ns - self.retention_ns
-        for sample in samples:
-            row = option_observation(sample)
+        for row in rows:
             if row.source_timestamp_ns <= 0 or row.source_timestamp_ns > now_ns:
                 continue
             if row.source_timestamp_ns < cutoff:
@@ -85,6 +91,10 @@ class SourceMinuteAggregator:
             price = float(getattr(spot, "price", 0) or 0)
             if 0 < stamp <= now_ns and stamp > self._last_spot_source_ns and price > 0:
                 minute = self._minute(stamp)
+                # A delayed but monotonic source observation may still change
+                # a previously completed bucket. Never reuse that stale OHLC.
+                if self._completed_bars_minute is not None and minute < self._completed_bars_minute:
+                    self._completed_bars_minute = None
                 current = self._spots.get(minute)
                 if current is None:
                     self._spots[minute] = _SpotBucket(minute, price, price, price, price, stamp)
@@ -112,7 +122,17 @@ class SourceMinuteAggregator:
                 del self._option_keys[token]
                 del self._options[token]
                 self._oi_keys.pop(token, None)
-        self._spots = {stamp: row for stamp, row in self._spots.items() if stamp >= cutoff}
+        # Spot source timestamps advance monotonically, so insertion order
+        # is also bucket order. Retire only the expired prefix.
+        expired_spots = []
+        for stamp in self._spots:
+            if stamp >= cutoff:
+                break
+            expired_spots.append(stamp)
+        if expired_spots:
+            for stamp in expired_spots:
+                del self._spots[stamp]
+            self._completed_bars_minute = None
 
     def restore_sampler_history(
         self, sampler: Any, tokens: tuple[str, ...], *, now_ns: int,
@@ -183,11 +203,14 @@ class SourceMinuteAggregator:
 
     def spot_bars(self, *, now_ns: int) -> tuple[SpotBar, ...]:
         current_minute = self._minute(now_ns)
-        return tuple(
-            SpotBar(row.start_ns, row.open, row.high, row.low, row.close)
-            for stamp, row in sorted(self._spots.items())
-            if stamp < current_minute
-        )
+        if self._completed_bars_minute != current_minute:
+            self._completed_bars = tuple(
+                SpotBar(row.start_ns, row.open, row.high, row.low, row.close)
+                for stamp, row in self._spots.items()
+                if stamp < current_minute
+            )
+            self._completed_bars_minute = current_minute
+        return self._completed_bars
 
     def option_tokens(self) -> tuple[str, ...]:
         return tuple(self._options)
