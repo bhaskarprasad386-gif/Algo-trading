@@ -328,3 +328,213 @@ def test_new_roster_and_partial_snapshot_restore_only_new_contract_identities(mo
     assert evaluations
     assert all(len(item["ce"]) == len(item["pe"]) == 1
                and all(obs.expiry == new_exp for obs in (*item["ce"], *item["pe"])) for item in evaluations)
+
+
+def test_publication_closed_session_preserves_computation_but_admits_no_candidates():
+    from zoneinfo import ZoneInfo
+    from app.scanner.iv_skew_flip.alerts.orchestrator import _publication_candidates
+    from app.scanner.iv_skew_flip.alerts.models import AlertCandidate, AlertState
+    now = datetime(2026, 12, 11, 15, 40, tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamp = int(now.timestamp()) * 10**9
+    candidate = AlertCandidate("IV_VOLUME_MOMENTUM", "NIFTY", "2026-12-15",
+        25900, "BULLISH", "CE", AlertState.EARLY_ENTRY, stamp,
+        25920, 100, .3, 3, "qualified")
+    result, reason = _publication_candidates([candidate], now=now, now_ns=stamp, spot_price=25920)
+    assert result == []
+    assert reason == "MARKET_CLOSED"
+
+
+def test_same_evaluation_volume_strikes_are_grouped_without_losing_evidence():
+    from zoneinfo import ZoneInfo
+    from app.scanner.iv_skew_flip.alerts.orchestrator import _publication_candidates
+    from app.scanner.iv_skew_flip.alerts.models import AlertCandidate, AlertState
+    now = datetime(2026, 12, 11, 14, 31, tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamp = int(now.timestamp()) * 10**9
+    candidates = [
+        AlertCandidate("IV_VOLUME_MOMENTUM", "BANKNIFTY", "2026-12-29",
+            strike, "BULLISH", "CE", AlertState.EARLY_ENTRY, stamp,
+            64620, 100, .3, 3, "qualified")
+        for strike in (64500, 64600, 64700)
+    ]
+    result, reason = _publication_candidates(candidates, now=now, now_ns=stamp, spot_price=64620)
+    assert reason is None
+    assert len(result) == 1 and result[0].strike == 64600
+    assert result[0].metadata["qualified_momentum_count"] == 3
+    assert {item["strike"] for item in result[0].metadata["qualified_momentum_strikes"]} == {64500, 64600, 64700}
+
+
+def test_conflicting_directions_are_not_arbitrarily_grouped_into_entry():
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+    from app.scanner.iv_skew_flip.alerts.orchestrator import _publication_candidates
+    from app.scanner.iv_skew_flip.alerts.models import AlertCandidate, AlertState
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamp = int(now.timestamp()) * 10**9
+    buy = AlertCandidate("IV_VOLUME_MOMENTUM", "BANKNIFTY", "2026-12-29",
+        64600, "BULLISH", "CE", AlertState.EARLY_ENTRY, stamp,
+        64620, 100, .3, 3, "qualified")
+    sell = replace(buy, direction="BEARISH", option_type="PE")
+    result, reason = _publication_candidates([buy, sell], now=now, now_ns=stamp, spot_price=64620)
+    assert result == [buy, sell] and reason is None
+
+
+def test_banknifty_qualified_wall_is_not_hidden_by_higher_oi_wall(monkeypatch):
+    from zoneinfo import ZoneInfo
+    from app.scanner.iv_skew_flip.alerts import orchestrator
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, StrategyEvaluation, AlertState, AlertCandidate
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    now_ns = int(now.timestamp()) * 10**9
+    expiry = "2026-12-29"
+    def row(side, strike, stamp, oi):
+        return OptionObservation(f"{side}-{strike}", "BANKNIFTY", expiry,
+            strike, side, stamp, stamp, stamp, 64610.0, 12.0, "BROKER_NATIVE",
+            99, 101, 100, oi, stamp, 1000, "ANGEL_ONE", stamp)
+
+    class Store(_LifecycleStore):
+        def __init__(self):
+            super().__init__()
+            self.recorded = []
+        def record(self, candidate):
+            self.recorded.append(candidate)
+            return {"accepted": True}
+        def latest(self, **kwargs):
+            return []
+
+    store = Store()
+    engine = IVEarlyEntryAlertEngine(store)
+    engine._sampler_history_loaded.add("BANKNIFTY")
+    specs = [("PE", 64200, 90000), ("PE", 64600, 20000),
+             ("CE", 64200, 10000), ("CE", 64600, 10000)]
+    history = [row(side, strike, now_ns-i*10**9, oi)
+               for side, strike, oi in specs for i in (3, 2, 1)]
+    engine.aggregators["BANKNIFTY"].ingest(history, None, now_ns=now_ns)
+    current = [row(side, strike, now_ns, oi) for side, strike, oi in specs]
+    sampler = SimpleNamespace(snapshot=lambda: {"status": "LIVE", "live_samples": current})
+    monkeypatch.setattr(orchestrator, "evaluate_strategy_a", lambda **kw: StrategyEvaluation(AlertState.WATCH))
+    tried = []
+    def strategy_b(**kw):
+        if kw["direction"] != "BULLISH":
+            return StrategyEvaluation(AlertState.WATCH)
+        strike = kw["pe_wall_history"][-1].strike
+        tried.append(strike)
+        if strike == 64200:
+            return StrategyEvaluation(AlertState.WATCH, reasons=("SPOT_NOT_AT_WALL",))
+        return StrategyEvaluation(AlertState.EARLY_ENTRY,
+            AlertCandidate("OI_WALL_REJECTION", "BANKNIFTY", expiry, strike,
+                "BULLISH", "CE", AlertState.EARLY_ENTRY, now_ns, 64610.0,
+                101, -.2, None, "qualified wall"))
+    monkeypatch.setattr(orchestrator, "evaluate_strategy_b", strategy_b)
+    result = engine.evaluate(sampler=sampler, spot=SimpleNamespace(price=64610.0, timestamp_ns=now_ns),
+        expiry=expiry, now=now, now_ns=now_ns, underlying="BANKNIFTY", strike_step=100.0)
+    assert tried == [64200, 64600]
+    assert len(store.recorded) == 1 and store.recorded[0].strike == 64600
+    assert result["state"] == "EARLY_ENTRY"
+    assert result["evaluation_diagnostics"]["wall_evaluations"]["BULLISH"] == 2
+    assert result["reason_counts"]["OI_WALL_REJECTION"]["SPOT_NOT_AT_WALL"] == 1
+
+
+def test_adjacent_strike_participation_is_symmetric_and_missing_is_unknown():
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, AlertCandidate, AlertState
+    from app.scanner.iv_skew_flip.alerts.strike_participation import adjacent_strike_evidence
+    from zoneinfo import ZoneInfo
+    stamp = int(datetime(2026,12,11,12,0,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    for symbol,base,step,expiry in (("NIFTY",25900.,50.,"2026-12-15"),("BANKNIFTY",64600.,100.,"2026-12-29")):
+        for side in ("CE","PE"):
+            direction = "BULLISH" if side=="CE" else "BEARISH"
+            candidate = AlertCandidate("IV_VOLUME_MOMENTUM",symbol,expiry,base,direction,
+                side,AlertState.EARLY_ENTRY,stamp,base,105.,.5,4.,"joint")
+            roster, live, history = {}, {}, {}
+            for strike in (base,base+step):
+                roster[strike] = {}
+                for leg in ("CE","PE"):
+                    token = f"{strike}-{leg}"
+                    roster[strike][leg] = token
+                    observations = []
+                    for i in range(3):
+                        ts = stamp-(2-i)*10**9
+                        rising = i==2 and leg==side
+                        observations.append(OptionObservation(token,symbol,expiry,strike,leg,
+                            ts,ts,ts,base,10.5 if rising else 10.,"BROKER_NATIVE",
+                            104. if rising else 99.,105. if rising else 100.,
+                            105. if rising else 100.,None,None,
+                            150 if rising else 100+i*10,"ANGEL_ONE",ts))
+                    history[token] = tuple(observations[:2])
+                    live[token] = observations[-1]
+            evidence = adjacent_strike_evidence(candidate,strike_step=step,by_strike=roster,
+                         live_rows=live,token_rows=history,now_ns=stamp)
+            assert evidence["authorization"]=="DIAGNOSTIC_ONLY"
+            assert evidence["aligned_strikes"]==[base+step]
+            assert evidence["opposing_strikes"]==[]
+            assert evidence["neighbors"][0]["aligned"]["status"]=="UNAVAILABLE"
+            assert evidence["neighbors"][1]["aligned"]["volume_rate_ratio"]==4.0
+            # An earlier, nonoverlapping neighbor cannot corroborate the move.
+            from dataclasses import replace
+            token = roster[base+step][side]
+            live[token] = replace(live[token],source_timestamp_ns=stamp-10**9)
+            evidence = adjacent_strike_evidence(candidate,strike_step=step,by_strike=roster,
+                         live_rows=live,token_rows=history,now_ns=stamp)
+            assert evidence["aligned_strikes"]==[]
+
+
+def test_strike_migration_uses_actual_participation_changes_not_roster_or_atm():
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, AlertCandidate, AlertState
+    from app.scanner.iv_skew_flip.alerts.strike_participation import strike_migration_evidence
+    from zoneinfo import ZoneInfo
+    stamp = int(datetime(2026,12,11,12,0,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    ns = 10**9
+    for symbol,base,step,expiry in (("NIFTY",25900.,50.,"2026-12-15"),
+                                    ("BANKNIFTY",64600.,100.,"2026-12-29")):
+        for side in ("CE","PE"):
+            direction = "BULLISH" if side=="CE" else "BEARISH"
+            old_strike = base-step if side=="CE" else base+step
+            candidate = AlertCandidate("IV_VOLUME_MOMENTUM",symbol,expiry,base,direction,
+                side,AlertState.EARLY_ENTRY,stamp,base,105.,.5,4.,"joint")
+            roster,live,history = {},{},{}
+            for strike in (old_strike,base):
+                token = f"{strike}-{side}"
+                roster[strike] = {side:token}
+                rows=[]
+                volumes = (100,110,150,160) if strike==old_strike else (100,110,120,160)
+                for i,volume in enumerate(volumes):
+                    ts=stamp-(3-i)*ns
+                    premium = 105. if (i>=2 if strike==old_strike else i==3) else 100.
+                    rows.append(OptionObservation(token,symbol,expiry,strike,side,
+                        ts,ts,ts,base,10.5 if premium>100 else 10.,"BROKER_NATIVE",
+                        premium-1,premium,premium,None,None,volume,"ANGEL_ONE",ts))
+                history[token]=tuple(rows[:3])
+                live[token]=rows[-1]
+            kw=dict(strike_step=step,by_strike=roster,live_rows=live,token_rows=history,
+                    now_ns=stamp,session_start_ns=stamp-60*ns,reference_spot=base)
+            result=strike_migration_evidence(candidate,**kw)
+            assert result["status"]=="OBSERVED_PARTICIPATION_SHIFT"
+            shift=result["transitions"][0]
+            assert (shift["from_strike"],shift["to_strike"])==(old_strike,base)
+            assert (shift["from_moneyness_at_reference"],shift["to_moneyness_at_reference"])==("ITM","NEAR_ATM")
+            assert result["authorization"]=="DIAGNOSTIC_ONLY"
+            # Repeated evaluation clock or a changed spot reference does not
+            # invent a different absolute strike transfer.
+            changed=strike_migration_evidence(candidate,**{**kw,"reference_spot":base+step,"now_ns":stamp+ns})
+            assert [(x["from_strike"],x["to_strike"]) for x in changed["transitions"]]==[(old_strike,base)]
+            # Missing retired leg and cross-session history are unknown.
+            missing=strike_migration_evidence(candidate,**{**kw,"by_strike":{base:roster[base]}})
+            assert missing["status"]=="UNAVAILABLE" and not missing["transitions"]
+            assert strike_migration_evidence(candidate,**{**kw,"session_start_ns":stamp-2*ns})["status"]=="UNAVAILABLE"
+            token=roster[old_strike][side]
+            mismatched={**live,token:replace(live[token],expiry="2027-01-26")}
+            assert not strike_migration_evidence(candidate,**{**kw,"live_rows":mismatched})["transitions"]
+
+
+def test_ambiguous_option_pair_isolated_without_discarding_other_strikes():
+    from types import SimpleNamespace
+    from app.scanner.iv_skew_flip.alerts.orchestrator import _unambiguous_current_samples
+    def leg(token,strike,side):
+        return SimpleNamespace(token=token,strike=strike,option_type=side,
+                               underlying="NIFTY",expiry="2026-12-15")
+    rows=[leg("a",25900,"CE"),leg("b",25900,"PE"),
+          leg("c",25950,"CE"),leg("d",25950,"CE"),leg("e",25950,"PE"),
+          leg("f",26000,"CE"),leg("f",26050,"PE")]
+    current,ambiguous=_unambiguous_current_samples(rows,"NIFTY","2026-12-15")
+    assert set(current)=={"a","b"}
+    assert ambiguous==[25950,26000,26050]

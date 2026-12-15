@@ -70,3 +70,4 @@ class StrategyEvaluation:
     state: AlertState
     candidate: AlertCandidate | None = None
     reasons: tuple[str, ...] = ()
+    pressure_warning: dict[str, object] | None = None

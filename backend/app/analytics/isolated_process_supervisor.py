@@ -358,6 +358,11 @@ class IsolatedAnalyticsProcessSupervisor:
         self._results: ProcessQueue | _PacketResultReader | None = None
         self._process: mp.Process | None = None
         self._lock = threading.Lock()
+        self._lifecycle = threading.RLock()
+        self._starting = False
+        self._startup_stage = "idle"
+        self._startup_attempts = self._startup_failures = 0
+        self._startup_last_ns = self._startup_max_ns = 0
         self._started = False
         self._ever_started = False
         self._restart_authorized = False
@@ -373,95 +378,123 @@ class IsolatedAnalyticsProcessSupervisor:
         self._outstanding: dict[str, float] = {}
         self._terminal_results: deque[dict[str, Any]] = deque()
 
-    def start(self) -> bool:
+    def _startup_progress(self, stage: str) -> None:
         with self._lock:
-            if not self.enabled or self._stopping:
-                return False
-            if self._process is not None and self._process.is_alive():
-                if self._watchdog_quarantined:
+            self._startup_stage = stage
+
+    def start(self) -> bool:
+        # Serialize ownership changes, not ordinary submission or snapshot.
+        with self._lifecycle:
+            with self._lock:
+                if not self.enabled or self._stopping:
                     return False
-                self._started = True
-                return True
-            # Initial start is always allowed. Subsequent starts are only allowed
-            # through recover_if_needed(), which consumes the bounded restart budget.
-            if self._ever_started and not self._restart_authorized:
-                return False
-            if self._restart_count > self.budget.restart_limit:
-                return False
-            self._jobs = self._ctx.Queue(maxsize=self.budget.queue_capacity)
-            result_sender = None
+                if self._process is not None and self._process.is_alive():
+                    # Liveness alone is not a readiness handshake. In
+                    # particular, an unreaped failed startup must stay fenced.
+                    return self._started and not self._watchdog_quarantined
+                if self._ever_started and not self._restart_authorized:
+                    return False
+                if self._restart_count > self.budget.restart_limit:
+                    return False
+                old_process = self._process
+                old_jobs, old_results = self._jobs, self._results
+                self._process = None
+                self._jobs = self._results = None
+                self._started = False
+                self._starting = True
+                self._startup_stage = "allocating"
+                self._startup_attempts += 1
+            started_ns = time.monotonic_ns()
+            jobs = results = process = reader = result_sender = None
             try:
+                if old_process is not None:
+                    close = getattr(old_process, "close", None)
+                    if callable(close):
+                        close()
+                for channel in (old_jobs, old_results):
+                    _close_queue_without_waiting(channel)
+                jobs = self._ctx.Queue(maxsize=self.budget.queue_capacity)
                 if self.budget.job_wall_timeout_seconds is not None:
                     reader, result_sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-                    self._results = _PacketResultReader(reader, self.budget.max_result_bytes)
+                    results = _PacketResultReader(reader, self.budget.max_result_bytes)
                 else:
-                    self._results = self._ctx.Queue(maxsize=self.budget.result_capacity)
-            except Exception:
-                _close_queue_without_waiting(self._jobs)
-                self._jobs = None
-                self._restart_authorized = False
+                    results = self._ctx.Queue(maxsize=self.budget.result_capacity)
+                cgroup_ready = self._ctx.Event()
+                start_gate = self._ctx.Event()
+                ready = self._ctx.Event()
+                process = self._ctx.Process(
+                    target=_analytics_worker,
+                    name=self.process_name,
+                    args=(
+                        self.handler_path, jobs,
+                        result_sender if result_sender is not None else results,
+                        self.budget.memory_limit_bytes,
+                        self.budget.cpu_time_limit_seconds,
+                        self.budget.max_result_bytes,
+                        cgroup_ready, start_gate, ready,
+                    ),
+                    daemon=True,
+                )
+                self._startup_progress("spawn")
+                process.start()
                 if result_sender is not None:
                     result_sender.close()
-                    reader.close()
-                raise
-            cgroup_ready = self._ctx.Event()
-            start_gate = self._ctx.Event()
-            ready = self._ctx.Event()
-            self._process = self._ctx.Process(
-                target=_analytics_worker,
-                name=self.process_name,
-                args=(
-                    self.handler_path, self._jobs,
-                    result_sender if result_sender is not None else self._results,
-                    self.budget.memory_limit_bytes,
-                    self.budget.cpu_time_limit_seconds,
-                    self.budget.max_result_bytes,
-                    cgroup_ready,
-                    start_gate,
-                    ready,
-                ),
-                daemon=True,
-            )
-            try:
-                self._process.start()
-                # The parent must not retain the writer, otherwise peer
-                # termination cannot be observed. Spawn has duplicated it.
-                if result_sender is not None:
-                    result_sender.close()
+                    result_sender = None
+                self._startup_progress("cgroup_barrier")
                 if not cgroup_ready.wait(timeout=self.budget.startup_timeout_seconds):
                     raise RuntimeError("analytics worker did not reach the cgroup placement barrier")
+                self._startup_progress("cgroup_placement")
                 if self.cgroup_path:
-                    _place_child_in_cgroup_v2(self._process.pid, self.cgroup_path, memory_limit_bytes=self.budget.memory_limit_bytes, cpu_quota_us=self.cpu_quota_us, cpu_period_us=self.cpu_period_us)
+                    _place_child_in_cgroup_v2(process.pid, self.cgroup_path, memory_limit_bytes=self.budget.memory_limit_bytes, cpu_quota_us=self.cpu_quota_us, cpu_period_us=self.cpu_period_us)
                 elif self.require_cgroup:
                     raise RuntimeError("analytics cgroup-v2 isolation is required but not configured")
+                self._startup_progress("handler_readiness")
                 start_gate.set()
-                if not ready.wait(timeout=self.budget.startup_timeout_seconds):
+                if not ready.wait(timeout=self.budget.startup_timeout_seconds) or not process.is_alive():
                     raise RuntimeError("analytics worker did not become ready before startup timeout")
-            except Exception as startup_error:
+            except BaseException:
                 if result_sender is not None:
                     result_sender.close()
+                if reader is not None and results is None:
+                    reader.close()
                 try:
-                    if self._process is not None and self._process.pid is not None:
-                        _terminate_process_bounded(self._process)
-                except Exception as cleanup_error:
-                    # Preserve the process/queue handles if reaping failed. A
-                    # surviving child must never be forgotten or overlapped by
-                    # a later worker generation.
+                    if process is not None and process.pid is not None:
+                        _terminate_process_bounded(process)
+                except BaseException as cleanup_error:
+                    # Retain exclusive ownership; never admit jobs to or
+                    # overlap a failed, unreaped generation.
+                    with self._lock:
+                        self._process, self._jobs, self._results = process, jobs, results
+                        self._startup_stage = "cleanup_failed"
                     raise RuntimeError(
                         "analytics startup failed and its child could not be reaped"
                     ) from cleanup_error
-                _close_queue_without_waiting(self._jobs)
-                _close_queue_without_waiting(self._results)
-                self._process = None
-                self._jobs = None
-                self._results = None
+                else:
+                    if process is not None:
+                        process.close()
+                    _close_queue_without_waiting(jobs)
+                    _close_queue_without_waiting(results)
+                finally:
+                    with self._lock:
+                        self._restart_authorized = False
+                        self._starting = False
+                        self._startup_failures += 1
+                        if self._startup_stage != "cleanup_failed":
+                            self._startup_stage = "failed"
+                        self._startup_last_ns = time.monotonic_ns() - started_ns
+                        self._startup_max_ns = max(self._startup_max_ns, self._startup_last_ns)
+                raise
+            with self._lock:
+                self._process, self._jobs, self._results = process, jobs, results
+                self._started = True
+                self._starting = False
+                self._startup_stage = "ready"
+                self._startup_last_ns = time.monotonic_ns() - started_ns
+                self._startup_max_ns = max(self._startup_max_ns, self._startup_last_ns)
+                self._ever_started = True
                 self._restart_authorized = False
-                raise startup_error
-            self._started = True
-            self._ever_started = True
-            self._restart_authorized = False
-            self._last_restart_monotonic = time.monotonic()
-            return True
+                self._last_restart_monotonic = time.monotonic()
+                return True
 
     def submit(self, payload: dict[str, Any]) -> str | None:
         """Enqueue without waiting; return None when disabled/full/unhealthy."""
@@ -607,6 +640,15 @@ class IsolatedAnalyticsProcessSupervisor:
 
     def recover_if_needed(self) -> bool:
         """Fence unresolved work, then restart within a bounded restart budget."""
+        with self._lifecycle:
+            return self._recover_serialized()
+
+    def _recover_serialized(self) -> bool:
+        with self._lock:
+            # Watchdog quarantine must still be allowed to retry reaping.
+            if (self._process is not None and self._process.is_alive()
+                    and not self._started and not self._watchdog_quarantined):
+                return False
         # An optional dedicated-work watchdog handles an alive but wedged
         # process, including non-CPU hangs that RLIMIT_CPU cannot detect.
         self._expire_overdue_work()
@@ -681,6 +723,12 @@ class IsolatedAnalyticsProcessSupervisor:
             return {
                 "enabled": self.enabled,
                 "started": self._started,
+                "starting": self._starting,
+                "startup_stage": self._startup_stage,
+                "startup_attempts": self._startup_attempts,
+                "startup_failures": self._startup_failures,
+                "startup_last_ms": round(self._startup_last_ns / 1e6, 3),
+                "startup_max_ms": round(self._startup_max_ns / 1e6, 3),
                 "stopping": self._stopping,
                 "worker_alive": bool(process is not None and process.is_alive()),
                 "worker_pid": process.pid if process is not None and process.is_alive() else None,
@@ -730,6 +778,15 @@ class IsolatedAnalyticsProcessSupervisor:
         timeout = self.budget.shutdown_timeout_seconds if timeout is None else timeout
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and non-negative")
+        deadline = time.monotonic() + timeout
+        if not self._lifecycle.acquire(timeout=timeout):
+            raise TimeoutError("analytics lifecycle busy during shutdown")
+        try:
+            self._stop_serialized(max(0., deadline-time.monotonic()))
+        finally:
+            self._lifecycle.release()
+
+    def _stop_serialized(self, timeout: float) -> None:
         with self._lock:
             self._stopping = True
             process, jobs, results = self._process, self._jobs, self._results
