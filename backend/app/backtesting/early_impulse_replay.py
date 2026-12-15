@@ -38,6 +38,7 @@ def replay_early_impulse(
     measure_warnings: bool = False, confirmation_only: bool = False,
     structure_context: dict | None = None,
     audit_move_points: float | None = None, audit_horizon_seconds: float = 180,
+    research_option_roster: list | None = None,
 ) -> dict:
     """Score admitted scanner signals against first observed spot quote at/after horizon.
 
@@ -84,6 +85,12 @@ def replay_early_impulse(
     runner.set_consumer_generation(generation)
     runner.enable()
     counters = Counter()
+    research=None
+    if research_option_roster is not None:
+        if not confirmation_only:
+            raise ValueError("unified research requires confirmation replay")
+        from app.backtesting.early_impulse_unified_research import UnifiedResearch
+        research=UnifiedResearch(research_option_roster,underlying,option_pair,roles)
     audit=None
     if audit_move_points is not None:
         from app.backtesting.early_impulse_quality import QualityAudit
@@ -120,6 +127,8 @@ def replay_early_impulse(
             runner.on_session("LIVE", epoch, True, True)
         generation += 1
         runner.set_consumer_generation(generation)
+        if research is not None:
+            research.reset(epoch,generation,mono)
         last_spot_receive = None
 
     for row in rows:
@@ -185,6 +194,8 @@ def replay_early_impulse(
         elif selected_role:
             counters[f"role_{selected_role}_fresh_records"] += 1
         if selected_role is None:
+            if research is not None and not session_fence.exhausted:
+                research.observe(r,None)
             continue
         role = roles.get(key)
         if role:
@@ -223,6 +234,8 @@ def replay_early_impulse(
             if source_status != "fresh":
                 counters[f"role_{selected_role}_session_changes_on_invalid_source"] += 1
             reset(source_boundary=False)
+        if research is not None:
+            research.observe(r,role)
         # A valid selected record reaches calculation regardless of its source age.
         if role is None:
             previous = runner.accepted_option_quotes().get(key, {})
@@ -261,8 +274,12 @@ def replay_early_impulse(
                 audit.evaluate(result)
             if result.get("eligible"):
                 counters["eligible_candidates"] += 1
+                if research is not None:
+                    research.assess(result,wall)
                 if runner.commit_candidate(result):
                     counters["admitted_signals"] += 1
+                    if research is not None:
+                        research.assess(result,wall,admitted=True)
                     if audit is not None:
                         audit.admit(result,result["received_at_ns"])
                     if warning is not None:
@@ -307,6 +324,7 @@ def replay_early_impulse(
         "confirmation_only": confirmation_only,
         "structure_context": structure_context if confirmation_only else None,
         "quality_audit": audit.report() if audit is not None else None,
+        **({"unified_research":research.report(wall)} if research is not None else {}),
         "warning_replay": {"enabled": measure_warnings,
             "admitted": counters["warnings_admitted"], "matched_entry": counters["warnings_matched_entry"],
             "corridor_exited": counters["warnings_corridor_exited"], "censored": counters["warnings_censored"],
