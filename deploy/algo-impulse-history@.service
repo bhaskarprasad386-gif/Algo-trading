@@ -1,0 +1,36 @@
+[Unit]
+Description=Isolated Early Impulse history shadow connection %i
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/Algo-Trading/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.scanner.early_impulse_history_service
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+Slice=algo-impulsehistory.slice
+MemoryMax=128M
+TasksMax=4
+Nice=10
+TimeoutStopSec=3
+KillMode=control-group
+Restart=no
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+InaccessiblePaths=-/opt/Algo-Trading/backend/.env
+UMask=0077
