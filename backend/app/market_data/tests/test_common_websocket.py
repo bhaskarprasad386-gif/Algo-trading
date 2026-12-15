@@ -1,11 +1,14 @@
+import pytest
 import app.market_data.common_websocket as common_websocket_module
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from app.market_data.common_websocket import CommonWebSocketManager, SocketGroup
+from app.market_data.common_websocket import (
+    CommonWebSocketManager, SocketGroup, SubscriptionPlanRejected,
+)
 from app.market_data.websocket import MarketDataWebSocket
-from app.market_data.contracts import InstrumentKey
+from app.market_data.contracts import InstrumentKey, NormalizedCallbackDisposition
 from app.market_data.registry import InstrumentDescriptor, InstrumentRegistry
-from threading import Event, Thread
+from threading import Event, Thread, local
 import time
 
 
@@ -15,6 +18,7 @@ class FakeSocket:
     def __init__(self):
         self.connect_calls = []
         self.subscribe_calls = []
+        self.unsubscribe_calls = []
         self.closed = False
         self.connected = False
         self.connecting = False
@@ -32,7 +36,7 @@ class FakeSocket:
         self.subscribe_calls.append((dict(groups), mode))
 
     def unsubscribe_groups(self, groups):
-        pass
+        self.unsubscribe_calls.append(dict(groups))
 
     def close(self):
         self.closed = True
@@ -113,6 +117,54 @@ def test_normalized_common_feed_publishes_shared_snapshot():
     finally:
         cache.delete(item.key.value)
         manager.close()
+
+
+def test_targeted_resubscribe_reuses_existing_socket_and_preserves_single_owner():
+    registry = InstrumentRegistry()
+    item = descriptor("recover-101", "NFO", "NFO")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager.register_normalized_callback("shared-runner-options", lambda _record: None)
+    manager.subscribe("shared-runner-options", [item.key], mode=3)
+    socket = FakeSocket.instances[0]
+    original_connects = len(socket.connect_calls)
+
+    result = manager.resubscribe("shared-runner-options", [item.key], mode=3)
+
+    assert len(FakeSocket.instances) == 1
+    assert len(socket.connect_calls) == original_connects
+    assert len(socket.unsubscribe_calls) == 1
+    assert len(socket.subscribe_calls) == 1
+    assert registry.subscriptions()[0].consumers == frozenset({"shared-runner-options"})
+    assert result[0]["instrument_key"] == item.key.value
+    manager.close()
+
+
+def test_targeted_resubscribe_attempts_restore_if_subscribe_send_fails():
+    registry = InstrumentRegistry()
+    item = descriptor("recover-102", "NFO", "NFO")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager.register_normalized_callback("shared-runner-options", lambda _record: None)
+    manager.subscribe("shared-runner-options", [item.key], mode=3)
+    socket = FakeSocket.instances[0]
+    original_subscribe = socket.subscribe_groups
+    attempts = {"count": 0}
+
+    def fail_once(groups, mode=None):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise OSError("injected subscribe send failure")
+        original_subscribe(groups, mode=mode)
+
+    socket.subscribe_groups = fail_once
+    with pytest.raises(OSError, match="injected subscribe send failure"):
+        manager.resubscribe("shared-runner-options", [item.key], mode=3)
+
+    assert attempts["count"] == 2
+    assert len(FakeSocket.instances) == 1
+    assert registry.subscriptions()[0].consumers == frozenset({"shared-runner-options"})
+    manager.close()
 
 
 def test_mode_upgrade_rehomes_socket_group_without_duplicate_sockets():
@@ -407,6 +459,60 @@ def test_stale_socket_callback_is_ignored_after_recovery_replaces_socket():
         manager.close()
 
 
+def test_late_old_generation_connect_failure_cannot_invalidate_replacement():
+    class LateFailFirstConnectSocket(FakeSocket):
+        attempts = 0
+        release_first_connect = Event()
+
+        def connect(self, **kwargs):
+            type(self).attempts += 1
+            if type(self).attempts == 1:
+                self.connect_calls.append(kwargs)
+                self.connecting = True
+                type(self).release_first_connect.wait(timeout=3.0)
+                raise RuntimeError("late old generation handshake failure")
+            super().connect(**kwargs)
+
+    registry = InstrumentRegistry()
+    item = descriptor("late-connect-failure-777")
+    registry.register(item)
+    LateFailFirstConnectSocket.instances.clear()
+    LateFailFirstConnectSocket.attempts = 0
+    LateFailFirstConnectSocket.release_first_connect.clear()
+    manager = CommonWebSocketManager(registry, socket_factory=LateFailFirstConnectSocket)
+    manager._connect_call_wait_seconds = 0.05
+    manager._connect_timeout_seconds = 1.0
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe("late-connect-failure", [item.key])
+        old_socket = LateFailFirstConnectSocket.instances[0]
+        group = SocketGroup(1, 0)
+        with manager._lock:
+            manager._socket_created_at[group] -= 2.0
+
+        assert manager.recover_disconnected(min_age_seconds=0.0) == 1
+        replacement = LateFailFirstConnectSocket.instances[1]
+        assert replacement.connect_calls == []
+
+        LateFailFirstConnectSocket.release_first_connect.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with manager._lock:
+                if manager._sockets.get(group) is replacement and replacement.connected:
+                    break
+            time.sleep(0.01)
+
+        with manager._lock:
+            assert manager._sockets.get(group) is replacement
+            assert manager._socket_generation.get(group) != 1
+        assert old_socket.closed is True
+        assert replacement.connected is True
+        assert manager.snapshot()["socket_groups"] == 1
+    finally:
+        LateFailFirstConnectSocket.release_first_connect.set()
+        manager.close()
+
+
 def test_recovery_replaces_socket_stuck_in_connecting_state_after_timeout():
     registry = InstrumentRegistry()
     d = descriptor("101")
@@ -523,8 +629,17 @@ def test_blocking_subscription_call_is_bounded_and_socket_is_recovered():
         assert original.closed is True
         assert manager.snapshot()["socket_groups"] == 0
 
-        manager.recover_disconnected(min_age_seconds=0.0)
+        # A timed-out SDK worker must finish before recovery admission. Release
+        # the blocked broker call and let its late-completion reconciliation
+        # rebuild the authoritative subscription set.
+        BlockingSubscribeSocket.release_first_subscribe.set()
+        deadline = time.monotonic() + 2.0
         snapshot = manager.snapshot()
+        while time.monotonic() < deadline:
+            snapshot = manager.snapshot()
+            if snapshot["connected_groups"] == ["1:0"]:
+                break
+            time.sleep(0.01)
         assert snapshot["socket_groups"] == 1
         assert snapshot["connected_groups"] == ["1:0"]
         assert len(BlockingSubscribeSocket.instances) == 2
@@ -661,6 +776,12 @@ class LateSuccessfulConnectSocket(FakeSocket):
     attempts = 0
     release_first_connect = Event()
     late_connect_finished = Event()
+    late_close_finished = Event()
+
+    def close(self):
+        super().close()
+        if self is type(self).instances[0] and type(self).late_connect_finished.is_set():
+            type(self).late_close_finished.set()
 
     def connect(self, **kwargs):
         self.connect_calls.append(kwargs)
@@ -681,22 +802,54 @@ def test_late_successful_connect_is_closed_after_recovery_replaces_socket():
     LateSuccessfulConnectSocket.attempts = 0
     LateSuccessfulConnectSocket.release_first_connect.clear()
     LateSuccessfulConnectSocket.late_connect_finished.clear()
+    LateSuccessfulConnectSocket.late_close_finished.clear()
     manager = CommonWebSocketManager(registry, socket_factory=LateSuccessfulConnectSocket)
     manager._connect_call_wait_seconds = 0.05
     manager._connect_timeout_seconds = 1.0
     manager._recovery_interval_seconds = 60.0
-    reconcile_calls = []
+    # A stale-close watcher and a late-handshake-close watcher can each
+    # request reconciliation. Measure effective reconciliation inside the
+    # production generation deduplication, not wrapper invocation attempts.
+    effective_reconciles = []
+    handoffs = {"stale_recovery": Event(), "late_connect_success": Event()}
+    context = local()
     original_reconcile_after_retirement = manager._reconcile_after_retirement
+    original_reconcile = manager._reconcile
+    original_close_tracked = manager._close_socket_tracked
 
-    def track_reconcile(group):
-        reconcile_calls.append(group)
-        original_reconcile_after_retirement(group)
+    def track_close(socket, **kwargs):
+        event = handoffs.get(kwargs.get("reason"))
+        callback = kwargs.get("on_finished")
+        if event is not None and callback is not None:
+            def finish():
+                try:
+                    callback()
+                finally:
+                    event.set()
+            kwargs["on_finished"] = finish
+        return original_close_tracked(socket, **kwargs)
+
+    def track_reconcile(group, generation=None):
+        context.retirement = (group, generation)
+        try:
+            original_reconcile_after_retirement(group, generation)
+        finally:
+            context.retirement = None
+
+    def track_effective_reconcile(*args, **kwargs):
+        retirement = getattr(context, "retirement", None)
+        if retirement is not None:
+            effective_reconciles.append(retirement)
+        return original_reconcile(*args, **kwargs)
 
     manager._reconcile_after_retirement = track_reconcile
+    manager._reconcile = track_effective_reconcile
+    manager._close_socket_tracked = track_close
     try:
         manager.subscribe("cash", [d.key])
         original = LateSuccessfulConnectSocket.instances[0]
         with manager._lock:
+            generation = manager._socket_generation[SocketGroup(1, 0)]
             manager._socket_created_at[SocketGroup(1, 0)] -= 2.0
         assert manager.recover_disconnected(min_age_seconds=0.0) == 1
         replacement = manager._sockets[SocketGroup(1, 0)]
@@ -704,16 +857,19 @@ def test_late_successful_connect_is_closed_after_recovery_replaces_socket():
 
         LateSuccessfulConnectSocket.release_first_connect.set()
         assert LateSuccessfulConnectSocket.late_connect_finished.wait(timeout=1.0)
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and not reconcile_calls:
-            time.sleep(0.01)
-        assert reconcile_calls == [SocketGroup(1, 0)], (
-            "a fast close of a late successful handshake must trigger reconciliation "
-            "without waiting for the periodic recovery supervisor"
+        assert LateSuccessfulConnectSocket.late_close_finished.wait(timeout=1.0), (
+            "a late successful handshake must be physically closed again"
         )
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and original.connected:
-            time.sleep(0.01)
+        assert handoffs["late_connect_success"].wait(timeout=1.0), (
+            "late retirement must complete its reconciliation handoff without "
+            "waiting for the periodic recovery supervisor"
+        )
+        assert handoffs["stale_recovery"].wait(timeout=1.0), (
+            "initial stale retirement must also finish"
+        )
+        assert effective_reconciles == [(SocketGroup(1, 0), generation)], (
+            "retirement reconciliation must execute exactly once per generation"
+        )
         assert original.closed is True
         assert original.connected is False
         deadline = time.monotonic() + 1.0
@@ -727,7 +883,7 @@ def test_late_successful_connect_is_closed_after_recovery_replaces_socket():
         LateSuccessfulConnectSocket.attempts = 0
 
 
-def test_failure_callback_invalidation_waits_for_reconcile_snapshot_to_finish():
+def test_failure_callback_handoff_returns_while_reconcile_lock_is_held():
     registry = InstrumentRegistry()
     d = descriptor("101")
     registry.register(d)
@@ -744,12 +900,14 @@ def test_failure_callback_invalidation_waits_for_reconcile_snapshot_to_finish():
                 daemon=True,
             )
             worker.start()
-            time.sleep(0.05)
-            assert not callback_finished.is_set()
+            assert callback_finished.wait(timeout=0.5), "transport callback must not wait for reconcile"
             assert manager._sockets[SocketGroup(1, 0)] is original
+            with manager._lock:
+                assert manager._socket_failure_callback_pending[SocketGroup(1, 0)][0:2] == (
+                    original, manager._socket_generation[SocketGroup(1, 0)]
+                )
 
-        assert callback_finished.wait(timeout=1.0)
-        deadline = time.monotonic() + 1.0
+        deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and len(FakeSocket.instances) < 2:
             time.sleep(0.01)
         assert len(FakeSocket.instances) == 2
@@ -885,7 +1043,8 @@ def test_socket_capacity_configuration_fails_fast_without_opening_partial_feed()
 
         assert manager.snapshot()["socket_groups"] == 0
         assert FakeSocket.instances == []
-        assert manager.registry.subscriptions()
+        assert manager.registry.subscriptions() == ()
+        assert registry.snapshot_consumer("cash") == {}
     finally:
         manager.close()
 
@@ -1461,7 +1620,7 @@ def test_reconcile_disconnected_socket_blocks_replacement_until_close_finishes()
 
 
 
-def test_retired_transport_health_blocks_new_global_session_until_close_exits():
+def test_sibling_shard_can_reconnect_while_other_retirement_is_pending():
     registry = InstrumentRegistry()
     first = descriptor("801")
     second = descriptor("802")
@@ -1476,7 +1635,7 @@ def test_retired_transport_health_blocks_new_global_session_until_close_exits():
 
         blocked_close = Thread(
             target=lambda: release.wait(timeout=4.0),
-            name="test-retired-transport",
+            name="test-retired-sibling-transport",
             daemon=True,
         )
         blocked_close.start()
@@ -1484,7 +1643,7 @@ def test_retired_transport_health_blocks_new_global_session_until_close_exits():
             blocked_close,
             group=SocketGroup(9, 9),
             generation=99,
-            reason="test_blocked_close",
+            reason="test_blocked_sibling_close",
             on_finished=manager._reconcile,
         )
 
@@ -1492,20 +1651,123 @@ def test_retired_transport_health_blocks_new_global_session_until_close_exits():
         snapshot = manager.snapshot()
         assert snapshot["retired_transport_count"] == 1
         assert snapshot["retired_transport_groups"] == ["9:9"]
-        assert len(FakeSocket.instances) == 1, (
-            "a retired transport may still consume a broker session; don't open another shard"
+        assert len(FakeSocket.instances) == 2, (
+            "a sibling retirement must not block admission when global capacity remains"
         )
+        sibling_socket = FakeSocket.instances[-1]
+        connect_deadline = time.monotonic() + 1.0
+        while time.monotonic() < connect_deadline and not sibling_socket.connected:
+            time.sleep(0.01)
+        assert sibling_socket.connected is True, (
+            "sibling broker handshake must complete before unrelated retirement exits"
+        )
+        assert not release.is_set()
+        accounting = manager.health_snapshot()["broker_session_accounting"]
+        assert accounting["active_or_connecting"] == 2
+        assert accounting["retired_or_closing"] == 1
+        assert accounting["occupied_upper_bound"] == 3
+        assert accounting["capacity_remaining"] == 0
 
         release.set()
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and len(FakeSocket.instances) < 2:
+        while time.monotonic() < deadline and manager.snapshot()["retired_transport_count"]:
             time.sleep(0.01)
-        assert len(FakeSocket.instances) == 2
         assert manager.snapshot()["retired_transport_count"] == 0
     finally:
         release.set()
         manager.close()
 
+
+def test_global_session_capacity_blocks_new_shard_while_retirement_is_pending():
+    registry = InstrumentRegistry()
+    items = [descriptor("803"), descriptor("804"), descriptor("805")]
+    registry.register_many(items)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._max_tokens_per_socket = 1
+    manager._recovery_interval_seconds = 60.0
+    release = Event()
+    try:
+        manager.subscribe("cash", [items[0].key, items[1].key])
+        assert len(FakeSocket.instances) == 2
+
+        blocked_close = Thread(
+            target=lambda: release.wait(timeout=4.0),
+            name="test-global-cap-retired-transport",
+            daemon=True,
+        )
+        blocked_close.start()
+        manager._watch_retired_transport(
+            blocked_close,
+            group=SocketGroup(9, 9),
+            generation=100,
+            reason="test_global_capacity",
+            on_finished=manager._reconcile,
+        )
+
+        manager.subscribe("cash", [items[2].key])
+        snapshot = manager.snapshot()
+        assert len(FakeSocket.instances) == 2
+        health = manager.health_snapshot()
+        assert health["broker_session_accounting"]["occupied_upper_bound"] == 3
+        assert manager.health_snapshot()["broker_session_accounting"]["capacity_remaining"] == 0
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(FakeSocket.instances) < 3:
+            time.sleep(0.01)
+        assert len(FakeSocket.instances) == 3
+        assert manager.health_snapshot()["broker_session_accounting"]["occupied_upper_bound"] == 3
+    finally:
+        release.set()
+        manager.close()
+
+
+
+def test_broker_session_accounting_counts_connect_retirement_handoff_once():
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(3, 1)
+    try:
+        with manager._lock:
+            manager._connect_pending_generation[group] = 7
+            # Connect worker invalidated its placeholder, but has not yet
+            # registered the tracked retired transport.
+            assert manager._broker_session_occupancy_locked() == 1
+
+            # Failure-callback recovery has an independent hand-off registry.
+            # Its invalidated socket must consume a session slot until tracked
+            # retirement is published, even after connect bookkeeping cleared.
+            manager._connect_pending_generation.pop(group)
+            manager._failure_recovery_pending_transports[group] = {
+                "socket": FakeSocket(),
+                "generation": 8,
+                "reason": "test_failure_handoff",
+                "on_finished": None,
+                "close_scheduled": False,
+            }
+            assert manager._broker_session_occupancy_locked() == 1
+            manager._retired_transports["3:1:8:failure_callback:test"] = {
+                "group": "3:1",
+                "generation": 8,
+                "reason": "failure_callback",
+            }
+            assert manager._broker_session_occupancy_locked() == 1
+            manager._failure_recovery_pending_transports.clear()
+            manager._retired_transports.clear()
+
+            manager._connect_pending_generation[group] = 7
+            manager._retired_transports["3:1:7:connect_failure:test"] = {
+                "group": "3:1",
+                "generation": 7,
+                "reason": "connect_failure",
+            }
+            # Once retirement is visible, the same pending connect generation
+            # must not be counted twice.
+            assert manager._broker_session_occupancy_locked() == 1
+
+            manager._connect_pending_generation.pop(group)
+            assert manager._broker_session_occupancy_locked() == 1
+    finally:
+        manager.close()
 
 
 def test_snapshot_exposes_safe_per_socket_lifecycle_health():
@@ -1517,6 +1779,10 @@ def test_snapshot_exposes_safe_per_socket_lifecycle_health():
                 "last_error": "ConnectionResetError: simulated",
                 "transport_thread_alive": True,
                 "transport_close_timed_out": True,
+                "heartbeat_state": "RESPONSIVE",
+                "last_pong_age_seconds": 0.25,
+                "ping_interval_seconds": 20,
+                "ping_timeout_seconds": 10,
                 "auth_token": "must-not-leak",
             }
 
@@ -1531,6 +1797,10 @@ def test_snapshot_exposes_safe_per_socket_lifecycle_health():
         assert health["last_error"] == "ConnectionResetError: simulated"
         assert health["transport_thread_alive"] is True
         assert health["transport_close_timed_out"] is True
+        assert health["heartbeat_state"] == "RESPONSIVE"
+        assert health["last_pong_age_seconds"] == 0.25
+        assert health["ping_interval_seconds"] == 20
+        assert health["ping_timeout_seconds"] == 10
         assert "auth_token" not in health
     finally:
         manager.close()
@@ -1592,7 +1862,11 @@ def test_missing_shard_does_not_repeat_recovery_while_retired_transport_is_alive
         assert snapshot["retired_transport_count"] == 1
         assert snapshot["recovery_attempts"] == before
         assert len(FakeSocket.instances) == 2
+        health = manager.health_snapshot()
+        assert health["broker_session_accounting"]["capacity_remaining"] == 1
 
+        # The missing group is the same group as the pending retirement, so
+        # its own replacement remains fenced even though global capacity exists.
         release.set()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
@@ -1691,7 +1965,7 @@ def test_latest_exchange_timestamp_never_regresses_on_out_of_order_ticks():
         })
         snapshot = manager.snapshot()
         assert snapshot["ticks_received"] == 2
-        assert snapshot["last_tick"]["timestamp_ns"] == 1792385990000000000
+        assert snapshot["last_tick"]["timestamp_ns"] == 1792386000000000000
         assert snapshot["latest_tick_timestamp_ns"] == 1792386000000000000
     finally:
         manager.close()
@@ -1895,6 +2169,7 @@ def test_snapshot_exposes_per_instrument_subscription_roster_and_raw_frames():
             "raw_frames": 1,
         }]
         assert snapshot["raw_frames_by_instrument"] == {"3:1:99926000": 1}
+        assert snapshot["raw_frames_by_socket_instrument"] == {"3:0:1:99926000": 1}
     finally:
         manager.close()
 
@@ -2129,3 +2404,1183 @@ def test_retired_slot_waits_for_actual_transport_thread_after_close_returns():
     finally:
         LingeringTransportSocket.release_transport.set()
         manager.close()
+
+def test_clear_consumer_removes_transport_observer_route_with_subscription_owner():
+    registry = InstrumentRegistry()
+    d = descriptor("102")
+    registry.register(d)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    events = []
+    manager.register_transport_observer("owner", lambda *args: events.append(args))
+    manager.subscribe("owner", [d.key])
+
+    assert "owner" in manager._transport_observers
+    manager.clear_consumer("owner")
+
+    assert "owner" not in manager._transport_observers
+    assert registry.active_keys() == ()
+    assert manager.snapshot()["active_instruments"] == 0
+    manager.close()
+
+
+
+
+def test_coalesced_failure_callback_still_retires_its_socket():
+    registry = InstrumentRegistry()
+    item = descriptor("777")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe("cash", [item.key])
+        group = SocketGroup(1, 0)
+        socket = manager._sockets[group]
+        generation = manager._socket_generation[group]
+        with manager._lock:
+            manager._failure_recovery_worker_active = True
+        manager._schedule_socket_failure_recovery(
+            group, socket, generation, "coalesced test failure"
+        )
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            with manager._lock:
+                cleared = (
+                    group not in manager._failure_recovery_groups
+                    and group not in manager._failure_recovery_pending_groups
+                )
+            if socket.closed and cleared:
+                break
+            time.sleep(0.01)
+        assert socket.closed is True
+        with manager._lock:
+            assert group not in manager._failure_recovery_groups
+            assert group not in manager._failure_recovery_pending_groups
+    finally:
+        with manager._lock:
+            manager._failure_recovery_worker_active = False
+        manager.close()
+
+
+def test_tracked_socket_retirement_completion_callback_runs_once_on_fast_close():
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    socket = FakeSocket()
+    callbacks = []
+    callback_done = Event()
+    try:
+        worker = manager._close_socket_tracked(
+            socket,
+            group=SocketGroup(1, 0),
+            generation=1,
+            reason="fast_close_callback_once",
+            on_finished=lambda: (callbacks.append("finished"), callback_done.set()),
+            timeout=0.2,
+        )
+        if worker.is_alive():
+            worker.join(timeout=1.0)
+        assert socket.closed is True
+        assert callback_done.wait(timeout=1.0)
+        assert callbacks == ["finished"]
+    finally:
+        manager.close()
+
+
+def test_clear_consumer_during_inflight_tick_allows_admitted_callback_but_blocks_next_tick():
+    registry = InstrumentRegistry()
+    item = descriptor("consumer-race-777")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    entered = Event()
+    release = Event()
+    removed_consumer_received = []
+    surviving_consumer_received = []
+
+    def removed_callback(message):
+        removed_consumer_received.append(message["token"])
+        entered.set()
+        release.wait(timeout=2.0)
+
+    manager.register_callback("race-consumer", removed_callback)
+    manager.register_callback(
+        "surviving-consumer", lambda message: surviving_consumer_received.append(message["token"])
+    )
+    manager.subscribe("race-consumer", [item.key])
+    manager.subscribe("surviving-consumer", [item.key])
+    group = SocketGroup(1, 0)
+    try:
+        delivery = Thread(
+            target=lambda: manager._on_data(group, {"token": item.key.token, "exchange_type": 1}),
+            daemon=True,
+        )
+        delivery.start()
+        assert entered.wait(timeout=1.0), "first tick should enter admitted callback"
+
+        # Clearing one owner must leave the shared socket and the other owner
+        # intact. In-flight delivery may complete, but subsequent frames
+        # must route only to the surviving consumer.
+        manager.clear_consumer("race-consumer")
+        assert group in manager._sockets
+        assert registry.active_keys() == (item.key,)
+        release.set()
+        delivery.join(timeout=1.0)
+        assert not delivery.is_alive()
+        assert removed_consumer_received == [item.key.token]
+        assert surviving_consumer_received == [item.key.token]
+
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1})
+        assert removed_consumer_received == [item.key.token]
+        assert surviving_consumer_received == [item.key.token, item.key.token]
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_clear_higher_mode_consumer_downgrades_shared_subscription_without_losing_owner():
+    registry = InstrumentRegistry()
+    item = descriptor("shared-mode-downgrade-1")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe("low-mode-owner", [item.key], mode=1)
+        manager.subscribe("high-mode-owner", [item.key], mode=3)
+        assert registry.subscriptions()[0].mode == 3
+
+        manager.clear_consumer("high-mode-owner")
+
+        remaining = registry.subscriptions()
+        assert len(remaining) == 1
+        assert remaining[0].consumers == frozenset({"low-mode-owner"})
+        assert remaining[0].mode == 1
+        snapshot = manager.snapshot()
+        assert snapshot["socket_token_set_mismatches"] == []
+        assert snapshot["missing_socket_groups"] == []
+        assert snapshot["connected_groups"] == ["1:0"]
+        socket = manager._sockets[SocketGroup(1, 0)]
+        assert socket.connect_calls[-1]["mode"] == 1
+    finally:
+        manager.close()
+
+
+def test_clear_normalized_consumer_during_tick_keeps_shared_owner_delivery():
+    registry = InstrumentRegistry()
+    item = descriptor("shared-normalized-race-1")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    entered = Event()
+    release = Event()
+    removed_received = []
+    survivor_received = []
+
+    def removed_callback(record):
+        removed_received.append(record.instrument.token)
+        entered.set()
+        release.wait(timeout=2.0)
+
+    manager.register_normalized_callback("removed-normalized", removed_callback)
+    manager.register_normalized_callback(
+        "surviving-normalized", lambda record: survivor_received.append(record.instrument.token)
+    )
+    manager.subscribe("removed-normalized", [item.key])
+    manager.subscribe("surviving-normalized", [item.key])
+    group = SocketGroup(1, 0)
+    payload = {"token": item.key.token, "exchange_type": 1, "ltp": 10000}
+    try:
+        delivery = Thread(target=lambda: manager._on_data(group, payload), daemon=True)
+        delivery.start()
+        assert entered.wait(timeout=1.0), "normalized callback should start"
+
+        manager.clear_consumer("removed-normalized")
+        assert group in manager._sockets
+        assert registry.subscriptions()[0].consumers == frozenset({"surviving-normalized"})
+        release.set()
+        delivery.join(timeout=1.0)
+        assert not delivery.is_alive()
+        assert removed_received == [item.key.token]
+        assert survivor_received == [item.key.token]
+
+        manager._on_data(group, payload)
+        assert removed_received == [item.key.token]
+        assert survivor_received == [item.key.token, item.key.token]
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_retired_generation_cannot_publish_normalized_tick_after_slow_normalization(monkeypatch):
+    """A callback admitted before retirement must not overwrite the replacement cache."""
+    registry = InstrumentRegistry()
+    item = descriptor("retired-normalize-991")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._recovery_interval_seconds = 60.0
+    entered = Event()
+    release = Event()
+    delivered = []
+    cache_writes = []
+    manager.register_normalized_callback("slow-normalizer-race", delivered.append)
+    original_normalize = manager._normalizer.normalize
+
+    def blocked_normalize(instrument, payload):
+        record = original_normalize(instrument, payload)
+        entered.set()
+        assert release.wait(timeout=2.0), "test must release blocked normalization"
+        return record
+
+    manager._normalizer.normalize = blocked_normalize
+    monkeypatch.setattr(common_websocket_module, "put_market_data_record", cache_writes.append)
+    try:
+        manager.subscribe("slow-normalizer-race", [item.key])
+        group = SocketGroup(1, 0)
+        old_generation = manager._socket_generation[group]
+        delivery = Thread(
+            target=lambda: manager._on_data(group, {
+                "token": item.key.token,
+                "exchange_type": 1,
+                "ltp": 12345,
+                "timestamp_ns": "1792386000000000000",
+            }, old_generation),
+            daemon=True,
+        )
+        delivery.start()
+        assert entered.wait(timeout=1.0), "normalization should be blocked after admission"
+
+        replacement = FakeSocket()
+        with manager._lock:
+            manager._sockets[group] = replacement
+            manager._socket_generation[group] = old_generation + 1
+
+        release.set()
+        delivery.join(timeout=1.0)
+        assert not delivery.is_alive()
+        assert cache_writes == []
+        assert delivered == []
+        assert manager.snapshot()["normalized_records_emitted"] == 0
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_out_of_order_provider_tick_is_rejected_before_cache_and_consumer_fanout(monkeypatch):
+    registry = InstrumentRegistry()
+    item = descriptor("out-of-order-provider-991")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._recovery_interval_seconds = 60.0
+    received = []
+    cache_writes = []
+    manager.register_normalized_callback("ordered-owner", received.append)
+    monkeypatch.setattr(common_websocket_module, "put_market_data_record", cache_writes.append)
+    group = SocketGroup(1, 0)
+    try:
+        manager.subscribe("ordered-owner", [item.key])
+        generation = manager._socket_generation[group]
+        newer = {
+            "token": item.key.token,
+            "exchange_type": 1,
+            "ltp": 12000,
+            "timestamp_ns": "1792386002000000000",
+        }
+        older = {
+            "token": item.key.token,
+            "exchange_type": 1,
+            "ltp": 9000,
+            "timestamp_ns": "1792386001000000000",
+        }
+
+        manager._on_data(group, newer, generation)
+        manager._on_data(group, older, generation)
+
+        assert len(received) == 1
+        assert received[0].ltp == 120.0
+        assert len(cache_writes) == 1
+        assert manager._last_tick["ltp"] == 120.0
+        assert manager._last_tick["timestamp_ns"] == 1792386002000000000
+        assert manager.snapshot()["normalized_records_emitted"] == 1
+
+        manager.unsubscribe("ordered-owner", [item.key])
+        assert item.key not in manager._latest_provider_timestamp_ns_by_instrument
+    finally:
+        manager.close()
+
+
+def test_retirement_during_normalized_callback_stops_remaining_fanout():
+    registry = InstrumentRegistry()
+    item = descriptor("retire-during-fanout-991")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._recovery_interval_seconds = 60.0
+    entered = Event()
+    release = Event()
+    first_received = []
+    second_received = []
+
+    def blocking_consumer(record):
+        first_received.append(record.instrument.token)
+        entered.set()
+        assert release.wait(timeout=2.0), "release first consumer after retiring socket"
+
+    manager.register_normalized_callback("first-owner", blocking_consumer)
+    manager.register_normalized_callback(
+        "second-owner", lambda record: second_received.append(record.instrument.token)
+    )
+    manager.subscribe("first-owner", [item.key])
+    manager.subscribe("second-owner", [item.key])
+    group = SocketGroup(1, 0)
+    try:
+        generation = manager._socket_generation[group]
+        delivery = Thread(
+            target=lambda: manager._on_data(group, {
+                "token": item.key.token,
+                "exchange_type": 1,
+                "ltp": 10000,
+                "timestamp_ns": "1792386003000000000",
+            }),
+            daemon=True,
+        )
+        delivery.start()
+        assert entered.wait(timeout=1.0), "first normalized consumer should be in flight"
+
+        replacement = FakeSocket()
+        with manager._lock:
+            manager._sockets[group] = replacement
+            manager._socket_generation[group] = generation + 1
+
+        release.set()
+        delivery.join(timeout=1.0)
+        assert not delivery.is_alive()
+        assert first_received == [item.key.token]
+        assert second_received == []
+        assert manager.snapshot()["normalized_records_delivered"] == 0
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_old_recovery_ack_cannot_clear_newer_failure_for_same_socket_lane():
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(3, 1)
+    try:
+        with manager._lock:
+            manager._failure_recovery_pending_groups.add(group)
+            manager._failure_recovery_pending_versions[group] = 12
+
+            # A recovery pass that captured version 11 must not acknowledge
+            # version 12, even though the set contains the same SocketGroup.
+            manager._acknowledge_pending_failure_locked(group, 11)
+
+            assert manager._failure_recovery_pending_groups == {group}
+            assert manager._failure_recovery_pending_versions == {group: 12}
+
+            manager._acknowledge_pending_failure_locked(group, 12)
+            assert manager._failure_recovery_pending_groups == set()
+            assert manager._failure_recovery_pending_versions == {}
+    finally:
+        manager.close()
+
+
+def test_old_generation_completion_cannot_clear_newer_same_lane_failure():
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(3, 2)
+    try:
+        with manager._lock:
+            manager._failure_recovery_groups.add(group)
+            manager._failure_recovery_generation_by_group[group] = 40
+
+            # The lane has already been recreated and failed again. A delayed
+            # completion for generation 40 must not clear generation 41.
+            manager._failure_recovery_generation_by_group[group] = 41
+            manager._clear_failure_recovery_group_locked(group, 40)
+
+            assert manager._failure_recovery_groups == {group}
+            assert manager._failure_recovery_generation_by_group == {group: 41}
+
+            manager._clear_failure_recovery_group_locked(group, 41)
+            assert manager._failure_recovery_groups == set()
+            assert manager._failure_recovery_generation_by_group == {}
+    finally:
+        manager.close()
+
+
+def test_new_generation_failure_is_not_suppressed_by_prior_lane_recovery_marker():
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    manager._recovery_interval_seconds = 60.0
+    callbacks = []
+    captured = Event()
+
+    def capture_close(_socket, **kwargs):
+        callbacks.append(kwargs["on_finished"])
+        captured.set()
+        return Thread()
+
+    manager._close_socket_tracked = capture_close
+    item = descriptor("same-lane-successive-failures")
+    manager.registry.register(item)
+    manager.register_callback("successive-failure-owner", lambda _message: None)
+    manager.subscribe("successive-failure-owner", [item.key])
+    group = SocketGroup(1, 0)
+    try:
+        first_socket = manager._sockets[group]
+        first_generation = manager._socket_generation[group]
+        manager._schedule_socket_failure_recovery(
+            group, first_socket, first_generation, "first generation failure"
+        )
+        assert captured.wait(timeout=1.0), "first failed transport should be retired"
+
+        replacement = FakeSocket()
+        with manager._lock:
+            manager._sockets[group] = replacement
+            manager._socket_generation[group] = first_generation + 1
+            manager._socket_tokens[group] = {(1, item.key.token)}
+
+        manager._schedule_socket_failure_recovery(
+            group, replacement, first_generation + 1, "replacement generation failed"
+        )
+
+        assert len(callbacks) == 2, "the replacement generation must get its own close completion"
+        assert manager._failure_recovery_generation_by_group[group] == first_generation + 1
+        assert manager._failure_recovery_pending_groups == {group}
+        assert manager._failure_recovery_pending_versions[group] == 1
+    finally:
+        manager.close()
+
+def test_rejected_affinity_subscribe_rolls_back_only_the_attempted_consumer():
+    registry = InstrumentRegistry()
+    item = descriptor("capacity-rollback-991")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._ensure_recovery_supervisor = lambda: None
+    manager._reconcile = lambda: None
+
+    manager.subscribe("existing-owner", [item.key], mode=1)
+    manager.subscribe("other-owner", [item.key], mode=3)
+    before = registry.snapshot_consumer("existing-owner")
+
+    def reject_reconcile():
+        raise SubscriptionPlanRejected("global WebSocket limit exceeded")
+
+    manager._reconcile = reject_reconcile
+    try:
+        manager.subscribe("existing-owner", [item.key], mode=2)
+    except ValueError as exc:
+        assert "global WebSocket limit" in str(exc)
+    else:
+        raise AssertionError("capacity rejection must propagate")
+
+    assert registry.snapshot_consumer("existing-owner") == before == {item.key: 1}
+    shared = registry.subscriptions()[0]
+    assert shared.consumers == frozenset({"existing-owner", "other-owner"})
+    assert shared.mode == 3
+
+
+def test_raw_callback_latency_metrics_preserve_shared_callable_deduplication():
+    registry = InstrumentRegistry()
+    item = descriptor("callback-metrics-raw-991")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    seen = []
+
+    def shared_callback(message):
+        seen.append(message["token"])
+
+    manager.register_callback("consumer-a", shared_callback)
+    manager.register_callback("consumer-b", shared_callback)
+    try:
+        manager.subscribe("consumer-a", [item.key])
+        manager.subscribe("consumer-b", [item.key])
+        manager._on_data(SocketGroup(1, 0), {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+
+        snapshot = manager.snapshot()
+        assert seen == [item.key.token]
+        metrics = snapshot["consumer_callback_metrics"]["consumer-a|consumer-b"]["raw"]
+        assert metrics["attempts"] == 1
+        assert metrics["successes"] == 1
+        assert metrics["errors"] == 0
+        assert metrics["duration_total_ns"] >= metrics["duration_max_ns"] >= 0
+    finally:
+        manager.close()
+
+
+def test_connect_worker_start_failure_releases_generation_admission(monkeypatch):
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(1, 0)
+    socket = FakeSocket()
+    generation = 7
+    with manager._lock:
+        manager._sockets[group] = socket
+        manager._socket_tokens[group] = {(1, "101")}
+        manager._socket_generation[group] = generation
+        manager._socket_generation_counter[group] = generation
+
+    original_thread = common_websocket_module.Thread
+
+    class BrokenThread:
+        def __init__(self, *args, **kwargs):
+            self.name = kwargs.get("name", "broken-thread")
+
+        def start(self):
+            raise RuntimeError("thread quota exhausted")
+
+    monkeypatch.setattr(common_websocket_module, "Thread", BrokenThread)
+    try:
+        try:
+            manager._start_socket_connect(
+                socket=socket,
+                group=group,
+                pairs={(1, "101")},
+                subscriptions={1: ["101"]},
+                generation=generation,
+            )
+        except RuntimeError as exc:
+            assert "connect worker" in str(exc)
+            assert "thread quota exhausted" in str(exc)
+        else:
+            raise AssertionError("connect worker start failure must propagate")
+    finally:
+        monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+
+    with manager._lock:
+        assert manager._connect_pending_generation.get(group) is None
+        assert manager._connect_started_generation.get(group) is None
+        assert (group, generation) not in manager._connect_retirement_claims
+        assert manager._sockets[group] is socket
+        assert manager._last_connect_failure["error_type"] == "RuntimeError"
+        assert "thread quota exhausted" in manager._last_connect_failure["error"]
+    manager.close()
+
+
+def test_socket_operation_worker_start_failure_releases_inflight_reservation(monkeypatch):
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(1, 0)
+    socket = FakeSocket()
+    called = []
+    original_thread = common_websocket_module.Thread
+
+    class BrokenThread:
+        def __init__(self, *args, **kwargs):
+            self.name = kwargs.get("name", "broken-thread")
+
+        def start(self):
+            raise RuntimeError("thread quota exhausted")
+
+    monkeypatch.setattr(common_websocket_module, "Thread", BrokenThread)
+    try:
+        try:
+            manager._run_socket_operation_bounded(
+                socket=socket,
+                group=group,
+                operation=lambda: called.append("sent"),
+                operation_name="subscribe",
+            )
+        except RuntimeError as exc:
+            assert "subscribe worker" in str(exc)
+            assert "thread quota exhausted" in str(exc)
+        else:
+            raise AssertionError("operation worker start failure must propagate")
+    finally:
+        monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+
+    assert called == [], "the broker operation must not run without its worker"
+    assert manager._socket_operation_workers == {}
+    assert manager._socket_operation_events == {}
+    assert manager._socket_operation_worker_failures == 1
+    assert manager._failure_recovery_pending_groups == {group}
+    assert manager._failure_recovery_pending_versions[group] == 1
+
+    # The failed spawn must not poison the shard's next operation admission.
+    manager._run_socket_operation_bounded(
+        socket=socket,
+        group=group,
+        operation=lambda: called.append("retry"),
+        operation_name="subscribe",
+    )
+    assert called == ["retry"]
+    assert manager._socket_operation_workers == {}
+    manager.close()
+
+
+def test_recovery_supervisor_worker_start_failure_releases_retry_slot(monkeypatch):
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    original_thread = common_websocket_module.Thread
+
+    class BrokenThread:
+        def __init__(self, *args, **kwargs):
+            self.name = kwargs.get("name", "broken-recovery")
+
+        def start(self):
+            raise RuntimeError("thread quota exhausted")
+
+    monkeypatch.setattr(common_websocket_module, "Thread", BrokenThread)
+    manager._ensure_recovery_supervisor()
+
+    assert manager._recovery_thread is None
+    assert manager._recovery_stop.is_set()
+    assert manager._recovery_backoff_errors == 1
+    assert "recovery supervisor start failed" in manager._recovery_backoff_last_error
+
+    # Once thread capacity returns, the same manager can start its supervisor.
+    monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+    manager._ensure_recovery_supervisor()
+    assert manager._recovery_thread is not None
+    assert manager._recovery_thread.is_alive()
+    recovery_thread = manager._recovery_thread
+    manager.close()
+    assert not recovery_thread.is_alive()
+
+
+def test_failure_recovery_worker_start_failure_is_retried_by_supervisor(monkeypatch):
+    registry = InstrumentRegistry()
+    item = descriptor("failure-recovery-worker-start")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._ensure_recovery_supervisor = lambda: None
+    original_thread = common_websocket_module.Thread
+    try:
+        manager.subscribe("failure-recovery-test", [item.key])
+        group = SocketGroup(1, 0)
+        socket = manager._sockets[group]
+        generation = manager._socket_generation[group]
+
+        class BrokenWorker:
+            def start(self):
+                raise RuntimeError("thread quota exhausted")
+
+        def selective_thread(*args, **kwargs):
+            if str(kwargs.get("name", "")).startswith("common-ws-failure-recovery-"):
+                return BrokenWorker()
+            return original_thread(*args, **kwargs)
+
+        monkeypatch.setattr(common_websocket_module, "Thread", selective_thread)
+        manager._schedule_socket_failure_recovery(
+            group, socket, generation, "simulated failure under thread pressure"
+        )
+
+        with manager._lock:
+            assert manager._failure_recovery_worker_active is False
+            assert group in manager._failure_recovery_pending_groups
+            assert group in manager._failure_recovery_pending_transports
+            assert manager._failure_recovery_pending_transports[group]["close_scheduled"] is False
+        assert socket.closed is False, "the failed worker must not pretend the socket was retired"
+
+        # Once worker creation is available again, the supervisor retry path
+        # must close the retained socket and run the normal recovery completion.
+        monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+        manager._retry_pending_failure_transport_closes()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with manager._lock:
+                pending = group in manager._failure_recovery_pending_transports
+            if socket.closed and not pending:
+                break
+            time.sleep(0.01)
+
+        assert socket.closed is True
+        with manager._lock:
+            assert group not in manager._failure_recovery_pending_transports
+            assert manager._failure_recovery_worker_active is False
+    finally:
+        monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+        manager.close()
+
+
+def test_retired_transport_watcher_start_failure_is_retried(monkeypatch):
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    socket = FakeSocket()
+    group = SocketGroup(1, 0)
+    finished = Event()
+    original_thread = common_websocket_module.Thread
+    try:
+        class BrokenWatcher:
+            def start(self):
+                raise RuntimeError("thread quota exhausted")
+
+        def selective_thread(*args, **kwargs):
+            if str(kwargs.get("name", "")).startswith("common-ws-retire-watch-"):
+                return BrokenWatcher()
+            return original_thread(*args, **kwargs)
+
+        monkeypatch.setattr(common_websocket_module, "Thread", selective_thread)
+        manager._close_socket_tracked(
+            socket,
+            group=group,
+            generation=17,
+            reason="watcher_spawn_failure",
+            on_finished=finished.set,
+            timeout=0.2,
+        )
+
+        with manager._lock:
+            assert len(manager._retired_transports) == 1
+            assert len(manager._retired_transport_watch_pending) == 1
+        assert finished.is_set() is False
+
+        # The close worker can finish, but its retired-session fence is not
+        # released until a watcher is successfully started and observes exit.
+        monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+        manager._retry_pending_retired_transport_watchers()
+        assert finished.wait(timeout=1.0)
+        with manager._lock:
+            assert manager._retired_transports == {}
+            assert manager._retired_transport_watch_pending == {}
+    finally:
+        monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+        manager.close()
+
+
+def test_retired_socket_close_worker_start_failure_keeps_fence_and_retries(monkeypatch):
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(1, 0)
+    socket = FakeSocket()
+    generation = 23
+    finished = Event()
+    original_thread = common_websocket_module.Thread
+    with manager._lock:
+        manager._connect_pending_generation[group] = generation
+
+    class BrokenCloseWorker:
+        def __init__(self, *args, **kwargs):
+            self.name = kwargs.get("name", "broken-close")
+
+        def start(self):
+            raise RuntimeError("thread quota exhausted")
+
+    def selective_thread(*args, **kwargs):
+        if str(kwargs.get("name", "")).startswith("common-ws-close"):
+            return BrokenCloseWorker(*args, **kwargs)
+        return original_thread(*args, **kwargs)
+
+    try:
+        monkeypatch.setattr(common_websocket_module, "Thread", selective_thread)
+        manager._close_socket_tracked(
+            socket,
+            group=group,
+            generation=generation,
+            reason="close_worker_spawn_failure",
+            on_finished=finished.set,
+            timeout=0.1,
+        )
+
+        with manager._lock:
+            identity = (group, generation)
+            assert identity in manager._connect_retirement_claims
+            assert len(manager._retired_transports) == 1
+            assert len(manager._retired_transport_close_pending) == 1
+            assert manager._retired_transports[next(iter(manager._retired_transports))][
+                "close_start_pending"
+            ] is True
+        assert socket.closed is False
+        assert finished.is_set() is False
+
+        # Restore worker creation and exercise the same supervisor retry path.
+        monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+        manager._retry_pending_retired_transport_closes()
+        assert finished.wait(timeout=1.0)
+        with manager._lock:
+            assert manager._retired_transport_close_pending == {}
+            assert manager._retired_transports == {}
+        assert socket.closed is True
+        assert finished.is_set() is True
+    finally:
+        monkeypatch.setattr(common_websocket_module, "Thread", original_thread)
+        manager.close()
+
+
+def test_obsolete_socket_close_completion_skips_reconcile_after_shutdown(monkeypatch):
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    manager.close()
+
+    def unexpected_reconcile():
+        raise AssertionError("shutdown completion must not reconcile")
+
+    monkeypatch.setattr(manager, "_reconcile", unexpected_reconcile)
+    manager._reconcile_after_obsolete_close(SocketGroup(3, 1))
+
+
+
+def test_shared_index_manager_does_not_publish_cache_before_durable_admission(monkeypatch):
+    from app.market_data.common_strategy_feed import SharedIndexOnlyWebSocketManager
+    import app.market_data.shared_index_market_data_state as state_module
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    registry = InstrumentRegistry()
+    item = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "999001"),
+        symbol="NIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="NSE",
+        underlying="NIFTY",
+    )
+    registry.register(item)
+    manager = SharedIndexOnlyWebSocketManager(registry, socket_factory=FakeSocket)
+    writes = []
+    monkeypatch.setattr(common_websocket_module, "put_market_data_record", lambda record: writes.append(("manager", record)))
+    monkeypatch.setattr(state_module, "put_market_data_record", lambda record: writes.append(("state", record)))
+    state = SharedIndexMarketDataState(admit=lambda record: False)
+    manager.register_normalized_callback("shared-index-market-data:spot", state.on_record)
+    try:
+        manager.subscribe("shared-index-market-data:spot", [item.key])
+        manager._on_data(SocketGroup(1, 0), {
+            "token": item.key.token,
+            "exchange_type": 1,
+            "ltp": 2450000,
+            "timestamp_ns": "1792386000000000000",
+        })
+        assert writes == []
+        assert state.snapshot()["durable_admission_rejected"] == 1
+    finally:
+        manager.close()
+
+
+def test_shared_index_manager_publishes_cache_only_after_durable_admission(monkeypatch):
+    from app.market_data.common_strategy_feed import SharedIndexOnlyWebSocketManager
+    import app.market_data.shared_index_market_data_state as state_module
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    registry = InstrumentRegistry()
+    item = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "999002"),
+        symbol="NIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="NSE",
+        underlying="NIFTY",
+    )
+    registry.register(item)
+    manager = SharedIndexOnlyWebSocketManager(registry, socket_factory=FakeSocket)
+    writes = []
+    monkeypatch.setattr(common_websocket_module, "put_market_data_record", lambda record: writes.append(("manager", record)))
+    monkeypatch.setattr(state_module, "put_market_data_record", lambda record: writes.append(("state", record)))
+    state = SharedIndexMarketDataState(admit=lambda record: True)
+    manager.register_normalized_callback("shared-index-market-data:spot", state.on_record)
+    try:
+        manager.subscribe("shared-index-market-data:spot", [item.key])
+        manager._on_data(SocketGroup(1, 0), {
+            "token": item.key.token,
+            "exchange_type": 1,
+            "ltp": 2450000,
+            "timestamp_ns": "1792386000000000000",
+        })
+        assert [owner for owner, _ in writes] == ["state"]
+        assert state.snapshot()["accepted_ticks"] == 1
+    finally:
+        manager.close()
+
+
+def test_retirement_handoff_counts_established_socket_until_tracked_record_exists():
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(3, 1)
+    release = Event()
+
+    class BlockingCloseSocket(FakeSocket):
+        def close(self):
+            release.wait(timeout=3.0)
+            super().close()
+
+    socket = BlockingCloseSocket()
+    generation = 17
+    try:
+        with manager._lock:
+            manager._sockets[group] = socket
+            manager._socket_generation[group] = generation
+            manager._socket_generation_counter[group] = generation
+            manager._retirement_handoff_pending.add(("3:1", generation))
+            manager._sockets.pop(group)
+            assert manager._broker_session_occupancy_locked() == 1
+
+        worker = manager._close_socket_tracked(
+            socket,
+            group=group,
+            generation=generation,
+            reason="established_socket_handoff",
+            timeout=0.1,
+        )
+        with manager._lock:
+            assert ("3:1", generation) not in manager._retirement_handoff_pending
+            assert any(
+                record.get("group") == "3:1" and record.get("generation") == generation
+                for record in manager._retired_transports.values()
+            )
+            assert manager._broker_session_occupancy_locked() == 1
+        assert worker.is_alive()
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_raw_frame_socket_attribution_distinguishes_nifty_and_banknifty_shards():
+    registry = InstrumentRegistry()
+    nifty = descriptor("99926000", "NSE", "NSE")
+    banknifty = descriptor("99926009", "NSE", "NSE")
+    registry.register_many([nifty, banknifty])
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._max_tokens_per_socket = 1
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe(
+            "iv-skew-flip-spot", [nifty.key, banknifty.key], mode=3,
+        )
+        manager._on_data(SocketGroup(3, 0), {
+            "token": "99926000", "exchange_type": 1, "ltp": 25000,
+        })
+        manager._on_data(SocketGroup(3, 1), {
+            "token": "99926009", "exchange_type": 1, "ltp": 65000,
+        })
+
+        snapshot = manager.snapshot()
+        assert snapshot["raw_frames_by_socket_instrument"] == {
+            "3:0:1:99926000": 1,
+            "3:1:1:99926009": 1,
+        }
+    finally:
+        manager.close()
+
+
+def test_blocked_retired_callback_fences_only_its_own_shard_until_exit():
+    registry = InstrumentRegistry()
+    items = [descriptor("9101"), descriptor("9102"), descriptor("9103")]
+    registry.register_many(items)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket,
+                                     async_callback_dispatch=True)
+    manager._max_tokens_per_socket = 1
+    manager._recovery_interval_seconds = 60.0
+    manager._silent_feed_timeout_seconds = 3600.0
+    release, entered = Event(), Event()
+    first = SocketGroup(1, 0)
+    peer = SocketGroup(1, 1)
+    third = SocketGroup(1, 2)
+    try:
+        manager.subscribe("cash", [item.key for item in items])
+        assert len(FakeSocket.instances) == 3
+        with manager._lock:
+            old = manager._sockets[first]
+            old_peer = manager._sockets[peer]
+            healthy = manager._sockets[third]
+            generation = manager._socket_generation[first]
+            token = next(iter(manager._socket_tokens[first]))[1]
+
+        def blocked_callback(*_args):
+            entered.set()
+            release.wait(8.0)
+
+        manager._on_data = blocked_callback
+        manager._dispatch_transport_data(first, old, {"token": token, "exchange_type": 1}, generation)
+        assert entered.wait(1.0)
+
+        # Model both transports failing together. The first callback cannot
+        # retire yet; a sibling callback has no work and must retire normally.
+        old.connected = False
+        old_peer.connected = False
+        manager._reconcile()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            manager._reconcile()
+            with manager._lock:
+                if peer in manager._sockets and manager._sockets[peer] is not old_peer:
+                    break
+            time.sleep(0.01)
+
+        with manager._lock:
+            assert first not in manager._sockets
+            assert manager._sockets[peer] is not old_peer
+            assert manager._sockets[third] is healthy
+            assert manager._has_callback_retirement_for_group_locked(first)
+        assert len(FakeSocket.instances) == 4
+        # Even repeated recovery passes cannot create another callback
+        # generation while the same shard's previous callback is blocked.
+        for _ in range(5):
+            manager._reconcile()
+        assert len(FakeSocket.instances) == 4
+        assert manager.snapshot()["callback_retirement_fenced_groups"] == ["1:0"]
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            manager._reconcile()
+            with manager._lock:
+                if first in manager._sockets:
+                    break
+            time.sleep(0.01)
+        with manager._lock:
+            assert manager._sockets[first] is not old
+            assert manager._sockets[third] is healthy
+        assert len(FakeSocket.instances) == 5
+        assert manager.snapshot()["callback_retirement_fenced_groups"] == []
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_exact_duplicate_rejection_is_neither_delivery_nor_callback_error():
+    registry = InstrumentRegistry()
+    item = descriptor("callback-duplicate-991")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+
+    def callback(record):
+        return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+
+    try:
+        manager.register_normalized_callback("consumer", callback)
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        before = manager._last_successful_delivery_at.get(group)
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        snapshot = manager.snapshot()
+        assert snapshot["normalized_records_emitted"] == 1
+        assert snapshot["normalized_records_delivered"] == 0
+        assert snapshot["normalized_exact_duplicate_rejections"] == 1
+        assert snapshot["normalized_delivery_errors"] == 0
+        assert snapshot["delivery_errors"] == 0
+        assert manager._last_successful_delivery_at.get(group) == before
+        metrics = snapshot["consumer_callback_metrics"]["consumer"]["normalized"]
+        assert metrics["attempts"] == 1
+        assert metrics["exact_duplicate_rejections"] == 1
+        assert metrics["successes"] == metrics["errors"] == 0
+    finally:
+        manager.close()
+
+
+def test_explicit_lane_fence_rejection_counts_loss_without_delivery_or_diagnostic_flood(monkeypatch):
+    registry = InstrumentRegistry()
+    item = descriptor("callback-fence-992")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    events = []
+    monkeypatch.setattr("app.market_data.common_websocket.runtime_diagnostics.record", lambda **kwargs: events.append(kwargs))
+    try:
+        manager.register_normalized_callback("consumer", lambda _record: NormalizedCallbackDisposition.LANE_FENCED_REJECTED)
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        before = manager._last_successful_delivery_at.get(group)
+        for _ in range(5):
+            manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        snapshot = manager.snapshot()
+        assert snapshot["normalized_records_delivered"] == 0
+        assert snapshot["normalized_lane_fenced_rejections"] == 5
+        assert snapshot["normalized_delivery_errors"] == 5
+        assert manager._last_successful_delivery_at.get(group) == before
+        metrics = snapshot["consumer_callback_metrics"]["consumer"]["normalized"]
+        assert metrics["lane_fenced_rejections"] == 5
+        assert metrics["errors"] == metrics["successes"] == 0
+        assert not [e for e in events if e.get("context", {}).get("event") == "normalized_delivery"]
+    finally:
+        manager.close()
+
+
+def test_async_callback_preserves_actual_sdk_ingress_clocks_after_queue_delay():
+    registry = InstrumentRegistry()
+    item = descriptor("queued-ingress-clock", "NSE", "EQ")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket,
+                                     async_callback_dispatch=True)
+    manager._recovery_interval_seconds = 60.0
+    entered, release, delivered = Event(), Event(), Event()
+    received = []
+    group = SocketGroup(1, 0)
+
+    def raw_callback(payload):
+        if payload["ltp"] == 10000:
+            entered.set()
+            assert release.wait(2.0)
+
+    def normalized_callback(record):
+        received.append(record)
+        if len(received) == 2:
+            delivered.set()
+
+    manager.register_callback("scanner", raw_callback)
+    manager.register_normalized_callback("scanner", normalized_callback)
+    try:
+        manager.subscribe("scanner", [item.key])
+        socket = manager._sockets[group]
+        generation = manager._socket_generation[group]
+        first = {"token": item.key.token, "exchange_type": 1, "ltp": 10000,
+                 "timestamp_ns": "1792386001000000000"}
+        second = {**first, "ltp": 10100, "timestamp_ns": "1792386002000000000"}
+        manager._dispatch_transport_data(group, socket, first, generation)
+        assert entered.wait(1.0)
+        start_mono, start_wall = time.monotonic_ns(), time.time_ns()
+        manager._dispatch_transport_data(group, socket, second, generation)
+        end_mono, end_wall = time.monotonic_ns(), time.time_ns()
+        assert len(received) == 0
+        release.set()
+        assert delivered.wait(2.0)
+        assert [record.ltp for record in received] == [100.0, 101.0]
+        assert start_mono <= received[1].received_at_monotonic_ns <= end_mono
+        assert start_wall <= received[1].received_at_wall_ns <= end_wall
+        assert received[1].timestamp_ns == 1792386002000000000
+        assert received[1].provider_session_id.endswith(f":1:0:{generation}")
+    finally:
+        release.set()
+        manager.close()
+
+
+
+def test_shared_owner_journals_delayed_advancing_sequence_without_regressing_latest(tmp_path):
+    from app.market_data.common_strategy_feed import SharedIndexOnlyWebSocketManager
+    from app.market_data.shared_index_event_transport import SharedIndexEventTransport, TransportAdmission
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+    from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+    from app.market_data.shared_cache import get_shared_market_data_cache
+
+    registry = InstrumentRegistry()
+    item = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "delayed-source-481"),
+        symbol="NIFTY-FUT", instrument_type="future", exchange="NFO", segment="NFO",
+        underlying="NIFTY", expiry="2026-12-29",
+    )
+    registry.register(item)
+    manager = SharedIndexOnlyWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._recovery_interval_seconds = 60.0
+    journal = SharedIndexObservationJournal(str(tmp_path / "delayed.sqlite3"),
+                                             spool_path=str(tmp_path / "delayed.spool"))
+    state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+    transport = SharedIndexEventTransport(lambda event: state.begin_record(event.record), keyed_dispatch=True)
+    cache = get_shared_market_data_cache()
+    cache.delete(item.key.value)
+    outcomes = []
+    consumer = "shared-index-market-data:futures"
+
+    def sink(record):
+        outcome = transport.enqueue_result(record)
+        outcomes.append(outcome)
+        if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
+            return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+        if outcome is not TransportAdmission.ACCEPTED:
+            raise RuntimeError("sequence or lane rejected")
+
+    manager.register_normalized_callback(consumer, sink)
+    journal.start()
+    transport.start()
+    try:
+        manager.subscribe(consumer, [item.key], mode=3)
+        group = next(group for group, tokens in manager._socket_tokens.items() if (2, item.key.token) in tokens)
+        generation = manager._socket_generation[group]
+        newer = {"token": item.key.token, "exchange_type": 2, "ltp": 12000,
+                 "timestamp_ns": "1792386002000000000", "sequence_number": 10}
+        delayed = {**newer, "ltp": 11000, "timestamp_ns": "1792386001000000000",
+                   "sequence_number": 11}
+        manager._on_data(group, newer, generation)
+        manager._on_data(group, delayed, generation)
+        manager._on_data(group, delayed.copy(), generation)
+        manager._on_data(group, {**delayed, "sequence_number": 9}, generation)
+        assert outcomes == [TransportAdmission.ACCEPTED, TransportAdmission.ACCEPTED,
+                            TransportAdmission.EXACT_DUPLICATE_REJECTED, TransportAdmission.REJECTED]
+        deadline = time.monotonic() + 3
+        while journal.recorder_snapshot()["sqlite_committed"] != 2 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert journal.recorder_snapshot()["sqlite_committed"] == 2
+        assert state.snapshot()["delayed_ticks_processed"] == 1
+        assert state.latest(item.key.value).timestamp_ns == 1792386002000000000
+        assert cache.get(item.key.value)["timestamp_ns"] == 1792386002000000000
+        assert manager._last_tick["timestamp_ns"] == 1792386002000000000
+        rows = journal.replay_arrivals_page(instrument=item.key.value, after_sequence=0)["events"]
+        assert [row.timestamp_ns for row in rows] == [1792386002000000000, 1792386001000000000]
+        assert manager.snapshot()["normalized_delayed_source_records"] == 3
+        assert transport.snapshot()["lanes"]["futures"]["provider_sequence_out_of_order_rejected"] == 1
+    finally:
+        manager.close()
+        transport.stop(timeout=2.0)
+        journal.close()
+        cache.delete(item.key.value)
