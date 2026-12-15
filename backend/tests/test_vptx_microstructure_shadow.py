@@ -7,7 +7,7 @@ from app.scanner.vptx_microstructure_shadow import (
 
 
 def row(price, side=1):
-    return {"price":price,"bid":price-.05,"ask":price+.05,
+    return {"price":price,"bid":price-.025,"ask":price+.025,
             "bid_qty":150 if side==1 else 50,"ask_qty":50 if side==1 else 150}
 
 

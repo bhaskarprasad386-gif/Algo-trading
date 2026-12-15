@@ -53,22 +53,49 @@ def main():
     rep.add_argument("corpus", type=Path)
     rep.add_argument("--sha256", required=True)
     rep.add_argument("--source-kind", choices=["synthetic", "captured_accepted_mailbox"], required=True)
+    rep.add_argument("--advanced-entry", action="store_true", help="optional live direct policy parity, without daily context")
     rep.add_argument("--shadow", action="store_true", help="offline first-touch and early-alert timing study")
     rep.add_argument("--horizons", nargs="+", type=int, default=None,
                      help="shadow observation-count horizons (default: 16 32 64; no live expiry)")
+    rep.add_argument("--daily-context", type=Path, help="detached prior-session OHLC JSON for one replay session")
+    outcome = subs.add_parser("outcomes", help="detached baseline-off versus advanced-on actual entry outcome replay")
+    outcome.add_argument("corpus", type=Path)
+    outcome.add_argument("--sha256", required=True)
+    outcome.add_argument("--source-kind", choices=["synthetic", "captured_accepted_mailbox"], required=True)
+    outcome.add_argument("--research-policy", choices=["rsi60_quality", "sparse_calibration", "adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", "quote_anticipation", "spot_led_transfer", "adaptive_corridor", "structural_retest", "combined_reversal"],
+                         help="compare detached alternative with baseline; RSI quality enables advanced direct in both; other policies disable it")
+    outcome.add_argument("--compare-futures-intelligence", action="store_true", help="isolate futures intelligence off versus on; advanced entry off in both")
     args = parser.parse_args()
+    if args.command == "replay" and args.advanced_entry and args.shadow:
+        parser.error("--advanced-entry and --shadow are separate replay modes")
     if args.command == "replay" and args.horizons is not None and not args.shadow:
         parser.error("--horizons requires --shadow")
+    if args.command == "replay" and args.daily_context is not None and not args.shadow:
+        parser.error("--daily-context requires --shadow")
     try:
         if args.command == "capture":
             report = capture(args.source, args.destination, frames=args.frames, interval=args.interval)
+        elif args.command == "outcomes":
+            from app.scanner.vptx_actual_outcomes import replay_outcomes
+            report = replay_outcomes(args.corpus,args.sha256,args.source_kind, research_policy=args.research_policy,
+                                     compare_futures_intelligence=args.compare_futures_intelligence)
         else:
             horizons = None
             if args.shadow:
                 from app.scanner.vptx_shadow import DEFAULT_HORIZONS
                 horizons = args.horizons if args.horizons is not None else DEFAULT_HORIZONS
+            daily = None
+            if args.daily_context is not None:
+                from app.scanner.vptx_daily_context import MAX_CACHE_BYTES
+                with args.daily_context.open("rb") as stream:
+                    raw = stream.read(MAX_CACHE_BYTES+1)
+                if len(raw)>MAX_CACHE_BYTES:
+                    raise ValueError("daily context exceeds size limit")
+                daily = json.loads(raw)
+                if not isinstance(daily,dict):
+                    raise ValueError("invalid daily context")
             report = replay(args.corpus, expected_sha256=args.sha256, source_kind=args.source_kind,
-                            shadow_horizons=horizons)
+                            shadow_horizons=horizons, daily_snapshot=daily, advanced_entry=args.advanced_entry)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         print(f"VPT-X evidence failed: {exc}", file=sys.stderr)
         return 1

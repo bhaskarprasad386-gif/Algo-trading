@@ -60,7 +60,14 @@ def _reject_constant(value):
     raise ValueError(f"nonfinite JSON value {value}")
 
 
-def replay(path, *, expected_sha256, source_kind, shadow_horizons=None):
+def replay(path, *, expected_sha256, source_kind, shadow_horizons=None, daily_snapshot=None, advanced_entry=False):
+    if advanced_entry and shadow_horizons is not None:
+        raise ValueError("advanced live parity and legacy shadow research are separate replay modes")
+    if daily_snapshot is not None:
+        if shadow_horizons is None:
+            raise ValueError("daily context requires shadow replay")
+        from app.scanner.vptx_daily_context import validate, day
+        daily_snapshot = validate(daily_snapshot, day(daily_snapshot.get("for_session")))
     if source_kind not in {"synthetic", "captured_accepted_mailbox"}:
         raise ValueError("declare corpus source kind")
     path = Path(path)
@@ -69,12 +76,12 @@ def replay(path, *, expected_sha256, source_kind, shadow_horizons=None):
     if len(expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in expected_sha256.lower()):
         raise ValueError("expected SHA-256 required")
     if shadow_horizons is None:
-        incremental = LiveScanner()
+        incremental = LiveScanner(advanced_entry=advanced_entry)
     else:
         # Only the explicit offline research path imports the observer.
         from app.scanner.vptx_shadow import ShadowScanner
-        incremental = ShadowScanner(shadow_horizons)
-    scanners = (incremental, LiveScanner(reference=True))
+        incremental = ShadowScanner(shadow_horizons, daily_snapshot=daily_snapshot)
+    scanners = (incremental, LiveScanner(reference=True, advanced_entry=advanced_entry))
     durations = [0.0, 0.0]
     counts = Counter()
     cursor = 0
@@ -121,7 +128,8 @@ def replay(path, *, expected_sha256, source_kind, shadow_horizons=None):
                    ("missed", "unresolved", "calculation_failed", "partial_price", "identity_fenced"))
                    for lane in lanes) and notification_gaps == 0
     result = {"source_kind": source_kind, "sha256": digest.hexdigest(), "frames": frames,
-            "semantic_parity": True, "observed_arrival_coverage_complete": complete, "observations": dict(scanner.observations),
+            "semantic_parity": True, "advanced_entry_enabled": advanced_entry,
+            "advanced_daily_context_replayed": False, "observed_arrival_coverage_complete": complete, "observations": dict(scanner.observations),
             "evaluations": dict(scanner.evaluations), "arrival_coverage": coverage,
             "notification_ring_gaps": notification_gaps,
             "transitions": [{"underlying": s, "direction": d, "pattern": p, "status": st, "count": n}
@@ -131,6 +139,11 @@ def replay(path, *, expected_sha256, source_kind, shadow_horizons=None):
             "external_notifications_sent": False}
     if shadow_horizons is not None:
         result["shadow"] = incremental.study.report()
+        result["shadow"]["daily_context"] = {"provided": daily_snapshot is not None,
+            "for_session": daily_snapshot["for_session"] if daily_snapshot else None,
+            "previous_session": daily_snapshot["previous_session"] if daily_snapshot else None,
+            "availability_independently_verified": False,
+            "timing": "prior completed frame only", "entry_policy_changed": False}
         studied = sum(c["alerts"].get("ARMED", 0)+c["alerts"].get("TRIGGERED", 0)
                       for c in result["shadow"]["cohorts"])
         emitted = scanner.notification_sequence

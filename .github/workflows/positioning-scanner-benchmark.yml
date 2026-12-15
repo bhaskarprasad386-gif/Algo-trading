@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'backend/app/scanner/short_covering_long_unwinding/**'
+      - 'backend/app/scanner/common_futures_*.py'
       - 'backend/benchmarks/positioning_burst.py'
       - 'backend/tests/test_positioning*.py'
       - '.github/workflows/positioning-scanner-benchmark.yml'
@@ -47,6 +48,10 @@ jobs:
               cat "$output/$variant-$round.jsonl"
             done
           done
+      - name: Measure futures-intelligence enabled burst and soak
+        run: |
+          set -euo pipefail
+          python benchmarks/positioning_burst.py --soak-cycles 100 --futures-intelligence | tee benchmark-results/candidate-futures-enabled.jsonl
       - uses: actions/upload-artifact@v4
         with:
           name: positioning-paired-performance-evidence
