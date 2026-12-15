@@ -86,9 +86,9 @@ class _SerializedJournalRepository:
         with self._lock:
             return self.repository.write_observations_if_identity_absent_batch(observations)
 
-    def checkpoint(self, *, mode: str = "PASSIVE"):
+    def checkpoint(self, *, mode: str = "PASSIVE", opened_only: bool = False):
         with self._lock:
-            return self.repository.checkpoint(mode=mode)
+            return self.repository.checkpoint(mode=mode, opened_only=opened_only)
 
     def stats(self):
         # Repository counters have their own short lock and perform no disk I/O.
@@ -296,6 +296,7 @@ class SharedIndexObservationJournal:
         self._consumer_checkpoint_lock = Lock()
         self._consumer_checkpoint_metrics = {
             "loads": 0, "saves": 0, "errors": 0,
+            "save_writes": 0, "save_noops": 0,
             "lock_wait_total_ns": 0, "lock_wait_max_ns": 0,
             "operation_total_ns": 0, "operation_max_ns": 0,
         }
@@ -462,6 +463,25 @@ class SharedIndexObservationJournal:
                 request["received_at_ns"],
             ))
 
+        # Resolve the exact existing IST shard rule once per source timestamp
+        # outside the process-shared sequence lock. Reuse it for pre-write
+        # inventory checks and post-commit manifest publication. Never cache
+        # filesystem identities or proof floors across commits.
+        source_days = ()
+        shard_paths = {}
+        if self._external_replay_enabled and self._write_mode == "spooled":
+            day_by_stamp = {}
+            days = []
+            for record, *_ in prepared:
+                stamp = record.timestamp_ns
+                if stamp not in day_by_stamp:
+                    day_by_stamp[stamp] = _record_date(stamp)
+                day = day_by_stamp[stamp]
+                days.append(day)
+                if day not in shard_paths:
+                    shard_paths[day] = shard_path(self._journal_base, day)
+            source_days = tuple(days)
+
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
             nonlocal shard_write_seconds
             observations = []
@@ -487,7 +507,7 @@ class SharedIndexObservationJournal:
                 ))
             write_started = perf_counter()
             try:
-                self._register_external_shard_intents(prepared)
+                self._register_external_shard_intents(shard_paths)
                 results = self._serialized_repository.write_observations_if_identity_absent_batch(
                     observations
                 )
@@ -513,7 +533,7 @@ class SharedIndexObservationJournal:
                 default=0,
             )
             if committed:
-                self._record_external_commit(requests, prepared, results)
+                self._record_external_commit(requests, source_days, shard_paths, results)
                 self._notify_committed(committed)
             return results
         except Exception:
@@ -963,23 +983,43 @@ class SharedIndexObservationJournal:
         with self._consumer_checkpoint_lock:
             lock_acquired_ns = monotonic_ns()
             try:
-                self._consumer_checkpoint_db.execute(
-                    """
-                    INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(consumer_name) DO UPDATE SET
-                        sequence=excluded.sequence,
-                        updated_at_ns=excluded.updated_at_ns
-                    WHERE excluded.sequence >= shared_index_consumer_checkpoints.sequence
-                    """,
-                    (key, sequence, time_ns()),
-                )
-                self._consumer_checkpoint_db.commit()
+                # An equal or older cursor is already durably covered. Use
+                # a real database read (not a process-local cache) so another
+                # writer's committed checkpoint is visible. No write transaction
+                # or timestamp churn is necessary for this idempotent retry.
                 row = self._consumer_checkpoint_db.execute(
                     "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
                     (key,),
                 ).fetchone()
+                if row is not None and int(row[0]) >= sequence:
+                    self._consumer_checkpoint_metrics["save_noops"] += 1
+                else:
+                    # Another process may advance after the SELECT. The SQL
+                    # predicate, not the Python read, is the monotonic fence.
+                    cursor = self._consumer_checkpoint_db.execute(
+                        """
+                        INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(consumer_name) DO UPDATE SET
+                            sequence=excluded.sequence,
+                            updated_at_ns=excluded.updated_at_ns
+                        WHERE excluded.sequence > shared_index_consumer_checkpoints.sequence
+                        """,
+                        (key, sequence, time_ns()),
+                    )
+                    changed = bool(cursor.rowcount)
+                    self._consumer_checkpoint_db.commit()
+                    self._consumer_checkpoint_metrics[
+                        "save_writes" if changed else "save_noops"
+                    ] += 1
+                    row = self._consumer_checkpoint_db.execute(
+                        "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                        (key,),
+                    ).fetchone()
             except Exception:
+                # A failed commit must not leave a pending write transaction
+                # for a later read-only retry to mistake for durable state.
+                self._consumer_checkpoint_db.rollback()
                 self._record_checkpoint_operation_locked(
                     "saves", lock_acquired_ns - wait_started_ns,
                     monotonic_ns() - lock_acquired_ns, failed=True,
@@ -1018,7 +1058,7 @@ class SharedIndexObservationJournal:
             self._external_roster_valid = False
             self._external_manifest_failed = True
 
-    def _register_external_shard_intents(self, prepared) -> None:
+    def _register_external_shard_intents(self, shard_paths) -> None:
         if self._external_roster_storage_fault:
             raise ReplayRosterError("a runtime shard replacement requires owner restart")
         if not self._external_roster_valid or self._write_mode != "spooled":
@@ -1027,8 +1067,7 @@ class SharedIndexObservationJournal:
         # Known shards need only a stat per distinct day; new days get a single
         # FULL-sync inventory transaction before the first event transaction.
         additions = {}
-        for day in {_record_date(item[0].timestamp_ns) for item in prepared}:
-            shard = shard_path(self._journal_base, day)
+        for day, shard in shard_paths.items():
             known = self._external_roster.get(shard.name)
             if known is not None:
                 try:
@@ -1064,7 +1103,7 @@ class SharedIndexObservationJournal:
             with self._commit_notification_lock:
                 self._external_roster.update(additions)
 
-    def _record_external_commit(self, requests, prepared, results) -> None:
+    def _record_external_commit(self, requests, source_days, shard_paths, results) -> None:
         # Spool batches can span source dates (including delayed observations).
         # Publish only when all contiguous shard runs committed successfully.
         # A metadata error fences external replay, never durable admission.
@@ -1075,13 +1114,14 @@ class SharedIndexObservationJournal:
             # One batch usually contains many observations from the same
             # shard; formatting a Path for every tick wastes feeder CPU.
             maxima = {}
-            for request, item, inserted in zip(requests, prepared, results):
+            if len(source_days) != len(requests):
+                raise ValueError("missing batch shard routing")
+            for request, day, inserted in zip(requests, source_days, results):
                 if inserted:
-                    day = _record_date(item[0].timestamp_ns)
                     maxima[day] = max(maxima.get(day, 0), request["journal_sequence"])
             updates = {}
             for day, sequence in maxima.items():
-                shard = shard_path(self._journal_base, day)
+                shard = shard_paths[day]
                 info = shard.stat()
                 floor = self.repository.catalog.shared_replay_proof_floor(shard)
                 if floor is None or floor >= sequence:
@@ -1299,7 +1339,7 @@ class SharedIndexObservationJournal:
             remaining("arrival sequence ledger close")
             self._sequence_coordinator.close()
             remaining("journal checkpoint")
-            self._serialized_repository.checkpoint(mode="PASSIVE")
+            self._serialized_repository.checkpoint(mode="PASSIVE", opened_only=True)
             remaining("journal repository close")
             self._serialized_repository.close()
             with self._consumer_checkpoint_lock:

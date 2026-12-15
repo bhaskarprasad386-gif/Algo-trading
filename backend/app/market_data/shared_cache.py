@@ -15,6 +15,7 @@ import time
 from typing import Any, Protocol
 
 from app.core.config import settings
+from .contracts import MarketDataRecord
 
 
 _IMMUTABLE_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
@@ -58,9 +59,20 @@ class BoundedMarketDataCache:
         self._entries: OrderedDict[str, CacheEntry] = OrderedDict()
         self._evictions = 0
         self._expired = 0
+        # Conservative lower bound, not an LRU ordering assumption.
+        self._next_expiry = float("inf")
 
     def _purge_expired_locked(self, now: float) -> None:
-        expired = [key for key, entry in self._entries.items() if entry.expires_at_monotonic <= now]
+        if now < self._next_expiry:
+            return
+        expired = []
+        next_expiry = float("inf")
+        for key, entry in self._entries.items():
+            if entry.expires_at_monotonic <= now:
+                expired.append(key)
+            elif entry.expires_at_monotonic < next_expiry:
+                next_expiry = entry.expires_at_monotonic
+        self._next_expiry = next_expiry
         for key in expired:
             self._entries.pop(key, None)
         self._expired += len(expired)
@@ -85,6 +97,7 @@ class BoundedMarketDataCache:
                 return
             self._entries.pop(key, None)
             self._entries[key] = entry
+            self._next_expiry = min(self._next_expiry, entry.expires_at_monotonic)
             while len(self._entries) > self.max_entries:
                 self._entries.popitem(last=False)
                 self._evictions += 1
@@ -103,7 +116,9 @@ class BoundedMarketDataCache:
                 self._expired += 1
                 return None
             self._entries.move_to_end(key)
-            return _copy_cache_value(entry.value)
+        # Entries are replaced, never mutated; copying this captured entry
+        # outside the lock keeps a slow reader from blocking publishers.
+        return _copy_cache_value(entry.value)
 
     def delete(self, key: str) -> bool:
         with self._lock:
@@ -112,6 +127,7 @@ class BoundedMarketDataCache:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._next_expiry = float("inf")
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -144,7 +160,7 @@ def put_market_data_record(record: Any, cache: MarketDataCache | None = None) ->
     if instrument is None:
         raise TypeError("record must expose an instrument")
     key = cache_key_for_instrument(instrument)
-    payload = record.as_dict()
+    payload = record.as_dict(include_payload=False) if type(record) is MarketDataRecord else record.as_dict()
     if not isinstance(payload, dict):
         raise TypeError("record.as_dict() must return a dict")
     # Raw provider payload is diagnostic-only; keep the normalized fields.
