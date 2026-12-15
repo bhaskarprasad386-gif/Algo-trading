@@ -50,7 +50,8 @@ def status():
     with _lock:
         _cleanup(_now_ms())
         count = len(_history)
-    return {"scanner": "VPT-X", "status": "ISOLATED", "underlyings": sorted(SUPPORTED_UNDERLYINGS),
+    from app.scanner.common_daily_context import optional_status_context
+    return {**optional_status_context(), "scanner": "VPT-X", "status": "ISOLATED", "underlyings": sorted(SUPPORTED_UNDERLYINGS),
             "patterns": ["SWING_EXHAUSTION", "COMPRESSION_REVERSAL", "V_REVERSAL"],
             "directions": ["BUY", "SELL"], "signal_count": count,
             "feed_connected": False, "scanner_active": False,
@@ -115,7 +116,10 @@ def evaluate(payload: SnapshotRequest):
             _history.move_to_end(key)
             candidates.append({k: v for k, v in item.items() if not k.startswith("_")})
         _cleanup(now)
-    return {**result, "candidates": candidates}
+    # Manual ticks are not authenticated index spot. Attach only static
+    # reference levels; do not compare an unverified futures/manual price.
+    from app.scanner.common_daily_context import optional_status_context
+    return {**result, **optional_status_context(now), "candidates": candidates}
 
 @router.get("/signals")
 def signals(underlying: str | None = None, limit: int = 100):
@@ -190,10 +194,14 @@ def live():
             raise ValueError("notification worker unavailable")
         result["telegram"] = {"status": status, "configured": delivery.get("configured") is True,
                               "stream_attached": delivery.get("stream_attached") is True,
-                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts")
+                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts","suppressed_prearm","cancelled_prearm")
                                  if type(delivery.get(k)) is int and delivery[k] >= 0}}
+        if delivery.get("alert_policy") == "EARLY_ENTRY_ONLY":
+            result["telegram"]["alert_policy"] = "EARLY_ENTRY_ONLY"
     except (OSError, ValueError, TypeError):
         result["telegram"] = {"status": "UNAVAILABLE", "configured": False}
+    from app.scanner.common_daily_context import optional_status_context
+    result.update(optional_status_context(now))
     worker_ok = fresh(result, now)
     source_ok = fresh({"published_at_ms": result.get("source_published_at_ms")}, now)
     return {**result, "served_at_ms": now, "runner_status": "AUTO ON" if worker_ok and source_ok else "CHECK HEARTBEAT",

@@ -976,6 +976,40 @@ export default function IVSkewFlipPage() {
         return <Metric key={stream} label={`${stream.replace("_"," ")} · opening notice`} value={status} sub={!snapshotFresh?"Runtime status unavailable":`${String(notice.session_date??"—")} • ${String(readiness[stream]??"WAITING").replaceAll("_"," ")}${delivery?.last_error?` • ${String(delivery.last_error)}`:""}`}/>;
       })}</div>
       <p className="text-xs theme-muted">One readiness notice per index per NSE trading session, after actual spot, exact option roster and native IV coverage are verified. Readiness is not a trade entry. Telegram trade alerts keep priority.</p>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">{(["NIFTY","BANKNIFTY"] as const).map(symbol=>{
+        const live=symbol==="NIFTY"?earlyAlertLive:bankEarlyAlertLive;
+        const warning=live?.pressure_warning as Row|null|undefined;
+        const visible=snapshotFresh&&marketSessionLabel!=="CLOSED"&&["PRE_MOVE","CONTINUATION"].includes(String(warning?.state));
+        const diagnostics=live?.evaluation_diagnostics as Row|undefined;
+        const calibration=diagnostics?.volatility_calibration as Row|undefined;
+        const structure=diagnostics?.market_structure as Row|undefined;
+        const opening=structure?.opening_range as Row|null|undefined;
+        const regime=structure?.regime as Row|null|undefined;
+        const support=structure?.support as Row|null|undefined;
+        const resistance=structure?.resistance as Row|null|undefined;
+        const failedBreakout=structure?.failed_breakout as Row|null|undefined;
+        const directional=diagnostics?.directional_context as Record<string,Row>|undefined;
+        return <div key={symbol} className="rounded-lg border border-slate-400/30 p-2 text-xs">
+          <b className="theme-text">{symbol} • Option pressure</b>
+          {visible&&warning?<><p className="mt-1 font-bold text-amber-700 dark:text-amber-300">{warning.state==="CONTINUATION"?"CONTINUATION • NO NEW ENTRY":warning.reason==="OI_MISSING"?"PRE MOVE • OI MISSING":"PRE MOVE • OI PENDING"} • {String(warning.direction)}</p>
+            <p className="mt-1 theme-muted">{fmt(warning.strike,0)} {String(warning.option_type)} · IV {fmt(warning.iv_change_points)} · Volume {fmt(warning.volume_ratio)}× · {fmt(warning.qualified_strikes,0)} strikes</p>
+            <p className="theme-muted">Observation {sampleTime(warning.source_timestamp_ns)} • Watch only, no entry or Telegram trade alert.</p></>:<p className="mt-1 theme-muted">{!snapshotFresh?"Status unavailable":marketSessionLabel==="CLOSED"?"Market closed":String(diagnostics?.reason??"No qualified pressure or continuation")}</p>}
+          {snapshotFresh&&marketSessionLabel!=="CLOSED"&&structure&&<div className="mt-2 border-t theme-border pt-2 theme-muted">
+            <b>Market structure • advisory</b>
+            <p>Opening high / low: {fmt(opening?.high)} / {fmt(opening?.low)} · {String(opening?.zone??"UNAVAILABLE")}</p>
+            <p>Regime: {String(regime?.label??"UNAVAILABLE")} · Efficiency {fmt(regime?.efficiency)}</p>
+            <p>Observed support {fmt(support?.price)} · Resistance {fmt(resistance?.price)}</p>
+            {failedBreakout&&<p className="font-bold text-amber-700 dark:text-amber-300">Failed breakout observation: {String(failedBreakout.side)}</p>}
+            {directional&&<p>Bullish: {String(directional.BULLISH?.label??"UNAVAILABLE").replaceAll("_"," ")} · Bearish: {String(directional.BEARISH?.label??"UNAVAILABLE").replaceAll("_"," ")}</p>}
+            <p>No entry veto • {String(structure.quality??"UNAVAILABLE")}</p>
+          </div>}
+          {snapshotFresh&&marketSessionLabel!=="CLOSED"&&calibration&&<div className="mt-2 border-t theme-border pt-2 theme-muted">
+            <b>Volatility calibration • research only</b>
+            <p>{calibration.status==="READY"?`Range ${fmt(calibration.current_range)} / live ${fmt(calibration.fixed_limit)} / shadow ${fmt(calibration.shadow_limit)} pts`:String(calibration.status??"WARMING")}</p>
+            {calibration.status==="READY"&&<p>Live range: {calibration.fixed_pass===true?"PASS":"FAIL"} · Shadow range: {calibration.shadow_pass===true?"PASS":"FAIL"} · No authorization change</p>}
+          </div>}
+        </div>;
+      })}</div>
       {snapshotFresh&&n(runtime?.telegram_delivery?.provider_pause_until_ns)!==null&&Number(runtime?.telegram_delivery?.provider_pause_until_ns)/1e6>sessionClock&&<p className="rounded-lg border border-amber-500/40 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">Telegram rate limit — queued messages paused until {sampleTime(runtime?.telegram_delivery?.provider_pause_until_ns)}. No new attempts consumed during pause.</p>}
       <div className="grid grid-cols-2 gap-2">{["NIFTY","BANKNIFTY"].map(symbol=><Metric key={symbol} label={`${symbol} Telegram`} value={!snapshotFresh?"UNKNOWN":telegramConfigured?runtime?.telegram_delivery?.worker_alive===true?"AUTO / "+String(((runtime.telegram_delivery.by_underlying??{}) as Record<string,Row>)[symbol]?.status??"READY"):"WORKER UNKNOWN":"CONFIG REQUIRED"} sub={`Last recorded delivery: ${earlyAlerts.find(row=>(row.underlying??"NIFTY")===symbol)?.delivery_status??"No saved alert"}`}/>)}</div>
       <div className="overflow-x-auto"><table className="w-full min-w-[880px] text-left text-xs">
