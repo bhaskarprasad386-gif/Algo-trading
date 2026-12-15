@@ -4,6 +4,7 @@ from .early_impulse_option_breadth import WINDOWS, option_breadth
 from .early_impulse_option_record import option_row
 from .early_impulse_provider_session import ProviderSessionFence, SessionDecision
 from .early_impulse_structure import source_day
+from .early_impulse_option_release_tracker import OptionReleaseTracker, NS
 
 def select_breadth_descriptors(active, pair, underlying):
     """Keep only complete, unambiguous active pairs in the selected ATM family."""
@@ -38,9 +39,13 @@ class BreadthShadow:
         self.rejected=0
         self.resets=0
         self.exhausted=False
+        self.tracker=OptionReleaseTracker(underlying)
+        self.last_sample_ns=0
 
     def reset(self, generation, floor_ns):
         self.rows.clear()
+        self.tracker.reset()
+        self.last_sample_ns=0
         self.floor_ns=max(self.floor_ns,floor_ns)
         self.generation=generation
         self.resets+=1
@@ -55,6 +60,7 @@ class BreadthShadow:
         if decision is SessionDecision.EXHAUSTED:
             self.exhausted=True
             self.rows.clear()
+            self.tracker.reset()
             return
         if decision is SessionDecision.REJECT:
             self.rejected+=1
@@ -69,6 +75,18 @@ class BreadthShadow:
             return
         self.rows[key]=option_row(record,self.rows.get(key,{}),
                                   epoch=self.epoch,generation=self.generation)
+        source=record.exchange_timestamp_ns
+        if (type(source) is int and 0<source<10**19
+                and received-self.last_sample_ns>=NS):
+            self.last_sample_ns=received
+            report=option_breadth(tuple(self.rows.values()),underlying=self.underlying,
+                                  atm=self.atm,expiry=self.expiry,session=source_day(source),
+                                  epoch=self.epoch,generation=self.generation)
+            self.tracker.observe_breadth(report,received)
+
+    def observe_future(self,record):
+        if not self.exhausted:
+            self.tracker.observe_future(record)
 
     def snapshot(self, wall_ns):
         result=option_breadth(tuple(self.rows.values()),underlying=self.underlying,
@@ -77,4 +95,4 @@ class BreadthShadow:
         return {**result,"live_alert_authority":False,
                 "selected_contracts":len(self.identities),"cached_contracts":len(self.rows),
                 "provider_fence_exhausted":self.exhausted,"rejected":self.rejected,
-                "resets":self.resets}
+                "resets":self.resets,"release_tracking":self.tracker.snapshot()}
