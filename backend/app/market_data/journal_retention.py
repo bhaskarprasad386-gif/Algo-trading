@@ -33,8 +33,31 @@ def identity(path):
     return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
 
+def now_ist():
+    return dt.datetime.now(IST)
+
+
+def morning_enabled():
+    return os.getenv("ALGO_JOURNAL_RETENTION") == "audit" and os.getenv("ALGO_RETENTION_0815") == "1"
+
+
+def session_day(now):
+    excluded = set(os.getenv("ALGO_RETENTION_CLOSED_DATES", "2026-12-25").split(","))
+    return now.weekday() < 5 and now.date().isoformat() not in excluded
+
+
 def window():
-    require(16 <= dt.datetime.now(IST).hour < 22, "outside evening")
+    now = now_ist()
+    if morning_enabled():
+        require(session_day(now) and (6,45) <= (now.hour,now.minute) <= (8,15), "outside pre-open")
+    else:
+        require(16 <= now.hour < 22, "outside evening")
+
+
+def deletion_slot(day):
+    now = now_ist()
+    require(morning_enabled() and session_day(now) and now.date() == day and
+            (now.hour,now.minute) == (8,15), "missed 08:15 IST")
 
 
 @contextmanager
@@ -56,10 +79,15 @@ def owner(journal):
 
 
 def prepare(path):
+    budget = 3600
+    if morning_enabled():
+        now = now_ist()
+        budget = min(budget, int((now.replace(hour=8, minute=14, second=0, microsecond=0)-now).total_seconds()))
+        require(budget > 0, "preparation cutoff")
     result = subprocess.run(
-        ["/usr/bin/nice", "-n", "15", sys.executable, "-I", str(HELPER), path.name],
+        ["/usr/bin/nice", "-n", "15", sys.executable, "-I", str(HELPER), path.name, *(["--morning"] if morning_enabled() else [])],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True,
-        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=3600,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=budget,
     )
     return json.loads(result.stdout)
 
@@ -91,7 +119,11 @@ def process(journal, path, db, mode):
                    (proof["key"], path.name, json.dumps(proof, sort_keys=True), status))
     if mode != "retire":
         LOG.warning("RETENTION_AUDIT_VERIFIED %s rows=%d", path.name, proof["rows"])
-        return
+        return proof
+    finalize(journal, path, db, proof, stamp)
+
+
+def finalize(journal, path, db, proof, stamp, day=None):
     # An interruption leaves PREPARED and blocks further cleanup until reviewed.
     with owner(journal) as catalog:
         with catalog._catalog_lock:
@@ -102,6 +134,10 @@ def process(journal, path, db, mode):
                 verify_controls(journal, proof)
                 require(identity(path) == stamp, "late write")
                 window()
+                if day is not None:
+                    deletion_slot(day)
+                else:
+                    require(not morning_enabled(), "scheduled deletion only")
                 path.unlink()
                 catalog._instrument_cache.clear()
                 catalog._instrument_shard_cache.clear()
@@ -131,6 +167,63 @@ def run(journal, mode):
                 process(journal, path, db, mode)
 
 
+def candidates(journal, day):
+    # Always protect the newest completed session, even if a pre-open file exists.
+    limit = day.strftime("shared_index_observations_%Y_%m_%d.sqlite3")
+    return sorted(p for p in journal.repository.catalog.shard_paths() if p.name < limit)[:-1]
+
+
+def morning_cycle(journal, day):
+    stop = journal._retention_stop
+    target = dt.datetime.combine(day, dt.time(8,15), IST)
+    ready = []
+    with (STATE / "worker.lock").open("a") as lock, closing(sqlite3.connect(STATE / "handoff.sqlite3")) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("CREATE TABLE IF NOT EXISTS handoff(remote TEXT PRIMARY KEY,name,proof,status)")
+        def acquire():
+            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require(not db.execute("SELECT 1 FROM handoff WHERE status='PREPARED'").fetchone(),
+                    "review interrupted handoff")
+        acquire()
+        for path in candidates(journal, day):
+            require(now_ist().date() == day and now_ist() < target, "missed preparation")
+            proof = process(journal,path,db,"audit")
+            ready.append((path,proof))
+        fcntl.flock(lock,fcntl.LOCK_UN)
+        LOG.warning("RETENTION_READY_0815 count=%d",len(ready))
+        if not ready or stop.wait(max(0,(target-now_ist()).total_seconds())):
+            return
+        deletion_slot(day)
+        acquire()
+        for path,proof in ready:
+            deletion_slot(day)
+            with owner(journal) as catalog:
+                require(path in candidates(journal,day) and path not in catalog._catalogs
+                        and identity(path)==proof["identity"], "candidate changed")
+            with db:
+                n=db.execute("UPDATE handoff SET status='PREPARED' WHERE remote=? AND name=? "
+                             "AND proof=? AND status='AUDIT'",
+                             (proof["key"],path.name,json.dumps(proof,sort_keys=True))).rowcount
+                require(n==1,"audit evidence changed")
+            finalize(journal,path,db,proof,proof["identity"],day)
+
+
+def morning_loop(journal):
+    stop=journal._retention_stop
+    LOG.warning("RETENTION_SCHEDULE_IST verify=06:45 delete=08:15")
+    last=None
+    while not stop.is_set():
+        now=now_ist()
+        if session_day(now) and last!=now.date() and (6,45)<=(now.hour,now.minute)<(8,14):
+            last=now.date()
+            try:
+                morning_cycle(journal,last)
+            except Exception:
+                LOG.exception("RETENTION_HELD")
+        else:
+            stop.wait(20)
+
+
 def start(journal, mode):
     if journal._journal_base != BASE / "shared_index_observations.sqlite3":
         LOG.warning("RETENTION_SKIPPED unexpected journal base")
@@ -148,4 +241,4 @@ def start(journal, mode):
                 run(journal, mode)
             except Exception:
                 LOG.exception("RETENTION_HELD")
-    Thread(target=loop, name="journal-retention", daemon=True).start()
+    Thread(target=morning_loop if morning_enabled() else loop, name="journal-retention", daemon=True).start()
