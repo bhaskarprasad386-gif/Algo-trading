@@ -4,6 +4,8 @@ import gzip
 import time
 import fcntl
 import hashlib
+import json
+import stat
 import os
 from pathlib import Path
 import re
@@ -19,6 +21,7 @@ BASE = Path('/opt/Algo-Trading/backend')
 STATE = Path('/var/lib/algo-drive-snapshot')
 CONFIG = '/var/lib/algo-drive-archive/rclone.conf'
 REMOTE = 'gdrive:AlgoTrading-Historical/online-snapshots-v1'
+PHYSICAL_REMOTE = 'gdrive:AlgoTrading-Historical/physical-snapshots-v1'
 IST = ZoneInfo('Asia/Kolkata')
 UNIT = 'algo-drive-snapshot'
 PROGRAM = Path('/usr/local/sbin/algo-drive-snapshot.py')
@@ -156,6 +159,157 @@ def snapshot(p,db,*,online=False,limited=False):
                        (p.name,stamp,sha,rows,key,dt.datetime.now(IST).isoformat()))
         print('POINT_IN_TIME_VERIFIED' if online else 'SNAPSHOT_READBACK_VERIFIED',p.name,rows,sha,flush=True)
 
+def physical_identity(p):
+    """Capture the physical DB and WAL identities; reject unsafe files/hot journals."""
+    stamps = {}
+    for suffix in ('', '-wal', '-journal'):
+        path = Path(str(p)+suffix)
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            if not suffix:
+                raise
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError('unsafe physical component')
+        if suffix == '-journal':
+            raise ValueError('rollback journal present')
+        stamps[suffix] = [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
+    return stamps
+
+
+def stream_command():
+    return ['/usr/bin/setpriv','--reuid=algo-archive','--regid=algo-archive','--clear-groups',
+            '/usr/bin/rclone','--config',CONFIG,'--retries','1','--timeout','90s',
+            '--buffer-size','4M','--streaming-upload-cutoff','8M','--drive-chunk-size','8M']
+
+
+def ensure_identity(p, expected):
+    if physical_identity(p) != expected:
+        raise ValueError('physical source changed')
+
+
+def stream_component(path,key,expected):
+    """Compress to the pipe, hash exact source bytes, and hash decompressed cloud bytes."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as src:
+        def check_fd():
+            st = os.fstat(src.fileno())
+            if [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns] != expected:
+                raise ValueError('component changed')
+        check_fd()
+        sha = hashlib.sha256()
+        total = 0
+        with subprocess.Popen(stream_command()+['rcat',key],stdin=subprocess.PIPE) as proc:
+            try:
+                with proc.stdin as pipe, gzip.GzipFile(fileobj=pipe,mode='wb',compresslevel=1,mtime=0) as out:
+                    while chunk := src.read(1024*1024):
+                        total += len(chunk)
+                        if total > expected[2]:
+                            raise ValueError('component grew')
+                        sha.update(chunk)
+                        out.write(chunk)
+                if proc.wait():
+                    raise RuntimeError('upload failed')
+            except BaseException:
+                proc.kill()
+                raise
+        check_fd()
+    if total != expected[2]:
+        raise ValueError('short source')
+    check = hashlib.sha256()
+    size = 0
+    with subprocess.Popen(stream_command()+['cat',key],stdout=subprocess.PIPE) as proc:
+        try:
+            with proc.stdout as pipe,gzip.GzipFile(fileobj=pipe) as data:
+                while chunk := data.read(1024*1024):
+                    size += len(chunk)
+                    if size > total:
+                        raise ValueError('oversized readback')
+                    check.update(chunk)
+            if proc.wait() or (size,check.hexdigest()) != (total,sha.hexdigest()):
+                raise ValueError('physical readback mismatch')
+        except BaseException:
+            proc.kill()
+            raise
+    return dict(bytes=total,sha256=sha.hexdigest(),remote=key)
+
+
+def readback_manifest(key, payload):
+    cmd = stream_command()
+    subprocess.run(cmd+['rcat',key,'--size',str(len(payload))],input=payload,check=True)
+    with subprocess.Popen(cmd+['cat',key],stdout=subprocess.PIPE) as proc:
+        try:
+            with proc.stdout as pipe:
+                actual=pipe.read(len(payload)+1)
+            if proc.wait() or actual != payload:
+                raise ValueError('manifest readback mismatch')
+        except BaseException:
+            proc.kill()
+            raise
+
+
+def create_physical_table(db):
+    db.execute('CREATE TABLE IF NOT EXISTS physical_copies(name,stamp,records,manifest,verified_at,PRIMARY KEY(name,stamp))')
+
+
+def physical_snapshot(p,db):
+    """Evening-only physical snapshot. No local full-size copy and no deletion.
+    
+    SQLite validates the source view, then unchanged physical DB/WAL bytes are
+    streamed independently. Any modification before verification invalidates the
+    receipt. The WAL (when present) must travel with the DB on restore.
+    """
+    if db.execute('SELECT 1 FROM copies WHERE name=? AND stamp=?',(p.name,signature(p))).fetchone():
+        print('PREVIOUSLY_VERIFIED',p.name,flush=True)
+        return
+    expected = physical_identity(p)
+    stamp = json.dumps(expected,sort_keys=True)
+    if db.execute('SELECT 1 FROM physical_copies WHERE name=? AND stamp=?',(p.name,stamp)).fetchone():
+        print('PHYSICAL_PREVIOUSLY_VERIFIED',p.name,flush=True)
+        return
+    if shutil.disk_usage(STATE).free < 512*1024**2:
+        raise OSError('insufficient evidence reserve')
+    # An immutable, WAL-free view avoids creating fresh sidecars during the
+    # check. It is accepted only if the source remains physically unchanged.
+    uri=p.as_uri()+'?mode=ro'
+    if not expected.get('-wal', [0,0,0])[2]:
+        uri+='&immutable=1'
+    with closing(sqlite3.connect(uri,uri=True,timeout=1)) as src:
+        src.execute('PRAGMA query_only=ON')
+        src.execute('PRAGMA trusted_schema=OFF')
+        src.execute('PRAGMA temp_store=MEMORY')
+        src.execute('PRAGMA cache_size=-8192')
+        src.execute('BEGIN')
+        if src.execute('PRAGMA quick_check(1)').fetchone()!=('ok',):
+            raise ValueError('integrity check failed')
+        rows=src.execute("SELECT count(*) FROM data_catalog WHERE source='shared-index-runner' AND timeframe='tick'").fetchone()[0]
+        if not rows:
+            raise ValueError('empty index journal')
+        src.rollback()
+    ensure_identity(p,expected)
+    root=f'{PHYSICAL_REMOTE}/{p.name}/{os.urandom(16).hex()}'
+    files={}
+    for suffix, identity in expected.items():
+        ensure_identity(p,expected)
+        if suffix == '-wal' and identity[2] == 0:
+            # A zero-length WAL conveys no recovery state.
+            continue
+        name=p.name+suffix
+        files[name]=stream_component(Path(str(p)+suffix),f'{root}/{name}.gz',identity)
+        ensure_identity(p,expected)
+    manifest=dict(format='sqlite-physical-v1',database=p.name,records=rows,files=files,
+                  source_quick_check='ok',captured_at=dt.datetime.now(IST).isoformat())
+    key=f'{root}/manifest.json'
+    payload=json.dumps(manifest,sort_keys=True).encode()
+    readback_manifest(key,payload)
+    ensure_identity(p,expected)
+    with db:
+        db.execute('INSERT INTO physical_copies VALUES(?,?,?,?,?)',
+                   (p.name,stamp,rows,key,dt.datetime.now(IST).isoformat()))
+    print('PHYSICAL_READBACK_VERIFIED',p.name,rows,key,flush=True)
+
+
 def report(paths,db):
     ledger=BASE/'shared_index_observations_arrival_sequence.sqlite3'
     version='unknown'
@@ -169,8 +323,14 @@ def report(paths,db):
     print('ROSTER_VERSION',version,'DELETION_DISABLED')
     for i,p in enumerate(paths):
         match=db.execute('SELECT records FROM copies WHERE name=? AND stamp=?',(p.name,signature(p))).fetchone()
+        try:
+            physical=db.execute('SELECT records FROM physical_copies WHERE name=? AND stamp=?',
+                                (p.name,json.dumps(physical_identity(p),sort_keys=True))).fetchone()
+        except (ValueError,OSError):
+            physical=None
         print('KEEP_LATEST' if i==0 else 'KEEP_PENDING_MIGRATION',p.name,
-              'stable_verified_rows='+str(match[0]) if match else 'no_stable_receipt')
+              'stable_verified_rows='+str(match[0]) if match else
+              'physical_verified_rows='+str(physical[0]) if physical else 'no_stable_receipt')
 
 def run(bootstrap=False):
     with (STATE/'worker.lock').open('a') as lock:
@@ -188,12 +348,16 @@ def batch(bootstrap):
     with closing(sqlite3.connect(STATE/'evidence.sqlite3')) as db:
         db.execute('PRAGMA synchronous=FULL')
         db.execute('CREATE TABLE IF NOT EXISTS copies(name,stamp,sha256,records,remote,verified_at,PRIMARY KEY(name,stamp))')
+        create_physical_table(db)
         for p in paths:
             try:
                 today='shared_index_observations_'+now.strftime('%Y_%m_%d')+'.sqlite3'
                 if bootstrap and p.name!=today and p.stat().st_size>512*1024**2:
                     raise ValueError('large prior shard deferred to evening')
-                snapshot(p,db,limited=bootstrap,online=bootstrap and p.name==today)
+                if bootstrap:
+                    snapshot(p,db,limited=True,online=p.name==today)
+                else:
+                    physical_snapshot(p,db)
             except Exception as exc:
                 print('UNVERIFIED',p.name,str(exc),flush=True)
                 failed = True
@@ -219,6 +383,31 @@ def bootstrap_install():
            'MemoryMax=384M','RuntimeMaxSec=15min','UMask=0077']
     subprocess.run(['systemd-run','--unit=algo-drive-first','--collect','--wait',
                     *['--property='+v for v in props],'/usr/bin/python3','-I',str(PROGRAM),'first'],check=True)
+
+def upgrade_streaming():
+    # Preserve the installed units, credentials, evidence, and trading backend.
+    if PROGRAM.is_symlink() or digest(PROGRAM) not in (
+            'c473dd0594e90c74edf35702f45ef0d0d93666d5aef6c93e9ee4dc42555c47bf',
+            digest(Path(__file__))):
+        raise SystemExit('Installed worker differs')
+    with (STATE/'worker.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        state = subprocess.check_output(['systemctl','show',UNIT+'.service','-p','ActiveState','--value'],text=True).strip()
+        if state not in ('inactive','failed'):
+            raise SystemExit('Snapshot worker active')
+        with tempfile.NamedTemporaryFile(dir=PROGRAM.parent,delete=False) as out:
+            out.write(Path(__file__).read_bytes())
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(out.name,0o644)
+        os.replace(out.name,PROGRAM)
+        fd=os.open(PROGRAM.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    print('STREAMING_SNAPSHOT_INSTALLED',flush=True)
+
 
 def install():
     import pwd
@@ -251,6 +440,8 @@ if __name__=='__main__':
         install()
     elif sys.argv[1:]==['upgrade-first']:
         bootstrap_install()
+    elif sys.argv[1:]==['upgrade-streaming']:
+        upgrade_streaming()
     elif sys.argv[1:]==['first']:
         run(True)
     elif sys.argv[1:]==['run']:
