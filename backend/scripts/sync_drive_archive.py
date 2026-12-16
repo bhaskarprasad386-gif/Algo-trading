@@ -9,7 +9,13 @@ def main():
     parser.add_argument("--scratch", required=True)
     parser.add_argument("--sealed-directory")
     parser.add_argument("--publish-manifest", action="store_true")
+    parser.add_argument("--journal")
     args = parser.parse_args()
+    if args.journal and not args.sealed_directory:
+        parser.error("--journal requires --sealed-directory")
+    if args.journal:
+        from app.market_data.drive_archive_daily import generate_daily
+        print(f"DRIVE_ARCHIVE_GENERATED={generate_daily(args.journal, args.sealed_directory)}")
     catalog = ArchiveCatalog(args.catalog)
     if args.sealed_directory:
         from app.market_data.drive_archive_enrollment import enroll_completed
