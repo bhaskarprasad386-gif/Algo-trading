@@ -1,0 +1,31 @@
+name: Archive Integration Safety Gate
+
+on:
+  pull_request:
+    paths:
+      - 'backend/app/market_data/drive_archive_*.py'
+      - 'backend/tests/test_drive_archive_*.py'
+      - '.github/workflows/archive-integration-safety.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  archive-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install isolated test dependencies
+        run: python -m pip install --upgrade pip pytest
+      - name: Compile archive modules and tests
+        run: python -m compileall -q app/market_data/drive_archive_*.py tests/test_drive_archive_*.py
+      - name: Run full archive regression set
+        run: python -m pytest -q tests/test_drive_archive_*.py
