@@ -18,7 +18,11 @@ def main():
     print(f"DRIVE_ARCHIVE_VERIFIED_BATCH={count}")
     if args.publish_manifest:
         import json
-        print("DRIVE_ARCHIVE_MANIFEST=" + json.dumps(catalog.export_manifest(args.remote, args.scratch), sort_keys=True))
+        from app.market_data.drive_archive_receipts import publish_receipt
+        receipt = catalog.export_manifest(args.remote, args.scratch)
+        key = publish_receipt(args.remote, receipt, args.scratch)
+        print("DRIVE_ARCHIVE_MANIFEST=" + json.dumps(receipt, sort_keys=True))
+        print(f"DRIVE_ARCHIVE_RECEIPT={key}")
 
 if __name__ == "__main__":
     main()
