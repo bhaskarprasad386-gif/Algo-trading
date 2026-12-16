@@ -1,0 +1,149 @@
+"""Opt-in after-hours handoff. Only the journal owner can finalize a closed shard."""
+import datetime as dt
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing, contextmanager
+from threading import Thread
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+BASE = Path("/opt/Algo-Trading/backend")
+STATE = Path("/var/lib/algo-drive-snapshot")
+HELPER = BASE.parent / "deploy/offline_retention/prepare.py"
+LOG = logging.getLogger(__name__)
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def identity(path):
+    import stat
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1, "unsafe file")
+    for suffix in ("-wal", "-shm", "-journal"):
+        require(not os.path.lexists(str(path) + suffix), "SQLite sidecar present")
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+
+
+def window():
+    require(16 <= dt.datetime.now(IST).hour < 22, "outside evening")
+
+
+@contextmanager
+def owner(journal):
+    # Same order as shutdown. Never hold either lock through cloud I/O.
+    window()
+    require(journal._close_lock.acquire(False), "closing")
+    try:
+        require(not journal._retention_stop.is_set() and not journal._closed and
+                not journal._closing and not journal._external_replay_enabled, "protected")
+        lock = journal._serialized_repository._lock
+        require(lock.acquire(False), "busy journal")
+        try:
+            yield journal.repository.catalog
+        finally:
+            lock.release()
+    finally:
+        journal._close_lock.release()
+
+
+def prepare(path):
+    result = subprocess.run(
+        ["/usr/bin/nice", "-n", "15", sys.executable, "-I", str(HELPER), path.name],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=3600,
+    )
+    return json.loads(result.stdout)
+
+
+def verify_controls(journal, proof):
+    require(journal._sequence_coordinator.stream_identity == proof["stream"], "stream changed")
+    rows = journal._consumer_checkpoint_db.execute(
+        "SELECT consumer_name,sequence FROM shared_index_consumer_checkpoints ORDER BY consumer_name"
+    ).fetchall()
+    require(len(rows) >= 2 and [x[0] for x in rows] == proof["consumers"] and
+            all(type(n) is int and n >= proof["high"] for _, n in rows), "checkpoint changed")
+
+
+def process(journal, path, db, mode):
+    with owner(journal) as catalog:
+        require(path.parent == BASE and not path.is_symlink(), "unexpected path")
+        catalog.release_previous_shard(path)
+        stamp = identity(path)
+    proof = prepare(path)
+    require(proof["identity"] == stamp and proof["name"] == path.name, "copy identity changed")
+    require(proof["rows"] > 0 and proof["high"] > 0 and proof["verified"] is True, "unverified")
+    with owner(journal) as catalog:
+        require(path not in catalog._catalogs and identity(path) == stamp, "reopened or changed")
+    status = "PREPARED" if mode == "retire" else "AUDIT"
+    with db:
+        db.execute("INSERT INTO handoff VALUES(?,?,?,?)",
+                   (proof["key"], path.name, json.dumps(proof, sort_keys=True), status))
+    if mode != "retire":
+        LOG.warning("RETENTION_AUDIT_VERIFIED %s rows=%d", path.name, proof["rows"])
+        return
+    # An interruption leaves PREPARED and blocks further cleanup until reviewed.
+    with owner(journal) as catalog:
+        with catalog._catalog_lock:
+            require(path not in catalog._catalogs and path in catalog.shard_paths()[:-1], "reopened")
+            catalog._guard_shared_replay_retention()
+            require(journal._consumer_checkpoint_lock.acquire(False), "checkpoint busy")
+            try:
+                verify_controls(journal, proof)
+                require(identity(path) == stamp, "late write")
+                window()
+                path.unlink()
+                catalog._instrument_cache.clear()
+                catalog._instrument_shard_cache.clear()
+            finally:
+                journal._consumer_checkpoint_lock.release()
+    fd = os.open(BASE, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    with db:
+        db.execute("UPDATE handoff SET status='RETIRED' WHERE remote=?", (proof["key"],))
+    LOG.warning("RETENTION_RETIRED %s rows=%d", path.name, proof["rows"])
+
+
+def run(journal, mode):
+    require(mode in ("audit", "retire"), "invalid retention mode")
+    window()
+    with (STATE / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with closing(sqlite3.connect(STATE / "handoff.sqlite3")) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("CREATE TABLE IF NOT EXISTS handoff(remote TEXT PRIMARY KEY,name,proof,status)")
+            require(not db.execute("SELECT 1 FROM handoff WHERE status='PREPARED'").fetchone(),
+                    "review interrupted handoff")
+            for path in journal.repository.catalog.shard_paths()[:-1]:
+                process(journal, path, db, mode)
+
+
+def start(journal, mode):
+    if journal._journal_base != BASE / "shared_index_observations.sqlite3":
+        LOG.warning("RETENTION_SKIPPED unexpected journal base")
+        return
+    stop = journal._retention_stop
+
+    def loop():
+        while not stop.is_set():
+            now = dt.datetime.now(IST)
+            slots = [now.replace(hour=h, minute=30, second=0, microsecond=0) for h in (18, 21)]
+            target = next((slot for slot in slots if slot > now), slots[0] + dt.timedelta(days=1))
+            if stop.wait((target - now).total_seconds()):
+                return
+            try:
+                run(journal, mode)
+            except Exception:
+                LOG.exception("RETENTION_HELD")
+    Thread(target=loop, name="journal-retention", daemon=True).start()

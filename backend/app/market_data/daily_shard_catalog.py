@@ -599,6 +599,23 @@ class DailyMarketDataShardCatalog:
         rows = [catalog.checkpoint(mode=mode) for catalog in catalogs]
         return rows[-1] if rows else (0, 0, 0)
 
+    def release_previous_shard(self, path: Path) -> None:
+        """Caller holds the serialized journal lock through reader/writer drain."""
+        with self._catalog_lock:
+            paths = self.shard_paths()
+            if path not in paths[:-1] or self._shared_replay_receipts:
+                raise RuntimeError("protected or latest shard")
+            catalog = self._catalogs.get(path)
+            if catalog is None:
+                return
+            if catalog._db.in_transaction:
+                raise RuntimeError("shard transaction active")
+            catalog.close()
+            del self._catalogs[path]
+            self._receipt_floors.pop(path.name, None)
+            self._instrument_cache.clear()
+            self._instrument_shard_cache.clear()
+
     def _guard_shared_replay_retention(self, candidate: Path | None = None) -> None:
         """A sealed archive is not permission to remove registered history.
 

@@ -385,6 +385,12 @@ class SharedIndexObservationJournal:
         else:
             self._spool_recorder = None
 
+        self._retention_stop = Event()
+        mode = os.environ.get("ALGO_JOURNAL_RETENTION", "off")
+        if mode in ("audit", "retire") and not external_replay_enabled:
+            from .journal_retention import start
+            start(self, mode)
+
     def _claim_write_mode(self, mode: str) -> None:
         # The asynchronous legacy queue and synchronous callback admission
         # have different durability/visibility semantics. Never mix them in
@@ -1323,6 +1329,7 @@ class SharedIndexObservationJournal:
                     )
                 return budget
 
+            self._retention_stop.set()
             with self._admission_lock:
                 self._closing = True
                 self._admission_stop.set()
