@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -32,11 +33,28 @@ class StreamingTests(unittest.TestCase):
         self.addCleanup(self.evidence.close)
         self.evidence.execute('CREATE TABLE copies(name,stamp,sha256,records,remote,verified_at,PRIMARY KEY(name,stamp))')
         s.create_physical_table(self.evidence)
-        for name,value in [('STATE',self.base),('PHYSICAL_REMOTE',str(self.base/'cloud')),
+        for name,value in [('ZSTD','/nonexistent/zstd'),('STATE',self.base),('PHYSICAL_REMOTE',str(self.base/'cloud')),
                            ('stream_command',lambda:['rclone','--config','/dev/null','--retries','1'])]:
             p = patch.object(s,name,value)
             p.start()
             self.addCleanup(p.stop)
+
+    @unittest.skipUnless(os.access('/usr/bin/zstd',os.X_OK),'requires zstd')
+    def test_zstd_wal(self):
+        with patch.object(s,'ZSTD','/usr/bin/zstd'):
+            self.test_wal_restore_with_low_space()
+
+    @unittest.skipUnless(os.access('/usr/bin/zstd',os.X_OK),'requires zstd')
+    def test_zstd_truncated(self):
+        original=s.subprocess.Popen
+        def popen(cmd,**kwargs):
+            if cmd[-2]=='cat' and cmd[-1].endswith('.zst'):
+                f=Path(cmd[-1])
+                f.write_bytes(f.read_bytes()[:-2])
+            return original(cmd,**kwargs)
+        with patch.object(s,'ZSTD','/usr/bin/zstd'),patch.object(s.subprocess,'Popen',popen),self.assertRaises(ValueError):
+            s.physical_snapshot(self.p,self.evidence)
+        self.assertEqual(self.evidence.execute('SELECT count(*) FROM physical_copies').fetchone(),(0,))
 
     def test_wal_restore_with_low_space(self):
         with patch.object(s.shutil,'disk_usage',return_value=SimpleNamespace(free=600*1024**2)), \
@@ -49,7 +67,12 @@ class StreamingTests(unittest.TestCase):
         dest=self.base/'restore'
         dest.mkdir()
         for name,data in manifest['files'].items():
-            raw=gzip.decompress(Path(data['remote']).read_bytes())
+            if s.ZSTD=='/usr/bin/zstd':
+                self.assertEqual(manifest['format'],'sqlite-physical-v2')
+                self.assertEqual(manifest['compression'],'zstd')
+                raw=subprocess.check_output([s.ZSTD,'-dc',data['remote']])
+            else:
+                raw=gzip.decompress(Path(data['remote']).read_bytes())
             self.assertEqual(len(raw),data['bytes'])
             self.assertEqual(hashlib.sha256(raw).hexdigest(),data['sha256'])
             (dest/name).write_bytes(raw)
