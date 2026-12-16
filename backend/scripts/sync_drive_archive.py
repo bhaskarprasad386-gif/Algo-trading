@@ -8,6 +8,7 @@ def main():
     parser.add_argument("--remote", required=True)
     parser.add_argument("--scratch", required=True)
     parser.add_argument("--sealed-directory")
+    parser.add_argument("--publish-manifest", action="store_true")
     args = parser.parse_args()
     catalog = ArchiveCatalog(args.catalog)
     if args.sealed_directory:
@@ -15,6 +16,9 @@ def main():
         print(f"DRIVE_ARCHIVE_ENROLLED={enroll_completed(catalog, args.sealed_directory)}")
     count = catalog.sync(args.remote, args.scratch)
     print(f"DRIVE_ARCHIVE_VERIFIED_BATCH={count}")
+    if args.publish_manifest:
+        import json
+        print("DRIVE_ARCHIVE_MANIFEST=" + json.dumps(catalog.export_manifest(args.remote, args.scratch), sort_keys=True))
 
 if __name__ == "__main__":
     main()
