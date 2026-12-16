@@ -59,12 +59,12 @@ class ArchiveCatalog:
             try:
                 upload_verified(remote, source, digest, size, scratch)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                failures.append((day,name,type(exc).__name__))
+                failures.append(exc)
                 continue
             with closing(self.connect()) as db, db:
                 db.execute("UPDATE artifacts SET verified=1 WHERE day=? AND name=? AND digest=?", (day,name,digest))
         if failures:
-            raise RuntimeError(f"archive batch incomplete: {len(failures)} pending failures")
+            raise failures[0]
         return len(rows)
 
     def fetch(self, remote, day, name, destination):

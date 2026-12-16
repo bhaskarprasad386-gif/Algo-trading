@@ -11,7 +11,12 @@ def main():
     parser.add_argument("--publish-manifest", action="store_true")
     parser.add_argument("--journal")
     parser.add_argument("--compressed-staging")
+    parser.add_argument("--check-quota", action="store_true")
     args = parser.parse_args()
+    if args.check_quota:
+        import json
+        from app.market_data.drive_archive_quota import quota
+        print("DRIVE_ARCHIVE_QUOTA=" + json.dumps(quota(args.remote), sort_keys=True))
     if args.compressed_staging and not args.sealed_directory:
         parser.error("--compressed-staging requires --sealed-directory")
     if args.journal and not args.sealed_directory:
