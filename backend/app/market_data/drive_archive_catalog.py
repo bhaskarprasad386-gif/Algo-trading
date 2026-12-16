@@ -11,6 +11,7 @@ import hashlib
 import tempfile
 import shutil
 import sqlite3
+import subprocess
 from zoneinfo import ZoneInfo
 from .drive_archive_transfer import upload_verified, fetch_verified, _digest, _guard
 
@@ -53,10 +54,17 @@ class ArchiveCatalog:
             raise ValueError("invalid batch limit")
         with closing(self.connect()) as db:
             rows = db.execute("SELECT day,name,digest,size,source FROM artifacts WHERE verified=0 ORDER BY day,name LIMIT ?", (limit,)).fetchall()
+        failures = []
         for day,name,digest,size,source in rows:
-            upload_verified(remote, source, digest, size, scratch)
+            try:
+                upload_verified(remote, source, digest, size, scratch)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                failures.append((day,name,type(exc).__name__))
+                continue
             with closing(self.connect()) as db, db:
                 db.execute("UPDATE artifacts SET verified=1 WHERE day=? AND name=? AND digest=?", (day,name,digest))
+        if failures:
+            raise RuntimeError(f"archive batch incomplete: {len(failures)} pending failures")
         return len(rows)
 
     def fetch(self, remote, day, name, destination):

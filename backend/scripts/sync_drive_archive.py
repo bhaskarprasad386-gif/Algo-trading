@@ -26,7 +26,12 @@ def main():
     elif args.sealed_directory:
         from app.market_data.drive_archive_enrollment import enroll_completed
         print(f"DRIVE_ARCHIVE_ENROLLED={enroll_completed(catalog, args.sealed_directory)}")
-    count = catalog.sync(args.remote, args.scratch)
+    import json
+    from app.market_data.drive_archive_monitor import health
+    try:
+        count = catalog.sync(args.remote, args.scratch)
+    finally:
+        print("DRIVE_ARCHIVE_HEALTH=" + json.dumps(health(catalog, args.scratch), sort_keys=True))
     print(f"DRIVE_ARCHIVE_VERIFIED_BATCH={count}")
     if args.publish_manifest:
         import json
