@@ -75,7 +75,9 @@ def verify_controls(journal, proof):
 
 def process(journal, path, db, mode):
     with owner(journal) as catalog:
-        require(path.parent == BASE and not path.is_symlink(), "unexpected path")
+        # Keep the catalog's original key for cache eviction and reopen checks.
+        # Default deployments use ./shared_index_observations.sqlite3.
+        require(path.parent.resolve(strict=True) == BASE and not path.is_symlink(), "unexpected path")
         catalog.release_previous_shard(path)
         stamp = identity(path)
     proof = prepare(path)

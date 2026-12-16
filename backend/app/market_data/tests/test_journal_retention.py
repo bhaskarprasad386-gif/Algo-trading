@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -138,4 +139,26 @@ class RetentionTests(unittest.TestCase):
                 self.run_job(hook=simulated_upload)
         with self.assertRaisesRegex(RuntimeError,'interrupted'):
             self.run_job()
+        self.assertTrue(self.old.exists())
+
+    def test_default_relative_path(self):
+        self.j.close()
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.base)
+        self.j = SharedIndexObservationJournal('./shared_index_observations.sqlite3')
+        self.addCleanup(self.j.close)
+        self.catalog = self.j.repository.catalog
+        self.repo = self.j._serialized_repository
+        self.old, self.new = self.catalog.shard_paths()
+        self.assertFalse(self.old.is_absolute())
+        self.assertIn(self.old, self.catalog._catalogs)
+        self.run_job()
+        self.assertEqual(self.catalog.shard_paths(), (self.new,))
+        self.assertEqual(self.catalog.count(), 1)
+
+    def test_foreign_directory(self):
+        with patch.object(job, 'BASE', self.base / 'other'):
+            with self.assertRaisesRegex(RuntimeError, 'unexpected path'):
+                self.run_job()
         self.assertTrue(self.old.exists())
