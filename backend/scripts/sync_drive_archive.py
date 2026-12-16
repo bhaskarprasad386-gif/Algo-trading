@@ -10,14 +10,20 @@ def main():
     parser.add_argument("--sealed-directory")
     parser.add_argument("--publish-manifest", action="store_true")
     parser.add_argument("--journal")
+    parser.add_argument("--compressed-staging")
     args = parser.parse_args()
+    if args.compressed_staging and not args.sealed_directory:
+        parser.error("--compressed-staging requires --sealed-directory")
     if args.journal and not args.sealed_directory:
         parser.error("--journal requires --sealed-directory")
     if args.journal:
         from app.market_data.drive_archive_daily import generate_daily
         print(f"DRIVE_ARCHIVE_GENERATED={generate_daily(args.journal, args.sealed_directory)}")
     catalog = ArchiveCatalog(args.catalog)
-    if args.sealed_directory:
+    if args.compressed_staging:
+        from app.market_data.drive_archive_bundle import enroll_compressed
+        print(f"DRIVE_ARCHIVE_COMPRESSED={enroll_compressed(catalog, args.sealed_directory, args.compressed_staging)}")
+    elif args.sealed_directory:
         from app.market_data.drive_archive_enrollment import enroll_completed
         print(f"DRIVE_ARCHIVE_ENROLLED={enroll_completed(catalog, args.sealed_directory)}")
     count = catalog.sync(args.remote, args.scratch)
