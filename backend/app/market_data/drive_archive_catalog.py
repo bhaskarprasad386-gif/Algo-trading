@@ -13,7 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 from zoneinfo import ZoneInfo
-from .drive_archive_transfer import upload_verified, fetch_verified, _digest, _guard
+from .drive_archive_transfer import upload_verified, fetch_verified, _digest, _guard, _remote
 
 class ArchiveCatalog:
     def __init__(self, database):
@@ -29,6 +29,21 @@ class ArchiveCatalog:
         db = sqlite3.connect(self.database, timeout=5)
         db.execute("PRAGMA synchronous=FULL")
         return db
+
+    def bind_remote(self, remote):
+        """Prevent verified catalog rows being silently reused with another root."""
+        _remote(remote,"0"*64)
+        remote=remote.rstrip("/")
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS archive_remote(singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL)")
+            row=db.execute("SELECT root FROM archive_remote WHERE singleton=1").fetchone()
+            if row is None:
+                if db.execute("SELECT 1 FROM artifacts WHERE verified=1 LIMIT 1").fetchone():
+                    raise ValueError("legacy verified catalog requires explicit migration")
+                db.execute("INSERT INTO archive_remote VALUES(1,?)",(remote,))
+            elif row[0]!=remote:
+                raise ValueError("archive remote root mismatch")
 
     def enqueue(self, day, name, source, digest, size):
         if date.fromisoformat(day).isoformat() != day or date.fromisoformat(day) >= datetime.now(ZoneInfo("Asia/Kolkata")).date():
@@ -50,6 +65,7 @@ class ArchiveCatalog:
 
     def sync(self, remote, scratch, limit=8):
         _guard()
+        self.bind_remote(remote)
         if type(limit) is not int or not 1 <= limit <= 32:
             raise ValueError("invalid batch limit")
         with closing(self.connect()) as db:
@@ -69,6 +85,7 @@ class ArchiveCatalog:
 
     def fetch(self, remote, day, name, destination):
         _guard()
+        self.bind_remote(remote)
         with closing(self.connect()) as db:
             row = db.execute("SELECT digest,size FROM artifacts WHERE day=? AND name=? AND verified=1", (day,name)).fetchone()
         if row is None:
@@ -78,6 +95,7 @@ class ArchiveCatalog:
     def export_manifest(self, remote, scratch):
         """Publish a content-addressed catalog snapshot; return recovery receipt."""
         _guard()
+        self.bind_remote(remote)
         with closing(self.connect()) as db:
             rows = db.execute("SELECT day,name,digest,size FROM artifacts WHERE verified=1 ORDER BY day,name LIMIT 100001").fetchall()
         if len(rows) > 100000:
@@ -93,6 +111,7 @@ class ArchiveCatalog:
     def fetch_range(self, remote, start, end, destination, *, max_bytes):
         """Bounded selective retrieval; completed files survive a later failure."""
         _guard()
+        self.bind_remote(remote)
         if date.fromisoformat(start) > date.fromisoformat(end):
             raise ValueError("invalid range")
         if type(max_bytes) is not int or max_bytes <= 0:
@@ -126,6 +145,7 @@ class ArchiveCatalog:
         Each subsequent fetch independently verifies the artifact.
         """
         _guard()
+        self.bind_remote(remote)
         if type(size) is not int or not 0 < size <= 32*1024*1024:
             raise ValueError("manifest size outside recovery budget")
         with tempfile.TemporaryDirectory(dir=scratch) as directory:

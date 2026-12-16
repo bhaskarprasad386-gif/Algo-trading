@@ -13,6 +13,12 @@ def main():
     parser.add_argument("--compressed-staging")
     parser.add_argument("--check-quota", action="store_true")
     args = parser.parse_args()
+    from app.market_data.drive_archive_lock import archive_lock
+    with archive_lock(args.catalog):
+        run(args)
+
+def run(args):
+    ArchiveCatalog(args.catalog).bind_remote(args.remote)
     if args.check_quota:
         import json
         from app.market_data.drive_archive_quota import quota
