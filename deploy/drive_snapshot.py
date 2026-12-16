@@ -1,6 +1,8 @@
 """Supplemental online copies only. Never seal, retire or modify recorder files."""
 import datetime as dt
 import gzip
+import time
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -96,8 +98,10 @@ def transfer(blob,key):
             raise RuntimeError('download failed')
     return total,h.hexdigest()
 
-def snapshot(p,db):
+def snapshot(p,db,*,online=False,limited=False):
     stamp = signature(p)
+    if online:
+        stamp = 'point-in-time:' + dt.datetime.now(IST).isoformat()
     if db.execute('SELECT 1 FROM copies WHERE name=? AND stamp=?',(p.name,stamp)).fetchone():
         print('PREVIOUSLY_VERIFIED',p.name)
         return
@@ -112,7 +116,22 @@ def snapshot(p,db):
             if shutil.disk_usage(STATE).free < size*2.05+3*1024**3:
                 raise OSError('insufficient staging space')
             with closing(sqlite3.connect(raw)) as dst:
-                src.backup(dst,pages=256,sleep=.1)
+                if (online or limited) and size > 512*1024**2:
+                    raise ValueError('over 512 MiB, defer to evening')
+                deadline = time.monotonic() + (15 if online or limited else 1800)
+                def progress(status,remaining,total):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError('snapshot read deadline')
+                if online:
+                    # Freeze one WAL read view only for the local copy.
+                    if src.execute('PRAGMA journal_mode').fetchone()[0]!='wal':
+                        raise ValueError('online snapshot requires WAL')
+                    src.execute('BEGIN')
+                    src.execute('SELECT count(*) FROM sqlite_master').fetchone()
+                try:
+                    src.backup(dst,pages=128,progress=progress,sleep=.05)
+                finally:
+                    src.rollback()
                 dst.execute('PRAGMA trusted_schema=OFF')
                 dst.execute('PRAGMA journal_mode=DELETE')
                 if dst.execute('PRAGMA quick_check(1)').fetchone()!=('ok',):
@@ -122,7 +141,7 @@ def snapshot(p,db):
                 rows = dst.execute("SELECT count(*) FROM data_catalog WHERE source='shared-index-runner' AND timeframe='tick'").fetchone()[0]
                 if not rows:
                     raise ValueError('empty index journal')
-        if signature(p)!=stamp:
+        if not online and signature(p)!=stamp:
             raise ValueError('source changed during snapshot')
         sha = digest(raw)
         with raw.open('rb') as f, gzip.open(blob,'wb',compresslevel=1) as out:
@@ -130,16 +149,37 @@ def snapshot(p,db):
         key = f'{REMOTE}/{p.name}/{sha}-{os.urandom(8).hex()}.sqlite3.gz'
         if transfer(blob,key)!=(raw.stat().st_size,sha):
             raise ValueError('readback mismatch')
-        if signature(p)!=stamp:
+        if not online and signature(p)!=stamp:
             raise ValueError('source changed during verification')
         with db:
             db.execute('INSERT INTO copies VALUES(?,?,?,?,?,?)',
                        (p.name,stamp,sha,rows,key,dt.datetime.now(IST).isoformat()))
-        print('SNAPSHOT_READBACK_VERIFIED',p.name,rows,sha,flush=True)
+        print('POINT_IN_TIME_VERIFIED' if online else 'SNAPSHOT_READBACK_VERIFIED',p.name,rows,sha,flush=True)
 
-def run():
+def report(paths,db):
+    ledger=BASE/'shared_index_observations_arrival_sequence.sqlite3'
+    version='unknown'
+    try:
+        with closing(sqlite3.connect(ledger.as_uri()+'?mode=ro',uri=True,timeout=.2)) as conn:
+            row=conn.execute('SELECT version,healthy FROM shared_replay_roster_state WHERE singleton=1').fetchone()
+            if row:
+                version=str(row[0]) if row[1]==1 else 'unhealthy'
+    except sqlite3.Error:
+        pass
+    print('ROSTER_VERSION',version,'DELETION_DISABLED')
+    for i,p in enumerate(paths):
+        match=db.execute('SELECT records FROM copies WHERE name=? AND stamp=?',(p.name,signature(p))).fetchone()
+        print('KEEP_LATEST' if i==0 else 'KEEP_PENDING_MIGRATION',p.name,
+              'stable_verified_rows='+str(match[0]) if match else 'no_stable_receipt')
+
+def run(bootstrap=False):
+    with (STATE/'worker.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        batch(bootstrap)
+
+def batch(bootstrap):
     now = dt.datetime.now(IST)
-    if not 16 <= now.hour <= 21:
+    if not bootstrap and not 16 <= now.hour <= 21:
         raise SystemExit('Outside evening window')
     paths = list(sources())
     if not paths:
@@ -150,12 +190,35 @@ def run():
         db.execute('CREATE TABLE IF NOT EXISTS copies(name,stamp,sha256,records,remote,verified_at,PRIMARY KEY(name,stamp))')
         for p in paths:
             try:
-                snapshot(p,db)
+                today='shared_index_observations_'+now.strftime('%Y_%m_%d')+'.sqlite3'
+                if bootstrap and p.name!=today and p.stat().st_size>512*1024**2:
+                    raise ValueError('large prior shard deferred to evening')
+                snapshot(p,db,limited=bootstrap,online=bootstrap and p.name==today)
             except Exception as exc:
                 print('UNVERIFIED',p.name,str(exc),flush=True)
                 failed = True
+        report(paths,db)
     if failed:
         raise SystemExit(1)
+
+def bootstrap_install():
+    if PROGRAM.is_symlink() or digest(PROGRAM) not in (
+            'c1f9963f583f27957419ec50ced4d9d59577ef3085c682fbaf31f9f1e3ce1f71',digest(Path(__file__))):
+        raise SystemExit('Installed worker differs')
+    if subprocess.run(['systemctl','is-active','--quiet',UNIT+'.service']).returncode!=3:
+        raise SystemExit('Check active worker before upgrade')
+    with tempfile.NamedTemporaryFile(dir=PROGRAM.parent,delete=False) as out:
+        out.write(Path(__file__).read_bytes())
+        out.flush()
+        os.fsync(out.fileno())
+    os.chmod(out.name,0o644)
+    os.replace(out.name,PROGRAM)
+    props=['StateDirectory=algo-drive-snapshot','StateDirectoryMode=0700','ProtectSystem=strict',
+           'ReadWritePaths=/var/lib/algo-drive-archive','ProtectHome=yes','PrivateTmp=yes',
+           'NoNewPrivileges=yes','Nice=19','IOSchedulingClass=idle','CPUQuota=20%',
+           'MemoryMax=384M','RuntimeMaxSec=15min','UMask=0077']
+    subprocess.run(['systemd-run','--unit=algo-drive-first','--collect','--wait',
+                    *['--property='+v for v in props],'/usr/bin/python3','-I',str(PROGRAM),'first'],check=True)
 
 def install():
     import pwd
@@ -186,6 +249,10 @@ def install():
 if __name__=='__main__':
     if sys.argv[1:]==['install']:
         install()
+    elif sys.argv[1:]==['upgrade-first']:
+        bootstrap_install()
+    elif sys.argv[1:]==['first']:
+        run(True)
     elif sys.argv[1:]==['run']:
         run()
     else:
