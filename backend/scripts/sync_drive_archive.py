@@ -7,8 +7,13 @@ def main():
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--remote", required=True)
     parser.add_argument("--scratch", required=True)
+    parser.add_argument("--sealed-directory")
     args = parser.parse_args()
-    count = ArchiveCatalog(args.catalog).sync(args.remote, args.scratch)
+    catalog = ArchiveCatalog(args.catalog)
+    if args.sealed_directory:
+        from app.market_data.drive_archive_enrollment import enroll_completed
+        print(f"DRIVE_ARCHIVE_ENROLLED={enroll_completed(catalog, args.sealed_directory)}")
+    count = catalog.sync(args.remote, args.scratch)
     print(f"DRIVE_ARCHIVE_VERIFIED_BATCH={count}")
 
 if __name__ == "__main__":
