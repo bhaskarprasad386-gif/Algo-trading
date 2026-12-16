@@ -58,5 +58,15 @@ def preflight(ledger, catalog, remote, stream, shard, qualification_db,
     if (cloud["state"] != "EVIDENCE_MATCHED_READ_ONLY" or
             roster["state"] != "STAGING_REVALIDATED_READ_ONLY"):
         return transition(journal_db, stream, shard, "BLOCKED")
-    transition(journal_db, stream, shard, "EVIDENCE_VERIFIED")
+    try:
+        transition(journal_db, stream, shard, "EVIDENCE_VERIFIED")
+    except ValueError as exc:
+        if str(exc) != "unsafe retirement transition":
+            raise
+        # A completed preflight remains manual-only; BLOCKED never reopens.
+        with closing(sqlite3.connect(Path(journal_db).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            current = db.execute("SELECT state FROM retirement_preflight WHERE stream=? AND shard=?",
+                                 (stream, shard)).fetchone()
+        if current != ("READY_FOR_MANUAL_REVIEW",):
+            raise
     return transition(journal_db, stream, shard, "READY_FOR_MANUAL_REVIEW")
