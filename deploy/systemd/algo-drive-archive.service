@@ -1,0 +1,25 @@
+[Unit]
+Description=Verified historical archive transfer (opt-in)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=algo-archive
+Group=algo-archive
+WorkingDirectory=/opt/Algo-Trading/backend
+EnvironmentFile=/etc/algo-drive-archive.env
+Environment=RCLONE_CONFIG=/var/lib/algo-drive-archive/rclone.conf
+StateDirectory=algo-drive-archive
+ExecStart=/opt/Algo-Trading/backend/.venv/bin/python -m scripts.sync_drive_archive --catalog /var/lib/algo-drive-archive/catalog.sqlite3 --scratch /var/lib/algo-drive-archive --remote ${DRIVE_REMOTE}
+CPUQuota=20%
+MemoryMax=256M
+TasksMax=24
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=1800
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
