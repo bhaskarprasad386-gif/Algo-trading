@@ -14,7 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from zoneinfo import ZoneInfo
 
 BASE = Path('/opt/Algo-Trading/backend')
@@ -189,6 +189,31 @@ def ensure_identity(p, expected):
         raise ValueError('physical source changed')
 
 
+ZSTD = '/usr/bin/zstd'
+
+
+@contextmanager
+def compression_pipe(pipe, key, *, decode=False):
+    if key.endswith('.gz'):
+        opts = {} if decode else dict(compresslevel=1,mtime=0)
+        with gzip.GzipFile(fileobj=pipe,mode='rb' if decode else 'wb',**opts) as stream:
+            yield stream
+        return
+    if not key.endswith('.zst'):
+        raise ValueError('unexpected compression')
+    cmd = [ZSTD,'-q','-c','-T1'] + (['-d','-M32MB'] if decode else ['-3','--check'])
+    with subprocess.Popen(cmd,stdin=pipe if decode else subprocess.PIPE,
+                          stdout=subprocess.PIPE if decode else pipe) as proc:
+        try:
+            with (proc.stdout if decode else proc.stdin) as stream:
+                yield stream
+            if proc.wait():
+                raise ValueError('zstd verification failed')
+        except BaseException:
+            proc.kill()
+            raise
+
+
 def stream_component(path,key,expected):
     """Compress to the pipe, hash exact source bytes, and hash decompressed cloud bytes."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -202,7 +227,7 @@ def stream_component(path,key,expected):
         total = 0
         with subprocess.Popen(stream_command()+['rcat',key],stdin=subprocess.PIPE) as proc:
             try:
-                with proc.stdin as pipe, gzip.GzipFile(fileobj=pipe,mode='wb',compresslevel=1,mtime=0) as out:
+                with proc.stdin as pipe, compression_pipe(pipe,key) as out:
                     while chunk := src.read(1024*1024):
                         total += len(chunk)
                         if total > expected[2]:
@@ -221,7 +246,7 @@ def stream_component(path,key,expected):
     size = 0
     with subprocess.Popen(stream_command()+['cat',key],stdout=subprocess.PIPE) as proc:
         try:
-            with proc.stdout as pipe,gzip.GzipFile(fileobj=pipe) as data:
+            with proc.stdout as pipe,compression_pipe(pipe,key,decode=True) as data:
                 while chunk := data.read(1024*1024):
                     size += len(chunk)
                     if size > total:
@@ -288,7 +313,10 @@ def physical_snapshot(p,db):
             raise ValueError('empty index journal')
         src.rollback()
     ensure_identity(p,expected)
-    root=f'{PHYSICAL_REMOTE}/{p.name}/{os.urandom(16).hex()}'
+    use_zstd = os.access(ZSTD,os.X_OK)
+    suffix_ext = 'zst' if use_zstd else 'gz'
+    remote = PHYSICAL_REMOTE.removesuffix('-v1')+'-v2' if use_zstd else PHYSICAL_REMOTE
+    root=f'{remote}/{p.name}/{os.urandom(16).hex()}'
     files={}
     for suffix, identity in expected.items():
         ensure_identity(p,expected)
@@ -296,10 +324,12 @@ def physical_snapshot(p,db):
             # A zero-length WAL conveys no recovery state.
             continue
         name=p.name+suffix
-        files[name]=stream_component(Path(str(p)+suffix),f'{root}/{name}.gz',identity)
+        files[name]=stream_component(Path(str(p)+suffix),f'{root}/{name}.{suffix_ext}',identity)
         ensure_identity(p,expected)
-    manifest=dict(format='sqlite-physical-v1',database=p.name,records=rows,files=files,
+    manifest=dict(format='sqlite-physical-v2' if use_zstd else 'sqlite-physical-v1',database=p.name,records=rows,files=files,
                   source_quick_check='ok',captured_at=dt.datetime.now(IST).isoformat())
+    if use_zstd:
+        manifest.update(compression='zstd',level=3)
     key=f'{root}/manifest.json'
     payload=json.dumps(manifest,sort_keys=True).encode()
     readback_manifest(key,payload)
@@ -387,6 +417,7 @@ def bootstrap_install():
 def upgrade_streaming():
     # Preserve the installed units, credentials, evidence, and trading backend.
     if PROGRAM.is_symlink() or digest(PROGRAM) not in (
+            '1cd374d864ffc8c85e956a2609c6660270f65fa41f4e1f906846326927be2ea2',
             'c473dd0594e90c74edf35702f45ef0d0d93666d5aef6c93e9ee4dc42555c47bf',
             digest(Path(__file__))):
         raise SystemExit('Installed worker differs')
