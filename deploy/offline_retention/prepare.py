@@ -11,8 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import retire as r
 
 
-def prepare(name):
-    r.window()
+def prepare(name, morning=False):
+    if morning:
+        now = dt.datetime.now(r.IST)
+        r.require(now.weekday()<5 and (6,45)<=(now.hour,now.minute)<(8,14),"outside preparation")
+    else:
+        r.window()
     paths = r.inventory()
     p = r.BASE / name
     r.require(p in paths[1:], "not a previous day")
@@ -47,4 +51,4 @@ def prepare(name):
 
 
 if __name__ == "__main__":
-    print(json.dumps(prepare(sys.argv[1])))
+    print(json.dumps(prepare(sys.argv[1], sys.argv[2:]==["--morning"])))
