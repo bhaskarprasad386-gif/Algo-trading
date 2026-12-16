@@ -110,3 +110,46 @@ class ArchiveCatalog:
                 fetch_verified(remote,digest,target,size)
             results.append(target)
         return results
+
+    def recover_manifest(self, remote, digest, size, scratch):
+        """Recover verified index from an independently retained manifest receipt.
+
+        Does not grant deletion rights or assert current remote object availability.
+        Each subsequent fetch independently verifies the artifact.
+        """
+        _guard()
+        if type(size) is not int or not 0 < size <= 32*1024*1024:
+            raise ValueError("manifest size outside recovery budget")
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            path = Path(directory)/"manifest.json"
+            fetch_verified(remote,digest,path,size)
+            manifest=json.loads(path.read_bytes())
+        if not isinstance(manifest,dict) or manifest.get("version")!=1:
+            raise ValueError("unsupported manifest")
+        rows=manifest.get("artifacts")
+        if not isinstance(rows,list) or len(rows)>100000:
+            raise ValueError("invalid manifest inventory")
+        seen=set()
+        for row in rows:
+            if not isinstance(row,list) or len(row)!=4:
+                raise ValueError("invalid manifest row")
+            day,name,checksum,length=row
+            if not all(isinstance(x,str) for x in (day,name,checksum)):
+                raise ValueError("invalid manifest identity")
+            if date.fromisoformat(day).isoformat()!=day or date.fromisoformat(day)>=datetime.now(ZoneInfo("Asia/Kolkata")).date():
+                raise ValueError("invalid archive date")
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}",name) or not re.fullmatch(r"[0-9a-f]{64}",checksum) or type(length) is not int or not 0<length<=2**63-1:
+                raise ValueError("invalid artifact metadata")
+            if (day,name) in seen:
+                raise ValueError("duplicate manifest identity")
+            seen.add((day,name))
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for day,name,checksum,length in rows:
+                existing=db.execute("SELECT digest,size,verified FROM artifacts WHERE day=? AND name=?",(day,name)).fetchone()
+                if existing is not None and existing[:2]!=(checksum,length):
+                    raise ValueError("manifest conflicts with local catalog")
+                if existing is None:
+                    db.execute("INSERT INTO artifacts(day,name,digest,size,source,verified) VALUES(?,?,?,?,?,1)",(day,name,checksum,length,""))
+                # Do not promote pending local uploads using imported metadata.
+        return len(rows)
