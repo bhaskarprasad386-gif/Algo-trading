@@ -11,7 +11,8 @@ WorkingDirectory=/opt/Algo-Trading/backend
 EnvironmentFile=/etc/algo-drive-archive.env
 Environment=RCLONE_CONFIG=/var/lib/algo-drive-archive/rclone.conf
 StateDirectory=algo-drive-archive
-ExecStart=/opt/Algo-Trading/backend/.venv/bin/python -m scripts.sync_drive_archive --catalog /var/lib/algo-drive-archive/catalog.sqlite3 --scratch /var/lib/algo-drive-archive --remote ${DRIVE_REMOTE}
+ExecStartPre=/usr/bin/mkdir -p /var/lib/algo-drive-archive/sealed /var/lib/algo-drive-archive/compressed
+ExecStart=/opt/Algo-Trading/backend/.venv/bin/python -m scripts.sync_drive_archive --catalog /var/lib/algo-drive-archive/catalog.sqlite3 --scratch /var/lib/algo-drive-archive --remote ${DRIVE_REMOTE} --sealed-directory /var/lib/algo-drive-archive/sealed --compressed-staging /var/lib/algo-drive-archive/compressed --publish-manifest --check-quota
 CPUQuota=20%
 MemoryMax=256M
 TasksMax=24
