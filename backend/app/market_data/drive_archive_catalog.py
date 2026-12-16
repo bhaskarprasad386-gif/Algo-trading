@@ -6,6 +6,10 @@ from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 import re
+import json
+import hashlib
+import tempfile
+import shutil
 import sqlite3
 from zoneinfo import ZoneInfo
 from .drive_archive_transfer import upload_verified, fetch_verified, _digest, _guard
@@ -62,3 +66,47 @@ class ArchiveCatalog:
         if row is None:
             raise FileNotFoundError("verified artifact not indexed")
         return fetch_verified(remote, row[0], destination, row[1])
+
+    def export_manifest(self, remote, scratch):
+        """Publish a content-addressed catalog snapshot; return recovery receipt."""
+        _guard()
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT day,name,digest,size FROM artifacts WHERE verified=1 ORDER BY day,name LIMIT 100001").fetchall()
+        if len(rows) > 100000:
+            raise ValueError("manifest capacity exceeded")
+        payload = json.dumps({"version":1,"artifacts":rows}, separators=(",",":")).encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            path = Path(directory)/"manifest.json"
+            path.write_bytes(payload)
+            upload_verified(remote,path,digest,len(payload),scratch)
+        return {"sha256":digest,"size":len(payload),"records":len(rows)}
+
+    def fetch_range(self, remote, start, end, destination, *, max_bytes):
+        """Bounded selective retrieval; completed files survive a later failure."""
+        _guard()
+        if date.fromisoformat(start) > date.fromisoformat(end):
+            raise ValueError("invalid range")
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError("invalid disk budget")
+        root = Path(destination)
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT day,name,digest,size FROM artifacts WHERE verified=1 AND day BETWEEN ? AND ? ORDER BY day,name LIMIT 10001",(start,end)).fetchall()
+        if len(rows)>10000 or sum(row[3] for row in rows)>max_bytes:
+            raise ValueError("range exceeds retrieval budget")
+        if shutil.disk_usage(root).free < sum(row[3] for row in rows)+128*1024*1024:
+            raise OSError("insufficient scratch space")
+        results=[]
+        for day,name,digest,size in rows:
+            folder=root/day
+            folder.mkdir(exist_ok=True)
+            if folder.is_symlink():
+                raise ValueError("unsafe destination")
+            target=folder/name
+            if target.exists() or target.is_symlink():
+                if target.is_symlink() or not target.is_file() or target.stat().st_size!=size or _digest(target)!=digest:
+                    raise ValueError("existing destination mismatch")
+            else:
+                fetch_verified(remote,digest,target,size)
+            results.append(target)
+        return results
