@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import hashlib
+import json
 
 spec = importlib.util.spec_from_file_location("morning_full_restore", Path(__file__).with_name("morning_full_restore.py"))
 mod = importlib.util.module_from_spec(spec)
@@ -9,10 +11,14 @@ DB = Path("/tmp/shared_index_observations_2026_12_16.sqlite3")
 SHA = "a" * 64
 
 def receipt(suffixes=("", "-wal")):
+    components = {suffix: {"remote": mod.PREFIX + "run/" + DB.name + suffix + ".gz",
+                           "bytes": 123, "sha256": SHA} for suffix in suffixes}
+    canonical = {suffix: {"bytes": 123, "sha256": SHA} for suffix in sorted(components)}
+    fingerprint = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {"schema": "physical-readback-contract-v1", "database": DB.name,
-            "source_components": list(suffixes),
-            "components": {suffix: {"remote": mod.PREFIX + "run/" + DB.name + suffix + ".gz",
-                                     "bytes": 123, "sha256": SHA} for suffix in suffixes}}
+            "source_components": list(suffixes), "components": components,
+            "snapshot_identity": {"database": DB.name, "source_components": list(suffixes),
+                                  "component_fingerprint": fingerprint}}
 
 class FullRestoreTests(unittest.TestCase):
     def test_all_components_read_back_and_never_authorize_deletion(self):
@@ -37,6 +43,16 @@ class FullRestoreTests(unittest.TestCase):
         result = mod.verify_receipt(DB, data, reader=lambda key, size, sha, **kw: {"ok": True, "bytes": size, "sha256": sha})
         self.assertTrue(result["ok"])
         self.assertFalse(result["deletion_authorized"])
+
+    def test_missing_snapshot_identity_blocks(self):
+        data = receipt()
+        del data["snapshot_identity"]
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "SNAPSHOT_IDENTITY_MISSING")
+
+    def test_component_fingerprint_mismatch_blocks(self):
+        data = receipt()
+        data["components"]["-wal"]["sha256"] = "b" * 64
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "SNAPSHOT_COMPONENT_FINGERPRINT_MISMATCH")
 
     def test_missing_source_inventory_blocks(self):
         data = receipt()
