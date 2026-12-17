@@ -64,7 +64,7 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
                 raise ValueError("INVALID_COMPONENT_ENTRY")
             key, size, sha = entry.get("remote"), entry.get("bytes"), entry.get("sha256")
             if (not isinstance(key, str) or not key.startswith(PREFIX)
-                    or any(part in (".", "..", "") for part in unquote(key[len(PREFIX):]).split("/"))
+                    or "%" in key or any(part in (".", "..", "") for part in unquote(key[len(PREFIX):]).split("/"))
                     or any(ch in key for ch in ("\\x00", "\\n", "\\r", "\\\\"))
                     or not key.endswith("/" + local_db.name + suffix + ".gz")
                     or type(size) is not int or size <= 0 or not isinstance(sha, str)
