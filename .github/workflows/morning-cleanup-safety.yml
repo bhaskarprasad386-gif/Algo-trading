@@ -7,6 +7,8 @@ on:
       - '.github/workflows/morning-cleanup-safety.yml'
       - 'deploy/offline_retention/morning_progress_proof.py'
       - 'deploy/offline_retention/test_morning_progress_proof.py'
+      - 'deploy/offline_retention/morning_archive_manifest.py'
+      - 'deploy/offline_retention/test_morning_archive_manifest.py'
   workflow_dispatch:
 jobs:
   audit-tests:
