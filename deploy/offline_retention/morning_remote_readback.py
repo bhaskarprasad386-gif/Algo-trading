@@ -19,7 +19,7 @@ def readback_component(key, expected_size, expected_sha256, *, compression="gz",
                        timeout=180):
     if (not isinstance(key, str) or not key.startswith(REMOTE_PREFIX)
             or any(x in key for x in ("\\n", "\\r", "\\x00", "\\\\"))
-            or any(segment in ("", ".", "..") for segment in unquote(key[len(REMOTE_PREFIX):]).split("/"))
+            or "%" in key or any(segment in ("", ".", "..") for segment in unquote(key[len(REMOTE_PREFIX):]).split("/"))
             or not key.endswith(".gz")):
         return {"ok": False, "reason": "UNTRUSTED_REMOTE_KEY"}
     if type(expected_size) is not int or not 0 < expected_size <= MAX_BYTES:
