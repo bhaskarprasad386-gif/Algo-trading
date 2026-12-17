@@ -1,0 +1,34 @@
+import importlib.util
+from pathlib import Path
+import unittest
+
+spec = importlib.util.spec_from_file_location("morning_production_adapter", Path(__file__).with_name("morning_production_adapter.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+DB = Path("/tmp/shared_index_observations_2026_12_16.sqlite3")
+
+def manifest(fmt="sqlite-physical-v1"):
+    return {"format": fmt, "database": DB.name, "source_quick_check": "ok",
+            "files": {DB.name: {"remote": "gdrive:AlgoTrading-Historical/physical-snapshots-v1/" + DB.name + "/run/" + DB.name + ".gz",
+                                "bytes": 120, "sha256": "a"*64}}}
+
+class ProductionAdapterTests(unittest.TestCase):
+    def test_actual_manifest_keys_adapt(self):
+        result = mod.adapt_production_manifest(DB, manifest(), [""])
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["deletion_authorized"])
+        self.assertEqual(result["receipt"]["components"][""]["bytes"], 120)
+
+    def test_zstd_v2_requires_decoder(self):
+        data = manifest("sqlite-physical-v2")
+        data["compression"] = "zstd"
+        self.assertEqual(mod.adapt_production_manifest(DB, data, [""])["reason"], "ZSTD_READBACK_NOT_IMPLEMENTED")
+
+    def test_missing_wal_from_archive_blocks(self):
+        self.assertEqual(mod.adapt_production_manifest(DB, manifest(), ["", "-wal"])["reason"], "SOURCE_ARCHIVE_COMPONENT_MISMATCH")
+
+    def test_missing_source_inventory_blocks(self):
+        self.assertEqual(mod.adapt_production_manifest(DB, manifest(), [])["reason"], "SOURCE_INVENTORY_UNVERIFIED")
+
+if __name__ == "__main__":
+    unittest.main()
