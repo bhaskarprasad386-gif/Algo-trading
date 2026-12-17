@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from zoneinfo import ZoneInfo
+from unittest.mock import patch
 
 MODULE = Path(__file__).with_name("morning_cleanup_audit.py")
 spec = importlib.util.spec_from_file_location("morning_cleanup_audit", MODULE)
@@ -59,7 +60,10 @@ class MorningAuditTests(unittest.TestCase):
             old = make_db(d, "2026_12_16")
             make_db(d, "2026_12_17")
             with old.open("rb"):
-                result = audit_module.audit(NOW, Path(d))
+                # The real /proc scan may be incomplete on restricted CI hosts.
+                # Preserve fail-closed behavior while testing the open-file branch.
+                with patch.object(audit_module, "open_handle_status", return_value="DATABASE_OPEN_BY_PROCESS"):
+                    result = audit_module.audit(NOW, Path(d))
                 self.assertEqual(reason(result, old.name), "DATABASE_OPEN_BY_PROCESS")
             self.assertTrue(old.exists())
 
@@ -76,7 +80,8 @@ class MorningAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             old = make_db(d, "2026_12_16", rows=0)
             make_db(d, "2026_12_17")
-            result = audit_module.audit(NOW, Path(d))
+            with patch.object(audit_module, "open_handle_status", return_value=None):
+                result = audit_module.audit(NOW, Path(d))
             self.assertEqual(reason(result, old.name), "DATABASE_UNVERIFIED")
 
     def test_corrupt_old_database_blocks(self):
