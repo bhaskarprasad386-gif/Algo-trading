@@ -36,6 +36,7 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
         if set(source_components) != set(components):
             raise ValueError("SOURCE_ARCHIVE_COMPONENT_MISMATCH")
         verified = {}
+        archive_parent = None
         for suffix in SUFFIXES:
             if suffix not in components:
                 continue
@@ -50,6 +51,11 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
                     or type(size) is not int or size <= 0 or not isinstance(sha, str)
                     or SHA.fullmatch(sha) is None):
                 raise ValueError("INVALID_COMPONENT_EVIDENCE")
+            parent = key.rsplit("/", 1)[0]
+            if archive_parent is None:
+                archive_parent = parent
+            elif parent != archive_parent:
+                raise ValueError("MIXED_ARCHIVE_SNAPSHOT_IDENTITY")
             try:
                 outcome = reader(key, size, sha, compression="gz")
             except Exception:
