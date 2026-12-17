@@ -44,6 +44,16 @@ class FullRestoreTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(result["deletion_authorized"])
 
+    def test_malformed_component_evidence_fails_before_fingerprint(self):
+        data = receipt()
+        data["components"]["-wal"] = None
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "INVALID_COMPONENT_EVIDENCE")
+
+    def test_boolean_size_rejected(self):
+        data = receipt()
+        data["components"]["-wal"]["bytes"] = True
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "INVALID_COMPONENT_EVIDENCE")
+
     def test_missing_snapshot_identity_blocks(self):
         data = receipt()
         del data["snapshot_identity"]
