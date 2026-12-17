@@ -27,6 +27,17 @@ class ProductionAdapterTests(unittest.TestCase):
     def test_missing_wal_from_archive_blocks(self):
         self.assertEqual(mod.adapt_production_manifest(DB, manifest(), ["", "-wal"])["reason"], "SOURCE_ARCHIVE_COMPONENT_MISMATCH")
 
+    def test_mixed_production_backup_runs_block(self):
+        data = manifest()
+        data["files"][DB.name + "-wal"] = {"remote": "gdrive:AlgoTrading-Historical/physical-snapshots-v1/" + DB.name + "/different/" + DB.name + "-wal.gz",
+                                           "bytes": 42, "sha256": "b"*64}
+        self.assertEqual(mod.adapt_production_manifest(DB, data, ["", "-wal"])["reason"], "MIXED_PRODUCTION_SNAPSHOT")
+
+    def test_bad_component_digest_blocks(self):
+        data = manifest()
+        data["files"][DB.name]["sha256"] = "not-a-digest"
+        self.assertEqual(mod.adapt_production_manifest(DB, data, [""])["reason"], "INVALID_PRODUCTION_COMPONENT")
+
     def test_missing_source_inventory_blocks(self):
         self.assertEqual(mod.adapt_production_manifest(DB, manifest(), [])["reason"], "SOURCE_INVENTORY_UNVERIFIED")
 
