@@ -27,6 +27,10 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
             raise ValueError("UNKNOWN_RECEIPT_SCHEMA")
         if receipt.get("database") != local_db.name:
             raise ValueError("DATABASE_NAME_MISMATCH")
+        compression = receipt.get("compression", "gz")
+        if compression not in ("gz", "zst"):
+            raise ValueError("UNSUPPORTED_COMPRESSION")
+        prefix = PREFIX if compression == "gz" else "gdrive:AlgoTrading-Historical/physical-snapshots-v2/"
         components = receipt.get("components")
         if not isinstance(components, dict) or "" not in components or not set(components).issubset(SUFFIXES):
             raise ValueError("INVALID_COMPONENT_SET")
@@ -63,10 +67,10 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
             if not isinstance(entry, dict):
                 raise ValueError("INVALID_COMPONENT_ENTRY")
             key, size, sha = entry.get("remote"), entry.get("bytes"), entry.get("sha256")
-            if (not isinstance(key, str) or not key.startswith(PREFIX)
-                    or "%" in key or any(part in (".", "..", "") for part in unquote(key[len(PREFIX):]).split("/"))
+            if (not isinstance(key, str) or not key.startswith(prefix)
+                    or "%" in key or any(part in (".", "..", "") for part in unquote(key[len(prefix):]).split("/"))
                     or any(ch in key for ch in ("\x00", "\n", "\r", "\\"))
-                    or not key.endswith("/" + local_db.name + suffix + ".gz")
+                    or not key.endswith("/" + local_db.name + suffix + "." + compression)
                     or type(size) is not int or size <= 0 or not isinstance(sha, str)
                     or SHA.fullmatch(sha) is None):
                 raise ValueError("INVALID_COMPONENT_EVIDENCE")
@@ -76,7 +80,7 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
             elif parent != archive_parent:
                 raise ValueError("MIXED_ARCHIVE_SNAPSHOT_IDENTITY")
             try:
-                outcome = reader(key, size, sha, compression="gz")
+                outcome = reader(key, size, sha, compression=compression)
             except Exception:
                 raise ValueError("REMOTE_COMPONENT_READBACK_EXCEPTION:" + (suffix or "main"))
             if outcome.get("ok") is not True or outcome.get("bytes") != size or outcome.get("sha256") != sha:
