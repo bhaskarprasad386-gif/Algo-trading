@@ -28,6 +28,13 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
         components = receipt.get("components")
         if not isinstance(components, dict) or "" not in components or not set(components).issubset(SUFFIXES):
             raise ValueError("INVALID_COMPONENT_SET")
+        source_components = receipt.get("source_components")
+        if (not isinstance(source_components, list) or not source_components
+                or len(source_components) != len(set(source_components))
+                or "" not in source_components or not set(source_components).issubset(SUFFIXES)):
+            raise ValueError("SOURCE_COMPONENT_INVENTORY_MISSING")
+        if set(source_components) != set(components):
+            raise ValueError("SOURCE_ARCHIVE_COMPONENT_MISMATCH")
         verified = {}
         for suffix in SUFFIXES:
             if suffix not in components:
