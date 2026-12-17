@@ -40,7 +40,8 @@ class MorningAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             old = make_db(d, "2026_12_16")
             today = make_db(d, "2026_12_17")
-            result = audit_module.audit(NOW, Path(d))
+            with patch.object(audit_module, "open_handle_status", return_value=None):
+                result = audit_module.audit(NOW, Path(d))
             self.assertEqual(reason(result, today.name), "LATEST_OR_TODAY")
             self.assertEqual(reason(result, old.name), "CONTROL_PROOF_FAILED")
             self.assertEqual(result["eligible"], [])
@@ -89,7 +90,8 @@ class MorningAuditTests(unittest.TestCase):
             old = Path(d) / "shared_index_observations_2026_12_16.sqlite3"
             old.write_bytes(b"not sqlite")
             make_db(d, "2026_12_17")
-            result = audit_module.audit(NOW, Path(d))
+            with patch.object(audit_module, "open_handle_status", return_value=None):
+                result = audit_module.audit(NOW, Path(d))
             self.assertEqual(reason(result, old.name), "DATABASE_UNVERIFIED")
 
     def test_never_mutates_old_shard(self):
