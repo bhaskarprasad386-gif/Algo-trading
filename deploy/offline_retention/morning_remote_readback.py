@@ -8,6 +8,7 @@ import hashlib
 import re
 import subprocess
 import time
+import threading
 
 MAX_BYTES = 16 * 1024**3
 REMOTE_PREFIX = "gdrive:AlgoTrading-Historical/physical-snapshots-"
@@ -24,15 +25,26 @@ def readback_component(key, expected_size, expected_sha256, *, compression="gz",
     if compression not in ("gz",):
         return {"ok": False, "reason": "UNSUPPORTED_COMPRESSION"}
     cmd = [rclone, "--config", config, "--timeout", "60s", "--retries", "1", "cat", key]
+    if not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600:
+        return {"ok": False, "reason": "INVALID_TIMEOUT"}
     proc = None
+    watchdog = None
+    timed_out = threading.Event()
     deadline = time.monotonic() + timeout
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        def expire():
+            timed_out.set()
+            if proc.poll() is None:
+                proc.kill()
+        watchdog = threading.Timer(timeout, expire)
+        watchdog.daemon = True
+        watchdog.start()
         digest = hashlib.sha256()
         size = 0
         with gzip.GzipFile(fileobj=proc.stdout) as stream:
             while True:
-                if time.monotonic() > deadline:
+                if timed_out.is_set() or time.monotonic() > deadline:
                     raise ValueError("READBACK_TIMEOUT")
                 chunk = stream.read(min(1024 * 1024, expected_size - size + 1))
                 if not chunk:
@@ -41,14 +53,19 @@ def readback_component(key, expected_size, expected_sha256, *, compression="gz",
                 if size > expected_size:
                     raise ValueError("READBACK_OVERSIZED")
                 digest.update(chunk)
-        if proc.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
+        code = proc.wait(timeout=max(0.01, deadline - time.monotonic()))
+        if timed_out.is_set():
+            raise ValueError("READBACK_TIMEOUT")
+        if code != 0:
             raise ValueError("RCLONE_READBACK_FAILED")
         if size != expected_size or digest.hexdigest() != expected_sha256:
             raise ValueError("READBACK_MISMATCH")
         return {"ok": True, "bytes": size, "sha256": digest.hexdigest()}
     except (OSError, EOFError, ValueError, subprocess.TimeoutExpired, gzip.BadGzipFile) as exc:
-        return {"ok": False, "reason": str(exc)}
+        return {"ok": False, "reason": "READBACK_TIMEOUT" if timed_out.is_set() else str(exc)}
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         if proc is not None:
             if proc.poll() is None:
                 proc.kill()
