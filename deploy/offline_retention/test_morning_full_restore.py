@@ -1,0 +1,48 @@
+import importlib.util
+from pathlib import Path
+import unittest
+
+spec = importlib.util.spec_from_file_location("morning_full_restore", Path(__file__).with_name("morning_full_restore.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+DB = Path("/tmp/shared_index_observations_2026_12_16.sqlite3")
+SHA = "a" * 64
+
+def receipt(suffixes=("", "-wal")):
+    return {"schema": "physical-readback-contract-v1", "database": DB.name,
+            "components": {suffix: {"remote": mod.PREFIX + "run/" + DB.name + suffix + ".gz",
+                                     "bytes": 123, "sha256": SHA} for suffix in suffixes}}
+
+class FullRestoreTests(unittest.TestCase):
+    def test_all_components_read_back_and_never_authorize_deletion(self):
+        calls = []
+        def reader(key, size, sha, **kwargs):
+            calls.append(key)
+            return {"ok": True, "bytes": size, "sha256": sha}
+        result = mod.verify_receipt(DB, receipt(("", "-wal", "-shm")), reader=reader)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(result["deletion_authorized"])
+
+    def test_one_failed_component_blocks(self):
+        def reader(key, size, sha, **kwargs):
+            return {"ok": False} if "-wal.gz" in key else {"ok": True, "bytes": size, "sha256": sha}
+        result = mod.verify_receipt(DB, receipt(), reader=reader)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["deletion_authorized"])
+
+    def test_unknown_manifest_schema_blocks(self):
+        data = receipt()
+        data["schema"] = "unverified-production-manifest"
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "UNKNOWN_RECEIPT_SCHEMA")
+
+    def test_missing_main_component_blocks(self):
+        self.assertEqual(mod.verify_receipt(DB, receipt(("-wal",)))["reason"], "INVALID_COMPONENT_SET")
+
+    def test_remote_path_mismatch_blocks(self):
+        data = receipt()
+        data["components"][""]["remote"] = "gdrive:other/archive.gz"
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "INVALID_COMPONENT_EVIDENCE")
+
+if __name__ == "__main__":
+    unittest.main()
