@@ -11,34 +11,31 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 class RemoteReadbackTests(unittest.TestCase):
+    def fixture_rclone(self, folder, content):
+        archive = Path(folder) / "fixture.gz"
+        archive.write_bytes(content)
+        executable = Path(folder) / "fake-rclone"
+        executable.write_text("#!/bin/sh\\ncat " + str(archive) + "\\n")
+        executable.chmod(0o700)
+        return str(executable)
+
     def test_real_gzip_readback_matches_hash_and_size(self):
         payload = b"sqlite-test-content" * 100
         with tempfile.TemporaryDirectory() as folder:
-            compressed = Path(folder) / "archive.gz"
-            compressed.write_bytes(gzip.compress(payload))
-            executable = Path(folder) / "fake-rclone"
-            executable.write_text("#!/bin/sh\\ncat \\"$6\\"\\n")
-            executable.chmod(0o700)
-            # Arguments: --config PATH --timeout 60s --retries 1 cat KEY.
-            # Use a wrapper that maps the remote key to the fixture.
-            executable.write_text("#!/bin/sh\\ncat \\"" + str(compressed) + "\\"\\n")
+            executable = self.fixture_rclone(folder, gzip.compress(payload))
             result = mod.readback_component(
                 "gdrive:AlgoTrading-Historical/physical-snapshots-v1/test",
                 len(payload), hashlib.sha256(payload).hexdigest(),
-                rclone=str(executable), timeout=5)
+                rclone=executable, timeout=5)
             self.assertTrue(result["ok"], result)
 
     def test_corrupt_gzip_readback_fails_closed(self):
         with tempfile.TemporaryDirectory() as folder:
-            compressed = Path(folder) / "bad.gz"
-            compressed.write_bytes(b"not-gzip")
-            executable = Path(folder) / "fake-rclone"
-            executable.write_text("#!/bin/sh\\ncat \\"" + str(compressed) + "\\"\\n")
-            executable.chmod(0o700)
+            executable = self.fixture_rclone(folder, b"not-gzip")
             result = mod.readback_component(
                 "gdrive:AlgoTrading-Historical/physical-snapshots-v1/test",
                 8, hashlib.sha256(b"expected").hexdigest(),
-                rclone=str(executable), timeout=5)
+                rclone=executable, timeout=5)
             self.assertFalse(result["ok"])
 
     def test_reject_non_archive_remote(self):
