@@ -21,7 +21,7 @@ ZSTD_PREFIX = "gdrive:AlgoTrading-Historical/physical-snapshots-v2/"
 
 def readback_component(key, expected_size, expected_sha256, *, compression="gz",
                        rclone="/usr/bin/rclone", config="/var/lib/algo-drive-archive/rclone.conf",
-                       timeout=180):
+                       timeout=180, sink=None):
     prefix = REMOTE_PREFIX if compression == "gz" else ZSTD_PREFIX if compression == "zst" else None
     if prefix is None:
         return {"ok": False, "reason": "UNSUPPORTED_COMPRESSION"}
@@ -90,6 +90,10 @@ def readback_component(key, expected_size, expected_sha256, *, compression="gz",
                 if size > expected_size:
                     raise ValueError("READBACK_OVERSIZED")
                 digest.update(chunk)
+                # Only use a private staging sink. Data remains untrusted
+                # until the decoder, transport, length and digest all pass.
+                if sink is not None and sink.write(chunk) != len(chunk):
+                    raise ValueError("SHORT_STAGING_WRITE")
         if decoder is not None and decoder.wait(timeout=max(0.001, deadline - time.monotonic())) != 0:
             raise ValueError("ZSTD_DECODE_FAILED")
         code = proc.wait(timeout=max(0.001, deadline - time.monotonic()))
