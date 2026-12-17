@@ -7,7 +7,12 @@ existing production snapshot manifest until migration is verified.
 import re
 from pathlib import Path
 
-from morning_remote_readback import readback_component
+import importlib.util
+
+_SPEC = importlib.util.spec_from_file_location("morning_remote_readback", Path(__file__).with_name("morning_remote_readback.py"))
+_MODULE = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_MODULE)
+readback_component = _MODULE.readback_component
 
 PREFIX = "gdrive:AlgoTrading-Historical/physical-snapshots-v1/"
 SUFFIXES = ("", "-wal", "-shm")
