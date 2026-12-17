@@ -4,7 +4,7 @@ cd /opt/Algo-Trading
 export TZ=Asia/Kolkata
 unit=algo-trading.service
 conf=/etc/systemd/system/algo-trading.service.d/95-retention-morning.conf
-rev=561bc4fa8e1e7e320daa67acaecd78d79091fde4
+rev=88aee26719cb9a28cccfdc6985a0e7d23b4f30bb
 early() { [[ $(date +%H%M) < 0630 ]] || { echo DEFER_TO_BEFORE_0630_IST; exit 1; }; }
 early
 test ! -e "$conf" && test ! -L "$conf" || { echo CHECK_EXISTING_OVERRIDE; exit 1; }
@@ -22,16 +22,27 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 git archive "$rev" backend/app deploy/offline_retention deploy/test_morning_retention.py | tar -x -C "$tmp"
 (
-cd "$tmp"
-echo '522c483f9824f6d32c462638a380208f0b588e2c66a5aa61c805de94e2523516  backend/app/market_data/journal_retention.py
-530de1da2c0af58ba0f2f2ff760841980b34659b355eaee13619a11df01340bc  deploy/offline_retention/prepare.py' | sha256sum -c -
-python3 -I deploy/test_morning_retention.py
-cd backend
-/opt/Algo-Trading/.venv/bin/python -m unittest app.market_data.tests.test_journal_retention
+cd "$tmp" || exit 1
+# The subshell is in an OR list, so every gate needs an explicit exit.
+sha256sum -c - <<'CHECKSUMS' || exit 1
+c3830ef9ec23bb8bb8fcce609c5c6608e3d1c79b34d6a25bbbde4eae74ea9f98  backend/app/market_data/journal_retention.py
+2edf12c991d23969609598d446357abe66f44702a2c9ebaa1d16c1c53f0d0494  backend/app/market_data/shared_index_consumer_hub.py
+de46ef42484392738cc5b83db255f6ade4c3d45e4246b3cbe3e3f7f7c8763dc9  deploy/offline_retention/prepare.py
+6c76ae7816886b70184328f889aa4c2dc529d507d626916482f314ddab02e382  deploy/offline_retention/retire.py
+0c2fc92ec1852c31121c071b45e66b0a30ab614c7c4dc9f9d2ffcae42990c63c  deploy/offline_retention/morning_physical_evidence.py
+dfe354f6a8ad533fcad42378d6872a86f6f6ed8774c9b6af98962710923ad120  deploy/offline_retention/morning_production_adapter.py
+0bc971c7a6c3ff9370e7242b3b60cf18684c7c25557f669898fdb8d5ca0a7966  deploy/offline_retention/morning_full_restore.py
+fae9a4395d5bca9546b066f888bf139faf2121e2d1fb8364eaa5f9638ab0c119  deploy/offline_retention/morning_remote_readback.py
+CHECKSUMS
+python3 -I deploy/test_morning_retention.py || exit 1
+python3 -I -m unittest discover -s deploy/offline_retention -p 'test_morning_*.py' || exit 1
+cd backend || exit 1
+/opt/Algo-Trading/.venv/bin/python -m unittest app.market_data.tests.test_journal_retention || exit 1
 ) > "$tmp/tests" 2>&1 || { tail -20 "$tmp/tests"; exit 1; }
 grep '^Ran ' "$tmp/tests"
 early
 git merge --ff-only "$rev"
+[[ $(git rev-parse HEAD) == "$rev" ]] || { echo REVISION_MISMATCH; exit 1; }
 rollback() {
   trap - ERR
   rm -f "$conf"
