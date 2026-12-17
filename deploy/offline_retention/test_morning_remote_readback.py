@@ -15,7 +15,7 @@ class RemoteReadbackTests(unittest.TestCase):
         archive = Path(folder) / "fixture.gz"
         archive.write_bytes(content)
         executable = Path(folder) / "fake-rclone"
-        executable.write_text("#!/bin/sh\\ncat " + str(archive) + "\\n")
+        executable.write_text("#!/bin/sh\ncat " + str(archive) + "\n")
         executable.chmod(0o700)
         return str(executable)
 
