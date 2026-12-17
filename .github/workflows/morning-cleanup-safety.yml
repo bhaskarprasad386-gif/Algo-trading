@@ -1,0 +1,16 @@
+name: Morning Cleanup Safety Tests
+on:
+  pull_request:
+    paths:
+      - 'deploy/offline_retention/morning_cleanup_audit.py'
+      - 'deploy/offline_retention/test_morning_cleanup_audit.py'
+      - '.github/workflows/morning-cleanup-safety.yml'
+  workflow_dispatch:
+jobs:
+  audit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run isolated no-deletion regression tests
+        run: python3 -I -m unittest discover -s deploy/offline_retention -p 'test_morning_cleanup_audit.py' -v
