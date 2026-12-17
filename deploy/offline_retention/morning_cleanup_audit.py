@@ -19,6 +19,31 @@ PREFIX = "shared_index_observations"
 IST = ZoneInfo("Asia/Kolkata")
 PATTERN = re.compile(r"shared_index_observations_(\d{4})_(\d{2})_(\d{2})\.sqlite3")
 
+def open_handle_status(path):
+    """Return a conservative reason if any process holds the same inode."""
+    try:
+        identity = path.stat()
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                handles = list((proc / "fd").iterdir())
+            except FileNotFoundError:
+                continue
+            except (PermissionError, OSError):
+                return "PROCESS_FD_SCAN_INCOMPLETE"
+            for fd in handles:
+                try:
+                    info = fd.stat()
+                except FileNotFoundError:
+                    continue
+                except (PermissionError, OSError):
+                    return "PROCESS_FD_SCAN_INCOMPLETE"
+                if (info.st_dev, info.st_ino) == (identity.st_dev, identity.st_ino):
+                    return "DATABASE_OPEN_BY_PROCESS"
+    except OSError:
+        return "PROCESS_FD_SCAN_INCOMPLETE"
+    return None
+
+
 def audit(now=None, base=BASE):
     now = now or dt.datetime.now(IST)
     result = {"time_ist": now.isoformat(), "mode": "READ_ONLY_NO_DELETION",
@@ -51,6 +76,10 @@ def audit(now=None, base=BASE):
             continue
         if any(os.path.lexists(str(p) + suffix) for suffix in ("-wal", "-shm", "-journal")):
             result["blocked"].append({"file": p.name, "reason": "SQLITE_SIDECAR_PRESENT"})
+            continue
+        handle_blocker = open_handle_status(p)
+        if handle_blocker:
+            result["blocked"].append({"file": p.name, "reason": handle_blocker})
             continue
         try:
             with sqlite3.connect(p.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0.2) as db:
