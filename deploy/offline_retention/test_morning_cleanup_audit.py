@@ -54,6 +54,24 @@ class MorningAuditTests(unittest.TestCase):
             self.assertEqual(reason(result, old.name), "SQLITE_SIDECAR_PRESENT")
             self.assertTrue(old.exists())
 
+    def test_open_historical_database_file_blocks(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = make_db(d, "2026_12_16")
+            make_db(d, "2026_12_17")
+            with old.open("rb"):
+                result = audit_module.audit(NOW, Path(d))
+                self.assertEqual(reason(result, old.name), "DATABASE_OPEN_BY_PROCESS")
+            self.assertTrue(old.exists())
+
+    def test_incomplete_fd_scan_blocks(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            old = make_db(d, "2026_12_16")
+            make_db(d, "2026_12_17")
+            with patch.object(audit_module, "open_handle_status", return_value="PROCESS_FD_SCAN_INCOMPLETE"):
+                result = audit_module.audit(NOW, Path(d))
+            self.assertEqual(reason(result, old.name), "PROCESS_FD_SCAN_INCOMPLETE")
+
     def test_empty_old_database_blocks(self):
         with tempfile.TemporaryDirectory() as d:
             old = make_db(d, "2026_12_16", rows=0)
