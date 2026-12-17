@@ -12,7 +12,13 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-from morning_progress_proof import verify_progress
+import importlib.util
+
+_PROOF_PATH = Path(__file__).with_name('morning_progress_proof.py')
+_PROOF_SPEC = importlib.util.spec_from_file_location('morning_progress_proof', _PROOF_PATH)
+_PROOF_MODULE = importlib.util.module_from_spec(_PROOF_SPEC)
+_PROOF_SPEC.loader.exec_module(_PROOF_MODULE)
+verify_progress = _PROOF_MODULE.verify_progress
 from zoneinfo import ZoneInfo
 
 BASE = Path("/opt/Algo-Trading/backend")
