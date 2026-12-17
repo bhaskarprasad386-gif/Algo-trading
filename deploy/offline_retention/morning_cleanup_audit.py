@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+from morning_progress_proof import verify_progress
 from zoneinfo import ZoneInfo
 
 BASE = Path("/opt/Algo-Trading/backend")
@@ -86,11 +87,16 @@ def audit(now=None, base=BASE):
                 db.execute("pragma query_only=on")
                 if db.execute("pragma integrity_check(1)").fetchone() != ("ok",):
                     raise ValueError("INTEGRITY_FAILURE")
-                rows = db.execute("select count(*) from data_catalog").fetchone()[0]
+                rows, high = db.execute("select count(*), max(sequence) from data_catalog").fetchone()
                 if rows <= 0:
                     raise ValueError("EMPTY_SHARD")
         except (sqlite3.Error, ValueError, OSError) as exc:
             result["blocked"].append({"file": p.name, "reason": "DATABASE_UNVERIFIED", "detail": str(exc)})
+            continue
+        proof = verify_progress(base, high)
+        if not proof["ok"]:
+            result["blocked"].append({"file": p.name, "reason": "CONTROL_PROOF_FAILED",
+                                      "detail": proof["reason"]})
             continue
         # A physical snapshot receipt is NOT proof of a safe retire. In
         # particular, roster/checkpoint provenance and remote restore evidence
