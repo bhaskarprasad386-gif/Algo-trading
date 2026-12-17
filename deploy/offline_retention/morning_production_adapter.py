@@ -25,11 +25,23 @@ def adapt_production_manifest(db: Path, manifest: dict, source_components: list)
         if not isinstance(source_components, list) or not source_components or len(source_components) != len(set(source_components)):
             raise ValueError("SOURCE_INVENTORY_UNVERIFIED")
         components = {}
+        remote_parent = None
         for name, record in files.items():
             suffix = name[len(db.name):] if name.startswith(db.name) else None
             if suffix not in ("", "-wal", "-shm") or not isinstance(record, dict):
                 raise ValueError("UNKNOWN_COMPONENT")
-            components[suffix] = dict(remote=record.get("remote"), bytes=record.get("bytes"), sha256=record.get("sha256"))
+            key, size, sha = record.get("remote"), record.get("bytes"), record.get("sha256")
+            if (not isinstance(key, str) or not key.startswith("gdrive:AlgoTrading-Historical/physical-snapshots-v1/")
+                    or not key.endswith("/" + name + ".gz") or type(size) is not int or size <= 0
+                    or not isinstance(sha, str) or len(sha) != 64
+                    or any(ch not in "0123456789abcdef" for ch in sha)):
+                raise ValueError("INVALID_PRODUCTION_COMPONENT")
+            parent = key.rsplit("/", 1)[0]
+            if remote_parent is None:
+                remote_parent = parent
+            elif remote_parent != parent:
+                raise ValueError("MIXED_PRODUCTION_SNAPSHOT")
+            components[suffix] = dict(remote=key, bytes=size, sha256=sha)
         if set(components) != set(source_components):
             raise ValueError("SOURCE_ARCHIVE_COMPONENT_MISMATCH")
         canonical = {suffix: {"bytes": components[suffix]["bytes"], "sha256": components[suffix]["sha256"]}
