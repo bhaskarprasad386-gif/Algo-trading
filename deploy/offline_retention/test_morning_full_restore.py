@@ -31,6 +31,20 @@ class FullRestoreTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(result["deletion_authorized"])
 
+    def test_reader_exception_fails_closed(self):
+        def reader(*args, **kwargs):
+            raise TimeoutError("remote stalled")
+        result = mod.verify_receipt(DB, receipt(), reader=reader)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "REMOTE_COMPONENT_READBACK_EXCEPTION:main")
+        self.assertFalse(result["deletion_authorized"])
+
+    def test_encoded_traversal_rejected(self):
+        data = receipt()
+        data["components"][""]["remote"] = mod.PREFIX + "%2e%2e/" + DB.name + ".gz"
+        result = mod.verify_receipt(DB, data)
+        self.assertEqual(result["reason"], "INVALID_COMPONENT_EVIDENCE")
+
     def test_unknown_manifest_schema_blocks(self):
         data = receipt()
         data["schema"] = "unverified-production-manifest"
