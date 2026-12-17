@@ -42,6 +42,11 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
             raise ValueError("SNAPSHOT_IDENTITY_MISSING")
         if identity.get("database") != local_db.name or identity.get("source_components") != source_components:
             raise ValueError("SNAPSHOT_IDENTITY_MISMATCH")
+        for suffix, entry in components.items():
+            if (not isinstance(entry, dict) or type(entry.get("bytes")) is not int
+                    or entry["bytes"] <= 0 or not isinstance(entry.get("sha256"), str)
+                    or SHA.fullmatch(entry["sha256"]) is None):
+                raise ValueError("INVALID_COMPONENT_EVIDENCE")
         expected_fingerprint = identity.get("component_fingerprint")
         canonical = {suffix: {"bytes": components[suffix].get("bytes"),
                               "sha256": components[suffix].get("sha256")}
