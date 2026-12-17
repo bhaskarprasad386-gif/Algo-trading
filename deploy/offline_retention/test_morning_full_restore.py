@@ -54,6 +54,16 @@ class FullRestoreTests(unittest.TestCase):
         data["components"]["-wal"]["bytes"] = True
         self.assertEqual(mod.verify_receipt(DB, data)["reason"], "INVALID_COMPONENT_EVIDENCE")
 
+    def test_reject_real_control_character_in_receipt_remote_key(self):
+        data = receipt()
+        data["components"][""]["remote"] = data["components"][""]["remote"].replace("/run/", "/run/" + chr(10))
+        self.assertFalse(mod.verify_receipt(DB, data)["ok"])
+
+    def test_reject_backslash_in_receipt_remote_key(self):
+        data = receipt()
+        data["components"][""]["remote"] = data["components"][""]["remote"].replace("/run/", "/run/" + chr(92))
+        self.assertFalse(mod.verify_receipt(DB, data)["ok"])
+
     def test_reject_double_encoded_remote_key(self):
         data = receipt()
         data["components"][""]["remote"] = data["components"][""]["remote"].replace("/run/", "/%252e%252e/")
