@@ -9,6 +9,8 @@ on:
       - 'deploy/offline_retention/test_morning_progress_proof.py'
       - 'deploy/offline_retention/morning_archive_manifest.py'
       - 'deploy/offline_retention/test_morning_archive_manifest.py'
+      - 'deploy/offline_retention/morning_remote_readback.py'
+      - 'deploy/offline_retention/test_morning_remote_readback.py'
   workflow_dispatch:
 jobs:
   audit-tests:
