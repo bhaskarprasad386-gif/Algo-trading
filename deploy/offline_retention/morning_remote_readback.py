@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import re
 import subprocess
+import time
 
 MAX_BYTES = 16 * 1024**3
 REMOTE_PREFIX = "gdrive:AlgoTrading-Historical/physical-snapshots-"
@@ -24,12 +25,15 @@ def readback_component(key, expected_size, expected_sha256, *, compression="gz",
         return {"ok": False, "reason": "UNSUPPORTED_COMPRESSION"}
     cmd = [rclone, "--config", config, "--timeout", "60s", "--retries", "1", "cat", key]
     proc = None
+    deadline = time.monotonic() + timeout
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         digest = hashlib.sha256()
         size = 0
         with gzip.GzipFile(fileobj=proc.stdout) as stream:
             while True:
+                if time.monotonic() > deadline:
+                    raise ValueError("READBACK_TIMEOUT")
                 chunk = stream.read(min(1024 * 1024, expected_size - size + 1))
                 if not chunk:
                     break
@@ -37,12 +41,12 @@ def readback_component(key, expected_size, expected_sha256, *, compression="gz",
                 if size > expected_size:
                     raise ValueError("READBACK_OVERSIZED")
                 digest.update(chunk)
-        if proc.wait(timeout=timeout) != 0:
+        if proc.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
             raise ValueError("RCLONE_READBACK_FAILED")
         if size != expected_size or digest.hexdigest() != expected_sha256:
             raise ValueError("READBACK_MISMATCH")
         return {"ok": True, "bytes": size, "sha256": digest.hexdigest()}
-    except (OSError, EOFError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (OSError, EOFError, ValueError, subprocess.TimeoutExpired, gzip.BadGzipFile) as exc:
         return {"ok": False, "reason": str(exc)}
     finally:
         if proc is not None:
