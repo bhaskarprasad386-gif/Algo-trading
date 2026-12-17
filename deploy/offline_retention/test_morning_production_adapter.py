@@ -19,10 +19,14 @@ class ProductionAdapterTests(unittest.TestCase):
         self.assertFalse(result["deletion_authorized"])
         self.assertEqual(result["receipt"]["components"][""]["bytes"], 120)
 
-    def test_zstd_v2_requires_decoder(self):
+    def test_zstd_v2_manifest_adapts(self):
         data = manifest("sqlite-physical-v2")
         data["compression"] = "zstd"
-        self.assertEqual(mod.adapt_production_manifest(DB, data, [""])["reason"], "ZSTD_READBACK_NOT_IMPLEMENTED")
+        data["files"][DB.name]["remote"] = data["files"][DB.name]["remote"].replace("snapshots-v1", "snapshots-v2").replace(".gz", ".zst")
+        result = mod.adapt_production_manifest(DB, data, [""])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["receipt"]["compression"], "zst")
+        self.assertFalse(result["deletion_authorized"])
 
     def test_missing_wal_from_archive_blocks(self):
         self.assertEqual(mod.adapt_production_manifest(DB, manifest(), ["", "-wal"])["reason"], "SOURCE_ARCHIVE_COMPONENT_MISMATCH")
