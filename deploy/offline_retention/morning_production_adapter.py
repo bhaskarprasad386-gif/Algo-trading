@@ -13,9 +13,8 @@ def adapt_production_manifest(db: Path, manifest: dict, source_components: list)
             raise ValueError("DATABASE_NAME_MISMATCH")
         fmt = manifest.get("format")
         compression = manifest.get("compression")
-        if fmt == "sqlite-physical-v2" and compression == "zstd":
-            raise ValueError("ZSTD_READBACK_NOT_IMPLEMENTED")
-        if fmt != "sqlite-physical-v1" or compression not in (None, "gzip"):
+        if not ((fmt == "sqlite-physical-v1" and compression in (None, "gzip"))
+                or (fmt == "sqlite-physical-v2" and compression == "zstd")):
             raise ValueError("UNSUPPORTED_PHYSICAL_FORMAT")
         if manifest.get("source_quick_check") != "ok":
             raise ValueError("SOURCE_INTEGRITY_NOT_VERIFIED")
@@ -25,14 +24,16 @@ def adapt_production_manifest(db: Path, manifest: dict, source_components: list)
         if not isinstance(source_components, list) or not source_components or len(source_components) != len(set(source_components)):
             raise ValueError("SOURCE_INVENTORY_UNVERIFIED")
         components = {}
+        remote_prefix = "gdrive:AlgoTrading-Historical/physical-snapshots-v2/" if fmt == "sqlite-physical-v2" else "gdrive:AlgoTrading-Historical/physical-snapshots-v1/"
+        ext = ".zst" if fmt == "sqlite-physical-v2" else ".gz"
         remote_parent = None
         for name, record in files.items():
             suffix = name[len(db.name):] if name.startswith(db.name) else None
             if suffix not in ("", "-wal", "-shm") or not isinstance(record, dict):
                 raise ValueError("UNKNOWN_COMPONENT")
             key, size, sha = record.get("remote"), record.get("bytes"), record.get("sha256")
-            if (not isinstance(key, str) or not key.startswith("gdrive:AlgoTrading-Historical/physical-snapshots-v1/")
-                    or not key.endswith("/" + name + ".gz") or type(size) is not int or size <= 0
+            if (not isinstance(key, str) or not key.startswith(remote_prefix)
+                    or not key.endswith("/" + name + ext) or type(size) is not int or size <= 0
                     or not isinstance(sha, str) or len(sha) != 64
                     or any(ch not in "0123456789abcdef" for ch in sha)):
                 raise ValueError("INVALID_PRODUCTION_COMPONENT")
@@ -47,7 +48,7 @@ def adapt_production_manifest(db: Path, manifest: dict, source_components: list)
         canonical = {suffix: {"bytes": components[suffix]["bytes"], "sha256": components[suffix]["sha256"]}
                      for suffix in sorted(components)}
         fingerprint = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        return {"ok": True, "receipt": {"schema": "physical-readback-contract-v1", "database": db.name,
+        return {"ok": True, "receipt": {"schema": "physical-readback-contract-v1", "database": db.name, "compression": "zst" if fmt == "sqlite-physical-v2" else "gz",
                  "source_components": source_components, "components": components,
                  "snapshot_identity": {"database": db.name, "source_components": source_components,
                                        "component_fingerprint": fingerprint}},
