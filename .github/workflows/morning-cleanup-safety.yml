@@ -2,25 +2,19 @@ name: Morning Cleanup Safety Tests
 on:
   pull_request:
     paths:
-      - 'deploy/offline_retention/morning_cleanup_audit.py'
-      - 'deploy/offline_retention/test_morning_cleanup_audit.py'
+      - 'deploy/offline_retention/morning_*.py'
+      - 'deploy/offline_retention/test_morning_*.py'
       - '.github/workflows/morning-cleanup-safety.yml'
-      - 'deploy/offline_retention/morning_progress_proof.py'
-      - 'deploy/offline_retention/test_morning_progress_proof.py'
-      - 'deploy/offline_retention/morning_archive_manifest.py'
-      - 'deploy/offline_retention/test_morning_archive_manifest.py'
-      - 'deploy/offline_retention/morning_remote_readback.py'
-      - 'deploy/offline_retention/test_morning_remote_readback.py'
-      - 'deploy/offline_retention/morning_full_restore.py'
-      - 'deploy/offline_retention/test_morning_full_restore.py'
-      - 'deploy/offline_retention/morning_production_adapter.py'
-      - 'deploy/offline_retention/test_morning_production_adapter.py'
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   audit-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Zstandard dependency
+        run: /usr/bin/zstd --version
       - name: Run isolated no-deletion regression tests
-        run: python3 -I -m unittest discover -s deploy/offline_retention -p 'test_morning_*.py' -v
+        run: python3 -I -W error::ResourceWarning -m unittest discover -s deploy/offline_retention -p 'test_morning_*.py' -v

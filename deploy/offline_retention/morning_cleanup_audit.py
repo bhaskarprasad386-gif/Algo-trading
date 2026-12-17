@@ -5,6 +5,8 @@ This is intentionally NOT a deletion worker. No SQLite checkpoint, restart,
 unlink, or rclone mutation is performed. A future retire worker must independently
 revalidate every condition under an exclusive lease.
 """
+import argparse
+import time
 import datetime as dt
 import json
 import os
@@ -19,6 +21,11 @@ _PROOF_SPEC = importlib.util.spec_from_file_location('morning_progress_proof', _
 _PROOF_MODULE = importlib.util.module_from_spec(_PROOF_SPEC)
 _PROOF_SPEC.loader.exec_module(_PROOF_MODULE)
 verify_progress = _PROOF_MODULE.verify_progress
+_EVIDENCE_SPEC = importlib.util.spec_from_file_location(
+    'morning_physical_evidence', Path(__file__).with_name('morning_physical_evidence.py'))
+_EVIDENCE_MODULE = importlib.util.module_from_spec(_EVIDENCE_SPEC)
+_EVIDENCE_SPEC.loader.exec_module(_EVIDENCE_MODULE)
+verify_physical_evidence = _EVIDENCE_MODULE.verify_physical_evidence
 from zoneinfo import ZoneInfo
 
 BASE = Path("/opt/Algo-Trading/backend")
@@ -51,13 +58,15 @@ def open_handle_status(path):
     return None
 
 
-def audit(now=None, base=BASE):
+def audit(now=None, base=BASE, *, verify_archive=False):
     now = now or dt.datetime.now(IST)
     result = {"time_ist": now.isoformat(), "mode": "READ_ONLY_NO_DELETION",
               "eligible": [], "blocked": [], "latest": None}
     if now.weekday() >= 5 or not (dt.time(5, 30) <= now.time() < dt.time(6, 30)):
         result["blocked"].append({"reason": "OUTSIDE_MORNING_WINDOW"})
         return result
+    cutoff = now.replace(hour=6, minute=30, second=0, microsecond=0)
+    deadline = time.monotonic() + (cutoff - now).total_seconds()
     shards = []
     for p in base.glob(PREFIX + "_*.sqlite3"):
         m = PATTERN.fullmatch(p.name)
@@ -104,12 +113,29 @@ def audit(now=None, base=BASE):
             result["blocked"].append({"file": p.name, "reason": "CONTROL_PROOF_FAILED",
                                       "detail": proof["reason"]})
             continue
-        # A physical snapshot receipt is NOT proof of a safe retire. In
-        # particular, roster/checkpoint provenance and remote restore evidence
-        # must be independently verified by a future dedicated worker.
+        # Explicit opt-in: remote readback can be expensive and is capped by
+        # the remaining pre-market window. No deletion is ever authorized here.
+        if verify_archive:
+            budget = min(900, int(deadline - time.monotonic()))
+            if budget <= 0:
+                result["blocked"].append({"file": p.name, "reason": "MORNING_WINDOW_EXHAUSTED"})
+                continue
+            archive = verify_physical_evidence(p, expected_rows=rows, timeout=budget)
+            if not archive["ok"]:
+                result["blocked"].append({"file": p.name, "reason": "PHYSICAL_EVIDENCE_FAILED",
+                                          "detail": archive["reason"]})
+                continue
+            result["blocked"].append({"file": p.name, "reason": "ARCHIVE_VERIFIED_RETIRE_LEASE_REQUIRED",
+                                      "rows": rows, "manifest": archive["manifest"]})
+            continue
         result["blocked"].append({"file": p.name, "reason": "RETIRE_PROVENANCE_NOT_VERIFIED",
                                   "rows": rows})
     return result
 
 if __name__ == "__main__":
-    print(json.dumps(audit(), sort_keys=True))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-physical-evidence", action="store_true",
+                        help="Read back exact matching archives for candidates passing local checks")
+    args = parser.parse_args()
+    print(json.dumps(audit(verify_archive=args.verify_physical_evidence), sort_keys=True))
+

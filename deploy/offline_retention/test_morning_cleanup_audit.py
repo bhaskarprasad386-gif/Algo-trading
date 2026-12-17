@@ -103,5 +103,31 @@ class MorningAuditTests(unittest.TestCase):
             self.assertEqual(old.read_bytes(), before)
             self.assertEqual(result["eligible"], [])
 
+    def test_verified_archive_still_never_authorizes_deletion(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = make_db(d, "2026_12_16")
+            make_db(d, "2026_12_17")
+            with patch.object(audit_module, "open_handle_status", return_value=None), \
+                 patch.object(audit_module, "verify_progress", return_value={"ok": True}), \
+                 patch.object(audit_module, "verify_physical_evidence", return_value={
+                     "ok": True, "manifest": "test-manifest"}) as archive:
+                result = audit_module.audit(NOW, Path(d), verify_archive=True)
+                archive.assert_called_once()
+            self.assertEqual(reason(result, old.name), "ARCHIVE_VERIFIED_RETIRE_LEASE_REQUIRED")
+            self.assertEqual(result["eligible"], [])
+            self.assertTrue(old.exists())
+
+    def test_archive_not_contacted_without_opt_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = make_db(d, "2026_12_16")
+            make_db(d, "2026_12_17")
+            with patch.object(audit_module, "open_handle_status", return_value=None), \
+                 patch.object(audit_module, "verify_progress", return_value={"ok": True}), \
+                 patch.object(audit_module, "verify_physical_evidence") as archive:
+                result = audit_module.audit(NOW, Path(d))
+                archive.assert_not_called()
+            self.assertEqual(reason(result, old.name), "RETIRE_PROVENANCE_NOT_VERIFIED")
+
 if __name__ == "__main__":
     unittest.main()
+
