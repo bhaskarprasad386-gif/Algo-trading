@@ -11,6 +11,8 @@ on:
       - 'deploy/offline_retention/test_morning_archive_manifest.py'
       - 'deploy/offline_retention/morning_remote_readback.py'
       - 'deploy/offline_retention/test_morning_remote_readback.py'
+      - 'deploy/offline_retention/morning_full_restore.py'
+      - 'deploy/offline_retention/test_morning_full_restore.py'
   workflow_dispatch:
 jobs:
   audit-tests:
