@@ -41,7 +41,7 @@ class MorningAuditTests(unittest.TestCase):
             today = make_db(d, "2026_12_17")
             result = audit_module.audit(NOW, Path(d))
             self.assertEqual(reason(result, today.name), "LATEST_OR_TODAY")
-            self.assertEqual(reason(result, old.name), "RETIRE_PROVENANCE_NOT_VERIFIED")
+            self.assertEqual(reason(result, old.name), "CONTROL_PROOF_FAILED")
             self.assertEqual(result["eligible"], [])
             self.assertTrue(old.exists() and today.exists())
 
