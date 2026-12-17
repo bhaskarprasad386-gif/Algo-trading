@@ -5,6 +5,8 @@ is an independent, strict readback contract; it is NOT assumed to match the
 existing production snapshot manifest until migration is verified.
 """
 import re
+import hashlib
+import json
 from urllib.parse import unquote
 from pathlib import Path
 
@@ -35,6 +37,18 @@ def verify_receipt(local_db: Path, receipt: dict, *, reader=readback_component):
             raise ValueError("SOURCE_COMPONENT_INVENTORY_MISSING")
         if set(source_components) != set(components):
             raise ValueError("SOURCE_ARCHIVE_COMPONENT_MISMATCH")
+        identity = receipt.get("snapshot_identity")
+        if not isinstance(identity, dict):
+            raise ValueError("SNAPSHOT_IDENTITY_MISSING")
+        if identity.get("database") != local_db.name or identity.get("source_components") != source_components:
+            raise ValueError("SNAPSHOT_IDENTITY_MISMATCH")
+        expected_fingerprint = identity.get("component_fingerprint")
+        canonical = {suffix: {"bytes": components[suffix].get("bytes"),
+                              "sha256": components[suffix].get("sha256")}
+                     for suffix in sorted(components)}
+        fingerprint = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if expected_fingerprint != fingerprint:
+            raise ValueError("SNAPSHOT_COMPONENT_FINGERPRINT_MISMATCH")
         verified = {}
         archive_parent = None
         for suffix in SUFFIXES:
