@@ -10,6 +10,7 @@ SHA = "a" * 64
 
 def receipt(suffixes=("", "-wal")):
     return {"schema": "physical-readback-contract-v1", "database": DB.name,
+            "source_components": list(suffixes),
             "components": {suffix: {"remote": mod.PREFIX + "run/" + DB.name + suffix + ".gz",
                                      "bytes": 123, "sha256": SHA} for suffix in suffixes}}
 
@@ -23,6 +24,21 @@ class FullRestoreTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(len(calls), 3)
         self.assertFalse(result["deletion_authorized"])
+
+    def test_missing_source_inventory_blocks(self):
+        data = receipt()
+        del data["source_components"]
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "SOURCE_COMPONENT_INVENTORY_MISSING")
+
+    def test_missing_archived_wal_blocks(self):
+        data = receipt(("",))
+        data["source_components"] = ["", "-wal"]
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "SOURCE_ARCHIVE_COMPONENT_MISMATCH")
+
+    def test_unexpected_extra_component_blocks(self):
+        data = receipt(("", "-wal"))
+        data["source_components"] = [""]
+        self.assertEqual(mod.verify_receipt(DB, data)["reason"], "SOURCE_ARCHIVE_COMPONENT_MISMATCH")
 
     def test_one_failed_component_blocks(self):
         def reader(key, size, sha, **kwargs):
