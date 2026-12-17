@@ -11,6 +11,8 @@ on:
       - 'deploy/offline_retention/retire.py'
       - 'deploy/test_morning_retention.py'
       - 'deploy/enable_morning.sh'
+      - 'deploy/drive_snapshot.py'
+      - 'deploy/test_retry_snapshot.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,3 +30,11 @@ jobs:
         run: python3 -I deploy/test_morning_retention.py
       - name: Check installer syntax
         run: bash -n deploy/enable_morning.sh
+
+      - name: Test targeted snapshot rescue with local rclone
+        run: |
+          if ! test -x /usr/bin/rclone; then
+            sudo apt-get update -qq
+            sudo apt-get install -y rclone
+          fi
+          python3 -I deploy/test_retry_snapshot.py
