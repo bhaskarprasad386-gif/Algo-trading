@@ -18,7 +18,7 @@ def readback_component(key, expected_size, expected_sha256, *, compression="gz",
                        rclone="/usr/bin/rclone", config="/var/lib/algo-drive-archive/rclone.conf",
                        timeout=180):
     if (not isinstance(key, str) or not key.startswith(REMOTE_PREFIX)
-            or any(x in key for x in ("\\n", "\\r", "\\x00", "\\\\"))
+            or any(x in key for x in ("\n", "\r", "\x00", "\\"))
             or "%" in key or any(segment in ("", ".", "..") for segment in unquote(key[len(REMOTE_PREFIX):]).split("/"))
             or not key.endswith(".gz")):
         return {"ok": False, "reason": "UNTRUSTED_REMOTE_KEY"}
