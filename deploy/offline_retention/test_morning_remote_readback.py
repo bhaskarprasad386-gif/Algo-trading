@@ -1,12 +1,46 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import gzip
+import hashlib
+import os
+import tempfile
 
 spec = importlib.util.spec_from_file_location("morning_remote_readback", Path(__file__).with_name("morning_remote_readback.py"))
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 class RemoteReadbackTests(unittest.TestCase):
+    def test_real_gzip_readback_matches_hash_and_size(self):
+        payload = b"sqlite-test-content" * 100
+        with tempfile.TemporaryDirectory() as folder:
+            compressed = Path(folder) / "archive.gz"
+            compressed.write_bytes(gzip.compress(payload))
+            executable = Path(folder) / "fake-rclone"
+            executable.write_text("#!/bin/sh\\ncat \\"$6\\"\\n")
+            executable.chmod(0o700)
+            # Arguments: --config PATH --timeout 60s --retries 1 cat KEY.
+            # Use a wrapper that maps the remote key to the fixture.
+            executable.write_text("#!/bin/sh\\ncat \\"" + str(compressed) + "\\"\\n")
+            result = mod.readback_component(
+                "gdrive:AlgoTrading-Historical/physical-snapshots-v1/test",
+                len(payload), hashlib.sha256(payload).hexdigest(),
+                rclone=str(executable), timeout=5)
+            self.assertTrue(result["ok"], result)
+
+    def test_corrupt_gzip_readback_fails_closed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            compressed = Path(folder) / "bad.gz"
+            compressed.write_bytes(b"not-gzip")
+            executable = Path(folder) / "fake-rclone"
+            executable.write_text("#!/bin/sh\\ncat \\"" + str(compressed) + "\\"\\n")
+            executable.chmod(0o700)
+            result = mod.readback_component(
+                "gdrive:AlgoTrading-Historical/physical-snapshots-v1/test",
+                8, hashlib.sha256(b"expected").hexdigest(),
+                rclone=str(executable), timeout=5)
+            self.assertFalse(result["ok"])
+
     def test_reject_non_archive_remote(self):
         self.assertEqual(mod.readback_component("other:secret", 1, "0"*64)["reason"], "UNTRUSTED_REMOTE_KEY")
 
