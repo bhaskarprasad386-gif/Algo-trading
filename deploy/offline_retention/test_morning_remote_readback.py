@@ -41,6 +41,10 @@ class RemoteReadbackTests(unittest.TestCase):
     def test_reject_non_archive_remote(self):
         self.assertEqual(mod.readback_component("other:secret", 1, "0"*64)["reason"], "UNTRUSTED_REMOTE_KEY")
 
+    def test_reject_double_encoded_traversal(self):
+        result = mod.readback_component("gdrive:AlgoTrading-Historical/physical-snapshots-v1/%252e%252e/evil.gz", 1, "0"*64)
+        self.assertEqual(result["reason"], "UNTRUSTED_REMOTE_KEY")
+
     def test_reject_encoded_traversal(self):
         result = mod.readback_component("gdrive:AlgoTrading-Historical/physical-snapshots-v1/%2e%2e/evil.gz", 1, "0"*64)
         self.assertEqual(result["reason"], "UNTRUSTED_REMOTE_KEY")
