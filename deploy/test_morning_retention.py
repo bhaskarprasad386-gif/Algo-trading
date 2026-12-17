@@ -1,7 +1,7 @@
 import datetime as dt
 from pathlib import Path
 import os,sqlite3,sys,tempfile,unittest
-from threading import Lock
+from threading import Lock, current_thread
 from types import SimpleNamespace as NS
 from unittest.mock import patch,Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'backend/app/market_data'))
@@ -27,10 +27,22 @@ class Morning(unittest.TestCase):
         self.obj=NS(_retention_stop=self.stop,_close_lock=Lock(),_closed=False,_closing=False,
                     _external_replay_enabled=False,_serialized_repository=NS(_lock=Lock()),
                     repository=NS(catalog=cat),_consumer_checkpoint_lock=Lock())
+        cp=sqlite3.connect(":memory:")
+        self.addCleanup(cp.close)
+        cp.execute("create table shared_index_consumer_checkpoints(consumer_name text primary key,sequence integer)")
+        cp.executemany("insert into shared_index_consumer_checkpoints values(?,?)", [("a",2),("b",3)])
+        cp.commit()
+        self.obj._consumer_checkpoint_db=cp
+        self.obj._sequence_coordinator=NS(stream_identity="a"*32)
+        self.obj._retention_registry=j.ConsumerRegistry()
+        self.hub=NS(_lock=Lock(),_running=True,_checkpoint_operations={},_consumers={
+            name:NS(name=name, durable_journal=self.obj,failed=False,stopping=False,
+                    thread=current_thread(),checkpoint_sequence=seq) for name,seq in (("a",2),("b",3))})
+        self.obj._retention_registry.bind(self.hub)
         for obj in [patch.dict(os.environ,ALGO_JOURNAL_RETENTION='audit',ALGO_RETENTION_0815='1'),
                     patch.multiple(j,BASE=base,STATE=base,now_ist=lambda:self.now,
                         prepare=lambda p:dict(identity=j.identity(p),name=p.name,rows=2,high=2,
-                            verified=True,key='fixture'),verify_controls=lambda *a:None)]:
+                            verified=True,key='fixture',stream='a'*32,consumers=['a','b']))]:
             obj.start()
             self.addCleanup(obj.stop)
 
@@ -73,6 +85,80 @@ class Morning(unittest.TestCase):
         with patch.object(j,'prepare',side_effect=OSError()),self.assertRaises(OSError):
             j.morning_cycle(self.obj,self.day)
         self.assertTrue(self.old.exists())
+
+    def held(self):
+        with self.assertRaises(RuntimeError):
+            j.morning_cycle(self.obj, self.day)
+        self.assertTrue(all(path.exists() for path in self.files))
+
+    def test_missing_registered_consumer(self):
+        del self.hub._consumers["b"]
+        self.held()
+
+    def test_wrong_names_same_count(self):
+        other=self.hub._consumers.pop("b")
+        other.name="c"
+        self.hub._consumers["c"]=other
+        self.held()
+
+    def test_extra_consumer_without_checkpoint(self):
+        self.hub._consumers["new"]=NS(durable_journal=self.obj)
+        self.held()
+
+    def test_failed_consumer(self):
+        self.hub._consumers["a"].failed=True
+        self.held()
+
+    def test_live_cursor_behind(self):
+        self.hub._consumers["a"].checkpoint_sequence=1
+        self.held()
+
+    def test_database_cursor_behind(self):
+        self.obj._consumer_checkpoint_db.execute("update shared_index_consumer_checkpoints set sequence=1")
+        self.held()
+
+    def test_registration_pending(self):
+        self.hub._checkpoint_operations["c"]={}
+        self.held()
+
+    def test_ambiguous_hub(self):
+        self.obj._retention_registry.bind(NS())
+        self.held()
+
+    def test_busy_hub_no_prepared_marker(self):
+        with self.hub._lock:
+            self.held()
+        with sqlite3.connect(j.STATE/"handoff.sqlite3") as db:
+            self.assertEqual(db.execute("select status from handoff").fetchone(), ("AUDIT",))
+
+    def test_stream_changed(self):
+        self.obj._sequence_coordinator.stream_identity="b"*32
+        self.held()
+
+    def test_last_moment_change(self):
+        original=j.finalize
+        def changed(*args):
+            self.hub._consumers["a"].stopping=True
+            original(*args)
+        with patch.object(j,"finalize",side_effect=changed):
+            self.held()
+
+    def test_under_exclusive_locks(self):
+        original=Path.unlink
+        def check(path):
+            self.assertTrue(self.hub._lock.locked())
+            self.assertTrue(self.obj._consumer_checkpoint_lock.locked())
+            self.assertTrue(self.obj.repository.catalog._catalog_lock.locked())
+            self.assertTrue(self.obj._serialized_repository._lock.locked())
+            original(path)
+        with patch.object(Path,"unlink",check):
+            j.morning_cycle(self.obj,self.day)
+        self.assertFalse(self.old.exists())
+
+    def test_non_durable_consumer_ignored(self):
+        self.hub._consumers["queue"]=NS(durable_journal=None)
+        j.morning_cycle(self.obj,self.day)
+        self.assertFalse(self.old.exists())
 
 if __name__=='__main__':
     unittest.main()

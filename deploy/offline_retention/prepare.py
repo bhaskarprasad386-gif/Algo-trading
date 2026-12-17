@@ -38,11 +38,26 @@ def prepare(name, morning=False):
         r.require(rows and rows == valid, "empty or mixed shard")
     stream, consumers = r.controls(high)
     r.require(r.closed_identity(p) == stamp, "changed during audit")
-    with p.open("rb") as src:
-        sha = hashlib.file_digest(src, "sha256").hexdigest()
-    r.require(r.closed_identity(p) == stamp, "changed during hashing")
-    key = f"{r.REMOTE}/{stream}/{name}/{sha}-{os.urandom(12).hex()}.gz"
-    r.verify_remote(p, key, stamp[2], sha)
+    key = None
+    if morning and os.path.lexists(r.STATE / "evidence.sqlite3"):
+        # Reuse only a byte-identical closed main file. A checkpoint that
+        # merged a WAL changes the stamp and requires a fresh closed copy.
+        from morning_physical_evidence import verify_physical_evidence
+        evidence = verify_physical_evidence(p, r.STATE / "evidence.sqlite3", expected_rows=rows)
+        if evidence["ok"]:
+            r.require(evidence["stamp"] == {"": list(stamp)} and
+                      set(evidence["verified"]) == {"main"}, "not a closed main archive")
+            key = evidence["manifest"]
+            sha = evidence["verified"]["main"]["sha256"]
+        else:
+            r.require(evidence["reason"] == "NO_EXACT_PHYSICAL_RECEIPT",
+                      "physical archive verification failed: " + evidence["reason"])
+    if key is None:
+        with p.open("rb") as src:
+            sha = hashlib.file_digest(src, "sha256").hexdigest()
+        r.require(r.closed_identity(p) == stamp, "changed during hashing")
+        key = f"{r.REMOTE}/{stream}/{name}/{sha}-{os.urandom(12).hex()}.gz"
+        r.verify_remote(p, key, stamp[2], sha)
     r.require(r.controls(high) == (stream, consumers), "control change")
     r.require(r.inventory()[0] == paths[0] and r.closed_identity(p) == stamp, "changed during readback")
     return dict(name=name, identity=stamp, sha256=sha, rows=rows, high=high,

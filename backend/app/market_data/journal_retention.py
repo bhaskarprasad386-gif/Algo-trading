@@ -8,8 +8,8 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing, contextmanager
-from threading import Thread
+from contextlib import closing, contextmanager, nullcontext
+from threading import Lock, Thread
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -92,6 +92,67 @@ def prepare(path):
     return json.loads(result.stdout)
 
 
+class ConsumerRegistry:
+    """Bind the live delivery hub to its journal without guessing scanner names."""
+    def __init__(self):
+        self.lock = Lock()
+        self.hub = None
+        self.ambiguous = False
+
+    def bind(self, hub):
+        with self.lock:
+            if self.hub is None:
+                self.hub = hub
+            elif self.hub is not hub:
+                self.ambiguous = True
+
+    @contextmanager
+    def guard(self, journal, proof):
+        require(self.lock.acquire(False), "consumer registration busy")
+        try:
+            hub = self.hub
+            require(hub is not None and not self.ambiguous, "missing or ambiguous consumer hub")
+            require(hub._lock.acquire(False), "consumer hub busy")
+            try:
+                require(hub._running and not hub._checkpoint_operations, "consumer transition")
+                durable = {name: c for name, c in hub._consumers.items()
+                           if c.durable_journal is journal}
+                require(len(durable) >= 2 and sorted(durable) == proof["consumers"],
+                        "durable consumer set mismatch")
+                for name, consumer in durable.items():
+                    require(name == consumer.name and not consumer.failed and not consumer.stopping
+                            and consumer.thread is not None and consumer.thread.is_alive(),
+                            "durable consumer unavailable")
+                    require(type(consumer.checkpoint_sequence) is int and
+                            consumer.checkpoint_sequence >= proof["high"], "live checkpoint behind")
+                yield
+            finally:
+                hub._lock.release()
+        finally:
+            self.lock.release()
+
+
+def validate_morning_proof(path, proof, stamp):
+    require(proof["verified"] is True and proof["identity"] == stamp and
+            proof["name"] == path.name and type(proof["rows"]) is int and proof["rows"] > 0 and
+            type(proof["high"]) is int and proof["high"] > 0, "invalid morning proof")
+    names = proof["consumers"]
+    require(isinstance(names, list) and len(names) >= 2 and
+            all(isinstance(n, str) and n and n == n.strip() and len(n) <= 128 for n in names)
+            and names == sorted(set(names)), "invalid consumer inventory")
+
+
+@contextmanager
+def morning_guard(journal, path, proof, stamp, day):
+    validate_morning_proof(path, proof, stamp)
+    require(path in candidates(journal, day), "protected completed session")
+    require(not journal._retention_stop.is_set(), "shutdown requested")
+    with journal._retention_registry.guard(journal, proof):
+        deletion_slot(day)
+        require(identity(path) == stamp, "late write")
+        yield
+
+
 def verify_controls(journal, proof):
     require(journal._sequence_coordinator.stream_identity == proof["stream"], "stream changed")
     rows = journal._consumer_checkpoint_db.execute(
@@ -134,11 +195,11 @@ def finalize(journal, path, db, proof, stamp, day=None):
                 verify_controls(journal, proof)
                 require(identity(path) == stamp, "late write")
                 window()
-                if day is not None:
-                    deletion_slot(day)
-                else:
+                if day is None:
                     require(not morning_enabled(), "scheduled deletion only")
-                path.unlink()
+                guard = morning_guard(journal, path, proof, stamp, day) if day is not None else nullcontext()
+                with guard:
+                    path.unlink()
                 catalog._instrument_cache.clear()
                 catalog._instrument_shard_cache.clear()
             finally:
@@ -200,6 +261,15 @@ def morning_cycle(journal, day):
             with owner(journal) as catalog:
                 require(path in candidates(journal,day) and path not in catalog._catalogs
                         and identity(path)==proof["identity"], "candidate changed")
+                # Ordinary holds must not leave an interrupted PREPARED row.
+                validate_morning_proof(path, proof, proof["identity"])
+                require(journal._consumer_checkpoint_lock.acquire(False), "checkpoint busy")
+                try:
+                    verify_controls(journal, proof)
+                    with journal._retention_registry.guard(journal, proof):
+                        deletion_slot(day)
+                finally:
+                    journal._consumer_checkpoint_lock.release()
             with db:
                 n=db.execute("UPDATE handoff SET status='PREPARED' WHERE remote=? AND name=? "
                              "AND proof=? AND status='AUDIT'",
@@ -229,6 +299,10 @@ def start(journal, mode):
         LOG.warning("RETENTION_SKIPPED unexpected journal base")
         return
     stop = journal._retention_stop
+
+    if morning_enabled():
+        journal._retention_registry = ConsumerRegistry()
+        journal._retention_bind_hub = journal._retention_registry.bind
 
     def loop():
         while not stop.is_set():
