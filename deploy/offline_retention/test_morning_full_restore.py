@@ -25,6 +25,19 @@ class FullRestoreTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertFalse(result["deletion_authorized"])
 
+    def test_mixed_snapshot_directory_blocks(self):
+        data = receipt(("", "-wal", "-shm"))
+        data["components"]["-wal"]["remote"] = mod.PREFIX + "different-run/" + DB.name + "-wal.gz"
+        result = mod.verify_receipt(DB, data, reader=lambda key, size, sha, **kw: {"ok": True, "bytes": size, "sha256": sha})
+        self.assertEqual(result["reason"], "MIXED_ARCHIVE_SNAPSHOT_IDENTITY")
+        self.assertFalse(result["deletion_authorized"])
+
+    def test_same_snapshot_directory_succeeds(self):
+        data = receipt(("", "-wal", "-shm"))
+        result = mod.verify_receipt(DB, data, reader=lambda key, size, sha, **kw: {"ok": True, "bytes": size, "sha256": sha})
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["deletion_authorized"])
+
     def test_missing_source_inventory_blocks(self):
         data = receipt()
         del data["source_components"]
