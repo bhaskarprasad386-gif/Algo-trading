@@ -63,3 +63,63 @@ def replay_finalized_sessions(
         required_scanners=required_scanners, max_events=max_events,
         max_signals=max_signals,
     )
+
+
+def replay_with_finalization_evidence(
+    inventory: Iterable[SessionSource],
+    registry: ScannerRegistry,
+    *,
+    completed_through: str,
+    finalized_sessions: Mapping[str, bool],
+    resolve: Callable[[str, str], CacheEntry],
+    source_kinds: Mapping[str, str],
+    guard: Callable[[], bool],
+    start: str | None = None,
+    scanners: Iterable[str] | str = "ALL_SCANNERS",
+    required_scanners: Iterable[str] = DEFAULT_SCANNERS,
+    max_events: int = 2_000_000,
+    max_signals: int = 2_000_000,
+) -> ContinuousReplayResult:
+    """Strict entrypoint: require independent session-finalization evidence.
+
+    The caller must obtain finalized_sessions from its trusted archive
+    finalization controller. A discovered or SHA-verified archive alone does
+    not prove market-session completion. No live/backup side effects.
+    """
+    from datetime import date
+
+    if not callable(guard):
+        raise TypeError("backup guard required")
+    if not isinstance(finalized_sessions, Mapping):
+        raise TypeError("finalization evidence mapping required")
+    try:
+        cutoff = date.fromisoformat(completed_through)
+        if cutoff.isoformat() != completed_through:
+            raise ValueError("noncanonical cutoff")
+        begin = date.fromisoformat(start) if start is not None else None
+        if begin is not None and (begin.isoformat() != start or begin > cutoff):
+            raise ValueError("invalid start")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid finalized session date range") from exc
+    rows = tuple(inventory)
+    selected = {item.session for item in rows
+                if isinstance(item, SessionSource)
+                and (begin is None or item.session >= start)
+                and item.session <= completed_through}
+    if not selected:
+        return ContinuousReplayResult(False, None, (), "no selected finalized sessions")
+    if (set(finalized_sessions) != selected
+            or any(type(finalized_sessions[day]) is not bool
+                   or not finalized_sessions[day] for day in selected)):
+        return ContinuousReplayResult(
+            False, None, tuple(sorted(selected)),
+            "missing or unconfirmed session-finalization evidence",
+        )
+    if not guard():
+        return ContinuousReplayResult(False, None, (), "backup guard deferred replay")
+    return replay_finalized_sessions(
+        rows, registry, completed_through=completed_through,
+        resolve=resolve, source_kinds=source_kinds, guard=guard,
+        start=start, scanners=scanners, required_scanners=required_scanners,
+        max_events=max_events, max_signals=max_signals,
+    )
