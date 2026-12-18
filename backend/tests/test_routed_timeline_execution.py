@@ -18,7 +18,8 @@ def timeline():
 
 
 def successful(entry, *, source_kind, max_rows, segment):
-    return {"replay_route": {"session": entry.session, "source_kind": source_kind}}
+    return {"replay_route": {"session": entry.session, "source_kind": source_kind,
+                             "scanner": "vptx-reversal", "parts": ["ticks.jsonl"]}}
 
 
 def test_successful_ordered_execution():
