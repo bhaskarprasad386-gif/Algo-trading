@@ -13,6 +13,8 @@ on:
       - 'deploy/enable_morning.sh'
       - 'deploy/drive_snapshot.py'
       - 'deploy/test_retry_snapshot.py'
+      - 'deploy/dec17_manual.py'
+      - 'deploy/test_dec17_manual.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,3 +40,4 @@ jobs:
             sudo apt-get install -y rclone
           fi
           python3 -I deploy/test_retry_snapshot.py
+          python3 -I deploy/test_dec17_manual.py
