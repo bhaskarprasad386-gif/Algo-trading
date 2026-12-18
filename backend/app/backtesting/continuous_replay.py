@@ -12,6 +12,8 @@ from .routed_timeline_preflight import RoutedTimeline
 from .scanner_registry import ScannerRegistry, ReplayEvent
 from .universal_replay import UniversalReplayReport, run_universal_replay, DEFAULT_SCANNERS
 from .verified_archive_events import iter_verified_jsonl_archive
+from .early_impulse_normalized_events import iter_verified_early_impulse_events
+from .verified_replay_router import NORMALIZED_JSONL, EARLY_IMPULSE_JOURNAL
 
 
 @dataclass(frozen=True)
@@ -34,8 +36,8 @@ def replay_continuous_jsonl(
     """Run a single adapter lifecycle across all sessions, fail closed.
 
     No results escape if a later session fails. The reader re-verifies SHA256.
-    Never use this path for native mailbox captures or SQLite journals without
-    a separately validated normalized-event converter.
+    Early Impulse SQLite journals use the verified converter; VPT-X accepted
+    mailbox and Positioning SQLite journals remain explicitly unsupported.
     """
     if not isinstance(timeline, RoutedTimeline) or not isinstance(registry, ScannerRegistry):
         raise TypeError("routed timeline and scanner registry required")
@@ -48,10 +50,9 @@ def replay_continuous_jsonl(
     dates = tuple(item.session for item in timeline.sessions)
     if dates != tuple(sorted(set(dates))):
         raise ValueError("unordered or duplicate sessions")
-    # This API requires an explicitly normalized interchange format, not
-    # the source-specific route's native journal/mailbox format.
-    if any(item.route.source_kind != "normalized_replay_jsonl" for item in timeline.sessions):
-        return ContinuousReplayResult(False, None, dates, "normalized ReplayEvent archive required")
+    supported = {NORMALIZED_JSONL, EARLY_IMPULSE_JOURNAL}
+    if any(item.route.source_kind not in supported for item in timeline.sessions):
+        return ContinuousReplayResult(False, None, dates, "unsupported native archive converter")
 
     observed_sessions: set[str] = set()
 
@@ -62,7 +63,11 @@ def replay_continuous_jsonl(
             if not guard():
                 raise RuntimeError("backup guard deferred replay")
             session_count = 0
-            for event in iter_verified_jsonl_archive(item.entry, max_events=max_events):
+            if item.route.source_kind == NORMALIZED_JSONL:
+                reader = iter_verified_jsonl_archive(item.entry, max_events=max_events)
+            else:
+                reader = iter_verified_early_impulse_events(item.entry, max_rows=max_events)
+            for event in reader:
                 if count % 4096 == 0 and not guard():
                     raise RuntimeError("backup guard deferred replay")
                 if not isinstance(event, ReplayEvent):
