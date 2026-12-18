@@ -5,7 +5,8 @@ The conversion is pure and does not read live sockets, send alerts or place orde
 """
 from __future__ import annotations
 
-from datetime import datetime\nfrom zoneinfo import ZoneInfo
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Iterable, Iterator
 
 from .historical_catalog import HistoricalRecord
@@ -45,8 +46,8 @@ def convert_historical_records(
             previous_sequence = sequence
         # Historical event time uses the observed receive clock, not an
         # exchange clock which may be delayed or corrected on retransmission.
-        session = datetime.fromtimestamp(received_ns / 1_000_000_000,
-                                         tz=timezone.utc).date().isoformat()
+        session = datetime.fromtimestamp(received_ns // 1_000_000_000,
+                                         tz=ZoneInfo('Asia/Kolkata')).date().isoformat()
         if previous_session is not None and session < previous_session:
             raise HistoricalConversionError(f"session regression at row {index}")
         previous_session = session
