@@ -5,7 +5,7 @@ The conversion is pure and does not read live sockets, send alerts or place orde
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime\nfrom zoneinfo import ZoneInfo
 from typing import Iterable, Iterator
 
 from .historical_catalog import HistoricalRecord
