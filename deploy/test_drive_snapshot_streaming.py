@@ -1,0 +1,130 @@
+"""Real SQLite and local rclone end-to-end physical archive tests."""
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+import drive_snapshot as s
+
+
+class StreamingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.p = self.base/'shared_index_observations_2026_12_16.sqlite3'
+        self.src = sqlite3.connect(self.p)
+        self.addCleanup(self.src.close)
+        self.src.execute('PRAGMA journal_mode=WAL')
+        self.src.execute('PRAGMA wal_autocheckpoint=0')
+        self.src.execute('CREATE TABLE data_catalog(source,timeframe,value)')
+        self.src.executemany('INSERT INTO data_catalog VALUES(?,?,?)',
+                             [('shared-index-runner','tick',os.urandom(4096)) for _ in range(100)])
+        self.src.commit()
+        self.assertGreater(Path(str(self.p)+'-wal').stat().st_size,0)
+        self.evidence = sqlite3.connect(self.base/'evidence.sqlite3')
+        self.addCleanup(self.evidence.close)
+        self.evidence.execute('CREATE TABLE copies(name,stamp,sha256,records,remote,verified_at,PRIMARY KEY(name,stamp))')
+        s.create_physical_table(self.evidence)
+        for name,value in [('ZSTD','/nonexistent/zstd'),('STATE',self.base),('PHYSICAL_REMOTE',str(self.base/'cloud')),
+                           ('stream_command',lambda:['rclone','--config','/dev/null','--retries','1'])]:
+            p = patch.object(s,name,value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    @unittest.skipUnless(os.access('/usr/bin/zstd',os.X_OK),'requires zstd')
+    def test_zstd_wal(self):
+        with patch.object(s,'ZSTD','/usr/bin/zstd'):
+            self.test_wal_restore_with_low_space()
+
+    @unittest.skipUnless(os.access('/usr/bin/zstd',os.X_OK),'requires zstd')
+    def test_zstd_truncated(self):
+        original=s.subprocess.Popen
+        def popen(cmd,**kwargs):
+            if cmd[-2]=='cat' and cmd[-1].endswith('.zst'):
+                f=Path(cmd[-1])
+                f.write_bytes(f.read_bytes()[:-2])
+            return original(cmd,**kwargs)
+        with patch.object(s,'ZSTD','/usr/bin/zstd'),patch.object(s.subprocess,'Popen',popen),self.assertRaises(ValueError):
+            s.physical_snapshot(self.p,self.evidence)
+        self.assertEqual(self.evidence.execute('SELECT count(*) FROM physical_copies').fetchone(),(0,))
+
+    def test_wal_restore_with_low_space(self):
+        with patch.object(s.shutil,'disk_usage',return_value=SimpleNamespace(free=600*1024**2)), \
+             patch.object(s.tempfile,'TemporaryDirectory',side_effect=AssertionError('staging prohibited')):
+            s.physical_snapshot(self.p,self.evidence)
+        records,key=self.evidence.execute('SELECT records,manifest FROM physical_copies').fetchone()
+        self.assertEqual(records,100)
+        manifest=json.loads(Path(key).read_bytes())
+        self.assertEqual(set(manifest['files']),{self.p.name,self.p.name+'-wal'})
+        dest=self.base/'restore'
+        dest.mkdir()
+        for name,data in manifest['files'].items():
+            if s.ZSTD=='/usr/bin/zstd':
+                self.assertEqual(manifest['format'],'sqlite-physical-v2')
+                self.assertEqual(manifest['compression'],'zstd')
+                raw=subprocess.check_output([s.ZSTD,'-dc',data['remote']])
+            else:
+                raw=gzip.decompress(Path(data['remote']).read_bytes())
+            self.assertEqual(len(raw),data['bytes'])
+            self.assertEqual(hashlib.sha256(raw).hexdigest(),data['sha256'])
+            (dest/name).write_bytes(raw)
+        with sqlite3.connect(dest/self.p.name) as restored:
+            self.assertEqual(restored.execute('PRAGMA integrity_check').fetchone(),('ok',))
+            self.assertEqual(restored.execute('SELECT * FROM data_catalog').fetchall(),
+                             self.src.execute('SELECT * FROM data_catalog').fetchall())
+        s.physical_snapshot(self.p,self.evidence)
+        self.assertEqual(self.evidence.execute('SELECT count(*) FROM physical_copies').fetchone(),(1,))
+
+    def test_closed_db(self):
+        self.src.close()
+        self.assertFalse(Path(str(self.p)+'-wal').exists())
+        s.physical_snapshot(self.p,self.evidence)
+        key=self.evidence.execute('SELECT manifest FROM physical_copies').fetchone()[0]
+        manifest=json.loads(Path(key).read_bytes())
+        self.assertEqual(set(manifest['files']),{self.p.name})
+        raw=gzip.decompress(Path(manifest['files'][self.p.name]['remote']).read_bytes())
+        self.assertEqual(raw,self.p.read_bytes())
+
+    def test_source_change_rejected(self):
+        original=s.stream_component
+        def change(*args):
+            result=original(*args)
+            self.src.execute('INSERT INTO data_catalog VALUES(?,?,?)',('shared-index-runner','tick',1))
+            self.src.commit()
+            return result
+        with patch.object(s,'stream_component',change),self.assertRaisesRegex(ValueError,'source changed'):
+            s.physical_snapshot(self.p,self.evidence)
+        self.assertEqual(self.evidence.execute('SELECT count(*) FROM physical_copies').fetchone(),(0,))
+
+    def test_corrupt_readback_rejected(self):
+        # A successful transfer followed by wrong bytes must not yield a receipt.
+        original=s.subprocess.Popen
+        def popen(cmd,**kwargs):
+            if cmd[-2]=='cat' and cmd[-1].endswith('.gz'):
+                return original(['python3','-c','import gzip,sys;sys.stdout.buffer.write(gzip.compress(b"wrong"))'],**kwargs)
+            return original(cmd,**kwargs)
+        with patch.object(s.subprocess,'Popen',popen),self.assertRaisesRegex(ValueError,'readback mismatch'):
+            s.physical_snapshot(self.p,self.evidence)
+        self.assertEqual(self.evidence.execute('SELECT count(*) FROM physical_copies').fetchone(),(0,))
+
+    def test_manifest_failure_rejected(self):
+        with patch.object(s,'readback_manifest',side_effect=ValueError('manifest failed')),self.assertRaises(ValueError):
+            s.physical_snapshot(self.p,self.evidence)
+        self.assertEqual(self.evidence.execute('SELECT count(*) FROM physical_copies').fetchone(),(0,))
+
+    def test_reserve(self):
+        with patch.object(s.shutil,'disk_usage',return_value=SimpleNamespace(free=10)),self.assertRaisesRegex(OSError,'evidence reserve'):
+            s.physical_snapshot(self.p,self.evidence)
+        self.assertEqual(self.evidence.execute('SELECT count(*) FROM physical_copies').fetchone(),(0,))
+
+
+if __name__=='__main__':
+    unittest.main()
