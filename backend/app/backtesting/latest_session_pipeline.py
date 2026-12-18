@@ -117,9 +117,18 @@ def replay_with_finalization_evidence(
         )
     if not guard():
         return ContinuousReplayResult(False, None, (), "backup guard deferred replay")
-    return replay_finalized_sessions(
+    result = replay_finalized_sessions(
         rows, registry, completed_through=completed_through,
         resolve=resolve, source_kinds=source_kinds, guard=guard,
         start=start, scanners=scanners, required_scanners=required_scanners,
         max_events=max_events, max_signals=max_signals,
     )
+    # The backup guard may flip while a long replay is running. Never publish
+    # its report unless the guard still permits work after the final event.
+    if not guard():
+        return ContinuousReplayResult(
+            False, None, result.sessions, "backup guard deferred replay")
+    if result.complete and set(result.sessions) != selected:
+        return ContinuousReplayResult(
+            False, None, result.sessions, "finalized session coverage mismatch")
+    return result
