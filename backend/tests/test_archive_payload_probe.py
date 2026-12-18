@@ -53,3 +53,11 @@ def test_truncated_first_line_not_treated_as_jsonl(tmp_path):
     path = tmp_path / "truncated.jsonl"
     path.write_bytes(b'{"payload":"' + b"x" * (1024 * 1024) + b'"}\n')
     assert probe_payload(path).kind == "unknown"
+
+
+def test_probe_default_handles_large_jsonl_without_override(tmp_path):
+    import json
+    from app.backtesting.archive_payload_probe import probe_payload
+    path = tmp_path / "large.jsonl"
+    path.write_bytes((json.dumps({"payload": "x" * 131072}) + "\n").encode())
+    assert probe_payload(path).kind == "jsonl_candidate"
