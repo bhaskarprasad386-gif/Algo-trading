@@ -1613,9 +1613,18 @@ class SharedIndexMarketDataRunner:
         """
         from .shared_index_token_observation import (reconcile_observed_token_identities, fence_token_coverage_snapshot)
 
+        identity_snapshot = getattr(self.lifecycle, "subscription_identity_snapshot", None)
+        if not callable(identity_snapshot):
+            return {
+                "status": "IDENTITY_SNAPSHOT_UNAVAILABLE",
+                "snapshot_consistent": False,
+                "groups": {},
+                "broker_acknowledgement_verified": False,
+            }
+
         with self._lock:
             generation = self._run_generation
-            lifecycle_tokens = self.lifecycle.subscription_identity_snapshot()
+            lifecycle_tokens = identity_snapshot()
         groups = lifecycle_tokens["groups"]
         observed = []
         for name, group in groups.items():
@@ -1627,7 +1636,7 @@ class SharedIndexMarketDataRunner:
         result = reconcile_observed_token_identities(lifecycle_tokens, observed)
         with self._lock:
             consistent = generation == self._run_generation
-            current_tokens = self.lifecycle.subscription_identity_snapshot()
+            current_tokens = identity_snapshot()
         return fence_token_coverage_snapshot(
             result, generation_unchanged=consistent,
             initial_roster=lifecycle_tokens, current_roster=current_tokens,
