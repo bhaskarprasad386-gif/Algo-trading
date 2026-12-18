@@ -31,3 +31,29 @@ def test_mismatched_archive_provenance_fails_before_read(
     assert not result.complete
     assert result.report is None
     assert result.error == "routed archive provenance mismatch or unsupported source"
+
+
+@pytest.mark.parametrize("kind,scanner", [
+    (NORMALIZED_JSONL, "early-impulse"),
+    ("early_impulse_sqlite_journal", "universal"),
+])
+def test_mismatched_scanner_source_fails_before_read(
+    monkeypatch, tmp_path, kind, scanner,
+):
+    import app.backtesting.continuous_replay as module
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("mismatched scanner source must not be read")
+    monkeypatch.setattr(module, "iter_verified_jsonl_archive", forbidden)
+    monkeypatch.setattr(module, "iter_verified_early_impulse_events", forbidden)
+    day = "2026-12-16"
+    route = ReplayRoute(scanner, kind, day, ("events.jsonl",))
+    entry = CacheEntry(tmp_path, day, 1, 100, True)
+    timeline = RoutedTimeline((RoutedSession(day, "drive", route, entry),), True, None)
+    result = replay_continuous_jsonl(
+        timeline, ScannerRegistry(), guard=lambda: True,
+        scanners=("vptx-reversal",),
+    )
+    assert not result.complete
+    assert result.report is None
+    assert result.error == "routed archive provenance mismatch or unsupported source"
