@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from typing import Callable, Mapping
 
 from .routed_timeline_preflight import RoutedTimeline
-from .verified_replay_router import replay_routed_archive, EARLY_IMPULSE_JOURNAL
+from .verified_replay_router import (
+    replay_routed_archive, EARLY_IMPULSE_JOURNAL, VPTX_MAILBOX,
+    POSITIONING_JOURNAL,
+)
 from .early_impulse_recorded_bridge import EarlyImpulseSegment
 
 
@@ -45,6 +48,19 @@ def execute_routed_timeline(
     dates = [item.session for item in timeline.sessions]
     if dates != sorted(set(dates)):
         raise ValueError("duplicate or unordered sessions")
+    # Bind each verified route to its archive and scanner identity before
+    # invoking any native replay engine. Never trust a stale RoutedTimeline.
+    expected_scanners = {
+        VPTX_MAILBOX: "vptx-reversal",
+        POSITIONING_JOURNAL: "positioning",
+        EARLY_IMPULSE_JOURNAL: "early-impulse",
+    }
+    for item in timeline.sessions:
+        if (item.route.session != item.session
+                or item.entry.session != item.session
+                or expected_scanners.get(item.route.source_kind) != item.route.scanner):
+            return TimelineExecution(
+                False, (), 0, "native replay archive provenance mismatch")
     required_segments = {
         item.session for item in timeline.sessions
         if item.route.source_kind == EARLY_IMPULSE_JOURNAL
