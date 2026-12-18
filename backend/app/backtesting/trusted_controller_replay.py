@@ -73,9 +73,24 @@ def replay_from_trusted_controller_directory(
         return ContinuousReplayResult(False, None, selected, "controller records unavailable or invalid")
     if not guard():
         return ContinuousReplayResult(False, None, selected, "backup guard deferred replay")
+    # A controller record cannot attest an archive inside its own evidence
+    # directory. Reject overlapping paths even when the supplied resolver is
+    # misconfigured. Resolve only detached archive copies.
+    trusted_path = root.resolve(strict=True)
+    def isolated_resolve(day: str, source: str) -> CacheEntry:
+        from .archive_integrity import ArchiveIntegrityError
+        entry = resolve(day, source)
+        if not isinstance(entry, CacheEntry):
+            raise ArchiveIntegrityError("verified cache entry required")
+        archive_path = Path(entry.path).resolve(strict=True)
+        if (archive_path == trusted_path
+                or trusted_path in archive_path.parents
+                or archive_path in trusted_path.parents):
+            raise ArchiveIntegrityError("controller records and archive cache overlap")
+        return entry
     return replay_controller_finalized_sessions(
         rows, registry, completed_through=completed_through,
-        controller_records=records, resolve=resolve,
+        controller_records=records, resolve=isolated_resolve,
         source_kinds=source_kinds, guard=guard, start=start,
         scanners=scanners, required_scanners=required_scanners,
         max_events=max_events, max_signals=max_signals,
