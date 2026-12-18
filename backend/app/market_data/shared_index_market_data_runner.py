@@ -1627,9 +1627,17 @@ class SharedIndexMarketDataRunner:
         result = reconcile_observed_token_identities(lifecycle_tokens, observed)
         with self._lock:
             consistent = generation == self._run_generation
+            # Rotation can change the desired roster without a runner restart.
+            # Compare identities as well as generation before publishing a
+            # supposedly coherent diagnostic snapshot.
+            current_tokens = self.lifecycle.subscription_identity_snapshot()
+        consistent = consistent and current_tokens == lifecycle_tokens
         result["snapshot_consistent"] = consistent
+        result["status"] = "OBSERVED" if consistent else "RUNNER_TRANSITION"
         if not consistent:
-            result["status"] = "RUNNER_TRANSITION"
+            # Do not expose misleading missing-token claims from a roster
+            # assembled across a subscription rotation.
+            result["groups"] = {}
         return result
 
     def health_snapshot(self, *, lightweight_transport: bool = False) -> dict:
