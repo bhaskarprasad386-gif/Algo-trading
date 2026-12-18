@@ -56,3 +56,45 @@ def test_guard_blocks_record_loading(monkeypatch, tmp_path):
         ScannerRegistry(), trusted_root=tmp_path, completed_through=day,
         resolve=lambda *a: None, source_kinds={}, guard=lambda: False)
     assert not result.complete and "guard" in result.error
+
+
+def test_controller_cache_overlap_rejected(monkeypatch, tmp_path):
+    import pytest
+    import app.backtesting.trusted_controller_replay as module
+    from app.backtesting.verified_replay_cache import CacheEntry
+    day = "2026-12-18"
+    write_record(tmp_path, day, "local")
+    archive = tmp_path / "candidate"
+    archive.mkdir()
+    def replay(rows, registry, *, resolve, **kwargs):
+        with pytest.raises(ValueError, match="overlap"):
+            resolve(day, "local")
+        return ContinuousReplayResult(False, None, (day,), "isolated")
+    monkeypatch.setattr(module, "replay_controller_finalized_sessions", replay)
+    result = replay_from_trusted_controller_directory(
+        [SessionSource(day, "local", False, False)],
+        ScannerRegistry(), trusted_root=tmp_path, completed_through=day,
+        resolve=lambda *args: CacheEntry(archive, day, 1, 12, True),
+        source_kinds={}, guard=lambda: True)
+    assert not result.complete
+
+
+def test_separate_controller_and_cache_paths_allowed(monkeypatch, tmp_path):
+    import app.backtesting.trusted_controller_replay as module
+    from app.backtesting.verified_replay_cache import CacheEntry
+    day = "2026-12-18"
+    trusted = tmp_path / "controller"
+    trusted.mkdir()
+    archive = tmp_path / "cache"
+    archive.mkdir()
+    write_record(trusted, day, "local")
+    def replay(rows, registry, *, resolve, **kwargs):
+        assert resolve(day, "local").path == archive
+        return ContinuousReplayResult(True, None, (day,), None)
+    monkeypatch.setattr(module, "replay_controller_finalized_sessions", replay)
+    result = replay_from_trusted_controller_directory(
+        [SessionSource(day, "local", False, False)],
+        ScannerRegistry(), trusted_root=trusted, completed_through=day,
+        resolve=lambda *args: CacheEntry(archive, day, 1, 12, True),
+        source_kinds={}, guard=lambda: True)
+    assert result.complete
