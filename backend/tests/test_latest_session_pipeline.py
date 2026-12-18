@@ -80,3 +80,47 @@ def test_pipeline_rejects_undeclared_archive_type(monkeypatch, tmp_path):
     )
     assert not result.complete
     assert "source declaration" in result.error
+
+
+def test_pipeline_forwards_resource_caps(monkeypatch, tmp_path):
+    import app.backtesting.latest_session_pipeline as module
+    from app.backtesting.routed_timeline_preflight import RoutedTimeline
+    captured = {}
+    monkeypatch.setattr(
+        module, "preflight_routed_timeline",
+        lambda *args, **kwargs: RoutedTimeline((), True, None),
+    )
+    def replay(timeline, registry, **kwargs):
+        captured.update(kwargs)
+        return ContinuousReplayResult(True, None, ("2026-12-18",), None)
+    monkeypatch.setattr(module, "replay_continuous_jsonl", replay)
+    result = replay_finalized_sessions(
+        (SessionSource("2026-12-18", "local", False, False),),
+        ScannerRegistry(), completed_through="2026-12-18",
+        resolve=lambda day, source: CacheEntry(tmp_path, day, 1, 100, True),
+        source_kinds={"2026-12-18": "normalized_replay_jsonl"},
+        guard=lambda: True, max_events=321, max_signals=123,
+    )
+    assert result.complete
+    assert captured["max_events"] == 321
+    assert captured["max_signals"] == 123
+
+
+def test_pipeline_rejects_invalid_caps_before_resolving(tmp_path):
+    import pytest
+    def forbidden(day, source):
+        raise AssertionError("invalid resource limits must not access archives")
+    for limits in (
+        {"max_events": 0},
+        {"max_events": True},
+        {"max_signals": 0},
+        {"max_signals": True},
+    ):
+        with pytest.raises(ValueError):
+            replay_finalized_sessions(
+                (SessionSource("2026-12-18", "local", False, False),),
+                ScannerRegistry(), completed_through="2026-12-18",
+                resolve=forbidden,
+                source_kinds={"2026-12-18": "normalized_replay_jsonl"},
+                guard=lambda: True, **limits,
+            )
