@@ -1,0 +1,71 @@
+"""Regression tests for fail-closed replay archive integrity."""
+import hashlib
+import json
+
+import pytest
+
+from app.backtesting.archive_integrity import (
+    ArchiveIntegrityError, parse_manifest, verify_parts, write_manifest_atomic,
+)
+
+
+def manifest(name="000001.gz", content=b"replay", session="2026-12-16"):
+    return {"version": 1, "session": session, "parts": [
+        {"name": name, "bytes": len(content),
+         "sha256": hashlib.sha256(content).hexdigest()}]}
+
+
+def test_verified_part(tmp_path):
+    data = b"real historical events"
+    (tmp_path / "000001.gz").write_bytes(data)
+    m = parse_manifest(json.dumps(manifest(content=data)).encode())
+    verify_parts(tmp_path, m)
+
+
+def test_corruption_rejected(tmp_path):
+    data = b"correct"
+    (tmp_path / "000001.gz").write_bytes(b"changed")
+    m = parse_manifest(json.dumps(manifest(content=data)).encode())
+    with pytest.raises(ArchiveIntegrityError, match="size|checksum"):
+        verify_parts(tmp_path, m)
+
+
+@pytest.mark.parametrize("name", ["../escape", "/etc/passwd", "..", "sub/file", ""])
+def test_path_traversal_rejected(name):
+    with pytest.raises(ArchiveIntegrityError):
+        parse_manifest(json.dumps(manifest(name=name)).encode())
+
+
+def test_symlink_rejected(tmp_path):
+    real = tmp_path / "real"
+    real.write_bytes(b"replay")
+    (tmp_path / "000001.gz").symlink_to(real)
+    m = parse_manifest(json.dumps(manifest()).encode())
+    with pytest.raises(ArchiveIntegrityError):
+        verify_parts(tmp_path, m)
+
+
+def test_duplicate_parts_rejected():
+    x = manifest()
+    x["parts"].append(dict(x["parts"][0]))
+    with pytest.raises(ArchiveIntegrityError):
+        parse_manifest(json.dumps(x).encode())
+
+
+def test_invalid_date_rejected():
+    with pytest.raises(ArchiveIntegrityError):
+        parse_manifest(json.dumps(manifest(session="2026-02-30")).encode())
+
+
+def test_manifest_atomic_publish(tmp_path):
+    path = tmp_path / "manifest.json"
+    x = manifest()
+    write_manifest_atomic(path, x)
+    assert parse_manifest(path.read_bytes()).session == x["session"]
+
+
+def test_bool_size_rejected():
+    x = manifest()
+    x["parts"][0]["bytes"] = True
+    with pytest.raises(ArchiveIntegrityError):
+        parse_manifest(json.dumps(x).encode())
