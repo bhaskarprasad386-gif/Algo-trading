@@ -1727,7 +1727,17 @@ class SharedIndexMarketDataRunner:
         )
         from .shared_index_aggregate_coverage import assess_feed_coverage
         coverage_diagnostics = assess_feed_coverage(lifecycle, feed_groups)
-        token_coverage = self.token_coverage_snapshot()
+        try:
+            token_coverage = self.token_coverage_snapshot()
+        except Exception:
+            # Optional diagnostics must not take down the core live-health API.
+            # Never infer missing subscriptions from an unavailable sample.
+            token_coverage = {
+                "status": "DIAGNOSTIC_UNAVAILABLE",
+                "snapshot_consistent": False,
+                "groups": {},
+                "broker_acknowledgement_verified": False,
+            }
         result = {
             "runner": "shared-index-market-data",
             "checked_at": __import__("datetime").datetime.fromtimestamp(now_ns / 1e9, tz=IST).isoformat(),
