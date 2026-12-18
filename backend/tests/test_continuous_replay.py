@@ -73,3 +73,34 @@ def test_rejects_mismatched_session(monkeypatch, tmp_path):
     result = replay_continuous_jsonl(
         timeline, registry, guard=lambda: True, scanners=("vptx-reversal",))
     assert not result.complete and result.report is None
+
+def test_early_impulse_native_converter_is_dispatched(monkeypatch, tmp_path):
+    from app.backtesting.routed_timeline_preflight import RoutedSession
+    from app.backtesting.verified_replay_cache import CacheEntry
+    from app.backtesting.verified_replay_router import ReplayRoute, EARLY_IMPULSE_JOURNAL
+    from app.backtesting.scanner_registry import ReplayEvent
+    import app.backtesting.continuous_replay as module
+
+    day = "2026-12-16"
+    route = ReplayRoute("early-impulse", EARLY_IMPULSE_JOURNAL, day, ("journal.sqlite",))
+    entry = CacheEntry(tmp_path, day, 1, 100, True)
+    timeline = RoutedTimeline((RoutedSession(day, "drive", route, entry),), True, None)
+    calls = []
+    def converted(e, *, max_rows):
+        calls.append((e.session, max_rows))
+        yield ReplayEvent(day, 1, "NIFTY", {"underlying": "NIFTY"})
+    monkeypatch.setattr(module, "iter_verified_early_impulse_events", converted)
+
+    class Noop:
+        def on_event(self, event):
+            return ()
+        def finish(self):
+            return ()
+
+    registry = ScannerRegistry()
+    registry.register("early-impulse-pro", Noop)
+    result = replay_continuous_jsonl(
+        timeline, registry, guard=lambda: True,
+        scanners=("early-impulse-pro",))
+    assert result.complete
+    assert calls == [(day, 2_000_000)]
