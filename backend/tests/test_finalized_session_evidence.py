@@ -50,3 +50,30 @@ def test_invalid_cutoff_rejected(cutoff):
             (), ScannerRegistry(), completed_through=cutoff,
             finalized_sessions={}, resolve=lambda *a: None,
             source_kinds={}, guard=lambda: True)
+
+
+@pytest.mark.parametrize("returned_days,guard_values", [
+    (("2026-12-17",), (True, False)),
+    (("2026-12-16",), (True, True)),
+])
+def test_strict_replay_refuses_unsafe_publication(
+    monkeypatch, returned_days, guard_values,
+):
+    import app.backtesting.latest_session_pipeline as module
+    from app.backtesting.continuous_replay import ContinuousReplayResult
+    monkeypatch.setattr(
+        module, "replay_finalized_sessions",
+        lambda *args, **kwargs: ContinuousReplayResult(
+            True, object(), returned_days, None),
+    )
+    checks = iter(guard_values)
+    result = replay_with_finalization_evidence(
+        (SessionSource("2026-12-17", "local", False, False),),
+        ScannerRegistry(), completed_through="2026-12-17",
+        finalized_sessions={"2026-12-17": True},
+        resolve=lambda *args: None, source_kinds={},
+        guard=lambda: next(checks),
+    )
+    assert not result.complete
+    assert result.report is None
+    assert "guard" in result.error or "coverage" in result.error
