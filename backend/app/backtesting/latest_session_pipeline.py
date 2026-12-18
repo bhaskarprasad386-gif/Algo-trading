@@ -189,6 +189,7 @@ def replay_with_bound_manifest_evidence(
         return ContinuousReplayResult(
             False, None, tuple(sorted(selected)),
             "missing or invalid finalized archive manifest digest")
+    verified_entries: list[tuple[str, CacheEntry]] = []
     def checked_resolve(day: str, source: str) -> CacheEntry:
         from .archive_integrity import ArchiveIntegrityError, parse_manifest
         entry = resolve(day, source)
@@ -206,11 +207,38 @@ def replay_with_bound_manifest_evidence(
                 or len(manifest.parts) != entry.part_count
                 or manifest.total_bytes != entry.total_bytes):
             raise ArchiveIntegrityError("finalized archive metadata mismatch")
+        verified_entries.append((day, entry))
         return entry
-    return replay_with_finalization_evidence(
+    result = replay_with_finalization_evidence(
         rows, registry, completed_through=completed_through,
         finalized_sessions=finalized_sessions, resolve=checked_resolve,
         source_kinds=source_kinds, guard=guard, start=start,
         scanners=scanners, required_scanners=required_scanners,
         max_events=max_events, max_signals=max_signals,
     )
+    if not result.complete:
+        return result
+    # Recheck the actual resolved archive after replay. An archive changed
+    # between preparation and publication must never yield a valid report.
+    from .archive_integrity import ArchiveIntegrityError, parse_manifest, verify_parts
+    try:
+        if len(verified_entries) != len(result.sessions):
+            raise ArchiveIntegrityError("resolved session count mismatch")
+        for day, entry in verified_entries:
+            folder = Path(entry.path)
+            manifest_path = folder / "manifest.json"
+            if folder.is_symlink() or manifest_path.is_symlink():
+                raise ArchiveIntegrityError("unsafe finalized archive")
+            data = manifest_path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != manifest_sha256[day]:
+                raise ArchiveIntegrityError("finalized manifest changed during replay")
+            manifest = parse_manifest(data)
+            if manifest.session != day:
+                raise ArchiveIntegrityError("finalized archive session changed")
+            verify_parts(folder, manifest)
+        if not guard():
+            raise ArchiveIntegrityError("backup guard declined publication")
+    except (OSError, ValueError, RuntimeError):
+        return ContinuousReplayResult(
+            False, None, result.sessions, "finalized archive changed or replay deferred")
+    return result
