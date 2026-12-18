@@ -32,6 +32,7 @@ def replay_continuous_jsonl(
     scanners: Iterable[str] | str = "ALL_SCANNERS",
     required_scanners: Iterable[str] = DEFAULT_SCANNERS,
     max_events: int = 2_000_000,
+    max_signals: int = 2_000_000,
 ) -> ContinuousReplayResult:
     """Run a single adapter lifecycle across all sessions, fail closed.
 
@@ -45,6 +46,8 @@ def replay_continuous_jsonl(
         raise TypeError("guard required")
     if type(max_events) is not int or max_events < 1:
         raise ValueError("invalid event limit")
+    if type(max_signals) is not int or max_signals < 1:
+        raise ValueError("invalid signal limit")
     if not timeline.complete or not timeline.sessions:
         return ContinuousReplayResult(False, None, (), "timeline incomplete")
     dates = tuple(item.session for item in timeline.sessions)
@@ -134,6 +137,7 @@ def replay_continuous_jsonl(
         report = run_universal_replay(
             events(), registry, scanners=scanners,
             required_scanners=required_scanners, allow_partial=False,
+            max_signals=max_signals,
         )
         if not report.complete:
             return ContinuousReplayResult(False, None, dates, "missing scanner adapters")
