@@ -44,12 +44,12 @@ def test_large_valid_jsonl_first_line_within_reader_limit(tmp_path):
     import json
     from app.backtesting.archive_payload_probe import probe_payload
     path = tmp_path / "large.jsonl"
-    path.write_text(json.dumps({"payload": "x" * (128 * 1024)}) + "\\n")
+    path.write_text(json.dumps({"payload": "x" * (128 * 1024)}) + "\n")
     assert probe_payload(path).kind == "jsonl_candidate"
 
 
 def test_truncated_first_line_not_treated_as_jsonl(tmp_path):
     from app.backtesting.archive_payload_probe import probe_payload
     path = tmp_path / "truncated.jsonl"
-    path.write_bytes(b'{"payload":"' + b"x" * (1024 * 1024) + b'"}\\n')
+    path.write_bytes(b'{"payload":"' + b"x" * (1024 * 1024) + b'"}\n')
     assert probe_payload(path).kind == "unknown"
