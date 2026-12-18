@@ -50,16 +50,18 @@ def parse_manifest(data: bytes, *, max_parts: int = 4096,
         raw = json.loads(data)
     except (UnicodeError, ValueError) as exc:
         raise ArchiveIntegrityError("invalid JSON manifest") from exc
-    if not isinstance(raw, dict) or raw.get("version") != 1:
+    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
         raise ArchiveIntegrityError("unsupported manifest")
     session = raw.get("session")
     if not isinstance(session, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", session):
         raise ArchiveIntegrityError("invalid session")
     from datetime import date
     try:
-        date.fromisoformat(session)
+        parsed_session = date.fromisoformat(session)
     except ValueError as exc:
         raise ArchiveIntegrityError("invalid calendar date") from exc
+    if parsed_session.isoformat() != session:
+        raise ArchiveIntegrityError("noncanonical session date")
     parts = raw.get("parts")
     if not isinstance(parts, list) or not 1 <= len(parts) <= max_parts:
         raise ArchiveIntegrityError("invalid part count")
