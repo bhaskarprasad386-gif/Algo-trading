@@ -54,6 +54,35 @@ def replay_continuous_jsonl(
     if any(item.route.source_kind not in supported for item in timeline.sessions):
         return ContinuousReplayResult(False, None, dates, "unsupported native archive converter")
 
+    # Validate adapter coverage before consuming costly verified archives.
+    if scanners == "ALL_SCANNERS":
+        required = tuple(required_scanners)
+        if len(set(required)) != len(required):
+            raise ValueError("duplicate required scanner")
+        requested = set(required) | set(registry.names())
+    elif isinstance(scanners, str):
+        requested = {scanners}
+    else:
+        selected = tuple(scanners)
+        if len(set(selected)) != len(selected):
+            raise ValueError("duplicate scanner selection")
+        requested = set(selected)
+    if not requested:
+        return ContinuousReplayResult(False, None, dates, "no scanner selected")
+    unavailable = []
+    for name in sorted(requested):
+        if name not in registry.names():
+            unavailable.append(name)
+            continue
+        try:
+            registry.create(name)
+        except (TypeError, ValueError, KeyError):
+            unavailable.append(name)
+    if unavailable:
+        return ContinuousReplayResult(
+            False, None, dates, "missing or broken offline scanner adapters: "
+            + ", ".join(unavailable))
+
     observed_sessions: set[str] = set()
 
     def events():
