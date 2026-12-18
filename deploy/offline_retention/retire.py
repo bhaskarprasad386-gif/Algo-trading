@@ -100,6 +100,11 @@ def exclusive():
 def verify_remote(p,key,size,sha):
     cmd=['/usr/bin/setpriv','--reuid=algo-archive','--regid=algo-archive','--clear-groups',
          '/usr/bin/rclone','--config','/var/lib/algo-drive-archive/rclone.conf','--timeout','60s','--retries','1']
+    if os.environ.get("ALGO_DAILY_DRIVE_IPV4") == "1":
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("www.googleapis.com",443))
+            cmd.extend(["--bind",sock.getsockname()[0],"--low-level-retries","5"])
     # Upload only standalone, closed SQLite files. Never overwrite an object.
     with p.open('rb') as src,subprocess.Popen(cmd+['rcat',key],stdin=subprocess.PIPE) as proc:
         with proc.stdin as pipe,gzip.GzipFile(fileobj=pipe,mode='wb',compresslevel=1) as out:

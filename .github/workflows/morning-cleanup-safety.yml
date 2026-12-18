@@ -1,0 +1,43 @@
+name: Morning Cleanup Safety Tests
+on:
+  pull_request:
+    paths:
+      - 'deploy/offline_retention/morning_*.py'
+      - 'deploy/offline_retention/test_morning_*.py'
+      - '.github/workflows/morning-cleanup-safety.yml'
+      - 'backend/app/market_data/journal_retention.py'
+      - 'backend/app/market_data/shared_index_consumer_hub.py'
+      - 'deploy/offline_retention/prepare.py'
+      - 'deploy/offline_retention/retire.py'
+      - 'deploy/test_morning_retention.py'
+      - 'deploy/enable_morning.sh'
+      - 'deploy/drive_snapshot.py'
+      - 'deploy/test_retry_snapshot.py'
+      - 'deploy/dec17_manual.py'
+      - 'deploy/test_dec17_manual.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Zstandard dependency
+        run: /usr/bin/zstd --version
+      - name: Run isolated no-deletion regression tests
+        run: python3 -I -W error::ResourceWarning -m unittest discover -s deploy/offline_retention -p 'test_morning_*.py' -v
+      - name: Exercise owner locks and scheduled retirement on temporary fixtures
+        run: python3 -I deploy/test_morning_retention.py
+      - name: Check installer syntax
+        run: bash -n deploy/enable_morning.sh
+
+      - name: Test targeted snapshot rescue with local rclone
+        run: |
+          if ! test -x /usr/bin/rclone; then
+            sudo apt-get update -qq
+            sudo apt-get install -y rclone
+          fi
+          python3 -I deploy/test_retry_snapshot.py
+          python3 -I deploy/test_dec17_manual.py

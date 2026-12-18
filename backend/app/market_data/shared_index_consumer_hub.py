@@ -160,6 +160,11 @@ class SharedIndexConsumerHub:
         consumer.record_filter = record_filter
         consumer.projection_callback = projection_callback
         consumer.projection_guard = projection_guard
+        # Bind before reserving a checkpoint. This hook is installed only
+        # by the enabled morning journal owner, never on the tick path.
+        bind = getattr(journal, "_retention_bind_hub", None)
+        if callable(bind):
+            bind(self)
         with self._lock:
             if key in self._consumers or key in self._checkpoint_operations:
                 raise ValueError(f"consumer already registered or reserved: {key}")
