@@ -66,6 +66,7 @@ class ScannerRegistry:
 def run_registered_scanners(
     events: Iterable[ReplayEvent], registry: ScannerRegistry,
     scanner_names: Iterable[str] | None = None,
+    *, max_signals: int = 2_000_000,
 ) -> tuple[ReplaySignal, ...]:
     """Replay one common timeline through isolated scanner adapter instances.
 
@@ -73,6 +74,8 @@ def run_registered_scanners(
     live scanner callbacks. Event inputs must be verified and time-ordered
     by the upstream historical data reader.
     """
+    if type(max_signals) is not int or max_signals < 1:
+        raise ValueError('max_signals must be positive')
     names = tuple(scanner_names) if scanner_names is not None else registry.names()
     if len(set(names)) != len(names):
         raise ValueError("duplicate scanner requested")
@@ -80,7 +83,7 @@ def run_registered_scanners(
     output: list[ReplaySignal] = []
     previous: tuple[str, int] | None = None
 
-    def collect(name: str, produced: Iterable[ReplaySignal]) -> None:
+    def collect(name: str, produced: Iterable[ReplaySignal], *, event: ReplayEvent | None = None) -> None:
         for signal in produced:
             if not isinstance(signal, ReplaySignal) or signal.scanner != name:
                 raise ValueError("adapter returned invalid scanner signal")
@@ -88,6 +91,17 @@ def run_registered_scanners(
                 raise ValueError("unsupported signal instrument")
             if signal.direction not in {"BUY", "SELL", "WATCH"}:
                 raise ValueError("invalid signal direction")
+            if type(signal.timestamp_ns) is not int or signal.timestamp_ns < 0:
+                raise ValueError('invalid signal timestamp')
+            if event is not None:
+                if (signal.session != event.session or
+                        signal.instrument != event.instrument or
+                        signal.timestamp_ns > event.timestamp_ns):
+                    raise ValueError('signal violates causal event provenance')
+            elif previous is None or (signal.session, signal.timestamp_ns) > previous:
+                raise ValueError('finish signal exceeds observed replay timeline')
+            if len(output) >= max_signals:
+                raise ValueError('replay signal limit exceeded')
             output.append(signal)
 
     for event in events:
@@ -100,7 +114,7 @@ def run_registered_scanners(
             raise ValueError("historical events are out of order")
         previous = key
         for name, adapter in adapters:
-            collect(name, adapter.on_event(event))
+            collect(name, adapter.on_event(event), event=event)
     for name, adapter in adapters:
         collect(name, adapter.finish())
     return tuple(output)
