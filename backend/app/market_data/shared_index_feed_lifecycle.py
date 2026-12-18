@@ -494,6 +494,34 @@ class SharedIndexFeedLifecycle:
 
 
 
+
+    def subscription_identity_snapshot(self) -> dict:
+        """Read-only desired instrument keys, not broker ACK or quote delivery.
+
+        Capture all groups under one lifecycle lock. No transport or registry
+        calls are made and no subscription is changed.
+        """
+        with self._lock:
+            groups = {
+                "spot": (self._spot_started, self._spot_keys),
+                "options": (self._options_started, self._option_keys),
+                "futures": (self._futures_started, self._futures_keys),
+            }
+            return {
+                "groups": {
+                    name: {
+                        "active": active,
+                        "keys": [
+                            {"exchange": key.exchange, "segment": key.segment,
+                             "token": str(key.token), "identity": key.value}
+                            for key in keys
+                        ],
+                    }
+                    for name, (active, keys) in groups.items()
+                },
+                "semantics": "LIFECYCLE_DESIRED_NOT_BROKER_ACKNOWLEDGED",
+            }
+
     def snapshot(self, *, lightweight_transport: bool = False) -> dict:
         with self._lock:
             return {
