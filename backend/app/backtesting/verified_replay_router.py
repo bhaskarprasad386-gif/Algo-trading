@@ -17,6 +17,7 @@ from .verified_replay_cache import CacheEntry
 VPTX_MAILBOX = "vptx_accepted_mailbox"
 EARLY_IMPULSE_JOURNAL = "early_impulse_sqlite_journal"
 POSITIONING_JOURNAL = "positioning_sqlite_journal"
+NORMALIZED_JSONL = "normalized_replay_jsonl"
 
 
 @dataclass(frozen=True)
@@ -31,7 +32,7 @@ def inspect_replay_route(entry: CacheEntry, *, source_kind: str) -> ReplayRoute:
     """Verify bytes and source format before choosing a scanner engine."""
     if not isinstance(entry, CacheEntry):
         raise TypeError("verified cache entry required")
-    if source_kind not in {VPTX_MAILBOX, POSITIONING_JOURNAL, EARLY_IMPULSE_JOURNAL}:
+    if source_kind not in {VPTX_MAILBOX, POSITIONING_JOURNAL, EARLY_IMPULSE_JOURNAL, NORMALIZED_JSONL}:
         raise ValueError("explicit supported source_kind required")
     root = Path(entry.path)
     if root.is_symlink() or not root.is_dir():
@@ -44,7 +45,13 @@ def inspect_replay_route(entry: CacheEntry, *, source_kind: str) -> ReplayRoute:
             len(manifest.parts) != entry.part_count or
             manifest.total_bytes != entry.total_bytes):
         raise ArchiveIntegrityError("archive cache metadata mismatch")
-    if source_kind == VPTX_MAILBOX:
+    if source_kind == NORMALIZED_JSONL:
+        if not 1 <= len(manifest.parts) <= 4096 or any(
+            not part.name.endswith(".jsonl") for part in manifest.parts
+        ):
+            raise ArchiveIntegrityError("normalized replay requires JSONL parts")
+        scanner = "universal"
+    elif source_kind == VPTX_MAILBOX:
         if len(manifest.parts) != 1 or not manifest.parts[0].name.endswith(".jsonl"):
             raise ArchiveIntegrityError("accepted mailbox requires one JSONL capture")
         scanner = "vptx-reversal"
@@ -74,6 +81,8 @@ def replay_routed_archive(
     route = inspect_replay_route(entry, source_kind=source_kind)
     if source_kind != EARLY_IMPULSE_JOURNAL and segment is not None:
         raise ValueError("segment only applicable to Early Impulse")
+    if source_kind == NORMALIZED_JSONL:
+        raise ValueError("normalized archives require continuous replay registry")
     if source_kind == EARLY_IMPULSE_JOURNAL:
         if not isinstance(segment, EarlyImpulseSegment):
             raise ValueError("explicit Early Impulse segment required")
