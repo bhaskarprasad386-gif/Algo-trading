@@ -124,3 +124,44 @@ def test_missing_adapter_fails_before_archive_read(monkeypatch, tmp_path):
     assert not result.complete
     assert result.report is None
     assert "vptx-reversal" in result.error
+
+
+def test_invalid_signal_limit_rejected():
+    import pytest
+    with pytest.raises(ValueError, match="invalid signal limit"):
+        replay_continuous_jsonl(
+            RoutedTimeline((), True, None), ScannerRegistry(),
+            guard=lambda: True, max_signals=0)
+
+
+def test_signal_limit_is_enforced_without_partial_results(monkeypatch, tmp_path):
+    from app.backtesting.routed_timeline_preflight import RoutedSession
+    from app.backtesting.verified_replay_cache import CacheEntry
+    from app.backtesting.verified_replay_router import ReplayRoute, NORMALIZED_JSONL
+    from app.backtesting.scanner_registry import ReplayEvent, ReplaySignal
+    import app.backtesting.continuous_replay as module
+
+    day = "2026-12-16"
+    route = ReplayRoute("universal", NORMALIZED_JSONL, day, ("events.jsonl",))
+    entry = CacheEntry(tmp_path, day, 1, 100, True)
+    timeline = RoutedTimeline((RoutedSession(day, "drive", route, entry),), True, None)
+    monkeypatch.setattr(module, "iter_verified_jsonl_archive",
+        lambda *args, **kwargs: iter((ReplayEvent(day, 1, "NIFTY", {}),)))
+
+    class TooManySignals:
+        def on_event(self, event):
+            return (
+                ReplaySignal("vptx-reversal", day, 1, "NIFTY", "BUY", "V", {}),
+                ReplaySignal("vptx-reversal", day, 1, "NIFTY", "SELL", "V", {}),
+            )
+        def finish(self):
+            return ()
+
+    registry = ScannerRegistry()
+    registry.register("vptx-reversal", TooManySignals)
+    result = replay_continuous_jsonl(
+        timeline, registry, guard=lambda: True,
+        scanners=("vptx-reversal",), max_signals=1)
+    assert not result.complete
+    assert result.report is None
+    assert result.error == "ValueError"
