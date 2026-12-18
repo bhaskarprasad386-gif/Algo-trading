@@ -12,7 +12,7 @@ import os
 import stat
 
 MAX_SAMPLE = 64 * 1024
-SQLITE_MAGIC = b"SQLite format 3\\x00"
+SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,7 @@ def probe_payload(path: str | Path, *, sample_bytes: int = MAX_SAMPLE) -> Payloa
     finally:
         os.close(fd)
 
-    if sample.startswith(b"SQLite format 3\\x00"):
+    if sample.startswith(b"SQLite format 3\x00"):
         return PayloadProbe("sqlite", "SQLite header only; schema not validated")
     if not sample:
         return PayloadProbe("unknown", "empty payload")
