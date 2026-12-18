@@ -1,0 +1,154 @@
+"""Fail-closed integrity checks for historical replay archive parts.
+
+This module has no broker, network or production database dependencies.
+Only verified immutable files should be handed to a replay data source.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+import re
+from typing import Mapping
+
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
+
+
+class ArchiveIntegrityError(ValueError):
+    """Archive cannot be trusted for historical replay."""
+
+
+@dataclass(frozen=True)
+class ArchivePart:
+    name: str
+    bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class VerifiedArchive:
+    session: str
+    parts: tuple[ArchivePart, ...]
+    total_bytes: int
+
+
+def _integer(value: object, name: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise ArchiveIntegrityError(f"invalid {name}")
+    return value
+
+
+def parse_manifest(data: bytes, *, max_parts: int = 4096,
+                   max_part_bytes: int = 512 * 1024 * 1024) -> VerifiedArchive:
+    """Validate manifest shape, identities and declared resource limits."""
+    if len(data) > 1024 * 1024:
+        raise ArchiveIntegrityError("manifest too large")
+    try:
+        raw = json.loads(data)
+    except (UnicodeError, ValueError) as exc:
+        raise ArchiveIntegrityError("invalid JSON manifest") from exc
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        raise ArchiveIntegrityError("unsupported manifest")
+    session = raw.get("session")
+    if not isinstance(session, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", session):
+        raise ArchiveIntegrityError("invalid session")
+    from datetime import date
+    try:
+        date.fromisoformat(session)
+    except ValueError as exc:
+        raise ArchiveIntegrityError("invalid calendar date") from exc
+    parts = raw.get("parts")
+    if not isinstance(parts, list) or not 1 <= len(parts) <= max_parts:
+        raise ArchiveIntegrityError("invalid part count")
+    seen: set[str] = set()
+    result: list[ArchivePart] = []
+    total = 0
+    for item in parts:
+        if not isinstance(item, dict):
+            raise ArchiveIntegrityError("invalid part")
+        name = item.get("name")
+        sha = item.get("sha256")
+        size = _integer(item.get("bytes"), "part size", minimum=1)
+        if (not isinstance(name, str) or not _NAME.fullmatch(name)
+                or name in {".", ".."} or name in seen):
+            raise ArchiveIntegrityError("invalid or duplicate part name")
+        if not isinstance(sha, str) or not _SHA256.fullmatch(sha):
+            raise ArchiveIntegrityError("invalid part checksum")
+        if size > max_part_bytes:
+            raise ArchiveIntegrityError("part exceeds allowed size")
+        seen.add(name)
+        total += size
+        result.append(ArchivePart(name, size, sha))
+    return VerifiedArchive(session, tuple(result), total)
+
+
+def verify_parts(root: str | Path, manifest: VerifiedArchive,
+                 *, chunk_bytes: int = 1024 * 1024) -> None:
+    """Stream-verify each regular file; reject symlinks and changed files.
+
+    The caller must hold an exclusive cache publication lock. Validation
+    cannot protect against a hostile concurrent writer without that lock.
+    """
+    if type(chunk_bytes) is not int or chunk_bytes <= 0:
+        raise ValueError("chunk_bytes must be positive")
+    root = Path(root)
+    for part in manifest.parts:
+        path = root / part.name
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
+        try:
+            import stat
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
+                raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
+            sha = hashlib.sha256()
+            remaining = part.bytes
+            while remaining:
+                block = os.read(fd, min(chunk_bytes, remaining))
+                if not block:
+                    raise ArchiveIntegrityError(f"truncated part: {part.name}")
+                sha.update(block)
+                remaining -= len(block)
+            after = os.fstat(fd)
+            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+                 before.st_ctime_ns) !=
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+                 after.st_ctime_ns)):
+                raise ArchiveIntegrityError(f"part changed during verification: {part.name}")
+            if sha.hexdigest() != part.sha256:
+                raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
+        finally:
+            os.close(fd)
+
+
+def write_manifest_atomic(path: str | Path, manifest: Mapping[str, object]) -> None:
+    """Publish manifest only after its data files are durably staged."""
+    path = Path(path)
+    import tempfile
+    payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                         allow_nan=False).encode("utf-8")
+    parse_manifest(payload)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".manifest-",
+                                         delete=False) as out:
+            tmp_name = out.name
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_name, path)
+        tmp_name = None
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if tmp_name is not None:
+            os.unlink(tmp_name)
