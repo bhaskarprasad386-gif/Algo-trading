@@ -13,6 +13,7 @@ import subprocess
 from typing import Callable
 
 from .archive_integrity import ArchiveIntegrityError, parse_manifest
+from .guarded_rclone import guarded_copyto, TransferDeferred, TransferFailed
 
 _REMOTE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _SESSION = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
@@ -33,7 +34,7 @@ class DriveReplayFetcher:
         self.remote, self.archive = remote, archive
         self.timeout_seconds, self.runner = timeout_seconds, runner
 
-    def __call__(self, session: str, stage: Path) -> None:
+    def __call__(self, session: str, stage: Path, *, guard: Callable[[], bool] | None = None) -> None:
         if not _SESSION.fullmatch(session):
             raise ValueError("invalid session")
         # Date validity and archive limits are checked by parse_manifest.
@@ -42,28 +43,41 @@ class DriveReplayFetcher:
             raise ArchiveIntegrityError("staging directory is unsafe")
         origin = f"{self.remote}:{self.archive}/{session}"
         manifest_path = stage / "manifest.json"
-        self._copy(f"{origin}/manifest.json", manifest_path)
+        self._copy(f"{origin}/manifest.json", manifest_path, guard=guard)
         if manifest_path.is_symlink() or not manifest_path.is_file():
             raise ArchiveIntegrityError("missing manifest")
         manifest = parse_manifest(manifest_path.read_bytes())
         if manifest.session != session:
             raise ArchiveIntegrityError("remote session mismatch")
         for part in manifest.parts:
-            self._copy(f"{origin}/{part.name}", stage / part.name)
+            self._copy(f"{origin}/{part.name}", stage / part.name, guard=guard)
         # The cache orchestrator independently verifies every SHA256 and size
         # before atomic publication. No file is trusted at download time.
 
-    def _copy(self, source: str, destination: Path) -> None:
+    def _copy(self, source: str, destination: Path, *, guard: Callable[[], bool] | None = None) -> None:
         if destination.exists() or destination.is_symlink():
             raise ArchiveIntegrityError("staging destination already exists")
-        cmd = ["rclone", "copyto", "--", source, str(destination)]
-        try:
-            result = self.runner(cmd, check=False, timeout=self.timeout_seconds,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ArchiveIntegrityError("rclone download unavailable or timed out") from exc
-        if result.returncode != 0:
-            raise ArchiveIntegrityError("rclone download failed")
+        if self.runner is subprocess.run:
+            if not callable(guard):
+                raise ValueError("active-transfer backup guard required")
+            try:
+                guarded_copyto(source, str(destination), guard=guard,
+                               timeout_seconds=self.timeout_seconds)
+            except TransferDeferred as exc:
+                from .verified_replay_cache import CacheDeferred
+                raise CacheDeferred("backup interrupted rclone transfer") from exc
+            except TransferFailed as exc:
+                raise ArchiveIntegrityError("rclone transfer failed") from exc
+        else:
+            # Injected runner is for deterministic tests only.
+            cmd = ["rclone", "copyto", "--", source, str(destination)]
+            try:
+                result = self.runner(cmd, check=False, timeout=self.timeout_seconds,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ArchiveIntegrityError("rclone download unavailable or timed out") from exc
+            if result.returncode != 0:
+                raise ArchiveIntegrityError("rclone download failed")
         if destination.is_symlink() or not destination.is_file():
             raise ArchiveIntegrityError("rclone did not create a regular file")
 
@@ -77,4 +91,4 @@ def resolve_drive_session(cache, *, session: str, instrument: str,
         raise ValueError("backup-idle guard is mandatory")
     fetcher = fetcher or DriveReplayFetcher()
     return cache.resolve(f"{instrument}-{session}", session,
-                         lambda stage: fetcher(session, stage), guard=guard)
+                         lambda stage: fetcher(session, stage, guard=guard), guard=guard)
