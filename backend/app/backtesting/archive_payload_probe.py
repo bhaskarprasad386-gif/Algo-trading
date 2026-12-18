@@ -11,7 +11,7 @@ import json
 import os
 import stat
 
-MAX_SAMPLE = 64 * 1024
+MAX_SAMPLE = 1 << 20  # matches the default ReplayEvent JSONL line limit
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
@@ -56,10 +56,14 @@ def probe_payload(path: str | Path, *, sample_bytes: int = MAX_SAMPLE) -> Payloa
     if not sample:
         return PayloadProbe("unknown", "empty payload")
     try:
-        lines = sample.splitlines()
+        lines = sample.splitlines(keepends=True)
         first = next((line for line in lines if line.strip()), None)
         if first is None:
             return PayloadProbe("unknown", "whitespace-only payload")
+        # Never parse a truncated first JSONL record as if it were complete.
+        # The reader permits lines up to 1 MiB; the probe samples that much.
+        if not first.endswith((b"\\n", b"\\r")) and before.st_size > len(sample):
+            return PayloadProbe("unknown", "first JSONL record exceeds probe sample")
         record = json.loads(first)
     except (UnicodeDecodeError, ValueError):
         return PayloadProbe("unknown", "no recognized header or JSON record")
