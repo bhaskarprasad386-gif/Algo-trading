@@ -104,3 +104,23 @@ def test_early_impulse_native_converter_is_dispatched(monkeypatch, tmp_path):
         scanners=("early-impulse-pro",))
     assert result.complete
     assert calls == [(day, 2_000_000)]
+
+def test_missing_adapter_fails_before_archive_read(monkeypatch, tmp_path):
+    from app.backtesting.routed_timeline_preflight import RoutedSession
+    from app.backtesting.verified_replay_cache import CacheEntry
+    from app.backtesting.verified_replay_router import ReplayRoute, NORMALIZED_JSONL
+    import app.backtesting.continuous_replay as module
+
+    day = "2026-12-16"
+    entry = CacheEntry(tmp_path, day, 1, 100, True)
+    route = ReplayRoute("universal", NORMALIZED_JSONL, day, ("events.jsonl",))
+    timeline = RoutedTimeline((RoutedSession(day, "drive", route, entry),), True, None)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("archive must not be read without scanner coverage")
+    monkeypatch.setattr(module, "iter_verified_jsonl_archive", forbidden)
+    result = replay_continuous_jsonl(
+        timeline, ScannerRegistry(), guard=lambda: True,
+        scanners=("vptx-reversal",))
+    assert not result.complete
+    assert result.report is None
+    assert "vptx-reversal" in result.error
