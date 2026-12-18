@@ -70,10 +70,10 @@ def probe_payload(path: str | Path, *, sample_bytes: int = MAX_SAMPLE) -> Payloa
 
 def require_declared_source(probe: PayloadProbe, declared: str) -> None:
     """Fail closed on mismatched container format; never infer scanner identity."""
-    if declared not in {"shared_mailbox_jsonl", "detached_sqlite",
-                        "early_impulse_journal_jsonl"}:
+    if declared not in {"vptx_accepted_mailbox", "positioning_sqlite_journal",
+                        "early_impulse_sqlite_journal"}:
         raise PayloadProbeError("unsupported explicit source type")
-    expected = ("sqlite" if declared == "detached_sqlite"
-                else "jsonl_candidate")
+    expected = ("jsonl_candidate" if declared == "vptx_accepted_mailbox"
+                else "sqlite")
     if probe.kind != expected:
         raise PayloadProbeError("declared source does not match payload container")
