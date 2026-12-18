@@ -400,3 +400,23 @@ def test_option_bootstrap_diagnostics_distinguish_waiting_running_failed_and_sub
 
     subscribed = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(True, spots)
     assert {item["status"] for item in subscribed.values()} == {"SUBSCRIBED"}
+
+
+def test_optional_token_coverage_exception_preserves_core_health(monkeypatch) -> None:
+    """A diagnostic failure must not turn an otherwise ready runner unhealthy."""
+    runner = _ready_runner_fixture()
+
+    def raise_diagnostic_error():
+        raise RuntimeError("diagnostic-only failure")
+
+    monkeypatch.setattr(runner, "token_coverage_snapshot", raise_diagnostic_error)
+    result = runner.health_snapshot()
+
+    assert result["token_coverage"] == {
+        "status": "DIAGNOSTIC_UNAVAILABLE",
+        "snapshot_consistent": False,
+        "groups": {},
+        "broker_acknowledgement_verified": False,
+    }
+    assert result["core_market_data_ready"] is True
+    assert result["readiness_reason"] == "READY"
