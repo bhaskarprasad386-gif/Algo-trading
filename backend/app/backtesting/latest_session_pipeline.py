@@ -102,9 +102,28 @@ def replay_with_finalization_evidence(
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid finalized session date range") from exc
     rows = tuple(inventory)
+    # Inventory and evidence are external inputs. Reject malformed identities
+    # rather than silently omitting a day from the finalized-session gate.
+    for item in rows:
+        if not isinstance(item, SessionSource):
+            raise ValueError("invalid session inventory record")
+        try:
+            day = date.fromisoformat(item.session)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid session inventory date") from exc
+        if day.isoformat() != item.session or item.source not in ("drive", "local"):
+            raise ValueError("invalid session inventory identity")
+    for day in finalized_sessions:
+        if not isinstance(day, str):
+            raise ValueError("invalid finalization evidence date")
+        try:
+            parsed = date.fromisoformat(day)
+        except ValueError as exc:
+            raise ValueError("invalid finalization evidence date") from exc
+        if parsed.isoformat() != day:
+            raise ValueError("invalid finalization evidence date")
     selected = {item.session for item in rows
-                if isinstance(item, SessionSource)
-                and (begin is None or item.session >= start)
+                if (begin is None or item.session >= start)
                 and item.session <= completed_through}
     if not selected:
         return ContinuousReplayResult(False, None, (), "no selected finalized sessions")
