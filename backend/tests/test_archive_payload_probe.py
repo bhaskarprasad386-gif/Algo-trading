@@ -11,9 +11,9 @@ def test_sqlite_header_requires_explicit_source(tmp_path):
     result = probe_payload(file)
     assert result.kind == "sqlite"
     assert result.verified is False
-    require_declared_source(result, "detached_sqlite")
+    require_declared_source(result, "positioning_sqlite_journal")
     with pytest.raises(PayloadProbeError):
-        require_declared_source(result, "shared_mailbox_jsonl")
+        require_declared_source(result, "vptx_accepted_mailbox")
 
 
 def test_jsonl_candidate_not_verified(tmp_path):
@@ -22,7 +22,7 @@ def test_jsonl_candidate_not_verified(tmp_path):
     result = probe_payload(file)
     assert result.kind == "jsonl_candidate"
     assert not result.verified
-    require_declared_source(result, "early_impulse_journal_jsonl")
+    require_declared_source(result, "vptx_accepted_mailbox")
 
 
 def test_symlink_rejected(tmp_path):
@@ -38,4 +38,4 @@ def test_unknown_rejected(tmp_path):
     file = tmp_path / "unknown"
     file.write_bytes(b"not an archive")
     with pytest.raises(PayloadProbeError):
-        require_declared_source(probe_payload(file), "detached_sqlite")
+        require_declared_source(probe_payload(file), "positioning_sqlite_journal")
