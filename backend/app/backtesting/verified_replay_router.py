@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .archive_integrity import ArchiveIntegrityError, parse_manifest, verify_parts
+from .archive_payload_probe import probe_payload, require_declared_source
 from .early_impulse_recorded_bridge import EarlyImpulseSegment
 from .verified_replay_cache import CacheEntry
 
@@ -55,6 +56,10 @@ def inspect_replay_route(entry: CacheEntry, *, source_kind: str) -> ReplayRoute:
             raise ArchiveIntegrityError("journal replay requires detached SQLite shards")
         scanner = "positioning" if source_kind == POSITIONING_JOURNAL else "early-impulse"
     verify_parts(root, manifest)
+    # Container signature is a second guard, never a substitute for SHA256
+    # or the engine's schema-level validation.
+    for part in manifest.parts:
+        require_declared_source(probe_payload(root / part.name), source_kind)
     return ReplayRoute(scanner, source_kind, manifest.session,
                        tuple(p.name for p in manifest.parts))
 
