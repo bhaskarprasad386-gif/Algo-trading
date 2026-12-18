@@ -79,5 +79,38 @@ class RescueTests(unittest.TestCase):
         with closing(sqlite3.connect(self.base/"evidence.sqlite3")) as db:
             self.assertEqual(db.execute("select count(*) from physical_copies").fetchone(),(0,))
 
+import morning_dec17_recovery as recovery
+
+
+class PreopenTests(unittest.TestCase):
+    def test_budget(self):
+        self.assertEqual(recovery.budget(recovery.START.replace(hour=5,minute=45)),5400)
+        self.assertLess(recovery.budget(recovery.LAST-dt.timedelta(seconds=1)),4500)
+        for value in (recovery.START-dt.timedelta(seconds=1), recovery.LAST, recovery.END):
+            with self.assertRaises(RuntimeError):
+                recovery.budget(value)
+
+    def test_quiet_source_and_wal(self):
+        now = recovery.START
+        old = int(now.timestamp()-601)*10**9
+        new = int(now.timestamp()-2)*10**9
+        stamp = {"":[1,2,8900000000,old,old],"-wal":[1,3,123,old,old]}
+        recovery.check_source(stamp,now)
+        for suffix in stamp:
+            for field in (3,4):
+                stamp[suffix][field]=new
+                with self.assertRaisesRegex(RuntimeError,"NOT_QUIET"):
+                    recovery.check_source(stamp,now)
+                stamp[suffix][field]=old
+        stamp[""][2]=4096
+        with self.assertRaisesRegex(RuntimeError,"SMALLER"):
+            recovery.check_source(stamp,now)
+
+    def test_hashes(self):
+        for path, digest in recovery.FILES.items():
+            data = (Path(__file__).resolve().parents[1]/path).read_bytes()
+            self.assertEqual(recovery.hashlib.sha256(data).hexdigest(),digest)
+
+
 if __name__ == '__main__':
     unittest.main()
