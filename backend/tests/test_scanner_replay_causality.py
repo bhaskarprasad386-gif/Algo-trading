@@ -47,9 +47,9 @@ def test_invalid_signal_provenance_rejected(changes):
 
 
 def test_signal_limit_enforced():
-    with pytest.raises(ValueError, match="signal limit"):
+    with pytest.raises(ValueError, match="max_signals"):
         run_registered_scanners(
-            [event()], registry_with(lambda e: signal(e)), max_signals=0 + 0 + 1 - 1)
+            [event()], registry_with(lambda e: signal(e)), max_signals=0)
     with pytest.raises(ValueError, match="signal limit"):
         run_registered_scanners(
             [event(), ReplayEvent("2026-12-17", 101, "NIFTY", {})],
