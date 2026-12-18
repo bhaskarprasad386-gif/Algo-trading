@@ -109,7 +109,13 @@ def test_worker_restart_failure_is_contained_and_ingress_stays_reject_only(tmp_p
         worker.terminate()
         assert _wait_for(lambda: not worker.is_alive())
 
-        assert _wait_for(lambda: service.snapshot()["recovery_errors"] == 1)
+        # Recovery increments the error counter before logging and draining
+        # fenced jobs. A snapshot between those operations is transient.
+        def recovery_accounted():
+            state = service.snapshot()
+            return state["recovery_errors"] == 1 and state["results_unknown"] == 1
+
+        assert _wait_for(recovery_accounted)
         assert thread.is_alive(), "isolated restart failure must not kill ingress service"
         snapshot = service.snapshot()
         assert snapshot["supervisor"]["restart_count"] == 1
