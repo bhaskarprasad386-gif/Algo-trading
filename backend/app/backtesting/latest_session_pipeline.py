@@ -151,3 +151,66 @@ def replay_with_finalization_evidence(
         return ContinuousReplayResult(
             False, None, result.sessions, "finalized session coverage mismatch")
     return result
+
+
+def replay_with_bound_manifest_evidence(
+    inventory: Iterable[SessionSource],
+    registry: ScannerRegistry,
+    *,
+    completed_through: str,
+    finalized_sessions: Mapping[str, bool],
+    manifest_sha256: Mapping[str, str],
+    resolve: Callable[[str, str], CacheEntry],
+    source_kinds: Mapping[str, str],
+    guard: Callable[[], bool],
+    start: str | None = None,
+    scanners: Iterable[str] | str = "ALL_SCANNERS",
+    required_scanners: Iterable[str] = DEFAULT_SCANNERS,
+    max_events: int = 2_000_000,
+    max_signals: int = 2_000_000,
+) -> ContinuousReplayResult:
+    """Bind controller-provided finalization evidence to archive manifest bytes.
+
+    Expected SHA256 values must come from an independently trusted finalized
+    archive record, never from the candidate cache directory being checked.
+    """
+    import hashlib
+    import re
+    from pathlib import Path
+
+    rows = tuple(inventory)
+    selected = {item.session for item in rows if isinstance(item, SessionSource)
+                and (start is None or item.session >= start)
+                and item.session <= completed_through}
+    if set(manifest_sha256) != selected or any(
+        not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+        for value in manifest_sha256.values()
+    ):
+        return ContinuousReplayResult(
+            False, None, tuple(sorted(selected)),
+            "missing or invalid finalized archive manifest digest")
+    def checked_resolve(day: str, source: str) -> CacheEntry:
+        from .archive_integrity import ArchiveIntegrityError, parse_manifest
+        entry = resolve(day, source)
+        if not isinstance(entry, CacheEntry) or entry.session != day:
+            raise ArchiveIntegrityError("resolved archive session mismatch")
+        folder = Path(entry.path)
+        manifest_path = folder / "manifest.json"
+        if folder.is_symlink() or manifest_path.is_symlink():
+            raise ArchiveIntegrityError("unsafe archive manifest")
+        data = manifest_path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != manifest_sha256[day]:
+            raise ArchiveIntegrityError("finalized archive manifest digest mismatch")
+        manifest = parse_manifest(data)
+        if (manifest.session != day
+                or len(manifest.parts) != entry.part_count
+                or manifest.total_bytes != entry.total_bytes):
+            raise ArchiveIntegrityError("finalized archive metadata mismatch")
+        return entry
+    return replay_with_finalization_evidence(
+        rows, registry, completed_through=completed_through,
+        finalized_sessions=finalized_sessions, resolve=checked_resolve,
+        source_kinds=source_kinds, guard=guard, start=start,
+        scanners=scanners, required_scanners=required_scanners,
+        max_events=max_events, max_signals=max_signals,
+    )
