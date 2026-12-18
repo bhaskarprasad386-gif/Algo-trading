@@ -50,3 +50,19 @@ def reconcile_observed_token_identities(
         "broker_acknowledgement_verified": False,
         "semantics": "VENUE_AWARE_DESIRED_VS_OBSERVED_NO_BROKER_ACK_INFERENCE",
     }
+
+
+def fence_token_coverage_snapshot(
+    result: Mapping[str, Any], *,
+    generation_unchanged: bool,
+    initial_roster: Mapping[str, Any],
+    current_roster: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Suppress transition-period claims when the desired roster has rotated."""
+    consistent = bool(generation_unchanged and initial_roster == current_roster)
+    output = dict(result)
+    output["snapshot_consistent"] = consistent
+    output["status"] = "OBSERVED" if consistent else "RUNNER_TRANSITION"
+    if not consistent:
+        output["groups"] = {}
+    return output
