@@ -98,3 +98,24 @@ def test_untrusted_inventory_and_evidence_dates_rejected(inventory, evidence):
             inventory, ScannerRegistry(), completed_through="2026-12-17",
             finalized_sessions=evidence, resolve=forbidden,
             source_kinds={}, guard=lambda: True)
+
+
+def test_duplicate_report_sessions_rejected(monkeypatch):
+    import app.backtesting.latest_session_pipeline as module
+    from app.backtesting.continuous_replay import ContinuousReplayResult
+    day = "2026-12-17"
+    monkeypatch.setattr(
+        module, "replay_finalized_sessions",
+        lambda *args, **kwargs: ContinuousReplayResult(
+            True, object(), (day, day), None),
+    )
+    result = replay_with_finalization_evidence(
+        (SessionSource(day, "local", False, False),),
+        ScannerRegistry(), completed_through=day,
+        finalized_sessions={day: True},
+        resolve=lambda *args: None, source_kinds={},
+        guard=lambda: True,
+    )
+    assert not result.complete
+    assert result.report is None
+    assert "coverage" in result.error
