@@ -1,0 +1,52 @@
+import pytest
+
+from app.backtesting.historical_timeline import SessionSource
+from app.backtesting.scanner_registry import ScannerRegistry
+from app.backtesting.latest_session_pipeline import replay_with_finalization_evidence
+
+
+def test_unfinalized_day_never_reaches_archive_resolver():
+    rows = (SessionSource("2026-12-16", "drive", False, False),
+            SessionSource("2026-12-17", "local", False, False))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("archive resolver must not be called")
+    for evidence in (
+        {"2026-12-16": True},
+        {"2026-12-16": True, "2026-12-17": False},
+        {"2026-12-16": True, "2026-12-17": 1},
+        {"2026-12-16": True, "2026-12-17": True, "2026-12-18": True},
+    ):
+        result = replay_with_finalization_evidence(
+            rows, ScannerRegistry(), completed_through="2026-12-17",
+            finalized_sessions=evidence, resolve=forbidden,
+            source_kinds={}, guard=lambda: True)
+        assert not result.complete and result.report is None
+        assert "finalization" in result.error
+
+
+def test_valid_finalization_evidence_reaches_existing_pipeline(monkeypatch):
+    import app.backtesting.latest_session_pipeline as module
+    from app.backtesting.continuous_replay import ContinuousReplayResult
+    captured = {}
+    def fake_pipeline(rows, registry, **kwargs):
+        captured.update(kwargs)
+        return ContinuousReplayResult(True, None, ("2026-12-17",), None)
+    monkeypatch.setattr(module, "replay_finalized_sessions", fake_pipeline)
+    result = replay_with_finalization_evidence(
+        (SessionSource("2026-12-17", "local", False, False),),
+        ScannerRegistry(), completed_through="2026-12-17",
+        finalized_sessions={"2026-12-17": True},
+        resolve=lambda *args: None, source_kinds={}, guard=lambda: True,
+        max_events=321, max_signals=123)
+    assert result.complete
+    assert captured["max_events"] == 321
+    assert captured["max_signals"] == 123
+
+
+@pytest.mark.parametrize("cutoff", ["2026-02-30", "2026-12-1", "bad"])
+def test_invalid_cutoff_rejected(cutoff):
+    with pytest.raises(ValueError):
+        replay_with_finalization_evidence(
+            (), ScannerRegistry(), completed_through=cutoff,
+            finalized_sessions={}, resolve=lambda *a: None,
+            source_kinds={}, guard=lambda: True)
