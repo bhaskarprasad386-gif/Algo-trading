@@ -55,7 +55,11 @@ def replay_continuous_jsonl(
     for item in timeline.sessions:
         if (item.route.session != item.session
                 or item.entry.session != item.session
-                or item.route.source_kind not in {NORMALIZED_JSONL, EARLY_IMPULSE_JOURNAL}):
+                or item.route.source_kind not in {NORMALIZED_JSONL, EARLY_IMPULSE_JOURNAL}
+                or (item.route.source_kind == NORMALIZED_JSONL
+                    and item.route.scanner != "universal")
+                or (item.route.source_kind == EARLY_IMPULSE_JOURNAL
+                    and item.route.scanner != "early-impulse")):
             return ContinuousReplayResult(
                 False, None, dates, "routed archive provenance mismatch or unsupported source")
     supported = {NORMALIZED_JSONL, EARLY_IMPULSE_JOURNAL}
