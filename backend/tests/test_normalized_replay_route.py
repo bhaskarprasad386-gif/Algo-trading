@@ -28,7 +28,7 @@ def test_normalized_route_accepts_verified_event_archive(tmp_path):
 
 def test_normalized_probe_rejects_sqlite(tmp_path):
     part = tmp_path / "part.jsonl"
-    part.write_bytes(b"SQLite format 3\\x00" + b"0" * 20)
+    part.write_bytes(b"SQLite format 3\x00" + b"0" * 20)
     import pytest
     with pytest.raises(ValueError):
         require_declared_source(probe_payload(part), NORMALIZED_JSONL)
