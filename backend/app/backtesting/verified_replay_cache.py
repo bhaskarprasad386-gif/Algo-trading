@@ -1,0 +1,143 @@
+"""Immutable, verified historical replay cache with process-level isolation.
+
+Fetcher is injected and writes only to an isolated staging directory.
+No broker sockets, archive deletion, or backup process control is performed.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+from typing import Callable, Iterator
+
+from .archive_integrity import ArchiveIntegrityError, parse_manifest, verify_parts
+
+_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
+class CacheBusy(RuntimeError):
+    """Another replay cache worker is publishing a session."""
+
+
+class CacheDeferred(RuntimeError):
+    """Resource/backup guard requested a retry at a safer time."""
+
+
+@dataclass(frozen=True)
+class CacheEntry:
+    path: Path
+    session: str
+    part_count: int
+    total_bytes: int
+    cache_hit: bool
+
+
+class VerifiedReplayCache:
+    """Publish a fully verified session via an atomic directory rename.
+
+    The cache directory must be owned by the replay service account.
+    Do not point it at the live data or backup archive directory.
+    """
+
+    def __init__(self, root: str | Path, *, min_free_bytes: int = 1 << 30):
+        self.root = Path(root)
+        if type(min_free_bytes) is not int or min_free_bytes < 0:
+            raise ValueError("min_free_bytes must be non-negative")
+        self.min_free_bytes = min_free_bytes
+
+    @staticmethod
+    def _key(key: str) -> str:
+        if not isinstance(key, str) or not _KEY.fullmatch(key) or key in {".", ".."}:
+            raise ValueError("invalid cache key")
+        return key
+
+    def _guard(self, guard: Callable[[], bool] | None) -> None:
+        if guard is not None and not guard():
+            raise CacheDeferred("replay guard declined work")
+
+    def _verify(self, folder: Path, expected_session: str, *, cache_hit: bool) -> CacheEntry:
+        if folder.is_symlink() or not folder.is_dir():
+            raise ArchiveIntegrityError("cache entry is not a real directory")
+        manifest_path = folder / "manifest.json"
+        if manifest_path.is_symlink():
+            raise ArchiveIntegrityError("symlinked manifest")
+        data = manifest_path.read_bytes()
+        manifest = parse_manifest(data)
+        if manifest.session != expected_session:
+            raise ArchiveIntegrityError("wrong session in cache entry")
+        verify_parts(folder, manifest)
+        return CacheEntry(folder, manifest.session, len(manifest.parts),
+                          manifest.total_bytes, cache_hit)
+
+    @contextmanager
+    def _lock(self) -> Iterator[None]:
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.root.is_symlink():
+            raise ArchiveIntegrityError("cache root cannot be a symlink")
+        with (self.root / ".replay.lock").open("a+b") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise CacheBusy("another replay cache worker holds the lock") from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def resolve(self, key: str, session: str,
+                fetch: Callable[[Path], None], *,
+                guard: Callable[[], bool] | None = None,
+                expected_bytes: int | None = None) -> CacheEntry:
+        """Return verified cache entry or fetch into isolated staging.
+
+        fetch(staging_dir) must create manifest.json and the named parts.
+        It must never write outside staging_dir. Callers must trust the fetch
+        implementation and enforce their own remote read-only permissions.
+        """
+        key = self._key(key)
+        if not callable(fetch):
+            raise TypeError("fetch must be callable")
+        if expected_bytes is not None and (type(expected_bytes) is not int or expected_bytes < 0):
+            raise ValueError("expected_bytes must be non-negative")
+        with self._lock():
+            self._guard(guard)
+            target = self.root / key
+            if target.exists() or target.is_symlink():
+                return self._verify(target, session, cache_hit=True)
+            if expected_bytes is not None:
+                free = shutil.disk_usage(self.root).free
+                if free < expected_bytes + self.min_free_bytes:
+                    raise CacheDeferred("insufficient free space for replay cache")
+            with tempfile.TemporaryDirectory(prefix=".replay-staging-", dir=self.root) as temp:
+                stage = Path(temp)
+                self._guard(guard)
+                fetch(stage)
+                self._guard(guard)
+                entry = self._verify(stage, session, cache_hit=False)
+                free = shutil.disk_usage(self.root).free
+                if free < self.min_free_bytes:
+                    raise CacheDeferred("disk reserve breached")
+                # Ensure data and directory metadata are durable before publication.
+                for part in stage.iterdir():
+                    if not part.is_file() or part.is_symlink():
+                        raise ArchiveIntegrityError("unexpected cache entry")
+                    with part.open("rb") as stream:
+                        os.fsync(stream.fileno())
+                fd = os.open(stage, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                stage.rename(target)
+                root_fd = os.open(self.root, os.O_RDONLY)
+                try:
+                    os.fsync(root_fd)
+                finally:
+                    os.close(root_fd)
+                return CacheEntry(target, entry.session, entry.part_count,
+                                  entry.total_bytes, False)
