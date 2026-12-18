@@ -55,3 +55,26 @@ def test_missing_controller_record_fails_closed():
         source_kinds={}, guard=lambda: True)
     assert not result.complete
     assert "controller" in result.error
+
+
+def test_controller_record_for_different_day_rejected():
+    day = "2026-12-18"
+    result = replay_controller_finalized_sessions(
+        (SessionSource(day, "local", False, False),),
+        ScannerRegistry(), completed_through=day,
+        controller_records={day: record("2026-12-17", "local")},
+        resolve=lambda *args: (_ for _ in ()).throw(AssertionError("must not resolve")),
+        source_kinds={}, guard=lambda: True)
+    assert not result.complete and result.report is None
+
+
+def test_guard_blocks_controller_processing_before_replay():
+    day = "2026-12-18"
+    result = replay_controller_finalized_sessions(
+        (SessionSource(day, "local", False, False),),
+        ScannerRegistry(), completed_through=day,
+        controller_records={day: record(day, "local")},
+        resolve=lambda *args: (_ for _ in ()).throw(AssertionError("must not resolve")),
+        source_kinds={}, guard=lambda: False)
+    assert not result.complete
+    assert "guard" in result.error
