@@ -1,0 +1,85 @@
+"""Replay cache must never publish corrupt, incomplete or interrupted data."""
+import hashlib
+import json
+
+import pytest
+
+from app.backtesting.archive_integrity import ArchiveIntegrityError
+from app.backtesting.verified_replay_cache import CacheDeferred, VerifiedReplayCache
+
+
+def write_valid(stage, data=b"ticks", session="2026-12-16"):
+    (stage / "000001.gz").write_bytes(data)
+    (stage / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": session, "parts": [{
+            "name": "000001.gz", "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()
+        }]
+    }))
+
+
+def test_cache_hit_skips_download(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    calls = []
+    def fetch(stage):
+        calls.append(1)
+        write_valid(stage)
+    first = cache.resolve("NIFTY-2026-12-16", "2026-12-16", fetch)
+    second = cache.resolve("NIFTY-2026-12-16", "2026-12-16", fetch)
+    assert first.cache_hit is False
+    assert second.cache_hit is True
+    assert len(calls) == 1
+
+
+def test_corrupt_download_never_published(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    def fetch(stage):
+        write_valid(stage)
+        (stage / "000001.gz").write_bytes(b"wrong")
+    with pytest.raises(ArchiveIntegrityError):
+        cache.resolve("day", "2026-12-16", fetch)
+    assert not (tmp_path / "day").exists()
+
+
+def test_backup_guard_defers_without_fetch(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    called = []
+    with pytest.raises(CacheDeferred):
+        cache.resolve("day", "2026-12-16",
+                      lambda stage: called.append(1), guard=lambda: False)
+    assert not called
+    assert not (tmp_path / "day").exists()
+
+
+def test_fetch_exception_cleans_staging(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    def fail(stage):
+        (stage / "000001.gz").write_bytes(b"partial")
+        raise ConnectionError("Drive transfer failed")
+    with pytest.raises(ConnectionError):
+        cache.resolve("day", "2026-12-16", fail)
+    assert not (tmp_path / "day").exists()
+    assert not list(tmp_path.glob(".replay-staging-*"))
+
+
+def test_wrong_session_rejected(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    with pytest.raises(ArchiveIntegrityError):
+        cache.resolve("day", "2026-12-17",
+                      lambda stage: write_valid(stage, session="2026-12-16"))
+
+
+def test_existing_corruption_is_not_silently_refetched(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    cache.resolve("day", "2026-12-16", write_valid)
+    (tmp_path / "day" / "000001.gz").write_bytes(b"bad")
+    called = []
+    with pytest.raises(ArchiveIntegrityError):
+        cache.resolve("day", "2026-12-16", lambda stage: called.append(1))
+    assert not called
+
+
+def test_invalid_cache_key(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    with pytest.raises(ValueError):
+        cache.resolve("../other", "2026-12-16", write_valid)
