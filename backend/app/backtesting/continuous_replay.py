@@ -50,6 +50,14 @@ def replay_continuous_jsonl(
     dates = tuple(item.session for item in timeline.sessions)
     if dates != tuple(sorted(set(dates))):
         raise ValueError("unordered or duplicate sessions")
+    # A forged or mismatched route must never replay bytes under another day.
+    # Validate all selected sessions before opening any archive.
+    for item in timeline.sessions:
+        if (item.route.session != item.session
+                or item.entry.session != item.session
+                or item.route.source_kind not in {NORMALIZED_JSONL, EARLY_IMPULSE_JOURNAL}):
+            return ContinuousReplayResult(
+                False, None, dates, "routed archive provenance mismatch or unsupported source")
     supported = {NORMALIZED_JSONL, EARLY_IMPULSE_JOURNAL}
     if any(item.route.source_kind not in supported for item in timeline.sessions):
         return ContinuousReplayResult(False, None, dates, "unsupported native archive converter")
