@@ -1605,6 +1605,33 @@ class SharedIndexMarketDataRunner:
             "records": [dict(record.as_dict(), feed_age_seconds=(now_ns - record.timestamp_ns) / 1e9) for record in records],
         }
 
+    def token_coverage_snapshot(self) -> dict:
+        """Read-only desired-vs-observed token evidence from lifecycle and cache.
+
+        This reports local desired ownership and observed records, not an Angel
+        One subscription acknowledgement. Never invokes broker or transport.
+        """
+        from .shared_index_token_observation import reconcile_observed_token_identities
+
+        with self._lock:
+            generation = self._run_generation
+            lifecycle_tokens = self.lifecycle.subscription_identity_snapshot()
+        groups = lifecycle_tokens["groups"]
+        observed = []
+        for name, group in groups.items():
+            venue = "NSE" if name == "spot" else "NFO"
+            tokens = [item["token"] for item in group["keys"]]
+            observed.extend(self.state.latest_records_for_tokens(
+                tokens, exchange=venue, segment=venue,
+            ))
+        result = reconcile_observed_token_identities(lifecycle_tokens, observed)
+        with self._lock:
+            consistent = generation == self._run_generation
+        result["snapshot_consistent"] = consistent
+        if not consistent:
+            result["status"] = "RUNNER_TRANSITION"
+        return result
+
     def health_snapshot(self, *, lightweight_transport: bool = False) -> dict:
         """Return lightweight runner health without decorating/calculating IV records."""
         with self._lock:
@@ -1690,6 +1717,7 @@ class SharedIndexMarketDataRunner:
         )
         from .shared_index_aggregate_coverage import assess_feed_coverage
         coverage_diagnostics = assess_feed_coverage(lifecycle, feed_groups)
+        token_coverage = self.token_coverage_snapshot()
         result = {
             "runner": "shared-index-market-data",
             "checked_at": __import__("datetime").datetime.fromtimestamp(now_ns / 1e9, tz=IST).isoformat(),
@@ -1712,6 +1740,7 @@ class SharedIndexMarketDataRunner:
             "latest_spots": latest_spots,
             "feed_health_by_group": feed_groups,
             "coverage_diagnostics": coverage_diagnostics,
+            "token_coverage": token_coverage,
             "universe_coverage": {"counts": counts, "complete": _observed_universe_complete(feed_groups)},
             "all_records_fresh": all_records_fresh,
             "live_data_ready": live_data_ready,
