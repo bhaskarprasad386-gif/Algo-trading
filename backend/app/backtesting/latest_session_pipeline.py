@@ -29,12 +29,17 @@ def replay_finalized_sessions(
     scanners: Iterable[str] | str = "ALL_SCANNERS",
     required_scanners: Iterable[str] = DEFAULT_SCANNERS,
     max_events: int = 2_000_000,
+    max_signals: int = 2_000_000,
 ) -> ContinuousReplayResult:
     """Fail closed at every stage; never return a partial scanner report."""
     if not isinstance(registry, ScannerRegistry):
         raise TypeError("scanner registry required")
     if not callable(guard):
         raise TypeError("backup guard required")
+    if type(max_events) is not int or max_events < 1:
+        raise ValueError("invalid event limit")
+    if type(max_signals) is not int or max_signals < 1:
+        raise ValueError("invalid signal limit")
     prepared = prepare_through_completed_session(
         inventory, completed_through=completed_through,
         resolve=resolve, guard=guard, start=start,
@@ -56,4 +61,5 @@ def replay_finalized_sessions(
     return replay_continuous_jsonl(
         timeline, registry, guard=guard, scanners=scanners,
         required_scanners=required_scanners, max_events=max_events,
+        max_signals=max_signals,
     )
