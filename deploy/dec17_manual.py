@@ -67,14 +67,40 @@ def controls():
     return stream
 
 
+COMPONENTS = {'': (8891224064, 'cea4f4b775aa9cbe569e5b60be4664b072ec9bb08a9a5970203953a038429939'), '-wal': (11812072, '6118d4ef3c48117aedeb2a38aa8944b4a5caf3d2f88a5796b747a5754cd96bd4')}
+
+
 def receipt(path):
     stamp=snap.physical_identity(path)
-    require(set(stamp)=={"","-wal"} and stamp[""][2]==8891224064 and
-            stamp["-wal"][2]==11812072,"source size changed")
+    require(path==r.BASE/NAME and set(stamp)==set(COMPONENTS),"unexpected database or WAL")
     with r.ro(r.STATE/"evidence.sqlite3") as db:
-        row=db.execute("select records,manifest from physical_copies where name=? and stamp=?",
-                       (NAME,json.dumps(stamp,sort_keys=True))).fetchone()
-    require(row==(COUNT,MANIFEST),"no matching verified source receipt")
+        rows=db.execute("select records,stamp from physical_copies where name=? and manifest=?",
+                        (NAME,MANIFEST)).fetchmany(2)
+    require(len(rows)==1,"verified manifest receipt missing or ambiguous")
+    records,raw=rows[0]
+    require(type(records) is int and records==COUNT,"receipt record count mismatch")
+    prior=json.loads(raw)
+    require(isinstance(prior,dict) and set(prior)==set(stamp),"receipt component mismatch")
+    for suffix,(size,digest) in COMPONENTS.items():
+        old=prior[suffix]
+        expected=stamp[suffix]
+        label=suffix or "main"
+        require(isinstance(old,list) and len(old)==5 and all(type(x) is int for x in old)
+                and old[:3]==expected[:3] and expected[2]==size,"identity or size mismatch "+label)
+        print("HASH_CHECK",label,"changed_fields",
+              [k for k,a,b in zip(("mtime","ctime"),old[3:],expected[3:]) if a!=b],flush=True)
+        fd=os.open(str(path)+suffix,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as src:
+            def stable():
+                st=os.fstat(src.fileno())
+                require([st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]==expected,
+                        "component changed "+label)
+            stable()
+            actual=hashlib.file_digest(src,"sha256").hexdigest()
+            stable()
+            require(actual==digest,"Drive SHA256 mismatch "+label)
+        snap.ensure_identity(path,stamp)
+    print("DEC17_SOURCE_HASHES_VERIFIED",flush=True)
     return stamp
 
 
@@ -182,10 +208,10 @@ def run():
     path=r.BASE/NAME
     with (r.STATE/"worker.lock").open("rb") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        stamp=receipt(path)
         with r.ro(path) as db:
             require(not db.execute("select 1 from sqlite_master where name like 'shared_replay_%'").fetchone(),
                     "replay history protected")
+        stamp=receipt(path)
         stream=controls()
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as route:
             route.connect(("www.googleapis.com",443))
