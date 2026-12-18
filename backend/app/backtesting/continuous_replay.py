@@ -53,23 +53,34 @@ def replay_continuous_jsonl(
     if any(item.route.source_kind != "normalized_replay_jsonl" for item in timeline.sessions):
         return ContinuousReplayResult(False, None, dates, "normalized ReplayEvent archive required")
 
+    observed_sessions: set[str] = set()
+
     def events():
         count = 0
         previous = None
         for item in timeline.sessions:
             if not guard():
                 raise RuntimeError("backup guard deferred replay")
+            session_count = 0
             for event in iter_verified_jsonl_archive(item.entry, max_events=max_events):
+                if count % 4096 == 0 and not guard():
+                    raise RuntimeError("backup guard deferred replay")
                 if not isinstance(event, ReplayEvent):
                     raise ValueError("invalid normalized replay event")
                 key = (event.session, event.timestamp_ns)
                 if previous is not None and key < previous:
                     raise ValueError("cross-session event order violation")
+                if event.session != item.session:
+                    raise ValueError("event session differs from selected archive")
                 previous = key
                 count += 1
+                session_count += 1
                 if count > max_events:
                     raise ValueError("total replay event limit exceeded")
                 yield event
+            if not session_count:
+                raise ValueError("selected archive contains zero replay events")
+            observed_sessions.add(item.session)
 
     try:
         if not guard():
@@ -80,6 +91,8 @@ def replay_continuous_jsonl(
         )
         if not report.complete:
             return ContinuousReplayResult(False, None, dates, "missing scanner adapters")
+        if observed_sessions != set(dates):
+            return ContinuousReplayResult(False, None, dates, "incomplete event coverage")
         if not guard():
             return ContinuousReplayResult(False, None, dates, "backup guard deferred replay")
         return ContinuousReplayResult(True, report, dates, None)
