@@ -1,0 +1,80 @@
+"""Read-only rclone transport for verified replay cache.
+
+Never operates on the live archive or controls backup services. The caller
+must provide a verified backup-idle guard to VerifiedReplayCache.resolve.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Callable
+
+from .archive_integrity import ArchiveIntegrityError, parse_manifest
+
+_REMOTE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_SESSION = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+
+
+class DriveReplayFetcher:
+    """Fetch a session into a cache-owned staging directory only."""
+
+    def __init__(self, *, remote: str = "gdrive", archive: str = "AlgoTrading-Historical",
+                 timeout_seconds: int = 600,
+                 runner: Callable[..., subprocess.CompletedProcess] = subprocess.run):
+        if not _REMOTE.fullmatch(remote):
+            raise ValueError("invalid rclone remote")
+        if not _REMOTE.fullmatch(archive):
+            raise ValueError("invalid archive folder")
+        if type(timeout_seconds) is not int or timeout_seconds < 1:
+            raise ValueError("invalid timeout")
+        self.remote, self.archive = remote, archive
+        self.timeout_seconds, self.runner = timeout_seconds, runner
+
+    def __call__(self, session: str, stage: Path) -> None:
+        if not _SESSION.fullmatch(session):
+            raise ValueError("invalid session")
+        # Date validity and archive limits are checked by parse_manifest.
+        stage = Path(stage)
+        if stage.is_symlink() or not stage.is_dir():
+            raise ArchiveIntegrityError("staging directory is unsafe")
+        origin = f"{self.remote}:{self.archive}/{session}"
+        manifest_path = stage / "manifest.json"
+        self._copy(f"{origin}/manifest.json", manifest_path)
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise ArchiveIntegrityError("missing manifest")
+        manifest = parse_manifest(manifest_path.read_bytes())
+        if manifest.session != session:
+            raise ArchiveIntegrityError("remote session mismatch")
+        for part in manifest.parts:
+            self._copy(f"{origin}/{part.name}", stage / part.name)
+        # The cache orchestrator independently verifies every SHA256 and size
+        # before atomic publication. No file is trusted at download time.
+
+    def _copy(self, source: str, destination: Path) -> None:
+        if destination.exists() or destination.is_symlink():
+            raise ArchiveIntegrityError("staging destination already exists")
+        cmd = ["rclone", "copyto", "--", source, str(destination)]
+        try:
+            result = self.runner(cmd, check=False, timeout=self.timeout_seconds,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ArchiveIntegrityError("rclone download unavailable or timed out") from exc
+        if result.returncode != 0:
+            raise ArchiveIntegrityError("rclone download failed")
+        if destination.is_symlink() or not destination.is_file():
+            raise ArchiveIntegrityError("rclone did not create a regular file")
+
+
+def resolve_drive_session(cache, *, session: str, instrument: str,
+                          guard: Callable[[], bool], fetcher: DriveReplayFetcher | None = None):
+    """Fail closed unless a real backup-idle guard has been supplied."""
+    if instrument not in ("NIFTY", "BANKNIFTY"):
+        raise ValueError("unsupported replay instrument")
+    if not callable(guard):
+        raise ValueError("backup-idle guard is mandatory")
+    fetcher = fetcher or DriveReplayFetcher()
+    return cache.resolve(f"{instrument}-{session}", session,
+                         lambda stage: fetcher(session, stage), guard=guard)
