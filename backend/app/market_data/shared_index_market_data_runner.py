@@ -1611,7 +1611,7 @@ class SharedIndexMarketDataRunner:
         This reports local desired ownership and observed records, not an Angel
         One subscription acknowledgement. Never invokes broker or transport.
         """
-        from .shared_index_token_observation import reconcile_observed_token_identities
+        from .shared_index_token_observation import (reconcile_observed_token_identities, fence_token_coverage_snapshot)
 
         with self._lock:
             generation = self._run_generation
@@ -1627,18 +1627,11 @@ class SharedIndexMarketDataRunner:
         result = reconcile_observed_token_identities(lifecycle_tokens, observed)
         with self._lock:
             consistent = generation == self._run_generation
-            # Rotation can change the desired roster without a runner restart.
-            # Compare identities as well as generation before publishing a
-            # supposedly coherent diagnostic snapshot.
             current_tokens = self.lifecycle.subscription_identity_snapshot()
-        consistent = consistent and current_tokens == lifecycle_tokens
-        result["snapshot_consistent"] = consistent
-        result["status"] = "OBSERVED" if consistent else "RUNNER_TRANSITION"
-        if not consistent:
-            # Do not expose misleading missing-token claims from a roster
-            # assembled across a subscription rotation.
-            result["groups"] = {}
-        return result
+        return fence_token_coverage_snapshot(
+            result, generation_unchanged=consistent,
+            initial_roster=lifecycle_tokens, current_roster=current_tokens,
+        )
 
     def health_snapshot(self, *, lightweight_transport: bool = False) -> dict:
         """Return lightweight runner health without decorating/calculating IV records."""
