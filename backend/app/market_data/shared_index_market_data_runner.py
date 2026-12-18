@@ -1688,6 +1688,8 @@ class SharedIndexMarketDataRunner:
         pipeline_observability = _pipeline_observability_snapshot(
             state, event_transport_snapshot, consumer_hub_snapshot,
         )
+        from .shared_index_aggregate_coverage import assess_feed_coverage
+        coverage_diagnostics = assess_feed_coverage(lifecycle, feed_groups)
         result = {
             "runner": "shared-index-market-data",
             "checked_at": __import__("datetime").datetime.fromtimestamp(now_ns / 1e9, tz=IST).isoformat(),
@@ -1709,6 +1711,7 @@ class SharedIndexMarketDataRunner:
             "lifecycle": lifecycle,
             "latest_spots": latest_spots,
             "feed_health_by_group": feed_groups,
+            "coverage_diagnostics": coverage_diagnostics,
             "universe_coverage": {"counts": counts, "complete": _observed_universe_complete(feed_groups)},
             "all_records_fresh": all_records_fresh,
             "live_data_ready": live_data_ready,
