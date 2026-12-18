@@ -80,9 +80,11 @@ def execute_routed_timeline(
             if not isinstance(result, dict):
                 raise TypeError("invalid replay result")
             route = result.get("replay_route")
-            if not isinstance(route, dict) or route.get("session") != item.session or (
-                route.get("source_kind") != item.route.source_kind
-            ):
+            if (not isinstance(route, dict)
+                    or route.get("session") != item.session
+                    or route.get("source_kind") != item.route.source_kind
+                    or route.get("scanner") != item.route.scanner
+                    or route.get("parts") != list(item.route.parts)):
                 raise ValueError("replay result provenance mismatch")
             staged.append(result)
         except (OSError, ValueError, RuntimeError, TypeError) as exc:
