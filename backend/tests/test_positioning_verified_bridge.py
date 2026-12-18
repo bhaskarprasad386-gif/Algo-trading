@@ -43,7 +43,7 @@ def test_wrong_cache_session_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1_000_001])
-def test_invalid_row_limit_rejected(limit):
+def test_invalid_row_limit_rejected(limit, tmp_path):
     with pytest.raises(ValueError, match="max_rows"):
         replay_verified_positioning_archive(
             CacheEntry(tmp_path, "2026-12-17", 1, 1, False), max_rows=limit)
