@@ -53,6 +53,7 @@ def run_universal_replay(
     scanners: Iterable[str] | str = "ALL_SCANNERS",
     required_scanners: Iterable[str] = DEFAULT_SCANNERS,
     allow_partial: bool = False,
+    max_signals: int = 2_000_000,
 ) -> UniversalReplayReport:
     """Run every registered adapter, or an explicitly selected subset.
 
@@ -62,6 +63,8 @@ def run_universal_replay(
     """
     if type(allow_partial) is not bool:
         raise ValueError("allow_partial must be boolean")
+    if type(max_signals) is not int or max_signals < 1:
+        raise ValueError("max_signals must be positive")
     available = set(registry.names())
     if scanners == "ALL_SCANNERS":
         required = tuple(required_scanners)
@@ -80,7 +83,7 @@ def run_universal_replay(
     executed = tuple(name for name in requested if name in available)
     if missing and not allow_partial:
         return UniversalReplayReport(requested, (), missing, (), ())
-    signals = run_registered_scanners(events, registry, executed) if executed else ()
+    signals = run_registered_scanners(events, registry, executed, max_signals=max_signals) if executed else ()
     summaries = []
     for name in executed:
         own = tuple(s for s in signals if s.scanner == name)
