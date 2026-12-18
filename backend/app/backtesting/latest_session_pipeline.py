@@ -147,7 +147,8 @@ def replay_with_finalization_evidence(
     if not guard():
         return ContinuousReplayResult(
             False, None, result.sessions, "backup guard deferred replay")
-    if result.complete and set(result.sessions) != selected:
+    if result.complete and (len(result.sessions) != len(selected)
+                            or set(result.sessions) != selected):
         return ContinuousReplayResult(
             False, None, result.sessions, "finalized session coverage mismatch")
     return result
@@ -218,8 +219,10 @@ def replay_with_bound_manifest_evidence(
     )
     if not result.complete:
         return result
-    if (len(result.sessions) != len(selected)\n            or set(result.sessions) != selected):
-        return ContinuousReplayResult(\n            False, None, result.sessions, "finalized session coverage mismatch")
+    if (len(result.sessions) != len(selected)
+            or set(result.sessions) != selected):
+        return ContinuousReplayResult(
+            False, None, result.sessions, "finalized session coverage mismatch")
     # Recheck the actual resolved archive after replay. An archive changed
     # between preparation and publication must never yield a valid report.
     from .archive_integrity import ArchiveIntegrityError, parse_manifest, verify_parts
