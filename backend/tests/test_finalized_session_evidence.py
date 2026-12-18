@@ -77,3 +77,24 @@ def test_strict_replay_refuses_unsafe_publication(
     assert not result.complete
     assert result.report is None
     assert "guard" in result.error or "coverage" in result.error
+
+
+@pytest.mark.parametrize("inventory,evidence", [
+    ((object(),), {"2026-12-17": True}),
+    ((SessionSource("2026-02-30", "local", False, False),),
+     {"2026-12-17": True}),
+    ((SessionSource("2026-12-17", "unknown", False, False),),
+     {"2026-12-17": True}),
+    ((SessionSource("2026-12-17", "local", False, False),),
+     {"2026-02-30": True}),
+    ((SessionSource("2026-12-17", "local", False, False),),
+     {17: True}),
+])
+def test_untrusted_inventory_and_evidence_dates_rejected(inventory, evidence):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("invalid identities must not resolve archives")
+    with pytest.raises(ValueError):
+        replay_with_finalization_evidence(
+            inventory, ScannerRegistry(), completed_through="2026-12-17",
+            finalized_sessions=evidence, resolve=forbidden,
+            source_kinds={}, guard=lambda: True)
