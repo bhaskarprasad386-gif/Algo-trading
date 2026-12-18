@@ -118,3 +118,28 @@ class MorningPreparation(unittest.TestCase):
                 helper.prepare(self.path.name, True)
             upload.assert_not_called()
         self.assertTrue(self.path.exists())
+
+    def test_daily_handoff_and_cloud_failure(self):
+        root=self.path.parent
+        today=root/"shared_index_observations_2026_12_17.sqlite3"
+        (root/"shared_index_observations_2025_01_02.sqlite3").rename(today)
+        with self.assertRaisesRegex(RuntimeError,"not ahead"):
+            helper.prepare(self.path.name,True,True)
+        with closing(sqlite3.connect(today)) as db:
+            db.execute("update data_catalog set sequence=5")
+            db.commit()
+        with self.assertRaisesRegex(RuntimeError,"unexpected consumers"):
+            helper.prepare(self.path.name,True,True)
+        with closing(sqlite3.connect(root/"shared_index_observations.sqlite3.consumer-checkpoints.sqlite3")) as db:
+            db.execute("update shared_index_consumer_checkpoints set consumer_name=case consumer_name when 'a' then 'iv-skew-flip-banknifty_monthly' else 'iv-skew-flip-nifty_weekly' end")
+            db.commit()
+        with patch.dict(helper.os.environ,{}), patch.object(physical,"verify_physical_evidence",
+                return_value={"ok":False,"reason":"NO_EXACT_PHYSICAL_RECEIPT"}), patch.object(helper.r,"verify_remote") as upload:
+            upload.side_effect=OSError("offline")
+            with self.assertRaises(OSError):
+                helper.prepare(self.path.name,True,True)
+            upload.side_effect=None
+            proof=helper.prepare(self.path.name,True,True)
+            self.assertEqual(proof["today"],owner.identity_main(today))
+            self.assertTrue(proof["verified"])
+            self.assertTrue(self.path.exists())

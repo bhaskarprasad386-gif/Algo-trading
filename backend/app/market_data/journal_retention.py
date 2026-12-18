@@ -33,6 +33,13 @@ def identity(path):
     return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
 
+def identity_main(path):
+    require(path.is_file() and not path.is_symlink(), "missing current shard")
+    info = path.lstat()
+    require(info.st_nlink == 1, "linked current shard")
+    return [info.st_dev,info.st_ino]
+
+
 def now_ist():
     return dt.datetime.now(IST)
 
@@ -41,7 +48,36 @@ def morning_enabled():
     return os.getenv("ALGO_JOURNAL_RETENTION") == "audit" and os.getenv("ALGO_RETENTION_0815") == "1"
 
 
+def daily():
+    return morning_enabled() and os.getenv("ALGO_RETENTION_DAILY") == "1"
+
+
+@contextmanager
+def drained(journal):
+    if not daily():
+        yield
+        return
+    rec = journal._spool_recorder
+    require(rec is not None and rec._lock.acquire(False), "spool unavailable or busy")
+    try:
+        require(rec._failed_error is None and not rec._append_pending and not rec._append_in_flight
+                and not rec._append_flushing and rec._thread and rec._thread.is_alive(), "pending spool")
+        spool = BASE / "shared_index_observations.sqlite3.spool"
+        cp = Path(str(spool) + ".checkpoint")
+        require(not spool.is_symlink() and not cp.is_symlink() and cp.stat().st_size <= 4096,
+                "unsafe spool")
+        checkpoint = json.loads(cp.read_bytes())
+        require(checkpoint["version"] == 1 and type(checkpoint["offset"]) is int and
+                rec._cursor == rec._checkpoint_cursor == checkpoint["offset"] == spool.stat().st_size,
+                "spool checkpoint behind")
+        yield
+    finally:
+        rec._lock.release()
+
+
 def session_day(now):
+    if daily():
+        return True
     excluded = set(os.getenv("ALGO_RETENTION_CLOSED_DATES", "2026-12-25").split(","))
     return now.weekday() < 5 and now.date().isoformat() not in excluded
 
@@ -85,7 +121,7 @@ def prepare(path):
         budget = min(budget, int((now.replace(hour=8, minute=14, second=0, microsecond=0)-now).total_seconds()))
         require(budget > 0, "preparation cutoff")
     result = subprocess.run(
-        ["/usr/bin/nice", "-n", "15", sys.executable, "-I", str(HELPER), path.name, *(["--morning"] if morning_enabled() else [])],
+        ["/usr/bin/nice", "-n", "15", sys.executable, "-I", str(HELPER), path.name, *(["--daily"] if daily() else ["--morning"] if morning_enabled() else [])],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True,
         env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=budget,
     )
@@ -147,9 +183,14 @@ def morning_guard(journal, path, proof, stamp, day):
     validate_morning_proof(path, proof, stamp)
     require(path in candidates(journal, day), "protected completed session")
     require(not journal._retention_stop.is_set(), "shutdown requested")
-    with journal._retention_registry.guard(journal, proof):
+    with journal._retention_registry.guard(journal, proof), drained(journal):
         deletion_slot(day)
         require(identity(path) == stamp, "late write")
+        if daily():
+            require(proof["consumers"] == ["iv-skew-flip-banknifty_monthly","iv-skew-flip-nifty_weekly"],
+                    "unexpected consumer inventory")
+            require(proof["today"] == identity_main(BASE / day.strftime("shared_index_observations_%Y_%m_%d.sqlite3")),
+                    "current shard replaced")
         yield
 
 
@@ -229,9 +270,14 @@ def run(journal, mode):
 
 
 def candidates(journal, day):
-    # Always protect the newest completed session, even if a pre-open file exists.
+    # Daily mode requires a populated current shard, validated separately in the helper.
     limit = day.strftime("shared_index_observations_%Y_%m_%d.sqlite3")
-    return sorted(p for p in journal.repository.catalog.shard_paths() if p.name < limit)[:-1]
+    paths = sorted(journal.repository.catalog.shard_paths())
+    if daily():
+        if not paths or paths[-1].name != limit:
+            return []
+        return [p for p in paths[:-1] if p.name < limit]
+    return [p for p in paths if p.name < limit][:-1]
 
 
 def morning_cycle(journal, day):
@@ -246,6 +292,10 @@ def morning_cycle(journal, day):
             require(not db.execute("SELECT 1 FROM handoff WHERE status='PREPARED'").fetchone(),
                     "review interrupted handoff")
         acquire()
+        if daily():
+            today = day.strftime("shared_index_observations_%Y_%m_%d.sqlite3")
+            paths = sorted(journal.repository.catalog.shard_paths())
+            require(paths and paths[-1].name == today, "no current journal")
         for path in candidates(journal, day):
             require(now_ist().date() == day and now_ist() < target, "missed preparation")
             proof = process(journal,path,db,"audit")
@@ -266,7 +316,7 @@ def morning_cycle(journal, day):
                 require(journal._consumer_checkpoint_lock.acquire(False), "checkpoint busy")
                 try:
                     verify_controls(journal, proof)
-                    with journal._retention_registry.guard(journal, proof):
+                    with morning_guard(journal,path,proof,proof["identity"],day):
                         deletion_slot(day)
                 finally:
                     journal._consumer_checkpoint_lock.release()
@@ -280,11 +330,12 @@ def morning_cycle(journal, day):
 
 def morning_loop(journal):
     stop=journal._retention_stop
-    LOG.warning("RETENTION_SCHEDULE_IST verify=06:45 delete=08:15")
+    LOG.warning("RETENTION_SCHEDULE_IST verify=%s delete=08:15", "07:00" if daily() else "06:45")
     last=None
     while not stop.is_set():
         now=now_ist()
-        if session_day(now) and last!=now.date() and (6,45)<=(now.hour,now.minute)<(8,14):
+        start_at = (7,0) if daily() else (6,45)
+        if session_day(now) and last!=now.date() and start_at<=(now.hour,now.minute)<(8,14):
             last=now.date()
             try:
                 morning_cycle(journal,last)

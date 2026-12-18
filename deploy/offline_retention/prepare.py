@@ -11,10 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import retire as r
 
 
-def prepare(name, morning=False):
+def prepare(name, morning=False, daily=False):
     if morning:
         now = dt.datetime.now(r.IST)
-        r.require(now.weekday()<5 and (6,45)<=(now.hour,now.minute)<(8,14),"outside preparation")
+        r.require((daily or now.weekday()<5) and (6,45)<=(now.hour,now.minute)<(8,14),"outside preparation")
     else:
         r.window()
     paths = r.inventory()
@@ -36,7 +36,19 @@ def prepare(name, morning=False):
             source='shared-index-runner' AND timeframe='tick' AND typeof(sequence)='integer'
             AND sequence>0 THEN 1 ELSE 0 END) FROM data_catalog""").fetchone()
         r.require(rows and rows == valid, "empty or mixed shard")
+    current = None
+    if daily:
+        r.require(morning and paths[0].name == now.strftime("shared_index_observations_%Y_%m_%d.sqlite3"),
+                  "missing current shard")
+        current = list(r.file_id(paths[0])[:2])
+        with r.ro(paths[0]) as newer:
+            r.require(newer.execute("select 1 from data_catalog where source='shared-index-runner' "
+                                    "and timeframe='tick' and sequence>? limit 1",(high,)).fetchone(),
+                      "current journal not ahead")
     stream, consumers = r.controls(high)
+    if daily:
+        r.require(consumers == ("iv-skew-flip-banknifty_monthly","iv-skew-flip-nifty_weekly"),
+                  "unexpected consumers")
     r.require(r.closed_identity(p) == stamp, "changed during audit")
     key = None
     if morning and os.path.lexists(r.STATE / "evidence.sqlite3"):
@@ -57,13 +69,15 @@ def prepare(name, morning=False):
             sha = hashlib.file_digest(src, "sha256").hexdigest()
         r.require(r.closed_identity(p) == stamp, "changed during hashing")
         key = f"{r.REMOTE}/{stream}/{name}/{sha}-{os.urandom(12).hex()}.gz"
+        if daily:
+            os.environ["ALGO_DAILY_DRIVE_IPV4"] = "1"
         r.verify_remote(p, key, stamp[2], sha)
     r.require(r.controls(high) == (stream, consumers), "control change")
     r.require(r.inventory()[0] == paths[0] and r.closed_identity(p) == stamp, "changed during readback")
-    return dict(name=name, identity=stamp, sha256=sha, rows=rows, high=high,
+    return dict(name=name, today=current, identity=stamp, sha256=sha, rows=rows, high=high,
                 stream=stream, consumers=consumers, key=key, verified=True,
                 verified_at=dt.datetime.now(r.IST).isoformat())
 
 
 if __name__ == "__main__":
-    print(json.dumps(prepare(sys.argv[1], sys.argv[2:]==["--morning"])))
+    print(json.dumps(prepare(sys.argv[1], sys.argv[2:] in (["--morning"],["--daily"]), sys.argv[2:]==["--daily"])))

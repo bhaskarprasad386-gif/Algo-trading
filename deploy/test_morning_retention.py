@@ -160,5 +160,68 @@ class Morning(unittest.TestCase):
         j.morning_cycle(self.obj,self.day)
         self.assertFalse(self.old.exists())
 
+    def daily_fixture(self):
+        flag=patch.dict(os.environ,ALGO_RETENTION_DAILY="1")
+        flag.start()
+        self.addCleanup(flag.stop)
+        self.files.pop(1)
+        names=["iv-skew-flip-banknifty_monthly","iv-skew-flip-nifty_weekly"]
+        for old,new in zip(("a","b"),names):
+            c=self.hub._consumers.pop(old)
+            c.name=new
+            self.hub._consumers[new]=c
+            self.obj._consumer_checkpoint_db.execute("update shared_index_consumer_checkpoints set consumer_name=? where consumer_name=?",(new,old))
+        self.obj._spool_recorder=NS(_lock=Lock(),_thread=current_thread(),_cursor=3,_checkpoint_cursor=3,
+            _append_pending=[],_append_in_flight=0,_append_flushing=False,_failed_error=None)
+        (j.BASE/"shared_index_observations.sqlite3.spool").write_bytes(b"123")
+        (j.BASE/"shared_index_observations.sqlite3.spool.checkpoint").write_text('{"version":1,"offset":3}')
+        proof=patch.object(j,"prepare",lambda p:dict(identity=j.identity(p),name=p.name,rows=2,high=2,
+            verified=True,key="fixture",stream="a"*32,consumers=names,today=j.identity_main(self.files[-1])))
+        proof.start()
+        self.addCleanup(proof.stop)
+
+    def test_daily_only_older(self):
+        self.daily_fixture()
+        j.morning_cycle(self.obj,self.day)
+        self.assertFalse(self.old.exists())
+        self.assertTrue(self.files[-1].exists())
+
+    def test_daily_no_today(self):
+        self.daily_fixture()
+        self.files.pop()
+        self.held()
+
+    def test_daily_uncommitted(self):
+        self.daily_fixture()
+        self.obj._spool_recorder._checkpoint_cursor=2
+        self.held()
+
+    def test_daily_busy(self):
+        self.daily_fixture()
+        self.obj._spool_recorder._append_in_flight=1
+        self.held()
+
+    def test_daily_replace_today(self):
+        self.daily_fixture()
+        def replace(_):
+            self.files[-1].rename(j.BASE/"previous")
+            self.files[-1].write_bytes(b"new")
+            return self.advance()
+        self.stop.wait.side_effect=replace
+        self.held()
+
+    def test_daily_readback_failed(self):
+        self.daily_fixture()
+        with patch.object(j,"prepare",side_effect=RuntimeError("bad archive")):
+            self.held()
+
+    def test_daily_weekend_window(self):
+        self.daily_fixture()
+        self.now=self.now.replace(day=19,hour=8,minute=15)
+        j.deletion_slot(self.now.date())
+        self.now=self.now.replace(minute=16)
+        with self.assertRaises(RuntimeError):
+            j.deletion_slot(self.now.date())
+
 if __name__=='__main__':
     unittest.main()
