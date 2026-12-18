@@ -15,7 +15,7 @@ from app.backtesting.verified_replay_router import (
 def archive(tmp_path, name):
     root = tmp_path / "detached"
     root.mkdir()
-    payload = b"test archive bytes"
+    payload = (b'{"event":"tick"}\n' if name.endswith(".jsonl")\n               else b"SQLite format 3\\x00" + b"0" * 100)
     (root / name).write_bytes(payload)
     (root / "manifest.json").write_text(json.dumps({
         "version": 1, "session": "2026-12-17",
