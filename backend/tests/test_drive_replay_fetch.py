@@ -138,3 +138,30 @@ def test_downloaded_manifest_symlink_is_rejected(tmp_path):
             guard=lambda: True, fetcher=DriveReplayFetcher(runner=runner),
         )
     assert not (tmp_path / "cache" / "NIFTY-2026-12-16").exists()
+
+
+def test_insufficient_disk_space_stops_before_part_download(tmp_path, monkeypatch):
+    payload = b"archived ticks"
+    manifest = json.dumps({"version": 1, "session": "2026-12-16", "parts": [
+        {"name": "part.gz", "bytes": len(payload),
+         "sha256": hashlib.sha256(payload).hexdigest()}]}).encode()
+    calls = []
+
+    def runner(cmd, **kwargs):
+        calls.append(cmd[3])
+        with open(cmd[4], "wb") as output:
+            output.write(manifest if cmd[3].endswith("manifest.json") else payload)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    usage = type("Usage", (), {"total": 1000, "used": 950, "free": 50})()
+    monkeypatch.setattr("app.backtesting.drive_replay_fetch.shutil.disk_usage",
+                        lambda _path: usage)
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=100)
+    with pytest.raises(CacheDeferred, match="insufficient free space"):
+        resolve_drive_session(
+            cache, session="2026-12-16", instrument="NIFTY",
+            guard=lambda: True, fetcher=DriveReplayFetcher(runner=runner),
+        )
+    assert len(calls) == 1
+    assert calls[0].endswith("/manifest.json")
+    assert not (tmp_path / "NIFTY-2026-12-16").exists()
