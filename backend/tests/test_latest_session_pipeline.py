@@ -218,3 +218,27 @@ def test_required_scanner_generator_is_preserved_for_actual_replay(monkeypatch, 
     )
     assert result.complete
     assert captured["required"] == ("vptx-reversal",)
+
+
+def test_invalid_scanner_selections_fail_before_archive_resolution():
+    import pytest
+
+    def forbidden(day, source):
+        raise AssertionError("invalid scanner selection must not access archives")
+
+    cases = (
+        {"scanners": ("vptx-reversal", "vptx-reversal")},
+        {"scanners": ()},
+        {"scanners": ("vptx-reversal", "")},
+        {"required_scanners": ("vptx-reversal", "vptx-reversal")},
+        {"required_scanners": ("vptx-reversal", None)},
+    )
+    for selection in cases:
+        with pytest.raises(ValueError, match="invalid or duplicate"):
+            replay_finalized_sessions(
+                (SessionSource("2026-12-18", "local", False, False),),
+                ScannerRegistry(), completed_through="2026-12-18",
+                resolve=forbidden, guard=lambda: True,
+                source_kinds={"2026-12-18": "normalized_replay_jsonl"},
+                **selection,
+            )
