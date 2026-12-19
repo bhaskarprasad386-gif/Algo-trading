@@ -247,7 +247,7 @@ class DriveDataFetchResult:
             raise ValueError("fetch receipt parent directory must already exist")
         for component in (target, *target.parents):
             if component.is_symlink():
-                raise ValueError("fetch receipt path contains a symlink or non-directory component")
+                raise ValueError("fetch receipt path contains a symlink component or non-directory component")
         receipt = self.to_receipt()
         encoded = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         temporary = None
@@ -759,7 +759,7 @@ class DriveDataFetchResult:
         """
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("max_bytes must be a positive integer")
-        if type(chunk_bytes) is not int or chunk_bytes < 1 or chunk_bytes > max_bytes:
+        if type(chunk_bytes) is not int or chunk_bytes < 1:
             raise ValueError("chunk_bytes must be positive")
         if not isinstance(session, str) or not isinstance(name, str):
             raise TypeError("session and name must be strings")
@@ -783,7 +783,7 @@ class DriveDataFetchResult:
         """
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("max_bytes must be a positive integer")
-        if type(chunk_bytes) is not int or chunk_bytes < 1 or chunk_bytes > max_bytes:
+        if type(chunk_bytes) is not int or chunk_bytes < 1:
             raise ValueError("chunk_bytes must be positive")
         if not isinstance(session, str) or not isinstance(name, str):
             raise TypeError("session and name must be strings")
@@ -1026,7 +1026,7 @@ class DriveDataFetchResult:
             "total_bytes": sum(entry["bytes"] for entry in audit["files"]),
             "reconciliation": audit,
         }
-        encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\\n").encode("utf-8")
+        encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         temporary = None
         with _locked_transfer_targets(
             lock_root,
@@ -1327,8 +1327,8 @@ class DriveDataFetchResult:
         """
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("max_bytes must be a positive integer")
-        if type(chunk_bytes) is not int or chunk_bytes < 1 or chunk_bytes > max_bytes:
-            raise ValueError("chunk_bytes must be positive and no greater than max_bytes")
+        if type(chunk_bytes) is not int or chunk_bytes < 1:
+            raise ValueError("chunk_bytes must be positive")
         if type(replace) is not bool:
             raise TypeError("replace must be a boolean")
         if not isinstance(session, str) or not isinstance(name, str):
