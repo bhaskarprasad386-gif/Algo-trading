@@ -1625,8 +1625,28 @@ def fetch_drive_historical_data(
                 raise ValueError(f"invalid session date: {value!r}")
         if len(set(requested)) != len(requested):
             raise ValueError("sessions must not contain duplicate dates")
+        lower = upper = None
     else:
         requested = None
+
+        def parse_bound(value: str | None, field: str) -> date | None:
+            if value is None:
+                return None
+            if (not isinstance(value, str) or len(value) != 10):
+                raise ValueError(f"{field} must be an ISO date (YYYY-MM-DD)")
+            try:
+                parsed = date.fromisoformat(value)
+            except ValueError as exc:
+                raise ValueError(f"{field} must be an ISO date (YYYY-MM-DD)") from exc
+            if parsed.isoformat() != value:
+                raise ValueError(f"{field} must be an ISO date (YYYY-MM-DD)")
+            return parsed
+
+        # Reject malformed/reversed ranges before any Drive inventory access.
+        lower = parse_bound(start, "start")
+        upper = parse_bound(end, "end")
+        if lower is not None and upper is not None and lower > upper:
+            raise ValueError("start is after end")
 
     inventory = discover_drive_sessions(
         remote=remote, archive=archive, runner=inventory_runner,
@@ -1652,10 +1672,6 @@ def fetch_drive_historical_data(
     # The receipt's pending_sessions is the durable continuation cursor: callers
     # may persist it wherever they keep their run metadata and pass it as the
     # next invocation's explicit sessions list.
-    lower = date.fromisoformat(start) if start is not None else None
-    upper = date.fromisoformat(end) if end is not None else None
-    if lower is not None and upper is not None and lower > upper:
-        raise ValueError("start is after end")
     candidate_sessions = tuple(sorted({
         item.session for item in inventory
         if (lower is None or date.fromisoformat(item.session) >= lower)
