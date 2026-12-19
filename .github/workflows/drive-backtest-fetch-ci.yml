@@ -1,0 +1,53 @@
+name: Drive Backtest Fetch CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend/app/backtesting/**"
+      - "backend/tests/test_drive_alert_backtest.py"
+      - "backend/tests/test_drive_replay_fetch.py"
+      - "backend/tests/test_session_inventory.py"
+      - "backend/tests/test_verified_replay_cache.py"
+      - "backend/tests/test_backtest_archive_integrity.py"
+      - ".github/workflows/drive-backtest-fetch-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drive-fetch-integrity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      PYTHONPATH: backend
+      SECRET_KEY: ci-test-secret-key-not-for-production
+      DATABASE_URL: "sqlite:///:memory:"
+      LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest pytest-timeout
+      - name: Compile Drive backtest fetch and integrity modules
+        run: |
+          python -m compileall -q app/backtesting
+      - name: Run Drive fetch, inventory, cache and archive integrity tests
+        run: |
+          python -m pytest -q --tb=short --timeout=60 --timeout-method=thread \
+            tests/test_drive_alert_backtest.py \
+            tests/test_drive_replay_fetch.py \
+            tests/test_session_inventory.py \
+            tests/test_verified_replay_cache.py \
+            tests/test_backtest_archive_integrity.py \
+            tests/test_multi_session_prepare.py
