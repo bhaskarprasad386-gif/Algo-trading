@@ -231,6 +231,14 @@ def test_fetch_only_rejects_ambiguous_or_invalid_session_selection(monkeypatch, 
         module.fetch_drive_historical_data(**common, sessions=["2026-12-16", "2026-12-16"])
     with pytest.raises(ValueError):
         module.fetch_drive_historical_data(**common, sessions=["2026-02-30"])
+    with pytest.raises(ValueError, match="start must be an ISO date"):
+        module.fetch_drive_historical_data(**common, start="2026-02-30")
+    with pytest.raises(ValueError, match="end must be an ISO date"):
+        module.fetch_drive_historical_data(**common, end="2026/12/18")
+    with pytest.raises(ValueError, match="start is after end"):
+        module.fetch_drive_historical_data(
+            **common, start="2026-12-18", end="2026-12-15"
+        )
 
 
 
