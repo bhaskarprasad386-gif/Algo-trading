@@ -602,3 +602,20 @@ manifest for one date presented while resolving another date is rejected
 before any part is opened. Descriptor-relative directory verification now
 fails closed when the platform cannot provide both directory-only and
 no-follow opens; it does not silently fall back to weaker path resolution.
+
+
+
+### Pro-plus session-directory identity binding
+
+Cache verification now opens each session directory once and reads its
+manifest, inventories its entries, and verifies every manifest-listed part
+relative to that same open directory descriptor. A pathname swap cannot
+redirect later file opens to a different directory during the verification
+pass. Before returning the cache entry, the verifier also checks that the
+session pathname still identifies the directory object it opened; if the
+directory was renamed or replaced during verification, the operation fails
+closed. The cache hand-off remains protected by the existing exclusive cache
+lock for cooperating workers. This does not make the filesystem immutable
+against non-cooperating writers, so consumers must retain the lock across
+verification and hand-off. No archive data is parsed and no scanner or
+backtest condition is selected.
