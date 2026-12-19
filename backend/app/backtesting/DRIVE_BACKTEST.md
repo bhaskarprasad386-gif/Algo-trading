@@ -63,7 +63,7 @@ operator instruction, never an assumed predefined filter.
 1. Discovers available date folders on the configured read-only Drive remote.
 2. Selects discovered date folders either by the inclusive `start`/`end` range or by the exact operator-supplied `sessions=[...]` date list. The explicit list supports non-contiguous dates, is validated as unique ISO dates, and cannot be combined with `start`/`end`; the instrument value only namespaces local cache entries.
 3. Downloads each selected session into an isolated staging/cache area.
-4. Reads downloaded manifests through a no-follow file descriptor, rejects non-regular or oversized manifests (over 1 MiB), detects mutation during the read, then verifies file sizes and SHA-256 digests before publishing cache entries.
+4. Reads downloaded, staging, and existing cache-hit manifests through a no-follow file descriptor, rejects non-regular or oversized manifests (over 1 MiB), detects mutation during the read, then verifies file sizes and SHA-256 digests before publishing or reusing cache entries.
 5. Returns each verified local path, part count, byte count, and any
    per-session failures so missing or corrupt dates remain visible.
 6. Exposes `result.files`, a file-level inventory sourced from each verified
