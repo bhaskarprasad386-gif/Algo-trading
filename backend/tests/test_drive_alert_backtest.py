@@ -21,6 +21,7 @@ def test_fetch_only_facade_returns_verified_local_sessions(monkeypatch, tmp_path
     seen = {}
 
     def prepare(inventory, **kwargs):
+        seen["sessions"] = tuple(item.session for item in inventory)
         seen.update(kwargs)
         return report
 
@@ -59,8 +60,7 @@ def test_fetch_only_facade_returns_verified_local_sessions(monkeypatch, tmp_path
     assert decoded_receipt["files"][0]["local_path"] == str(ready.path / "ticks-01.bin")
     assert decoded_receipt["failed_sessions"] == []
     assert decoded_receipt["retryable_sessions"] == []
-    assert seen["start"] == day
-    assert seen["end"] == day
+    assert seen["sessions"] == (day,)
     assert seen["stop_on_error"] is False
 
 
@@ -273,6 +273,14 @@ def test_retryable_sessions_include_only_discovered_failures(monkeypatch, tmp_pa
         SessionSource(present_failed, "drive", False, False),
     ))
     ready = PreparedSession(present_ok, "drive", tmp_path / "verified", 1, 4)
+    ready.path.mkdir()
+    payload = b"data"
+    manifest = {"version": 1, "session": present_ok, "parts": [
+        {"name": "ticks.bin", "bytes": len(payload),
+         "sha256": hashlib.sha256(payload).hexdigest()},
+    ]}
+    (ready.path / "manifest.json").write_text(json.dumps(manifest))
+    (ready.path / "ticks.bin").write_bytes(payload)
     monkeypatch.setattr(
         module, "prepare_historical_replay",
         lambda *a, **k: PreparationReport(
