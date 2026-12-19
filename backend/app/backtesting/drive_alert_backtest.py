@@ -1652,6 +1652,16 @@ def fetch_drive_historical_data(
         if lower is not None and upper is not None and lower > upper:
             raise ValueError("start is after end")
 
+    # The backup-idle guard must cover discovery as well as transfers.
+    # Never invoke rclone inventory while the recorder/backup is busy.
+    if not guard():
+        return DriveDataFetchResult(
+            instrument=instrument,
+            discovered_sessions=(),
+            preparation=PreparationReport((), (), None),
+            error="backup guard deferred historical data discovery",
+        )
+
     inventory = discover_drive_sessions(
         remote=remote, archive=archive, runner=inventory_runner,
     )
