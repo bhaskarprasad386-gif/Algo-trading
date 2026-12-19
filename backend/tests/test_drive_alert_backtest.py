@@ -45,6 +45,17 @@ def test_fetch_only_facade_returns_verified_local_sessions(monkeypatch, tmp_path
     assert [(item.name, item.bytes) for item in files] == [("ticks-01.bin", 4), ("ticks-02.bin", 3)]
     assert files[0].sha256 == hashlib.sha256(b"data").hexdigest()
     assert files[0].local_path == ready.path / "ticks-01.bin"
+    receipt = result.to_receipt()
+    # Receipt is plain JSON data and re-verifies the files before hand-off.
+    encoded_receipt = json.dumps(receipt, sort_keys=True)
+    decoded_receipt = json.loads(encoded_receipt)
+    assert decoded_receipt["schema_version"] == 1
+    assert decoded_receipt["kind"] == "drive_historical_data_fetch"
+    assert decoded_receipt["complete"] is True
+    assert decoded_receipt["fetched_sessions"][0]["session"] == day
+    assert decoded_receipt["files"][0]["sha256"] == hashlib.sha256(b"data").hexdigest()
+    assert decoded_receipt["files"][0]["local_path"] == str(ready.path / "ticks-01.bin")
+    assert decoded_receipt["failed_sessions"] == []
     assert seen["start"] == day
     assert seen["end"] == day
     assert seen["stop_on_error"] is False
