@@ -722,6 +722,121 @@ class DriveDataFetchResult:
                 os.close(fd)
         return copied
 
+    def reconcile_published_files(
+        self,
+        *,
+        plan: object,
+        destinations: dict[tuple[str, str], str | Path],
+        lock_root: str | Path,
+        chunk_bytes: int = 1024 * 1024,
+    ) -> dict[str, object]:
+        """Reconcile a saved transfer plan with files actually present on disk.
+
+        The caller supplies the exact destination for every planned file.
+        This read-only audit independently checks regular-file type, size,
+        stable metadata, and SHA-256 under the shared transfer locks. Missing
+        or mismatched outputs are reported, never repaired or overwritten.
+        The returned JSON receipt can be persisted and regenerated after a
+        restart; its digest is a consistency marker, not an authentication
+        signature. No payload is decoded or interpreted.
+        """
+        if type(chunk_bytes) is not int or chunk_bytes < 1:
+            raise ValueError("chunk_bytes must be a positive integer")
+        resolved = self.validate_transfer_plan(plan)
+        if not isinstance(destinations, dict):
+            raise TypeError("destinations must map (session, filename) pairs to filesystem paths")
+        planned_keys = [(item.session, item.name) for item in resolved]
+        if set(destinations) != set(planned_keys):
+            missing = [key for key in planned_keys if key not in destinations]
+            extra = [key for key in destinations if key not in set(planned_keys)]
+            raise ValueError(f"destination mapping mismatch: missing={missing}, extra={extra}")
+
+        paths: dict[tuple[str, str], Path] = {}
+        for key in planned_keys:
+            value = destinations[key]
+            if not isinstance(value, (str, Path)):
+                raise TypeError(f"destination for {key[0]}/{key[1]} must be a filesystem path")
+            path = Path(value)
+            if not path.is_absolute():
+                path = Path.cwd() / path
+            paths[key] = path
+
+        lock_targets = [(item.session, item.name, paths[(item.session, item.name)])
+                        for item in resolved]
+        entries: list[dict[str, object]] = []
+        with _locked_transfer_targets(lock_root, lock_targets):
+            for item in resolved:
+                key = (item.session, item.name)
+                path = paths[key]
+                status = "mismatch"
+                present = None
+                error = None
+                try:
+                    if path.is_symlink():
+                        raise ValueError("destination is a symlink")
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        before = os.fstat(fd)
+                        if not stat.S_ISREG(before.st_mode):
+                            raise ValueError("destination is not a regular file")
+                        present = before.st_size
+                        if present != item.bytes:
+                            raise ValueError(
+                                f"size mismatch: expected {item.bytes}, found {present}"
+                            )
+                        digest = hashlib.sha256()
+                        total = 0
+                        while True:
+                            chunk = os.read(fd, chunk_bytes)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > item.bytes:
+                                raise ValueError("destination grew beyond expected size")
+                            digest.update(chunk)
+                        after = os.fstat(fd)
+                        stable_before = (
+                            before.st_dev, before.st_ino, before.st_size,
+                            before.st_mtime_ns, before.st_ctime_ns,
+                        )
+                        stable_after = (
+                            after.st_dev, after.st_ino, after.st_size,
+                            after.st_mtime_ns, after.st_ctime_ns,
+                        )
+                        if stable_before != stable_after:
+                            raise ValueError("destination changed during reconciliation")
+                        if total != item.bytes or digest.hexdigest() != item.sha256:
+                            raise ValueError("destination SHA-256 does not match Drive manifest")
+                        status = "verified"
+                    finally:
+                        os.close(fd)
+                except FileNotFoundError:
+                    status = "missing"
+                    error = "destination file is missing"
+                except (OSError, ValueError) as exc:
+                    status = "mismatch"
+                    error = f"{type(exc).__name__}: {exc}"
+
+                entries.append({
+                    "session": item.session,
+                    "name": item.name,
+                    "bytes": item.bytes,
+                    "sha256": item.sha256,
+                    "destination_path": str(path),
+                    "status": status,
+                    "bytes_present": present,
+                    "error": error,
+                })
+
+        complete = all(entry["status"] == "verified" for entry in entries)
+        return {
+            "schema_version": 1,
+            "kind": "drive_transfer_publication_reconciliation",
+            "complete": complete,
+            "plan_sha256": plan["plan_sha256"],
+            "files": entries,
+        }
+
     def publish_verified_file(
         self,
         *,
