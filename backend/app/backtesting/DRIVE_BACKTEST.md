@@ -228,3 +228,32 @@ for file_info, opaque_bytes in selected:
 The aggregate ceiling is checked against the verified manifest before payload
 allocation. This API does not infer file formats, columns, instruments, filters,
 indicators, scanner conditions, or backtest behavior.
+
+
+## Bounded-memory streaming hand-off
+
+For large files, stream opaque bytes into a caller-owned binary writer instead
+of materializing the whole file in memory. The caller must provide an explicit
+maximum file size and chunk size.
+
+```python
+from pathlib import Path
+
+temporary = Path("/data/staging/ticks.bin.tmp")
+with temporary.open("wb") as destination:
+    written = result.stream_file_to(
+        session="2026-12-16",
+        name="ticks-part-0001.parquet",
+        destination=destination,
+        max_bytes=8 * 1024 * 1024 * 1024,
+        chunk_bytes=4 * 1024 * 1024,
+    )
+# Publish/rename the temporary file only after the method returns successfully.
+```
+
+The method rechecks the manifest-listed file, streams in bounded chunks, and
+checks the declared size, stable file metadata, and SHA-256 before reporting
+success. The destination is caller-owned and can contain partial bytes if an
+I/O or integrity error occurs; use a temporary destination and publish it only
+after successful return. Parsing and all downstream backtest instructions
+remain the operator's responsibility.
