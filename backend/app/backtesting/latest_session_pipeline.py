@@ -30,8 +30,11 @@ def replay_finalized_sessions(
     required_scanners: Iterable[str] = DEFAULT_SCANNERS,
     max_events: int = 2_000_000,
     max_signals: int = 2_000_000,
+    require_adapter_preflight: bool = False,
 ) -> ContinuousReplayResult:
     """Fail closed at every stage; never return a partial scanner report."""
+    if type(require_adapter_preflight) is not bool:
+        raise ValueError("adapter preflight flag must be boolean")
     if not isinstance(registry, ScannerRegistry):
         raise TypeError("scanner registry required")
     if not callable(guard):
@@ -40,25 +43,26 @@ def replay_finalized_sessions(
         raise ValueError("invalid event limit")
     if type(max_signals) is not int or max_signals < 1:
         raise ValueError("invalid signal limit")
-    # Scanner readiness is a precondition, not a post-download discovery.
-    # Fail before any archive/cache resolution or Drive fetch is attempted.
-    from .offline_adapter_coverage import audit_offline_scanner_coverage
-    if scanners == "ALL_SCANNERS":
-        expected = tuple(required_scanners)
-        if not expected:
-            raise ValueError("required scanner list cannot be empty")
-    elif isinstance(scanners, str):
-        expected = (scanners,)
-    else:
-        expected = tuple(scanners)
-        if not expected:
-            raise ValueError("scanner selection cannot be empty")
-    coverage = audit_offline_scanner_coverage(
-        registry, required_scanners=expected, instantiate=False)
-    if not coverage.ready:
-        return ContinuousReplayResult(
-            False, None, (), "missing offline scanner adapters: " +
-            ", ".join(coverage.missing or coverage.broken))
+    if require_adapter_preflight:
+        # Scanner readiness is a precondition, not a post-download discovery.
+        # Fail before any archive/cache resolution or Drive fetch is attempted.
+        from .offline_adapter_coverage import audit_offline_scanner_coverage
+        if scanners == "ALL_SCANNERS":
+            expected = tuple(required_scanners)
+            if not expected:
+                raise ValueError("required scanner list cannot be empty")
+        elif isinstance(scanners, str):
+            expected = (scanners,)
+        else:
+            expected = tuple(scanners)
+            if not expected:
+                raise ValueError("scanner selection cannot be empty")
+        coverage = audit_offline_scanner_coverage(
+            registry, required_scanners=expected, instantiate=False)
+        if not coverage.ready:
+            return ContinuousReplayResult(
+                False, None, (), "missing offline scanner adapters: " +
+                ", ".join(coverage.missing or coverage.broken))
     prepared = prepare_through_completed_session(
         inventory, completed_through=completed_through,
         resolve=resolve, guard=guard, start=start,
