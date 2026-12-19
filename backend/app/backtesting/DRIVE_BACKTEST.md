@@ -22,7 +22,7 @@ result = fetch_drive_historical_data(
     guard=backup_idle_guard,
     remote="gdrive",
     archive="AlgoTrading-Historical",
-    instrument="NIFTY",       # or BANKNIFTY
+    instrument="FINNIFTY",      # any safe operator-supplied instrument identifier
     start="2026-01-01",        # inclusive; None means earliest discovered
     end="2026-03-31",          # inclusive; None means latest discovered
 )
@@ -37,7 +37,7 @@ for session in result.fetched_sessions:
     print(session.session, session.path, session.part_count, session.total_bytes)
 ```
 
-## What this layer does
+The instrument is an operator-supplied identifier, not a hard-coded scanner or\nstrategy choice. Safe identifiers may contain letters, digits, dot, underscore,\nor hyphen; path separators and other unsafe characters are rejected.\n\n## What this layer does
 
 1. Discovers available date folders on the configured read-only Drive remote.
 2. Selects the requested instrument and inclusive date range.
