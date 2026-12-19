@@ -13,6 +13,11 @@ import stat
 from pathlib import Path
 from typing import Callable, Sequence
 
+# Explicit metadata operations remain separate from verified payload handoff.
+from .drive_catalog_refresh import (
+    lookup_drive_sessions as lookup_drive_sessions,
+    refresh_drive_catalog as refresh_drive_catalog,
+)
 from .drive_alert_backtest import DriveDataFetchResult, fetch_drive_historical_data
 from .local_historical_data_fetch import LocalDataFetchResult, fetch_local_historical_data
 

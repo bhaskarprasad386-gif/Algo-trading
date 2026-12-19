@@ -67,7 +67,8 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 def publish_catalog(path: str | Path, candidates: tuple[ArchiveCandidate, ...],
-                    inspected: tuple[InspectedManifest, ...] = ()) -> CatalogGeneration:
+                    inspected: tuple[InspectedManifest, ...] = (), *,
+                    require_continuity: bool = False, guard=None) -> CatalogGeneration:
     """Atomically publish one immutable catalog generation, never raw data."""
     path = Path(path)
     if not all(type(c) is ArchiveCandidate and c.verified is False for c in candidates):
@@ -88,6 +89,20 @@ def publish_catalog(path: str | Path, candidates: tuple[ArchiveCandidate, ...],
     with closing(_connect(path)) as con:
         try:
             con.execute("BEGIN IMMEDIATE")
+            if require_continuity:
+                if not checked or len(checked) != len(candidates):
+                    raise CatalogStoreError("incomplete inspection")
+                previous = dict(con.execute(
+                    """SELECT manifest_remote, manifest_sha256 FROM snapshots
+                       WHERE generation_id=(SELECT MAX(id) FROM generations)"""))
+                current = {key: value.manifest_sha256 for key, value in checked.items()}
+                if any(key not in current or (digest and current[key] != digest)
+                       for key, digest in previous.items()):
+                    raise CatalogStoreError("previous manifest missing or changed")
+                if current == previous:
+                    generation = con.execute("SELECT MAX(id) FROM generations").fetchone()[0]
+                    con.rollback()
+                    return CatalogGeneration(generation, len(candidates), len(checked))
             cur = con.execute("INSERT INTO generations(created_at,candidate_count,inspected_count) VALUES(?,?,?)",
                               (datetime.now(timezone.utc).isoformat(), len(candidates), len(checked)))
             generation = cur.lastrowid
@@ -101,6 +116,8 @@ def publish_catalog(path: str | Path, candidates: tuple[ArchiveCandidate, ...],
                   checked[c.manifest_remote].declared_bytes if c.manifest_remote in checked else None,
                   "METADATA_VALID" if c.manifest_remote in checked else "DISCOVERED")
                  for c in candidates])
+            if guard is not None and guard() is not True:
+                raise CatalogStoreError("backup guard deferred catalog commit")
             con.commit()
         except BaseException:
             con.rollback()
@@ -117,7 +134,7 @@ def query_catalog(path: str | Path, *, start: str, end: str,
     path = Path(path)
     if path.is_symlink() or not path.is_file():
         raise CatalogStoreError("catalog unavailable")
-    uri = f"file:{path.resolve().as_posix()}?mode=ro"
+    uri = path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=10)) as con:
         row = con.execute("SELECT MAX(id) FROM generations").fetchone()
         if row is None or row[0] is None:
