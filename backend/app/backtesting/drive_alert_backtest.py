@@ -391,6 +391,7 @@ class DriveDataFetchResult:
         plan: object,
         destinations: dict[tuple[str, str], object],
         chunk_bytes: int = 1024 * 1024,
+        prior_receipt: object | None = None,
     ) -> dict[str, object]:
         """Execute an operator-selected transfer plan in its declared order.
 
@@ -400,10 +401,15 @@ class DriveDataFetchResult:
         No file is selected, decoded, filtered, or interpreted by this method.
         The returned receipt is JSON-serializable and contains no destination
         paths. The caller owns durable receipt storage and atomic publication.
+        On process restart, pass the saved prior_receipt; it is validated against
+        the plan, while destination bytes are independently rechecked rather
+        than trusted or skipped based on receipt claims.
         """
         if type(chunk_bytes) is not int or chunk_bytes < 1:
             raise ValueError("chunk_bytes must be a positive integer")
         resolved = self.validate_transfer_plan(plan)
+        if prior_receipt is not None:
+            self.validate_transfer_execution_receipt(plan=plan, receipt=prior_receipt)
         if not isinstance(destinations, dict):
             raise TypeError("destinations must map (session, filename) pairs to binary targets")
         planned_keys = [(item.session, item.name) for item in resolved]
