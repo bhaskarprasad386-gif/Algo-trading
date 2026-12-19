@@ -1,4 +1,4 @@
-"""Explicit, read-only byte verification. Optional detached SQLite audit."""
+"""Read-only by default. Publishing a derived partition requires explicit opt-in."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -113,25 +113,31 @@ def _verify_component(part, guard, deadline, *, write=None):
 
 def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
                           max_session_bytes=32 * 1024**3, timeout_seconds=3600, audit_sqlite=False,
-                          export_parquet=False):
+                          export_parquet=False, publish_parquet=False):
     """Preflight all dates, then stream one component at a time into SHA-256.
 
     audit_sqlite=True temporarily restores one DB and WAL under state_dir.
     export_parquet=True implies audit and publishes one local partition.
+    publish_parquet=True uploads derived partitions sequentially and keeps only receipts.
     pins maps ISO dates to snapshot IDs. Nothing is written to the catalog.
     A failure raises without returning a partial batch as successful.
     """
+    if type(publish_parquet) is not bool:
+        raise TypeError("publication requires an explicit boolean")
     if type(max_session_bytes) is not int or max_session_bytes <= 0:
         raise ValueError("invalid byte budget")
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
         raise ValueError("invalid timeout")
     _idle(guard)
     plan = plan_drive_verification(state_dir, sessions=sessions, pins=pins)
-    if export_parquet:
+    if export_parquet and publish_parquet:
+        raise ValueError("choose local export or Drive publication")
+    if export_parquet or publish_parquet:
         from .journal_parquet import preflight
-        if len(plan) != 1:
+        if export_parquet and len(plan) != 1:
             raise ValueError("export one session at a time")
-        preflight(next(iter(plan)))
+        for day in plan:
+            preflight(day)
     if any(not 0 < row["declared_bytes"] <= max_session_bytes for row in plan.values()):
         raise VerificationError("session exceeds byte budget")
     reader = rclone_manifest_reader(runner=partial(_run, guard=guard),
@@ -154,10 +160,11 @@ def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
                 sum(p.uncompressed_bytes for p in snapshot.components) != row["declared_bytes"]):
             raise VerificationError("catalog metadata mismatch")
         details = dict(sqlite_consistent=None, coverage_status="UNKNOWN")
-        if audit_sqlite or export_parquet:
+        if audit_sqlite or export_parquet or publish_parquet:
             from .journal_audit import audit_snapshot
             details = audit_snapshot(state_dir, snapshot, guard, deadline, _verify_component,
-                                     export_hash=row["manifest_sha256"] if export_parquet else None)
+                                     export_hash=row["manifest_sha256"] if export_parquet or publish_parquet else None,
+                                     publish=publish_parquet)
             count = row["declared_bytes"]
         else:
             count = sum(_verify_component(p, guard, deadline) for p in snapshot.components)

@@ -1,6 +1,8 @@
 import hashlib
 from importlib.util import find_spec
 import json
+import os
+import shutil
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -99,3 +101,33 @@ class ExportTest(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "full"):
                 self.export()
         self.assertFalse(list(self.state.iterdir()))
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires local rclone")
+    def test_drive_readback_and_projection(self):
+        from app.backtesting.drive_parquet import read_drive_batches
+        from app.backtesting.drive_stream_verify import VerificationError
+
+        remote = self.root / "isolated"
+        remote.mkdir()
+        config = self.root / "alias.conf"
+        config.write_text(f"[gdrive]\ntype = alias\nremote = {remote}\n")
+        env = {"PATH": os.environ["PATH"], "RCLONE_CONFIG": str(config)}
+        with patch.dict(os.environ, env, clear=True):
+            kwargs = dict(sessions=[self.day], guard=lambda: True)
+            for _ in range(2):
+                receipt = verify_drive_sessions(self.state, publish_parquet=True,
+                                                **kwargs)[self.day]["parquet"]
+                self.assertTrue(receipt["readback_verified"])
+            self.assertEqual(len(list(remote.rglob("*.parquet"))), 1)
+            self.assertFalse(list(self.state.rglob("*.parquet")))
+            self.assertFalse(list(self.state.glob("journal-audit-*")))
+            self.assertEqual(len(list(self.state.rglob("*.json"))), 1)
+            args = dict(**kwargs, start_ns=self.start+1022, end_ns=self.start+1028,
+                        instruments=["B"], columns=["sequence"])
+            batches = list(read_drive_batches(self.state, **args))
+            self.assertEqual([v for b in batches for v in b.column(0).to_pylist()], [1023,1025,1027])
+            target = next(remote.rglob("*.parquet"))
+            with target.open("r+b") as f:
+                f.write(b"oops")
+            with self.assertRaises(VerificationError):
+                list(read_drive_batches(self.state, **args))

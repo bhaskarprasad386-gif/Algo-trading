@@ -42,7 +42,7 @@ def _digest(stream, check):
         h.update(data)
 
 
-def export_detached(db_path, snapshot, details, manifest_hash, guard, deadline):
+def export_detached(db_path, snapshot, details, manifest_hash, guard, deadline, *, transient=False):
     """Called only inside the verified private restore directory."""
     preflight(snapshot.session)
     if details["audit_status"] != "COVERAGE_REVIEW" or details["later_trade_rows"]:
@@ -50,7 +50,7 @@ def export_detached(db_path, snapshot, details, manifest_hash, guard, deadline):
     pa, pq = _arrow()
     folder = db_path.parent
     temp = folder / "export.partial"
-    target = folder.parent / f"{snapshot.session}-{manifest_hash}.parquet"
+    target = (folder if transient else folder.parent) / f"{snapshot.session}-{manifest_hash}.parquet"
     start = int(datetime.combine(date.fromisoformat(snapshot.session),
                                  datetime.min.time(), IST).timestamp()) * 10**9
     schema = pa.schema([
@@ -125,6 +125,18 @@ def export_detached(db_path, snapshot, details, manifest_hash, guard, deadline):
 
 def read_journal_batches(receipt, *, guard, start_ns, end_ns, instruments=None, columns=COLUMNS):
     """Verify pinned local bytes, then select [start_ns, end_ns) in timestamp order."""
+    path = Path(receipt["path"])
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("invalid partition")
+    _idle(guard)
+    with path.open("rb") as stream:
+        if _digest(stream, lambda: _idle(guard)) != receipt["sha256"]:
+            raise ValueError("Parquet digest mismatch")
+        stream.seek(0)
+        yield from _select(stream, receipt, guard, start_ns, end_ns, instruments, columns)
+
+
+def _select(stream, receipt, guard, start_ns, end_ns, instruments, columns):
     if type(start_ns) is not int or type(end_ns) is not int or start_ns >= end_ns:
         raise ValueError("invalid nanosecond window")
     if (not columns or isinstance(columns, str) or len(set(columns)) != len(columns)
@@ -138,31 +150,24 @@ def read_journal_batches(receipt, *, guard, start_ns, end_ns, instruments=None, 
     import pyarrow.compute as pc
     fields = list(dict.fromkeys([*columns, "timestamp_ns", "instrument"]))
     wanted = None if instruments is None else pa.array(instruments, type=pa.string())
-    path = Path(receipt["path"])
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("invalid partition")
-    with path.open("rb") as stream:
-        if _digest(stream, lambda: _idle(guard)) != receipt["sha256"]:
-            raise ValueError("Parquet digest mismatch")
-        stream.seek(0)
-        file = pq.ParquetFile(stream, page_checksum_verification=True)
-        meta = file.schema_arrow.metadata
-        if (meta[b"manifest_sha256"].decode() != receipt["manifest_sha256"]
-                or meta[b"session"].decode() != receipt["session"]
-                or file.metadata.num_rows != receipt["records"]):
-            raise ValueError("partition identity mismatch")
-        for i in range(file.num_row_groups):
+    file = pq.ParquetFile(stream, page_checksum_verification=True)
+    meta = file.schema_arrow.metadata
+    if (meta[b"manifest_sha256"].decode() != receipt["manifest_sha256"]
+            or meta[b"session"].decode() != receipt["session"]
+            or file.metadata.num_rows != receipt["records"]):
+        raise ValueError("partition identity mismatch")
+    for i in range(file.num_row_groups):
+        _idle(guard)
+        stats = file.metadata.row_group(i).column(COLUMNS.index("timestamp_ns")).statistics
+        if stats and stats.has_min_max and (stats.max < start_ns or stats.min >= end_ns):
+            continue
+        for batch in file.iter_batches(batch_size=BATCH, row_groups=[i],
+                                        columns=fields, use_threads=False):
+            ts = batch.column("timestamp_ns")
+            mask = pc.and_(pc.greater_equal(ts, start_ns), pc.less(ts, end_ns))
+            if wanted is not None:
+                mask = pc.and_(mask, pc.is_in(batch.column("instrument"), value_set=wanted))
+            result = batch.filter(mask).select(list(columns))
             _idle(guard)
-            stats = file.metadata.row_group(i).column(COLUMNS.index("timestamp_ns")).statistics
-            if stats and stats.has_min_max and (stats.max < start_ns or stats.min >= end_ns):
-                continue
-            for batch in file.iter_batches(batch_size=BATCH, row_groups=[i],
-                                            columns=fields, use_threads=False):
-                ts = batch.column("timestamp_ns")
-                mask = pc.and_(pc.greater_equal(ts, start_ns), pc.less(ts, end_ns))
-                if wanted is not None:
-                    mask = pc.and_(mask, pc.is_in(batch.column("instrument"), value_set=wanted))
-                result = batch.filter(mask).select(list(columns))
-                _idle(guard)
-                if result.num_rows:
-                    yield result
+            if result.num_rows:
+                yield result

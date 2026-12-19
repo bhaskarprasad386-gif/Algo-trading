@@ -93,7 +93,7 @@ def _inspect(path, snapshot, guard, deadline):
                 coverage_status="UNKNOWN", replay_qualified=False)
 
 
-def audit_snapshot(state_dir, snapshot, guard, deadline, verify, *, export_hash=None):
+def audit_snapshot(state_dir, snapshot, guard, deadline, verify, *, export_hash=None, publish=False):
     total = sum(p.uncompressed_bytes for p in snapshot.components)
     if shutil.disk_usage(state_dir).free < RESERVE + total:
         raise OSError("insufficient scratch space for detached journal")
@@ -117,7 +117,14 @@ def audit_snapshot(state_dir, snapshot, guard, deadline, verify, *, export_hash=
         details = _inspect(path, snapshot, guard, deadline)
         if export_hash is not None:
             from .journal_parquet import export_detached
-            details["parquet"] = export_detached(path, snapshot, details, export_hash, guard, deadline)
+            receipt = export_detached(path, snapshot, details, export_hash, guard, deadline,
+                                      transient=publish)
+            if publish:
+                from .drive_parquet import publish_partition
+                receipt = publish_partition(state_dir, receipt, guard, deadline)
+                # The block index stays on disk, not in the multi-session result.
+                receipt.pop("blocks")
+            details["parquet"] = receipt
         return details
 
 

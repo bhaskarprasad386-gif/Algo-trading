@@ -23,6 +23,7 @@ from .drive_stream_verify import (
     plan_drive_verification as plan_drive_verification,
     verify_drive_sessions as verify_drive_sessions,
 )
+from .drive_parquet import read_drive_batches as read_drive_batches
 from .journal_parquet import read_journal_batches as read_journal_batches
 from .journal_schedule import plan_journal_range as plan_journal_range
 from .drive_alert_backtest import DriveDataFetchResult, fetch_drive_historical_data
