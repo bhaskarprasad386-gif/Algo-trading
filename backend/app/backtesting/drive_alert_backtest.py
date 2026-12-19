@@ -1557,6 +1557,20 @@ def resume_sessions_from_receipt(
     if pending_set & {session for session, status in progress_by_date.items()
                       if status in {"verified", "unavailable"}}:
         raise ValueError("receipt attempts to resume a verified or unavailable date")
+
+    # A saved continuation cursor must be bound to the complete receipt, not
+    # merely to a self-consistent pending list. Otherwise an edited receipt
+    # could remove work from both pending_sessions and session_progress and
+    # silently cause requested dates to be skipped on restart.
+    supplied_digest = receipt.get("receipt_sha256")
+    if not isinstance(supplied_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", supplied_digest):
+        raise ValueError("receipt is missing a valid SHA-256 consistency digest")
+    unsigned = {key: value for key, value in receipt.items() if key != "receipt_sha256"}
+    canonical = json.dumps(
+        unsigned, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    if hashlib.sha256(canonical).hexdigest() != supplied_digest:
+        raise ValueError("receipt SHA-256 consistency digest mismatch")
     return pending
 
 def fetch_drive_historical_data(
