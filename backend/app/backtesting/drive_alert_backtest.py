@@ -1095,6 +1095,84 @@ class DriveDataFetchResult:
             "reconciliation": audit,
         }
 
+    def compare_publication_snapshots(
+        self,
+        *,
+        older_plan: object,
+        older_snapshot: object,
+        newer_plan: object,
+        newer_snapshot: object,
+    ) -> dict[str, object]:
+        """Compare two persisted publication snapshots without parsing market data.
+
+        Both receipts are structurally validated against their respective
+        operator-selected plans and the current verified Drive inventory.
+        The comparison is historical: it compares manifest fingerprints and
+        recorded destination paths, but does not read destination files.
+        Call verify_publication_batch_snapshot for a fresh live-disk audit.
+        """
+        older = self.validate_publication_batch_commit(
+            plan=older_plan, receipt=older_snapshot,
+        )
+        newer = self.validate_publication_batch_commit(
+            plan=newer_plan, receipt=newer_snapshot,
+        )
+
+        def indexed(receipt: dict[str, object]) -> dict[tuple[str, str], dict[str, object]]:
+            entries = receipt["reconciliation"]["files"]
+            return {
+                (entry["session"], entry["name"]): entry
+                for entry in entries
+            }
+
+        old_files = indexed(older)
+        new_files = indexed(newer)
+        changes: list[dict[str, object]] = []
+        for key in sorted(set(old_files) | set(new_files)):
+            previous = old_files.get(key)
+            current = new_files.get(key)
+            if previous is None:
+                status = "added"
+            elif current is None:
+                status = "removed"
+            elif (
+                previous["bytes"] != current["bytes"]
+                or previous["sha256"] != current["sha256"]
+                or previous["destination_path"] != current["destination_path"]
+            ):
+                status = "changed"
+            else:
+                status = "unchanged"
+            changes.append({
+                "session": key[0],
+                "name": key[1],
+                "status": status,
+                "older": None if previous is None else {
+                    "bytes": previous["bytes"],
+                    "sha256": previous["sha256"],
+                    "destination_path": previous["destination_path"],
+                },
+                "newer": None if current is None else {
+                    "bytes": current["bytes"],
+                    "sha256": current["sha256"],
+                    "destination_path": current["destination_path"],
+                },
+            })
+
+        counts = {
+            status: sum(item["status"] == status for item in changes)
+            for status in ("added", "removed", "changed", "unchanged")
+        }
+        return {
+            "schema_version": 1,
+            "kind": "drive_publication_snapshot_comparison",
+            "older_plan_sha256": older["plan_sha256"],
+            "newer_plan_sha256": newer["plan_sha256"],
+            "counts": counts,
+            "changes": changes,
+            "live_files_verified": False,
+        }
+
     def publish_verified_file(
         self,
         *,
