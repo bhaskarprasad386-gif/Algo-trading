@@ -327,13 +327,23 @@ class DriveDataFetchResult:
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("max_bytes must be a positive integer")
         target = Path(os.path.abspath(Path(path)))
-        for component in (target, *target.parents):
-            if component.is_symlink():
-                raise ValueError("fetch receipt path contains a symlink component")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        flags |= getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(target, flags)
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        directory_flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        parent_fd = os.open(target.anchor, directory_flags)
+        fd = None
         try:
+            # Resolve every directory component relative to the already-open
+            # parent descriptor. This prevents a concurrent path replacement
+            # from redirecting the final open through a symlinked ancestor.
+            for component in target.parts[1:-1]:
+                next_fd = os.open(
+                    component, directory_flags, dir_fd=parent_fd
+                )
+                os.close(parent_fd)
+                parent_fd = next_fd
+            file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            file_flags |= getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(target.name, file_flags, dir_fd=parent_fd)
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError("fetch receipt must be a regular file")
@@ -362,7 +372,9 @@ class DriveDataFetchResult:
             if stable_before != stable_after or len(raw) != after.st_size:
                 raise ValueError("fetch receipt changed while being read")
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
+            os.close(parent_fd)
 
         def reject_duplicate_keys(pairs):
             parsed = {}
@@ -372,12 +384,17 @@ class DriveDataFetchResult:
                 parsed[key] = value
             return parsed
 
+        def reject_nonstandard_constant(value):
+            raise ValueError("fetch receipt contains a non-standard JSON constant")
+
         try:
             receipt = json.loads(
-                raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys
+                raw.decode("utf-8"),
+                object_pairs_hook=reject_duplicate_keys,
+                parse_constant=reject_nonstandard_constant,
             )
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("fetch receipt is not valid UTF-8 JSON") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError("fetch receipt is not valid bounded UTF-8 JSON") from exc
         return self.validate_fetch_receipt(receipt)
 
     def validate_fetch_receipt(self, receipt: object) -> dict[str, object]:
