@@ -907,6 +907,139 @@ class DriveDataFetchResult:
             "files": entries,
         }
 
+    def commit_publication_batch(
+        self,
+        *,
+        plan: object,
+        destinations: dict[tuple[str, str], str | Path],
+        receipt_path: str | Path,
+        lock_root: str | Path,
+        chunk_bytes: int = 1024 * 1024,
+        replace: bool = False,
+    ) -> dict[str, object]:
+        """Atomically write a batch commit marker after a fresh full-file audit.
+
+        The marker is a durable statement that every operator-selected output
+        matched the current Drive manifest at audit time. It is written to a
+        same-directory temporary file, fsynced, atomically replaced into place,
+        and followed by a parent-directory fsync. An incomplete batch never
+        receives a commit marker. Consumers should validate the marker and
+        re-run reconcile_published_files before relying on files later: the
+        marker is not a lease and cannot prevent non-cooperating modification.
+        """
+        if type(replace) is not bool:
+            raise TypeError("replace must be a boolean")
+        target = Path(os.path.abspath(Path(receipt_path)))
+        if not target.parent.is_dir():
+            raise ValueError("batch receipt parent directory must already exist")
+        for component in (target, *target.parents):
+            if component.is_symlink():
+                raise ValueError("batch receipt path contains a symlink component")
+        audit = self.reconcile_published_files(
+            plan=plan,
+            destinations=destinations,
+            lock_root=lock_root,
+            chunk_bytes=chunk_bytes,
+        )
+        if not audit["complete"]:
+            raise ValueError("cannot commit an incomplete publication batch")
+        payload = {
+            "schema_version": 1,
+            "kind": "drive_verified_publication_batch_commit",
+            "plan_sha256": audit["plan_sha256"],
+            "committed_files": len(audit["files"]),
+            "total_bytes": sum(entry["bytes"] for entry in audit["files"]),
+            "reconciliation": audit,
+        }
+        encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\\n").encode("utf-8")
+        temporary = None
+        with _locked_transfer_targets(
+            lock_root,
+            [("__batch_commit__", "receipt", target)],
+        ):
+            for component in (target, *target.parents):
+                if component.is_symlink():
+                    raise ValueError("batch receipt path contains a symlink component")
+            if target.exists() and not replace:
+                raise FileExistsError(target)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            for attempt in range(10):
+                candidate = target.parent / ("." + target.name + "." + hashlib.sha256(
+                    (str(os.getpid()) + ":" + str(attempt) + ":" + str(id(encoded))).encode()
+                ).hexdigest()[:16] + ".tmp")
+                try:
+                    fd = os.open(candidate, flags, 0o600)
+                    temporary = candidate
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise FileExistsError("could not allocate a unique batch receipt staging file")
+            try:
+                view = memoryview(encoded)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write while creating batch commit receipt")
+                    view = view[written:]
+                os.fsync(fd)
+            except Exception:
+                os.close(fd)
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+                raise
+            else:
+                os.close(fd)
+            try:
+                os.replace(temporary, target)
+                temporary = None
+                directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                if temporary is not None:
+                    try:
+                        temporary.unlink()
+                    except OSError:
+                        pass
+        return payload
+
+    def validate_publication_batch_commit(
+        self, *, plan: object, receipt: object
+    ) -> dict[str, object]:
+        """Validate a persisted batch marker structurally against a live plan.
+
+        This checks schema, plan binding, aggregate counts, and the embedded
+        reconciliation receipt. It does not inspect destination bytes; call
+        reconcile_published_files for a fresh disk audit.
+        """
+        resolved = self.validate_transfer_plan(plan)
+        if not isinstance(receipt, dict) or set(receipt) != {
+            "schema_version", "kind", "plan_sha256", "committed_files",
+            "total_bytes", "reconciliation",
+        }:
+            raise ValueError("batch commit receipt fields do not match schema")
+        if receipt["schema_version"] != 1 or receipt["kind"] != "drive_verified_publication_batch_commit":
+            raise ValueError("unsupported batch commit receipt schema or kind")
+        if receipt["plan_sha256"] != plan["plan_sha256"]:
+            raise ValueError("batch commit receipt belongs to a different transfer plan")
+        if (type(receipt["committed_files"]) is not int or
+            receipt["committed_files"] != len(resolved) or
+            type(receipt["total_bytes"]) is not int or
+            receipt["total_bytes"] != sum(item.bytes for item in resolved)):
+            raise ValueError("batch commit aggregate counts do not match transfer plan")
+        entries = self.validate_publication_reconciliation_receipt(
+            plan=plan, receipt=receipt["reconciliation"],
+        )
+        if not all(entry["status"] == "verified" for entry in entries):
+            raise ValueError("batch commit receipt contains an unverified file")
+        return dict(receipt)
+
     def publish_verified_file(
         self,
         *,
