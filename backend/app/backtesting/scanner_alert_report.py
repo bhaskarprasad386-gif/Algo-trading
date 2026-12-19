@@ -35,26 +35,40 @@ def _vptx_metrics(result: dict) -> dict[str, Any]:
         raise ValueError("VPT-X report missing transitions")
     by_direction: Counter[str] = Counter()
     by_status: Counter[str] = Counter()
+    by_event: Counter[tuple[str, str, str, str]] = Counter()
     total = 0
     for item in transitions:
         if not isinstance(item, dict):
             raise ValueError("invalid VPT-X transition")
         direction = item.get("direction")
         status = item.get("status")
+        underlying = item.get("underlying")
+        pattern = item.get("pattern")
         if not isinstance(direction, str) or not direction:
             raise ValueError("invalid VPT-X direction")
         if not isinstance(status, str) or not status:
             raise ValueError("invalid VPT-X status")
+        if not isinstance(underlying, str) or not underlying:
+            raise ValueError("invalid VPT-X underlying")
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("invalid VPT-X pattern")
         amount = _count(item.get("count"), "VPT-X transition count")
         total += amount
         by_direction[direction] += amount
         by_status[status] += amount
+        by_event[(underlying, direction, pattern, status)] += amount
     gaps = _count(result.get("notification_ring_gaps", 0),
                   "VPT-X notification ring gaps")
     return {
         "notification_transitions": total,
         "by_direction": dict(sorted(by_direction.items())),
         "by_status": dict(sorted(by_status.items())),
+        "by_underlying_direction_pattern_status": [
+            {"underlying": underlying, "direction": direction,
+             "pattern": pattern, "status": status, "count": count}
+            for (underlying, direction, pattern, status), count
+            in sorted(by_event.items())
+        ],
         "notification_ring_gaps": gaps,
         "arrival_coverage_complete": result.get("observed_arrival_coverage_complete") is True,
         "count_complete": gaps == 0 and result.get("observed_arrival_coverage_complete") is True,
