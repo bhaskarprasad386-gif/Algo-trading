@@ -171,10 +171,6 @@ def test_open_verified_session_pins_directory_and_holds_verified_handoff(tmp_pat
         # The open descriptor remains bound to the verified original directory.
         assert verified.read_part("000001.gz", max_bytes=16) == b"ticks"
 
-    with pytest.raises(ArchiveIntegrityError, match="not listed"):
-        with cache.open_verified_session("pinned", "2026-12-16") as verified:
-            verified.read_part("../outside", max_bytes=100)
-
 
 def test_open_verified_session_enforces_read_limit_and_rechecks_mutation(tmp_path):
     cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
@@ -194,3 +190,11 @@ def test_open_verified_session_rejects_missing_cache_entry(tmp_path):
     with pytest.raises(ArchiveIntegrityError, match="real directory"):
         with cache.open_verified_session("missing", "2026-12-16"):
             pass
+
+
+def test_open_verified_session_rejects_unlisted_file(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    cache.resolve("listed-only", "2026-12-16", write_valid)
+    with cache.open_verified_session("listed-only", "2026-12-16") as verified:
+        with pytest.raises(ArchiveIntegrityError, match="not listed"):
+            verified.read_part("../outside", max_bytes=100)
