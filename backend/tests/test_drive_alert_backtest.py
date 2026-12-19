@@ -281,3 +281,50 @@ def test_retryable_sessions_include_only_discovered_failures(monkeypatch, tmp_pa
         "session": absent, "reason": "drive: requested session not discovered"
     }
 
+
+
+
+def test_batched_fetch_exposes_durable_continuation_sessions(monkeypatch, tmp_path):
+    days = ("2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17")
+    inventory = tuple(SessionSource(day, "drive", False, False) for day in days)
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: inventory)
+    calls = []
+
+    def prepare(selected, **kwargs):
+        selected_days = tuple(item.session for item in selected)
+        calls.append(selected_days)
+        ready = tuple(
+            PreparedSession(day, "drive", tmp_path / f"verified-{day}", 1, 100)
+            for day in selected_days
+        )
+        return PreparationReport(ready, (), selected_days[-1] if selected_days else None)
+
+    monkeypatch.setattr(module, "prepare_historical_replay", prepare)
+    first = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True, batch_size=2,
+    )
+    assert calls[0] == days[:2]
+    assert first.pending_sessions == days[2:]
+    assert first.to_receipt()["pending_sessions"] == list(days[2:])
+    assert first.complete is False
+
+    # Persist the receipt cursor externally and feed it back as the next
+    # explicit selection; no strategy or scanner behavior is involved.
+    second = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+        sessions=first.to_receipt()["pending_sessions"], batch_size=2,
+    )
+    assert calls[1] == days[2:]
+    assert second.pending_sessions == ()
+    assert second.complete is True
+
+
+def test_batch_size_must_be_positive_integer_before_drive_access(monkeypatch, tmp_path):
+    def forbidden(**kwargs):
+        raise AssertionError("invalid batch size must fail before Drive access")
+
+    monkeypatch.setattr(module, "discover_drive_sessions", forbidden)
+    common = {"cache_root": tmp_path / "cache", "guard": lambda: True}
+    for invalid in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="batch_size"):
+            module.fetch_drive_historical_data(**common, batch_size=invalid)
