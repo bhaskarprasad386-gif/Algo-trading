@@ -29,8 +29,10 @@ def test_vptx_counts_visible_notification_transitions_and_gaps():
     report = build_native_alert_report(execution(result(
         "2026-12-16", VPTX_MAILBOX, "vptx-reversal",
         transitions=[
-            {"direction": "BUY", "status": "ARMED", "count": 2},
-            {"direction": "SELL", "status": "TRIGGERED", "count": 1},
+            {"underlying": "NIFTY", "direction": "BUY",
+             "pattern": "REVERSAL", "status": "ARMED", "count": 2},
+            {"underlying": "BANKNIFTY", "direction": "SELL",
+             "pattern": "CONTINUATION", "status": "TRIGGERED", "count": 1},
         ],
         notification_ring_gaps=1,
     )))
