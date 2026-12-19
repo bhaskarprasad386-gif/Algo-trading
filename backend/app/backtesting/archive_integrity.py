@@ -100,7 +100,7 @@ def verify_parts(root: str | Path, manifest: VerifiedArchive,
     for part in manifest.parts:
         path = root / part.name
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         except OSError as exc:
             raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
         try:
