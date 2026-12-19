@@ -56,7 +56,8 @@ def _vptx_metrics(result: dict) -> dict[str, Any]:
         "by_direction": dict(sorted(by_direction.items())),
         "by_status": dict(sorted(by_status.items())),
         "notification_ring_gaps": gaps,
-        "count_complete": gaps == 0,
+        "arrival_coverage_complete": result.get("observed_arrival_coverage_complete") is True,
+        "count_complete": gaps == 0 and result.get("observed_arrival_coverage_complete") is True,
     }
 
 
@@ -104,7 +105,7 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
 
     sessions = []
     totals: dict[str, Counter[str]] = {}
-    seen_sessions: set[str] = set()
+    seen_routes: set[tuple[str, str]] = set()
     for result in execution.results:
         if not isinstance(result, dict):
             raise ValueError("invalid native replay result")
@@ -114,11 +115,12 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
         session = route.get("session")
         source_kind = route.get("source_kind")
         scanner = route.get("scanner")
+        route_key = (session, scanner) if isinstance(session, str) and isinstance(scanner, str) else None
         if (not isinstance(session, str) or not session
-                or session in seen_sessions
+                or route_key in seen_routes
                 or _SCANNER_BY_SOURCE.get(source_kind) != scanner):
             raise ValueError("invalid or duplicate replay route provenance")
-        seen_sessions.add(session)
+        seen_routes.add(route_key)
 
         if source_kind == VPTX_MAILBOX:
             metrics = _vptx_metrics(result)
@@ -142,7 +144,8 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
 
     sessions.sort(key=lambda item: (item["session"], item["scanner"]))
     return {
-        "complete": True,
+        "replay_execution_complete": True,
+        "alert_coverage": "NOT_PROVEN",
         "scope": "historical_scanner_alert_counts_only",
         "scanner_totals": {
             scanner: dict(sorted(values.items()))
@@ -153,7 +156,8 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
             "No orders, fills, portfolio accounting, or P&L are calculated.",
             "Metrics retain each native scanner's exact event definition.",
             "Positioning entry diagnostics are observations, not distinct alerts.",
-            "VPT-X notification ring gaps make its visible transition count incomplete.",
+            "VPT-X counts are limited to visible notification transitions; ring gaps or incomplete arrival coverage make them incomplete.",
+            "Replay execution completion does not prove complete historical alert-delivery coverage.",
             "No cross-scanner grand total is reported because event definitions differ.",
         ],
     }
