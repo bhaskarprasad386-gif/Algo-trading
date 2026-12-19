@@ -322,6 +322,69 @@ class DriveDataFetchResult:
             raise ValueError("transfer plan total_bytes does not match selected files")
         return tuple(resolved)
 
+    def validate_transfer_execution_receipt(
+        self, *, plan: object, receipt: object
+    ) -> tuple[dict[str, object], ...]:
+        """Validate a persisted execution receipt against its exact transfer plan.
+
+        This checks structure and consistency, not authenticity. The plan is
+        revalidated against the current Drive cache first. A receipt must retain
+        exact file order/fingerprints and obey the executor's fail-fast ledger:
+        verified files first, optionally one failed file, then pending files.
+        """
+        resolved = self.validate_transfer_plan(plan)
+        if not isinstance(receipt, dict):
+            raise TypeError("execution receipt must be a dictionary")
+        if set(receipt) != {"schema_version", "kind", "complete", "plan_sha256", "files"}:
+            raise ValueError("execution receipt fields do not match schema")
+        if (receipt["schema_version"] != 1 or
+            receipt["kind"] != "drive_transfer_execution_receipt"):
+            raise ValueError("unsupported transfer execution receipt schema or kind")
+        if type(receipt["complete"]) is not bool:
+            raise ValueError("execution receipt complete must be a boolean")
+        if receipt["plan_sha256"] != plan["plan_sha256"]:
+            raise ValueError("execution receipt belongs to a different transfer plan")
+        entries = receipt["files"]
+        if not isinstance(entries, list) or len(entries) != len(resolved):
+            raise ValueError("execution receipt file ledger does not match transfer plan")
+
+        normalized: list[dict[str, object]] = []
+        saw_failure = False
+        saw_pending = False
+        for expected, entry in zip(resolved, entries):
+            if not isinstance(entry, dict) or set(entry) != {
+                "session", "name", "bytes", "sha256", "status", "bytes_present", "error"
+            }:
+                raise ValueError("invalid execution receipt file entry")
+            identity = (expected.session, expected.name, expected.bytes, expected.sha256)
+            recorded = (entry["session"], entry["name"], entry["bytes"], entry["sha256"])
+            if recorded != identity:
+                raise ValueError("execution receipt file order or fingerprint differs from plan")
+            status = entry["status"]
+            present = entry["bytes_present"]
+            error = entry["error"]
+            if status == "verified":
+                if saw_failure or saw_pending or type(present) is not int or present != expected.bytes or error is not None:
+                    raise ValueError("invalid verified file state in execution receipt")
+            elif status == "failed":
+                if saw_failure or saw_pending or error is None or not isinstance(error, str) or not error:
+                    raise ValueError("invalid failed file state in execution receipt")
+                if present is not None and (type(present) is not int or not 0 <= present <= expected.bytes):
+                    raise ValueError("invalid failed file byte count in execution receipt")
+                saw_failure = True
+            elif status == "pending":
+                if not saw_failure or present is not None or error is not None:
+                    raise ValueError("pending files must follow a failed file and have no byte count")
+                saw_pending = True
+            else:
+                raise ValueError(f"unknown execution receipt file status: {status!r}")
+            normalized.append(dict(entry))
+
+        complete = all(item["status"] == "verified" for item in normalized)
+        if receipt["complete"] is not complete:
+            raise ValueError("execution receipt complete flag disagrees with its file ledger")
+        return tuple(normalized)
+
     def execute_transfer_plan(
         self,
         *,
