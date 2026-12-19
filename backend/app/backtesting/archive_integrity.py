@@ -152,26 +152,27 @@ def verify_parts(root: str | Path, manifest: VerifiedArchive,
             except OSError as exc:
                 raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
             try:
-            import stat
-            before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
-                raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
-            sha = hashlib.sha256()
-            remaining = part.bytes
-            while remaining:
-                block = os.read(fd, min(chunk_bytes, remaining))
-                if not block:
-                    raise ArchiveIntegrityError(f"truncated part: {part.name}")
-                sha.update(block)
-                remaining -= len(block)
-            after = os.fstat(fd)
-            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
-                 before.st_ctime_ns) !=
-                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
-                 after.st_ctime_ns)):
-                raise ArchiveIntegrityError(f"part changed during verification: {part.name}")
-            if sha.hexdigest() != part.sha256:
-                raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
+                import stat
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
+                    raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
+                sha = hashlib.sha256()
+                remaining = part.bytes
+                while remaining:
+                    block = os.read(fd, min(chunk_bytes, remaining))
+                    if not block:
+                        raise ArchiveIntegrityError(f"truncated part: {part.name}")
+                    sha.update(block)
+                    remaining -= len(block)
+                after = os.fstat(fd)
+                if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+                     before.st_ctime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+                     after.st_ctime_ns)):
+                    raise ArchiveIntegrityError(f"part changed during verification: {part.name}")
+                if sha.hexdigest() != part.sha256:
+                    raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
+
             finally:
                 os.close(fd)
     finally:
