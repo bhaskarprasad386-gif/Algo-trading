@@ -40,6 +40,8 @@ def test_vptx_counts_visible_notification_transitions_and_gaps():
     assert metrics["notification_transitions"] == 3
     assert metrics["by_direction"] == {"BUY": 2, "SELL": 1}
     assert metrics["notification_ring_gaps"] == 1
+    assert metrics["replay_transition_count_complete"] is False
+    assert metrics["original_alert_delivery_verified"] is False
     assert metrics["count_complete"] is False
 
 
@@ -131,6 +133,8 @@ def test_vptx_report_preserves_underlying_pattern_and_status_dimensions():
         observed_arrival_coverage_complete=True,
     )))
     metrics = report["sessions"][0]["metrics"]
+    assert metrics["replay_transition_count_complete"] is True
+    assert metrics["count_complete"] is False
     assert metrics["by_underlying_direction_pattern_status"] == [
         {"underlying": "BANKNIFTY", "direction": "SELL",
          "pattern": "CONTINUATION", "status": "TRIGGERED", "count": 1},
