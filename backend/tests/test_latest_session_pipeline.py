@@ -124,3 +124,30 @@ def test_pipeline_rejects_invalid_caps_before_resolving(tmp_path):
                 source_kinds={"2026-12-18": "normalized_replay_jsonl"},
                 guard=lambda: True, **limits,
             )
+
+
+def test_strict_adapter_preflight_rejects_missing_scanners_without_archive_access():
+    def forbidden(day, source):
+        raise AssertionError("missing adapters must not access archive")
+    result = replay_finalized_sessions(
+        (SessionSource("2026-12-18", "local", False, False),),
+        ScannerRegistry(), completed_through="2026-12-18",
+        resolve=forbidden, guard=lambda: True,
+        source_kinds={"2026-12-18": "normalized_replay_jsonl"},
+        require_adapter_preflight=True,
+    )
+    assert not result.complete
+    assert "missing offline scanner adapters" in result.error
+    assert "vptx-reversal" in result.error
+
+
+def test_adapter_preflight_flag_rejects_non_boolean():
+    import pytest
+    with pytest.raises(ValueError, match="adapter preflight"):
+        replay_finalized_sessions(
+            (SessionSource("2026-12-18", "local", False, False),),
+            ScannerRegistry(), completed_through="2026-12-18",
+            resolve=lambda *args: None, guard=lambda: True,
+            source_kinds={"2026-12-18": "normalized_replay_jsonl"},
+            require_adapter_preflight="yes",
+        )
