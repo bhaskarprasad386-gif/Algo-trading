@@ -6,6 +6,7 @@ must provide a deterministic, offline adapter registered explicitly.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Callable, Iterable, Mapping, Protocol, runtime_checkable
 import re
 
@@ -87,8 +88,14 @@ def run_registered_scanners(
         for signal in produced:
             if not isinstance(signal, ReplaySignal) or signal.scanner != name:
                 raise ValueError("adapter returned invalid scanner signal")
-            if signal.instrument not in {"NIFTY", "BANKNIFTY"}:
+            if not _NAME.fullmatch(signal.scanner) or not _valid_session(signal.session):
+                raise ValueError("invalid signal scanner or session")
+            if not isinstance(signal.instrument, str) or signal.instrument not in {"NIFTY", "BANKNIFTY"}:
                 raise ValueError("unsupported signal instrument")
+            if not isinstance(signal.pattern, str) or not signal.pattern.strip():
+                raise ValueError("invalid signal pattern")
+            if not isinstance(signal.metadata, Mapping):
+                raise ValueError("invalid signal metadata")
             if signal.direction not in {"BUY", "SELL", "WATCH"}:
                 raise ValueError("invalid signal direction")
             if type(signal.timestamp_ns) is not int or signal.timestamp_ns < 0:
@@ -105,8 +112,14 @@ def run_registered_scanners(
             output.append(signal)
 
     for event in events:
-        if not isinstance(event, ReplayEvent) or event.instrument not in {"NIFTY", "BANKNIFTY"}:
+        if not isinstance(event, ReplayEvent):
             raise ValueError("invalid historical event")
+        if not _valid_session(event.session):
+            raise ValueError("invalid historical event session")
+        if not isinstance(event.instrument, str) or event.instrument not in {"NIFTY", "BANKNIFTY"}:
+            raise ValueError("invalid historical event instrument")
+        if not isinstance(event.payload, Mapping):
+            raise ValueError("invalid historical event payload")
         if type(event.timestamp_ns) is not int or event.timestamp_ns < 0:
             raise ValueError("invalid event timestamp")
         key = (event.session, event.timestamp_ns)
