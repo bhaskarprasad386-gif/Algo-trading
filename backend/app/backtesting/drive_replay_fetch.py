@@ -17,6 +17,7 @@ from .guarded_rclone import guarded_copyto, TransferDeferred, TransferFailed
 
 _REMOTE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _SESSION = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+_INSTRUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 class DriveReplayFetcher:
@@ -85,8 +86,8 @@ class DriveReplayFetcher:
 def resolve_drive_session(cache, *, session: str, instrument: str,
                           guard: Callable[[], bool], fetcher: DriveReplayFetcher | None = None):
     """Fail closed unless a real backup-idle guard has been supplied."""
-    if instrument not in ("NIFTY", "BANKNIFTY"):
-        raise ValueError("unsupported replay instrument")
+    if not isinstance(instrument, str) or not _INSTRUMENT.fullmatch(instrument):
+        raise ValueError("invalid replay instrument identifier")
     if not callable(guard):
         raise ValueError("backup-idle guard is mandatory")
     fetcher = fetcher or DriveReplayFetcher()
