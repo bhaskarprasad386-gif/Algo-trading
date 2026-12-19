@@ -1999,3 +1999,51 @@ def test_load_fetch_receipt_rejects_fifo_without_blocking(tmp_path, monkeypatch)
     os.mkfifo(fifo)
     with pytest.raises(ValueError, match="regular file"):
         result.load_fetch_receipt(fifo)
+
+
+def test_fetch_result_exposes_descriptor_pinned_session_handoff(tmp_path):
+    from app.backtesting.verified_replay_cache import VerifiedReplayCache
+
+    day = "2026-12-16"
+    cache = VerifiedReplayCache(tmp_path / "cache", min_free_bytes=0)
+
+    def fetch(stage):
+        payload = b"ticks"
+        (stage / "ticks.bin").write_bytes(payload)
+        (stage / "manifest.json").write_text(json.dumps({
+            "version": 1,
+            "session": day,
+            "parts": [{
+                "name": "ticks.bin",
+                "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }],
+        }))
+
+    entry = cache.resolve("NIFTY-" + day, day, fetch)
+    prepared = PreparedSession(day, "drive", entry.path, entry.part_count, entry.total_bytes)
+    result = module.DriveDataFetchResult(
+        instrument="NIFTY",
+        discovered_sessions=(day,),
+        preparation=PreparationReport((prepared,), (), day),
+        _cache=cache,
+    )
+
+    with result.open_session(session=day) as verified:
+        assert verified.read_part("ticks.bin", max_bytes=16) == b"ticks"
+    assert result.read_file(session=day, name="ticks.bin", max_bytes=16) == b"ticks"
+
+
+def test_fetch_result_session_handoff_rejects_unfetched_session(tmp_path):
+    from app.backtesting.verified_replay_cache import VerifiedReplayCache
+
+    cache = VerifiedReplayCache(tmp_path / "cache", min_free_bytes=0)
+    result = module.DriveDataFetchResult(
+        instrument="NIFTY",
+        discovered_sessions=(),
+        preparation=PreparationReport((), (), None),
+        _cache=cache,
+    )
+    with pytest.raises(KeyError, match="not verified"):
+        with result.open_session(session="2026-12-16"):
+            pass
