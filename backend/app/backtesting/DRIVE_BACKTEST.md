@@ -423,3 +423,39 @@ cryptographic signatures; protect persisted workflow state separately.
 
 No file contents are parsed and no scanner, strategy, alert rule, or
 backtesting instruction is selected or executed.
+
+
+## Atomic publication-batch commit marker
+
+After the operator has transferred the selected files, use
+`commit_publication_batch(...)` to perform a fresh full-file reconciliation
+and atomically write one batch-level commit marker. The marker is created only
+when every selected destination matches its current Drive manifest size and
+SHA-256. It is staged in the marker's own directory, fsynced, atomically
+renamed into place, and followed by a directory fsync:
+
+```python
+commit = result.commit_publication_batch(
+    plan=plan,
+    destinations=operator_destination_map,
+    receipt_path="/data/backtests/BATCH-COMMITTED.json",
+    lock_root="/var/lock/algo-drive-transfers",
+    chunk_bytes=4 * 1024 * 1024,
+)
+# Persist/inspect the returned JSON receipt as part of operator workflow state.
+```
+
+The default is no-overwrite: an existing marker raises `FileExistsError`.
+Use `replace=True` only when deliberately publishing a new audit for that
+same marker path. Incomplete or mismatched batches never produce a marker.
+`validate_publication_batch_commit(plan=..., receipt=...)` checks the saved
+marker schema, plan binding, aggregate file/byte counts, and embedded
+reconciliation ledger.
+
+The marker means all files were verified at commit-audit time; it is not a
+filesystem transaction spanning all data files and cannot stop later writes
+by non-cooperating processes. Consumers must re-run
+`reconcile_published_files(...)` before using the dataset after restart or
+whenever freshness matters. The marker is an integrity record, not a digital
+signature or authentication mechanism. No data is decoded, parsed, filtered,
+or sent through a scanner/backtest.
