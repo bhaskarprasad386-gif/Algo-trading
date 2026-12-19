@@ -110,7 +110,7 @@ class VerifiedReplayCache:
                     raise ArchiveIntegrityError(f"cache entry is not a regular file: {entry.name}")
             except OSError as exc:
                 raise ArchiveIntegrityError(f"cannot inspect cache entry: {entry.name}") from exc
-        verify_parts(folder, manifest)
+        verify_parts(folder, manifest, expected_session=expected_session)
         return CacheEntry(folder, manifest.session, len(manifest.parts),
                           manifest.total_bytes, cache_hit)
 
