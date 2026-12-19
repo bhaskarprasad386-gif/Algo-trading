@@ -6,7 +6,7 @@ import json
 import pytest
 
 from app.backtesting.archive_integrity import ArchiveIntegrityError
-from app.backtesting.verified_replay_cache import CacheDeferred, VerifiedReplayCache
+from app.backtesting.verified_replay_cache import CacheBusy, CacheDeferred, VerifiedReplayCache
 
 
 def write_valid(stage, data=b"ticks", session="2026-12-16"):
