@@ -163,6 +163,28 @@ rather than silently skipping it. Newly discovered dates are not silently
 added to an older receipt's worklist; start a fresh date-range fetch when
 those dates should be included.
 
+## Format-neutral verified file access
+
+A caller can read an individual manifest-listed part without asking this layer
+to interpret its format. The read requires an explicit byte ceiling, rechecks
+the session inventory and SHA-256, rejects path traversal and symlinks, and
+returns opaque bytes. The operator can then specify how those bytes should be
+parsed or backtested in a separate step:
+
+```python
+payload = result.read_file(
+    session="2026-12-16",
+    name="ticks-part-0001.parquet",
+    max_bytes=64 * 1024 * 1024,
+)
+# Parsing is deliberately left to the operator's chosen workflow.
+```
+
+The example filename is illustrative; use an actual filename from
+`result.files`. No CSV/Parquet/JSON schema, column mapping, filtering,
+indicator, or strategy is assumed by the fetch layer. Reads larger than the
+caller-supplied limit fail closed.
+
 The returned `fetched_sessions` entries are the data hand-off to the next
 step. The caller can inspect or parse those files according to the operator's
 instructions. No strategy interpretation occurs during fetch.
