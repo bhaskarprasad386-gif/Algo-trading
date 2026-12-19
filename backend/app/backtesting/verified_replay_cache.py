@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 from typing import Callable, Iterator
 
@@ -60,14 +61,35 @@ class VerifiedReplayCache:
         if guard is not None and not guard():
             raise CacheDeferred("replay guard declined work")
 
+    @staticmethod
+    def _read_manifest(path: Path) -> bytes:
+        """Read a manifest without following links or allowing unbounded reads."""
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            raise ArchiveIntegrityError("cannot safely open cache manifest") from exc
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ArchiveIntegrityError("cache manifest is not a regular file")
+            if before.st_size > 1024 * 1024:
+                raise ArchiveIntegrityError("cache manifest too large")
+            payload = os.read(fd, 1024 * 1024 + 1)
+            after = os.fstat(fd)
+            identity_before = (before.st_dev, before.st_ino, before.st_size,
+                               before.st_mtime_ns, before.st_ctime_ns)
+            identity_after = (after.st_dev, after.st_ino, after.st_size,
+                              after.st_mtime_ns, after.st_ctime_ns)
+            if len(payload) != before.st_size or identity_before != identity_after:
+                raise ArchiveIntegrityError("cache manifest changed during read")
+            return payload
+        finally:
+            os.close(fd)
+
     def _verify(self, folder: Path, expected_session: str, *, cache_hit: bool) -> CacheEntry:
         if folder.is_symlink() or not folder.is_dir():
             raise ArchiveIntegrityError("cache entry is not a real directory")
-        manifest_path = folder / "manifest.json"
-        if manifest_path.is_symlink():
-            raise ArchiveIntegrityError("symlinked manifest")
-        data = manifest_path.read_bytes()
-        manifest = parse_manifest(data)
+        manifest = parse_manifest(self._read_manifest(folder / "manifest.json"))
         if manifest.session != expected_session:
             raise ArchiveIntegrityError("wrong session in cache entry")
         verify_parts(folder, manifest)
