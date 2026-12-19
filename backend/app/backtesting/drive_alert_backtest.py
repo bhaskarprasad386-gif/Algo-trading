@@ -52,6 +52,8 @@ def _locked_transfer_targets(
     identities = set()
     for session, name, target in targets:
         identity = None
+        if isinstance(target, (str, Path)):
+            identity = f"path:{Path(target).absolute()}"
         fileno = getattr(target, "fileno", None)
         if callable(fileno):
             try:
@@ -711,6 +713,105 @@ class DriveDataFetchResult:
             finally:
                 os.close(fd)
         return copied
+
+    def publish_verified_file(
+        self,
+        *,
+        session: str,
+        name: str,
+        staged_path: str | Path,
+        destination_path: str | Path,
+        lock_root: str | Path,
+        max_bytes: int,
+        replace: bool = False,
+        chunk_bytes: int = 1024 * 1024,
+    ) -> Path:
+        """Atomically publish a staged file only after manifest verification.
+
+        The caller creates and closes staged_path in the destination directory.
+        This method checks it against the current verified Drive inventory,
+        fsyncs it, then atomically renames it into place and fsyncs the parent.
+        Existing destinations are preserved unless replace=True. The caller
+        owns cleanup of an unpublished staging file.
+        """
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
+        if type(chunk_bytes) is not int or chunk_bytes < 1 or chunk_bytes > max_bytes:
+            raise ValueError("chunk_bytes must be positive and no greater than max_bytes")
+        if type(replace) is not bool:
+            raise TypeError("replace must be a boolean")
+        if not isinstance(session, str) or not isinstance(name, str):
+            raise TypeError("session and name must be strings")
+        if name in {"", ".", "..", "manifest.json"} or "/" in name or "\\" in name:
+            raise ValueError("name must be a manifest-listed part filename")
+        if self._cache is None:
+            raise ValueError("cache lock is unavailable for file publication")
+
+        inventory = self.files
+        item = next((entry for entry in inventory
+                     if entry.session == session and entry.name == name), None)
+        if item is None:
+            raise KeyError(f"file is not listed in the verified manifest: {session}/{name}")
+        if item.bytes > max_bytes:
+            raise ValueError("verified source exceeds caller byte limit")
+
+        staged = Path(staged_path)
+        destination = Path(destination_path)
+        if staged.absolute() == destination.absolute():
+            raise ValueError("staged_path and destination_path must be different")
+        if not staged.parent.is_dir() or not destination.parent.is_dir():
+            raise ValueError("staging and destination parent directories must already exist")
+        if staged.parent.stat().st_dev != destination.parent.stat().st_dev:
+            raise ValueError("staging and destination must be on the same filesystem")
+        if staged.is_symlink() or destination.is_symlink():
+            raise ValueError("staging and destination paths must not be symlinks")
+
+        # Path identity makes concurrent publishers of the same final path
+        # coordinate even before that destination exists.
+        with _locked_transfer_targets(
+            lock_root, [(session, name, destination.absolute())]
+        ):
+            if staged.is_symlink() or not staged.is_file():
+                raise ValueError("staged path must be a regular non-symlink file")
+            if destination.is_symlink():
+                raise ValueError("destination path must not be a symlink")
+            if destination.exists() and not replace:
+                raise FileExistsError(destination)
+
+            fd = os.open(staged, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_size != item.bytes:
+                    raise ValueError("staged file size does not match verified source")
+                digest = hashlib.sha256()
+                total = 0
+                while True:
+                    chunk = os.read(fd, chunk_bytes)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes or total > item.bytes:
+                        raise ValueError("staged file exceeds verified source size")
+                    digest.update(chunk)
+                after = os.fstat(fd)
+                if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) or
+                    total != item.bytes or digest.hexdigest() != item.sha256):
+                    raise ValueError("staged file checksum or stable metadata verification failed")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+            os.replace(staged, destination)
+            directory_fd = os.open(
+                destination.parent,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        return destination
 
     def read_files(
         self,
