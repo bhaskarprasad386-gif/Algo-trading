@@ -15,7 +15,7 @@ outside this fetch layer.
 The application must supply its real backup-idle guard.
 
 ```python
-from app.backtesting.drive_alert_backtest import fetch_drive_historical_data
+from app.backtesting.drive_alert_backtest import (\n    fetch_drive_historical_data,\n    resume_sessions_from_receipt,\n)
 
 result = fetch_drive_historical_data(
     cache_root="/var/lib/algo-replay/cache",
@@ -127,6 +127,41 @@ operator instruction, never an assumed predefined filter.
    rechecks each cached part's size and SHA-256, and detects post-fetch
    modification before the files are handed off. If another cache operation
    holds the lock, inventory access fails with a retryable cache-busy error. The session directory must contain exactly the manifest and its declared regular files; unlisted files, symlinks, directories, and other entry types are rejected.
+
+## Validating a saved continuation receipt
+
+Before resuming from a receipt saved outside the process, compare its cursor
+with the current Drive inventory. The helper checks the receipt schema, ISO
+date format, duplicate dates, progress-ledger consistency, and confirms every
+pending date is still present in Drive:
+
+```python
+from app.backtesting.session_inventory import discover_drive_sessions
+
+current_inventory = discover_drive_sessions(
+    remote="gdrive",
+    archive="AlgoTrading-Historical",
+)
+current_dates = sorted({item.session for item in current_inventory})
+resume_dates = resume_sessions_from_receipt(
+    saved_receipt,
+    discovered_sessions=current_dates,
+)
+if resume_dates:
+    resumed = fetch_drive_historical_data(
+        cache_root="/var/lib/algo-replay/cache",
+        guard=backup_idle_guard,
+        sessions=resume_dates,
+        batch_size=20,
+    )
+```
+
+This is structural and live-inventory validation, not a cryptographic
+signature. Keep saved receipts in a trusted location. The current Drive
+listing is authoritative: if a pending date disappeared, validation fails
+rather than silently skipping it. Newly discovered dates are not silently
+added to an older receipt's worklist; start a fresh date-range fetch when
+those dates should be included.
 
 The returned `fetched_sessions` entries are the data hand-off to the next
 step. The caller can inspect or parse those files according to the operator's
