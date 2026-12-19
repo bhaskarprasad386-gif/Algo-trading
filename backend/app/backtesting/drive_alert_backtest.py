@@ -784,7 +784,7 @@ class DriveDataFetchResult:
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("max_bytes must be a positive integer")
         if type(chunk_bytes) is not int or chunk_bytes < 1 or chunk_bytes > max_bytes:
-            raise ValueError("chunk_bytes must be positive and no greater than max_bytes")
+            raise ValueError("chunk_bytes must be positive")
         if not isinstance(session, str) or not isinstance(name, str):
             raise TypeError("session and name must be strings")
         if name in {"", ".", "..", "manifest.json"} or "/" in name or "\\" in name:
