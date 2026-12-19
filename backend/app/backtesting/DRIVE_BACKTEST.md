@@ -544,3 +544,15 @@ tampered counts, altered file entries, or receipts bound to the wrong plans.
 The digest is not a digital signature or authentication mechanism. This
 remains a historical comparison, not a live destination audit; verify the
 relevant publication snapshot again before downstream use.
+
+
+## Validating a persisted fetch hand-off receipt
+
+`result.to_receipt()` now includes a canonical SHA-256 consistency digest. When the same fetch result is available after a workflow step, validate the saved JSON receipt with `validate_fetch_receipt(...)`. Validation checks the digest, rebuilds a fresh receipt, and re-verifies the current cached files before accepting the saved metadata:
+
+```python
+saved = json.loads(receipt_json)
+validated = result.validate_fetch_receipt(saved)
+```
+
+This binds the receipt to the current result's exact instrument cache namespace, session ledger, file paths, sizes, and SHA-256 fingerprints. It rejects edited receipts even when an editor recomputes the unkeyed digest, because the rebuilt live receipt must also match. The digest is not a signature or authentication mechanism; this validation requires the original fetch result/cache context and does not parse data or run a backtest.
