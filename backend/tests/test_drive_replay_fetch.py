@@ -94,3 +94,47 @@ def test_unsafe_instrument_identifier_rejected(tmp_path):
     with pytest.raises(ValueError, match="instrument"):
         resolve_drive_session(VerifiedReplayCache(tmp_path), session="2026-12-16",
                               instrument="../NIFTY", guard=lambda: True)
+
+
+
+def test_oversized_downloaded_manifest_is_rejected_before_parts(tmp_path):
+    calls = []
+
+    def runner(cmd, **kwargs):
+        calls.append(cmd[3])
+        with open(cmd[4], "wb") as output:
+            output.write(b" " * (1024 * 1024 + 1))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    with pytest.raises(ArchiveIntegrityError, match="too large"):
+        resolve_drive_session(
+            cache, session="2026-12-16", instrument="NIFTY",
+            guard=lambda: True, fetcher=DriveReplayFetcher(runner=runner),
+        )
+    assert len(calls) == 1
+    assert calls[0].endswith("/manifest.json")
+    assert not (tmp_path / "NIFTY-2026-12-16").exists()
+
+
+def test_downloaded_manifest_symlink_is_rejected(tmp_path):
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({
+        "version": 1, "session": "2026-12-16",
+        "parts": [{"name": "part.gz", "bytes": 4,
+                   "sha256": hashlib.sha256(b"data").hexdigest()}],
+    }))
+
+    def runner(cmd, **kwargs):
+        if cmd[3].endswith("/manifest.json"):
+            import os
+            os.symlink(outside, cmd[4])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    cache = VerifiedReplayCache(tmp_path / "cache", min_free_bytes=0)
+    with pytest.raises(ArchiveIntegrityError, match="safely open"):
+        resolve_drive_session(
+            cache, session="2026-12-16", instrument="NIFTY",
+            guard=lambda: True, fetcher=DriveReplayFetcher(runner=runner),
+        )
+    assert not (tmp_path / "cache" / "NIFTY-2026-12-16").exists()
