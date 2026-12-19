@@ -662,3 +662,37 @@ be extended. No format decoding or strategy interpretation occurs. As with
 other caller-owned streaming destinations, a failed transfer may leave newly
 written partial bytes; callers needing atomic publication should stage to a
 temporary destination and publish only after successful return.
+
+
+## VPS local archive fetch-only entry point
+
+For already-finalized, immutable VPS archive snapshots, use the independent
+read-only local inventory and verification API. It does not copy or delete
+source files, start replay, or execute any strategy:
+
+```python
+from app.backtesting.local_historical_data_fetch import fetch_local_historical_data
+
+local = fetch_local_historical_data(
+    archive_root="/var/lib/algo-historical-finalized",
+    guard=backup_idle_guard,
+    start="2026-12-16",
+    end="2026-12-18",
+)
+if local.deferred:
+    raise RuntimeError("backup is active; retry local inspection later")
+if not local.complete:
+    raise RuntimeError({"failed_sessions": local.failed_sessions})
+for item in local.files:
+    print(item.session, item.name, item.bytes, item.sha256, item.path)
+```
+
+The path above is illustrative; configure the actual **finalized immutable**
+archive root on the VPS. Do not point it at an actively written recorder
+directory. The local API checks the declared manifest, member inventory,
+SHA-256 digests and backup guard, then returns file metadata and paths.
+It does **not** guarantee that a returned path cannot change later: consumers
+must re-verify bytes before use and must never treat an archive listing as
+proof of exchange-session completeness. It does not automatically fall back
+to Drive or merge local and remote inventories; that orchestration requires
+a separately verified operator-selected source policy.
