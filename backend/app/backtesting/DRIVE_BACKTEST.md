@@ -54,6 +54,16 @@ import json
 receipt = result.to_receipt()
 receipt_json = json.dumps(receipt, indent=2, sort_keys=True)
 print(receipt_json)
+
+# Resume only discovered sessions that failed in this run. Previously
+# successful sessions remain verified cache hits and are not downloaded again.
+retry_dates = receipt["retryable_sessions"]
+if retry_dates:
+    retry_result = fetch_drive_historical_data(
+        cache_root="/var/lib/algo-replay/cache",
+        guard=backup_idle_guard,
+        sessions=retry_dates,
+    )
 ```
 
 The instrument argument is currently only a cache namespace (for example,
@@ -80,6 +90,10 @@ operator instruction, never an assumed predefined filter.
    per-session local paths and sizes, and each file's name, size, SHA-256 and
    local path. Receipt creation calls the same locked, fresh file verification
    as `result.files`; it does not serialize strategy or backtest results.
+   It also provides `retryable_sessions`: only failed dates that were
+   actually discovered on Drive. Pass this list to a later call's `sessions=`
+   argument to resume that subset. Already successful dates remain verified
+   cache hits; dates absent from Drive are reported as gaps, not retry targets.
    Accessing this inventory acquires the cache's exclusive publication lock,
    rechecks each cached part's size and SHA-256, and detects post-fetch
    modification before the files are handed off. If another cache operation
