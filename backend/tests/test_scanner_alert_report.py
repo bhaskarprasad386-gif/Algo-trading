@@ -107,3 +107,25 @@ def test_vptx_coverage_requires_explicit_complete_arrival_evidence():
         observed_arrival_coverage_complete=False,
     )))
     assert report["sessions"][0]["metrics"]["count_complete"] is False
+
+
+
+def test_vptx_report_preserves_underlying_pattern_and_status_dimensions():
+    report = build_native_alert_report(execution(result(
+        "2026-12-18", VPTX_MAILBOX, "vptx-reversal",
+        transitions=[
+            {"underlying": "NIFTY", "direction": "BUY",
+             "pattern": "REVERSAL", "status": "ARMED", "count": 2},
+            {"underlying": "BANKNIFTY", "direction": "SELL",
+             "pattern": "CONTINUATION", "status": "TRIGGERED", "count": 1},
+        ],
+        notification_ring_gaps=0,
+        observed_arrival_coverage_complete=True,
+    )))
+    metrics = report["sessions"][0]["metrics"]
+    assert metrics["by_underlying_direction_pattern_status"] == [
+        {"underlying": "BANKNIFTY", "direction": "SELL",
+         "pattern": "CONTINUATION", "status": "TRIGGERED", "count": 1},
+        {"underlying": "NIFTY", "direction": "BUY",
+         "pattern": "REVERSAL", "status": "ARMED", "count": 2},
+    ]
