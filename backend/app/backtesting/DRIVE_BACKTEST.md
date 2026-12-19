@@ -696,3 +696,50 @@ must re-verify bytes before use and must never treat an archive listing as
 proof of exchange-session completeness. It does not automatically fall back
 to Drive or merge local and remote inventories; that orchestration requires
 a separately verified operator-selected source policy.
+
+## Unified source selection and at-use integrity check
+
+The strategy-neutral coordinator selects **verified local first**, then
+attempts Drive only for missing or locally unverified requested dates:
+
+```python
+from app.backtesting.historical_data_fetch import (
+    fetch_historical_sessions, read_verified_historical_file,
+)
+
+report = fetch_historical_sessions(
+    archive_root="/path/to/finalized/archive",
+    cache_root="/var/lib/algo-replay/cache",
+    guard=backup_idle_guard,
+    sessions=["2026-12-16", "2026-12-17"],
+)
+if not report.complete:
+    raise RuntimeError({
+        "deferred": report.deferred,
+        "failed": report.failed,
+    })
+
+# Use actual file names from report.sessions; never assume a tick schema.
+file_info = report.sessions[0].files[0]
+payload = read_verified_historical_file(
+    report,
+    session=report.sessions[0].session,
+    name=file_info.name,
+    max_bytes=64 * 1024 * 1024,
+    guard=backup_idle_guard,
+)
+```
+
+The handoff reopens a selected file with no-follow semantics and checks
+type, declared size, stable file metadata and SHA256. A caller-supplied
+byte ceiling prevents unexpectedly large in-memory reads. No strategy
+logic is executed. For large archives use the Drive facade's bounded
+streaming APIs rather than requesting huge byte buffers.
+
+**Operational boundary:** Local-first is only safe for finalized,
+immutable archive snapshots, not an actively written recorder directory.
+A missing local archive root is treated as an expired retention copy
+and triggers Drive fallback; an unsafe existing local root fails closed.
+Do not assume a session absent from both sources was a market holiday.
+Actual VPS path configuration, live backup concurrency and full CI
+validation remain separate production acceptance gates.
