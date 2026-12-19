@@ -83,3 +83,28 @@ def test_invalid_cache_key(tmp_path):
     cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
     with pytest.raises(ValueError):
         cache.resolve("../other", "2026-12-16", write_valid)
+
+def test_cache_rejects_oversized_manifest_before_reading_parts(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+
+    def fetch(stage):
+        (stage / "000001.gz").write_bytes(b"ticks")
+        (stage / "manifest.json").write_bytes(b" " * (1024 * 1024 + 1))
+
+    with pytest.raises(ArchiveIntegrityError, match="manifest too large"):
+        cache.resolve("oversized", "2026-12-16", fetch)
+    assert not (tmp_path / "oversized").exists()
+
+
+def test_cache_rejects_symlinked_manifest_on_cache_hit(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    cache.resolve("linked", "2026-12-16", write_valid)
+    entry = tmp_path / "linked"
+    manifest = entry / "manifest.json"
+    original = tmp_path / "original-manifest.json"
+    manifest.rename(original)
+    manifest.symlink_to(original)
+
+    with pytest.raises(ArchiveIntegrityError, match="cannot safely open cache manifest"):
+        cache.resolve("linked", "2026-12-16", write_valid)
+
