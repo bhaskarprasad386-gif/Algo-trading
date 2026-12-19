@@ -11,9 +11,9 @@ import json
 from pathlib import PurePosixPath
 import re
 
-_DB = re.compile(r"shared_index_observations_(\\d{4})_(\\d{2})_(\\d{2})\\.sqlite3\\Z")
-_SHA = re.compile(r"[a-f0-9]{64}\\Z")
-_ID = re.compile(r"[a-f0-9]{32}\\Z")
+_DB = re.compile(r"shared_index_observations_(\d{4})_(\d{2})_(\d{2})\.sqlite3\Z")
+_SHA = re.compile(r"[a-f0-9]{64}\Z")
+_ID = re.compile(r"[a-f0-9]{32}\Z")
 _ROOT = "AlgoTrading-Historical"
 _MAX_MANIFEST = 1024 * 1024
 _MAX_COMPONENT = 1 << 44  # metadata cap, NOT a memory allocation
@@ -67,7 +67,7 @@ def parse_physical_snapshot(payload: bytes, *, manifest_remote: str) -> Physical
     """
     if not isinstance(payload, bytes) or not 0 < len(payload) <= _MAX_MANIFEST:
         raise PhysicalArchiveError("invalid manifest size")
-    if not isinstance(manifest_remote, str) or "\\x00" in manifest_remote:
+    if not isinstance(manifest_remote, str) or "\x00" in manifest_remote:
         raise PhysicalArchiveError("invalid remote")
     try:
         data = json.loads(payload, object_pairs_hook=_pairs, parse_constant=_reject_constant)
