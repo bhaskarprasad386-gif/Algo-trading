@@ -151,3 +151,36 @@ def test_adapter_preflight_flag_rejects_non_boolean():
             source_kinds={"2026-12-18": "normalized_replay_jsonl"},
             require_adapter_preflight="yes",
         )
+
+
+def test_strict_preflight_preserves_generator_selection_for_replay(monkeypatch, tmp_path):
+    import app.backtesting.latest_session_pipeline as module
+    from app.backtesting.routed_timeline_preflight import RoutedTimeline
+    captured = {}
+    registry = ScannerRegistry()
+
+    class Noop:
+        def on_event(self, event):
+            return ()
+        def finish(self):
+            return ()
+
+    registry.register("vptx-reversal", Noop)
+    monkeypatch.setattr(module, "preflight_routed_timeline",
+                        lambda *args, **kwargs: RoutedTimeline((), True, None))
+
+    def replay(timeline, registry, **kwargs):
+        captured["scanners"] = tuple(kwargs["scanners"])
+        return ContinuousReplayResult(True, None, ("2026-12-18",), None)
+
+    monkeypatch.setattr(module, "replay_continuous_jsonl", replay)
+    result = replay_finalized_sessions(
+        (SessionSource("2026-12-18", "local", False, False),),
+        registry, completed_through="2026-12-18",
+        resolve=lambda day, source: CacheEntry(tmp_path, day, 1, 100, True),
+        source_kinds={"2026-12-18": "normalized_replay_jsonl"},
+        guard=lambda: True, scanners=(name for name in ("vptx-reversal",)),
+        require_adapter_preflight=True,
+    )
+    assert result.complete
+    assert captured["scanners"] == ("vptx-reversal",)
