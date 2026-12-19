@@ -202,3 +202,29 @@ instructions. No strategy interpretation occurs during fetch.
 - Existing low-level replay modules elsewhere in the repository are not
   called by this facade. A future backtest must be explicitly requested and
   configured after the data hand-off; this layer will not choose one.
+
+
+## Bounded multi-file opaque hand-off
+
+When an operator has chosen exact files from the verified inventory, the fetch
+result can return them together while enforcing both per-file and aggregate
+memory limits. Selection order is preserved; duplicate or unlisted selections
+are rejected. Each payload is revalidated immediately before hand-off.
+
+```python
+selected = result.read_files(
+    selections=[
+        ("2026-12-16", "ticks-part-0001.parquet"),
+        ("2026-12-17", "ticks-part-0002.parquet"),
+    ],
+    max_file_bytes=64 * 1024 * 1024,
+    max_total_bytes=96 * 1024 * 1024,
+)
+for file_info, opaque_bytes in selected:
+    # The caller decides how these bytes are parsed and used.
+    print(file_info.session, file_info.name, len(opaque_bytes))
+```
+
+The aggregate ceiling is checked against the verified manifest before payload
+allocation. This API does not infer file formats, columns, instruments, filters,
+indicators, scanner conditions, or backtest behavior.
