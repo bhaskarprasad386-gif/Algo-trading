@@ -38,6 +38,8 @@ def test_fetch_only_facade_returns_verified_local_sessions(monkeypatch, tmp_path
     ]}
     ready.path.mkdir()
     (ready.path / "manifest.json").write_text(json.dumps(manifest))
+    (ready.path / "ticks-01.bin").write_bytes(b"data")
+    (ready.path / "ticks-02.bin").write_bytes(b"xyz")
     files = result.files
     assert [(item.name, item.bytes) for item in files] == [("ticks-01.bin", 4), ("ticks-02.bin", 3)]
     assert files[0].sha256 == hashlib.sha256(b"data").hexdigest()
@@ -94,3 +96,29 @@ def test_fetch_only_accepts_operator_selected_instrument(monkeypatch, tmp_path):
     )
     assert result.complete
     assert result.instrument == "FINNIFTY"
+
+
+def test_file_inventory_rechecks_bytes_and_rejects_post_fetch_tampering(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, 4)
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    payload = b"good"
+    manifest = {"version": 1, "session": day, "parts": [
+        {"name": "ticks.bin", "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
+    ]}
+    (ready.path / "manifest.json").write_text(json.dumps(manifest))
+    (ready.path / "ticks.bin").write_bytes(payload)
+    assert len(result.files) == 1
+    (ready.path / "ticks.bin").write_bytes(b"evil")
+    with pytest.raises(ValueError, match="size|checksum"):
+        _ = result.files
