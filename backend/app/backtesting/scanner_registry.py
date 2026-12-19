@@ -13,6 +13,16 @@ import re
 _NAME = re.compile(r"[a-z][a-z0-9_-]{1,63}\Z")
 
 
+def _valid_session(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+
 @dataclass(frozen=True)
 class ReplayEvent:
     session: str
