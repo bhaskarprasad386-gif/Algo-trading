@@ -53,8 +53,8 @@ def fetch_historical_sessions(
     if isinstance(sessions, (str, bytes)):
         raise ValueError("sessions must be a date sequence")
     requested = tuple(sessions)
-    if not requested or len(set(requested)) != len(requested):
-        raise ValueError("sessions must be nonempty and unique")
+    if not requested:
+        raise ValueError("sessions must be nonempty")
     for value in requested:
         if not isinstance(value, str) or len(value) != 10:
             raise ValueError("invalid ISO session date")
@@ -63,14 +63,24 @@ def fetch_historical_sessions(
                 raise ValueError("invalid ISO session date")
         except ValueError as exc:
             raise ValueError("invalid ISO session date") from exc
+    if len(set(requested)) != len(requested):
+        raise ValueError("sessions must be unique")
     requested = tuple(sorted(requested))
     if not guard():
         return HistoricalFetchReport((), (), True, requested)
 
-    local = local_fetch(
-        archive_root=archive_root, guard=guard,
-        start=requested[0], end=requested[-1],
-    )
+    # Missing local archive roots are normal after VPS retention cleanup:
+    # Drive remains the authoritative fallback. Other local errors fail closed.
+    root = Path(archive_root)
+    if root.is_symlink():
+        raise ValueError("unsafe local archive root")
+    if root.exists():
+        local = local_fetch(
+            archive_root=root, guard=guard,
+            start=requested[0], end=requested[-1],
+        )
+    else:
+        local = LocalDataFetchResult((), (), (), False)
     by_local: dict[str, list[object]] = {}
     for item in local.files:
         by_local.setdefault(item.session, []).append(item)
