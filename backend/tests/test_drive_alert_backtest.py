@@ -4,6 +4,7 @@ import json
 import pytest
 
 import app.backtesting.drive_alert_backtest as module
+from app.backtesting.verified_replay_cache import CacheBusy
 from app.backtesting.historical_timeline import SessionSource
 from app.backtesting.multi_session_prepare import PreparationReport, PreparedSession
 
@@ -119,6 +120,9 @@ def test_file_inventory_rechecks_bytes_and_rejects_post_fetch_tampering(monkeypa
     (ready.path / "manifest.json").write_text(json.dumps(manifest))
     (ready.path / "ticks.bin").write_bytes(payload)
     assert len(result.files) == 1
+    with result._cache._lock():
+        with pytest.raises(CacheBusy):
+            _ = result.files
     (ready.path / "ticks.bin").write_bytes(b"evil")
     with pytest.raises(ValueError, match="size|checksum"):
         _ = result.files
