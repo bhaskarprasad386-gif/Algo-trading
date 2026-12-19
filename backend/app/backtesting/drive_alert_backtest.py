@@ -247,7 +247,7 @@ class DriveDataFetchResult:
             raise ValueError("fetch receipt parent directory must already exist")
         for component in (target, *target.parents):
             if component.is_symlink():
-                raise ValueError("fetch receipt path contains a symlink component")
+                raise ValueError("fetch receipt path contains a symlink or non-directory component")
         receipt = self.to_receipt()
         encoded = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         temporary = None
@@ -376,7 +376,7 @@ class DriveDataFetchResult:
             if stable_before != stable_after or len(raw) != after.st_size:
                 raise ValueError("fetch receipt changed while being read")
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
                 raise ValueError(
                     "fetch receipt path contains a symlink component"
                 ) from exc
