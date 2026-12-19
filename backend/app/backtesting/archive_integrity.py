@@ -41,16 +41,40 @@ def _integer(value: object, name: str, *, minimum: int = 0) -> int:
     return value
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate JSON keys instead of silently keeping the last value."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ArchiveIntegrityError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ArchiveIntegrityError(f"non-standard JSON constant: {value}")
+
+
 def parse_manifest(data: bytes, *, max_parts: int = 4096,
                    max_part_bytes: int = 512 * 1024 * 1024) -> VerifiedArchive:
-    """Validate manifest shape, identities and declared resource limits."""
-    if len(data) > 1024 * 1024:
-        raise ArchiveIntegrityError("manifest too large")
+    """Validate strict manifest schema, identities and declared resource limits."""
+    if not isinstance(data, bytes) or len(data) > 1024 * 1024:
+        raise ArchiveIntegrityError("manifest too large or invalid")
+    if type(max_parts) is not int or max_parts < 1:
+        raise ArchiveIntegrityError("invalid max_parts")
+    if type(max_part_bytes) is not int or max_part_bytes < 1:
+        raise ArchiveIntegrityError("invalid max_part_bytes")
     try:
-        raw = json.loads(data)
-    except (UnicodeError, ValueError) as exc:
+        raw = json.loads(
+            data,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise ArchiveIntegrityError("invalid JSON manifest") from exc
-    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
+    if not isinstance(raw, dict) or set(raw) != {"version", "session", "parts"}:
+        raise ArchiveIntegrityError("invalid manifest schema")
+    if type(raw.get("version")) is not int or raw["version"] != 1:
         raise ArchiveIntegrityError("unsupported manifest")
     session = raw.get("session")
     if not isinstance(session, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", session):
@@ -69,8 +93,8 @@ def parse_manifest(data: bytes, *, max_parts: int = 4096,
     result: list[ArchivePart] = []
     total = 0
     for item in parts:
-        if not isinstance(item, dict):
-            raise ArchiveIntegrityError("invalid part")
+        if not isinstance(item, dict) or set(item) != {"name", "bytes", "sha256"}:
+            raise ArchiveIntegrityError("invalid part schema")
         name = item.get("name")
         sha = item.get("sha256")
         size = _integer(item.get("bytes"), "part size", minimum=1)
