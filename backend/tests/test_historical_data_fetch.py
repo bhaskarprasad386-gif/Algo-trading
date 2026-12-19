@@ -85,3 +85,25 @@ def test_unified_fetch_invalid_dates_rejected_before_io(tmp_path):
             archive_root=tmp_path, cache_root=tmp_path / "cache",
             guard=lambda: True, sessions=["2026-12-16", "2026-12-16"],
         )
+
+
+def test_unified_fetch_missing_local_root_uses_drive(tmp_path):
+    day = "2026-12-16"
+    report = fetch_historical_sessions(
+        archive_root=tmp_path / "expired", cache_root=tmp_path / "cache",
+        guard=lambda: True, sessions=[day],
+        local_fetch=lambda **kwargs: (_ for _ in ()).throw(AssertionError("no local root")),
+        drive_fetch=lambda **kwargs: DriveResult(
+            (day,), (LocalArchiveFile(day, "ticks.bin", 5, "a" * 64, tmp_path / "cached"),),
+        ),
+    )
+    assert report.complete
+    assert report.sessions[0].source == "drive"
+
+
+def test_unified_fetch_rejects_unhashable_date_before_io(tmp_path):
+    with pytest.raises(ValueError, match="invalid ISO session date"):
+        fetch_historical_sessions(
+            archive_root=tmp_path, cache_root=tmp_path / "cache",
+            guard=lambda: True, sessions=[["2026-12-16"]],
+        )
