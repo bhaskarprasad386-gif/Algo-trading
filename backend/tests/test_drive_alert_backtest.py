@@ -56,6 +56,7 @@ def test_fetch_only_facade_returns_verified_local_sessions(monkeypatch, tmp_path
     assert decoded_receipt["files"][0]["sha256"] == hashlib.sha256(b"data").hexdigest()
     assert decoded_receipt["files"][0]["local_path"] == str(ready.path / "ticks-01.bin")
     assert decoded_receipt["failed_sessions"] == []
+    assert decoded_receipt["retryable_sessions"] == []
     assert seen["start"] == day
     assert seen["end"] == day
     assert seen["stop_on_error"] is False
@@ -249,3 +250,34 @@ def test_fetch_only_reports_requested_dates_missing_from_drive(monkeypatch, tmp_
     assert result.failed_sessions == (
         (requested_missing, "drive: requested session not discovered"),
     )
+    assert result.retryable_sessions == ()
+    receipt = result.to_receipt()
+    assert receipt["retryable_sessions"] == []
+
+def test_retryable_sessions_include_only_discovered_failures(monkeypatch, tmp_path):
+    present_ok = "2026-12-15"
+    present_failed = "2026-12-16"
+    absent = "2026-12-18"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(present_ok, "drive", False, False),
+        SessionSource(present_failed, "drive", False, False),
+    ))
+    ready = PreparedSession(present_ok, "drive", tmp_path / "verified", 1, 4)
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport(
+            (ready,), ((present_failed, "drive: ArchiveIntegrityError"),), present_ok
+        ),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+        sessions=[present_ok, present_failed, absent],
+    )
+    assert result.retryable_sessions == (present_failed,)
+    receipt = result.to_receipt()
+    assert receipt["retryable_sessions"] == [present_failed]
+    # The absent date is reported as a gap but is not falsely advertised as retryable.
+    assert receipt["failed_sessions"][-1] == {
+        "session": absent, "reason": "drive: requested session not discovered"
+    }
+
