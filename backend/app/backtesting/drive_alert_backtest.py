@@ -13,12 +13,24 @@ import subprocess
 import re
 from typing import Callable
 
+from .archive_integrity import parse_manifest
 from .drive_replay_fetch import DriveReplayFetcher, resolve_drive_session
 from .multi_session_prepare import PreparationReport, prepare_historical_replay
 from .session_inventory import discover_drive_sessions
 from .verified_replay_cache import VerifiedReplayCache
 
 _INSTRUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+@dataclass(frozen=True)
+class FetchedFile:
+    """One manifest-listed file from a checksum-verified fetched session."""
+
+    session: str
+    name: str
+    bytes: int
+    sha256: str
+    local_path: Path
 
 
 @dataclass(frozen=True)
@@ -41,6 +53,28 @@ class DriveDataFetchResult:
     @property
     def failed_sessions(self):
         return self.preparation.failed
+
+    @property
+    def files(self) -> tuple[FetchedFile, ...]:
+        """File-level inventory from the verified manifests of ready sessions.
+
+        The SHA-256 values describe the bytes verified at fetch time. This
+        property does not re-run a backtest or apply instrument-level filters.
+        """
+        items = []
+        for session in self.fetched_sessions:
+            manifest_path = session.path / "manifest.json"
+            if manifest_path.is_symlink() or not manifest_path.is_file():
+                raise ValueError(f"verified session manifest is no longer available: {session.session}")
+            manifest = parse_manifest(manifest_path.read_bytes())
+            if manifest.session != session.session:
+                raise ValueError(f"session manifest changed after fetch: {session.session}")
+            for part in manifest.parts:
+                items.append(FetchedFile(
+                    session=session.session, name=part.name, bytes=part.bytes,
+                    sha256=part.sha256, local_path=session.path / part.name,
+                ))
+        return tuple(items)
 
 
 def fetch_drive_historical_data(
