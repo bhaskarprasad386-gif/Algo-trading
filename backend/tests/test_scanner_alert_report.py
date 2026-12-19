@@ -63,6 +63,7 @@ def test_early_impulse_keeps_signal_and_warning_counts_separate():
     metrics = report["sessions"][0]["metrics"]
     assert metrics["admitted_signal_alerts"] == 5
     assert metrics["admitted_warning_alerts"] == 2
+    assert metrics["warning_measurement_enabled"] is False
 
 
 def test_incomplete_execution_cannot_publish_report():
@@ -131,3 +132,15 @@ def test_vptx_report_preserves_underlying_pattern_and_status_dimensions():
         {"underlying": "NIFTY", "direction": "BUY",
          "pattern": "REVERSAL", "status": "ARMED", "count": 2},
     ]
+
+
+
+def test_early_impulse_reports_when_warning_measurement_is_enabled():
+    report = build_native_alert_report(execution(result(
+        "2026-12-18", EARLY_IMPULSE_JOURNAL, "early-impulse",
+        counts={"admitted_signals": 1},
+        warning_replay={"enabled": True, "admitted": 0},
+    )))
+    metrics = report["sessions"][0]["metrics"]
+    assert metrics["warning_measurement_enabled"] is True
+    assert metrics["admitted_warning_alerts"] == 0
