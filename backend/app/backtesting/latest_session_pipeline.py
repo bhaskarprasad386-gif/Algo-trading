@@ -43,6 +43,10 @@ def replay_finalized_sessions(
         raise ValueError("invalid event limit")
     if type(max_signals) is not int or max_signals < 1:
         raise ValueError("invalid signal limit")
+    # A generator is single-use: preflight and replay must receive the same
+    # immutable selection, rather than replaying an exhausted iterator.
+    if scanners != "ALL_SCANNERS" and not isinstance(scanners, str):
+        scanners = tuple(scanners)
     if require_adapter_preflight:
         # Scanner readiness is a precondition, not a post-download discovery.
         # Fail before any archive/cache resolution or Drive fetch is attempted.
