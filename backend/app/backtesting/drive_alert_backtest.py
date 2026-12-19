@@ -46,10 +46,26 @@ def _locked_transfer_targets(
     if not root.is_dir():
         raise ValueError("transfer lock root must be a directory")
 
-    lock_names = sorted({
-        hashlib.sha256((session + "\\0" + name).encode("utf-8")).hexdigest() + ".lock"
-        for session, name in keys
-    })
+    identities = set()
+    for session, name, target in targets:
+        identity = None
+        fileno = getattr(target, "fileno", None)
+        if callable(fileno):
+            try:
+                info = os.fstat(fileno())
+                if stat.S_ISREG(info.st_mode):
+                    identity = f"inode:{info.st_dev}:{info.st_ino}"
+            except (OSError, ValueError):
+                # Memory streams and wrappers without a real descriptor use
+                # their stable source identity as a conservative fallback.
+                pass
+        if identity is None:
+            identity = f"source:{session}\\0{name}"
+        identities.add(identity)
+    lock_names = sorted(
+        hashlib.sha256(identity.encode("utf-8")).hexdigest() + ".lock"
+        for identity in identities
+    )
     descriptors: list[int] = []
     try:
         for lock_name in lock_names:
@@ -480,7 +496,7 @@ class DriveDataFetchResult:
         stopped = False
         # Acquire the complete lock set before the first destination is touched.
         # Sorted lock identities prevent deadlocks when plans overlap.
-        with _locked_transfer_targets(lock_root, planned_keys):
+        lock_targets = [\n            (item.session, item.name, destinations[(item.session, item.name)])\n            for item in resolved\n        ]\n        with _locked_transfer_targets(lock_root, lock_targets):
             for item in resolved:
                 key = (item.session, item.name)
                 if stopped:
