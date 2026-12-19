@@ -187,7 +187,7 @@ class DriveDataFetchResult:
         strategy, scanner, signal, or backtest interpretation.
         """
         files = self.files
-        return {
+        receipt = {
             "schema_version": 1,
             "kind": "drive_historical_data_fetch",
             "complete": self.complete,
@@ -222,6 +222,44 @@ class DriveDataFetchResult:
                 for item in files
             ],
         }
+        canonical = json.dumps(
+            receipt, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return {
+            **receipt,
+            "receipt_sha256": hashlib.sha256(canonical).hexdigest(),
+        }
+
+    def validate_fetch_receipt(self, receipt: object) -> dict[str, object]:
+        """Validate a persisted fetch hand-off receipt against this live result.
+
+        The digest detects accidental edits; equality with a freshly generated
+        receipt also rechecks current cache files and all fetch/session metadata.
+        This is not authentication and does not execute downstream analysis.
+        """
+        if not isinstance(receipt, dict):
+            raise TypeError("fetch receipt must be a dictionary")
+        if set(receipt) != {
+            "schema_version", "kind", "complete", "instrument_cache_namespace",
+            "error", "discovered_sessions", "fetched_sessions", "failed_sessions",
+            "retryable_sessions", "pending_sessions", "session_progress", "files",
+            "receipt_sha256",
+        }:
+            raise ValueError("fetch receipt fields do not match schema")
+        supplied_digest = receipt["receipt_sha256"]
+        if not isinstance(supplied_digest, str):
+            raise ValueError("fetch receipt digest must be a string")
+        unsigned = {key: value for key, value in receipt.items()
+                    if key != "receipt_sha256"}
+        canonical = json.dumps(
+            unsigned, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        if hashlib.sha256(canonical).hexdigest() != supplied_digest:
+            raise ValueError("fetch receipt digest mismatch")
+        current = self.to_receipt()
+        if receipt != current:
+            raise ValueError("fetch receipt does not match current verified fetch result")
+        return dict(receipt)
 
     def read_file(self, *, session: str, name: str, max_bytes: int) -> bytes:
         """Read one verified archive part as opaque bytes with a caller-set cap.
