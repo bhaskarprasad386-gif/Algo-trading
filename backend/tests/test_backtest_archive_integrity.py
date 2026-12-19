@@ -79,3 +79,49 @@ def test_fifo_part_rejected_without_blocking(tmp_path):
     m = parse_manifest(json.dumps(manifest()).encode())
     with pytest.raises(ArchiveIntegrityError, match="invalid file size/type"):
         verify_parts(tmp_path, m)
+
+
+
+def test_duplicate_manifest_json_key_rejected():
+    payload = (
+        b'{"version":1,"version":1,"session":"2026-12-16",'
+        b'"parts":[{"name":"000001.gz","bytes":6,'
+        b'"sha256":"' + hashlib.sha256(b"replay").hexdigest().encode()
+        + b'"}]}'
+    )
+    with pytest.raises(ArchiveIntegrityError, match="invalid JSON manifest"):
+        parse_manifest(payload)
+
+
+def test_nonstandard_manifest_constant_rejected():
+    payload = (
+        b'{"version":1,"session":"2026-12-16","parts":[],'
+        b'"extra":NaN}'
+    )
+    with pytest.raises(ArchiveIntegrityError, match="invalid JSON manifest"):
+        parse_manifest(payload)
+
+
+def test_unknown_manifest_fields_rejected():
+    x = manifest()
+    x["unexpected"] = "ignored-before"
+    with pytest.raises(ArchiveIntegrityError, match="schema"):
+        parse_manifest(json.dumps(x).encode())
+
+
+def test_unknown_part_fields_rejected():
+    x = manifest()
+    x["parts"][0]["unexpected"] = "ignored-before"
+    with pytest.raises(ArchiveIntegrityError, match="part schema"):
+        parse_manifest(json.dumps(x).encode())
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"max_parts": 0},
+    {"max_parts": True},
+    {"max_part_bytes": 0},
+    {"max_part_bytes": True},
+])
+def test_invalid_manifest_resource_limits_rejected(kwargs):
+    with pytest.raises(ArchiveIntegrityError):
+        parse_manifest(json.dumps(manifest()).encode(), **kwargs)
