@@ -1090,12 +1090,23 @@ def test_transfer_target_locks_are_exclusive_and_released_after_exit(tmp_path):
     key = ("2026-12-16", "ticks.bin")
     lock_root = tmp_path / "transfer-locks"
 
-    with module._locked_transfer_targets(lock_root, [key]):
+    target = io.BytesIO()
+    with module._locked_transfer_targets(lock_root, [(key[0], key[1], target)]):
         with pytest.raises(BlockingIOError):
-            with module._locked_transfer_targets(lock_root, [key]):
+            with module._locked_transfer_targets(lock_root, [(key[0], key[1], target)]):
                 pass
 
     # The OS lock is released when the owning scope closes its descriptor;
     # the persistent lock file is intentionally reused, never unlinked.
-    with module._locked_transfer_targets(lock_root, [key]):
+    with module._locked_transfer_targets(lock_root, [(key[0], key[1], target)]):
         assert list(lock_root.glob("*.lock"))
+
+    # Independently opened handles for one path resolve to the same inode lock.
+    shared_path = tmp_path / "shared-target.bin"
+    shared_path.write_bytes(b"")
+    with shared_path.open("r+b") as first:
+        with module._locked_transfer_targets(lock_root, [(key[0], key[1], first)]):
+            with shared_path.open("r+b") as second:
+                with pytest.raises(BlockingIOError):
+                    with module._locked_transfer_targets(lock_root, [(key[0], key[1], second)]):
+                        pass
