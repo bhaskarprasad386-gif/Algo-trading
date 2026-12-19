@@ -181,13 +181,19 @@ def fetch_drive_historical_data(
     )
     discovered = tuple(sorted({item.session for item in inventory}))
     if not inventory:
-        empty = PreparationReport((), (), None)
-        return DriveDataFetchResult(
-            instrument, (), empty, "no Drive session folders discovered",
-        )
+        missing = tuple((day, "drive: requested session not discovered") for day in (requested or ()))
+        empty = PreparationReport((), missing, None)
+        message = "requested Drive sessions were not discovered" if requested is not None else "no Drive session folders discovered"
+        return DriveDataFetchResult(instrument, (), empty, message)
 
+    missing = ()
     if requested is not None:
         requested_set = set(requested)
+        discovered_set = set(discovered)
+        missing = tuple(
+            (day, "drive: requested session not discovered")
+            for day in requested if day not in discovered_set
+        )
         inventory = tuple(item for item in inventory if item.session in requested_set)
 
     cache = VerifiedReplayCache(cache_root)
@@ -207,9 +213,14 @@ def fetch_drive_historical_data(
         inventory, resolve=resolve, guard=guard,
         start=start, end=end, stop_on_error=False,
     )
+    if missing:
+        preparation = PreparationReport(
+            preparation.ready, preparation.failed + missing,
+            preparation.latest_verified,
+        )
     error = None
     if not preparation.ready and not preparation.failed:
-        error = "no discovered sessions matched the requested date range"
+        error = "no discovered sessions matched the requested selection"
     elif preparation.failed:
-        error = "one or more sessions could not be fetched and verified"
+        error = "one or more requested sessions could not be fetched and verified"
     return DriveDataFetchResult(instrument, discovered, preparation, error, cache)
