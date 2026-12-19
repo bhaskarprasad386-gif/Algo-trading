@@ -53,6 +53,8 @@ def fetch_historical_sessions(
     """
     if not callable(guard):
         raise TypeError("backup-idle guard required")
+    if not isinstance(instrument, str) or not instrument or len(instrument) > 64 or not all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in instrument) or not instrument[0].isalnum():
+        raise ValueError("invalid instrument identifier")
     if isinstance(sessions, (str, bytes)):
         raise ValueError("sessions must be a date sequence")
     requested = tuple(sessions)
