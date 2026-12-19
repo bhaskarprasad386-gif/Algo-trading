@@ -331,7 +331,10 @@ receipt = result.execute_transfer_plan(
 ```
 
 Before writing any destination, the executor acquires an exclusive OS
-`flock` for every planned file, in deterministic lock-name order. If any
+`flock` for every planned destination, in deterministic lock-name order.
+File-backed targets are keyed by device/inode, so separate processes opening
+the same file coordinate even when they use different source-file selections;
+in-memory streams fall back to the source session/filename identity. If any
 target is already locked, the call fails before it writes the first byte.
 Locks are kernel-managed and are released when the process exits or crashes.
 Small, empty lock files intentionally remain in the lock directory: removing
