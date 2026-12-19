@@ -7,7 +7,7 @@ The caller decides what analysis/backtest to perform after data is fetched.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import subprocess
 import re
@@ -43,6 +43,7 @@ class DriveDataFetchResult:
     discovered_sessions: tuple[str, ...]
     preparation: PreparationReport
     error: str | None = None
+    _cache: VerifiedReplayCache | None = field(default=None, repr=False, compare=False)
 
     @property
     def complete(self) -> bool:
@@ -58,78 +59,76 @@ class DriveDataFetchResult:
 
     @property
     def files(self) -> tuple[FetchedFile, ...]:
-        """Return a fresh file inventory after rechecking cached bytes.
-
-        Cache files can be changed after the initial fetch. Rechecking here
-        prevents callers from treating a stale manifest or modified part as
-        trustworthy merely because its session was previously fetched.
-        """
-        items = []
-        for session in self.fetched_sessions:
-            if session.path.is_symlink() or not session.path.is_dir():
-                raise ValueError(f"verified session directory is no longer safe: {session.session}")
-
-            manifest_path = session.path / "manifest.json"
-            try:
-                fd = os.open(manifest_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            except OSError as exc:
-                raise ValueError(f"verified session manifest is no longer available: {session.session}") from exc
-            try:
-                before = os.fstat(fd)
-                if not stat.S_ISREG(before.st_mode):
-                    raise ValueError(f"verified session manifest is not a regular file: {session.session}")
-                # parse_manifest caps manifests at 1 MiB. Enforce the same
-                # bound while reading so a replaced/hostile cache file cannot
-                # cause an unbounded allocation before the parser runs.
-                if before.st_size > 1024 * 1024:
-                    raise ValueError(f"verified session manifest is too large: {session.session}")
-                payload = os.read(fd, 1024 * 1024 + 1)
-                after = os.fstat(fd)
-                if (len(payload) != before.st_size or
-                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
-                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-                    raise ValueError(f"verified session manifest changed during read: {session.session}")
-                manifest = parse_manifest(payload)
-            finally:
-                os.close(fd)
-
-            if manifest.session != session.session:
-                raise ValueError(f"session manifest changed after fetch: {session.session}")
-
-            # A valid checksum for listed parts is not enough if unlisted files
-            # can silently enter the hand-off directory. Require an exact,
-            # flat inventory: manifest.json plus its declared regular files.
-            expected = {"manifest.json", *(part.name for part in manifest.parts)}
-            try:
-                entries = list(os.scandir(session.path))
-            except OSError as exc:
-                raise ValueError(f"cannot inspect verified session directory: {session.session}") from exc
-            actual = {entry.name for entry in entries}
-            if actual != expected:
-                unexpected = sorted(actual - expected)
-                missing = sorted(expected - actual)
-                raise ValueError(
-                    f"session directory inventory mismatch for {session.session}: "
-                    f"unexpected={unexpected}, missing={missing}"
-                )
-            for entry in entries:
+        """Return an inventory verified while holding the cache publication lock."""
+        if self._cache is None:
+            raise ValueError("cache lock is unavailable for file inventory verification")
+        with self._cache.locked():
+            items = []
+            for session in self.fetched_sessions:
+                if session.path.is_symlink() or not session.path.is_dir():
+                    raise ValueError(f"verified session directory is no longer safe: {session.session}")
+    
+                manifest_path = session.path / "manifest.json"
                 try:
-                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                        raise ValueError(
-                            f"session entry is not a regular file: {session.session}/{entry.name}"
-                        )
+                    fd = os.open(manifest_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                 except OSError as exc:
+                    raise ValueError(f"verified session manifest is no longer available: {session.session}") from exc
+                try:
+                    before = os.fstat(fd)
+                    if not stat.S_ISREG(before.st_mode):
+                        raise ValueError(f"verified session manifest is not a regular file: {session.session}")
+                    # parse_manifest caps manifests at 1 MiB. Enforce the same
+                    # bound while reading so a replaced/hostile cache file cannot
+                    # cause an unbounded allocation before the parser runs.
+                    if before.st_size > 1024 * 1024:
+                        raise ValueError(f"verified session manifest is too large: {session.session}")
+                    payload = os.read(fd, 1024 * 1024 + 1)
+                    after = os.fstat(fd)
+                    if (len(payload) != before.st_size or
+                        (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                        (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                        raise ValueError(f"verified session manifest changed during read: {session.session}")
+                    manifest = parse_manifest(payload)
+                finally:
+                    os.close(fd)
+    
+                if manifest.session != session.session:
+                    raise ValueError(f"session manifest changed after fetch: {session.session}")
+    
+                # A valid checksum for listed parts is not enough if unlisted files
+                # can silently enter the hand-off directory. Require an exact,
+                # flat inventory: manifest.json plus its declared regular files.
+                expected = {"manifest.json", *(part.name for part in manifest.parts)}
+                try:
+                    entries = list(os.scandir(session.path))
+                except OSError as exc:
+                    raise ValueError(f"cannot inspect verified session directory: {session.session}") from exc
+                actual = {entry.name for entry in entries}
+                if actual != expected:
+                    unexpected = sorted(actual - expected)
+                    missing = sorted(expected - actual)
                     raise ValueError(
-                        f"cannot safely inspect session entry: {session.session}/{entry.name}"
-                    ) from exc
-
-            verify_parts(session.path, manifest)
-            for part in manifest.parts:
-                items.append(FetchedFile(
-                    session=session.session, name=part.name, bytes=part.bytes,
-                    sha256=part.sha256, local_path=session.path / part.name,
-                ))
-        return tuple(items)
+                        f"session directory inventory mismatch for {session.session}: "
+                        f"unexpected={unexpected}, missing={missing}"
+                    )
+                for entry in entries:
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            raise ValueError(
+                                f"session entry is not a regular file: {session.session}/{entry.name}"
+                            )
+                    except OSError as exc:
+                        raise ValueError(
+                            f"cannot safely inspect session entry: {session.session}/{entry.name}"
+                        ) from exc
+    
+                verify_parts(session.path, manifest)
+                for part in manifest.parts:
+                    items.append(FetchedFile(
+                        session=session.session, name=part.name, bytes=part.bytes,
+                        sha256=part.sha256, local_path=session.path / part.name,
+                    ))
+            return tuple(items)
 
 
 def fetch_drive_historical_data(
@@ -188,4 +187,4 @@ def fetch_drive_historical_data(
         error = "no discovered sessions matched the requested date range"
     elif preparation.failed:
         error = "one or more sessions could not be fetched and verified"
-    return DriveDataFetchResult(instrument, discovered, preparation, error)
+    return DriveDataFetchResult(instrument, discovered, preparation, error, cache)
