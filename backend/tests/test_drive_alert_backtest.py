@@ -217,3 +217,24 @@ def test_fetch_only_rejects_ambiguous_or_invalid_session_selection(monkeypatch, 
         module.fetch_drive_historical_data(**common, sessions=["2026-12-16", "2026-12-16"])
     with pytest.raises(ValueError):
         module.fetch_drive_historical_data(**common, sessions=["2026-02-30"])
+
+
+
+def test_fetch_only_reports_requested_dates_missing_from_drive(monkeypatch, tmp_path):
+    present = "2026-12-15"
+    requested_missing = "2026-12-18"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(present, "drive", False, False),
+    ))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((), (), None),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+        sessions=[present, requested_missing],
+    )
+    assert not result.complete
+    assert result.failed_sessions == (
+        (requested_missing, "drive: requested session not discovered"),
+    )
