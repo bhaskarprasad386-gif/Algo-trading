@@ -111,7 +111,13 @@ operator instruction, never an assumed predefined filter.
    Exposes `result.to_receipt()`, a JSON-serializable versioned hand-off
    object containing completion status, discovered/fetched/failed sessions,
    per-session local paths and sizes, and each file's name, size, SHA-256 and
-   local path. Receipt creation calls the same locked, fresh file verification
+   local path. The receipt also includes a sorted `session_progress` ledger
+   with one status per relevant date: `verified`, `failed`, `pending`, or
+   `unavailable`. Failed dates discovered on Drive are marked retryable;
+   not-yet-attempted dates remain pending; requested dates absent from Drive
+   are unavailable and not retryable. This lets an operator persist progress
+   after each batch and resume only the dates that still need fetching.
+   Receipt creation calls the same locked, fresh file verification
    as `result.files`; it does not serialize strategy or backtest results.
    It also provides `retryable_sessions`: only failed dates that were
    actually discovered on Drive. Pass this list to a later call's `sessions=`
