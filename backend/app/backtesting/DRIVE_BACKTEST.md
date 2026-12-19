@@ -37,10 +37,19 @@ for session in result.fetched_sessions:
     print(session.session, session.path, session.part_count, session.total_bytes)
 ```
 
-The instrument is an operator-supplied identifier, not a hard-coded scanner or\nstrategy choice. Safe identifiers may contain letters, digits, dot, underscore,\nor hyphen; path separators and other unsafe characters are rejected.\n\n## What this layer does
+The instrument argument is currently only a cache namespace (for example,
+`FINNIFTY-2026-01-05`). The present Drive archive layout is date-folder based:
+the fetcher downloads every part listed in that session's `manifest.json`.
+It does not inspect or filter instrument records inside those files. Therefore,
+changing `instrument` does not make the remote fetch instrument-specific; it
+creates a separate local cache entry for the same session. Instrument-level
+selection must follow the actual downloaded file schema and an explicit
+operator instruction, never an assumed predefined filter.
+
+## What this layer does
 
 1. Discovers available date folders on the configured read-only Drive remote.
-2. Selects the requested instrument and inclusive date range.
+2. Selects discovered date folders in the requested inclusive date range; the instrument value only namespaces local cache entries.
 3. Downloads each selected session into an isolated staging/cache area.
 4. Verifies manifest, file sizes and SHA-256 digests before publishing cache
    entries.
