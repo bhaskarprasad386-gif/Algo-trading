@@ -322,6 +322,84 @@ class DriveDataFetchResult:
             raise ValueError("transfer plan total_bytes does not match selected files")
         return tuple(resolved)
 
+    def execute_transfer_plan(
+        self,
+        *,
+        plan: object,
+        destinations: dict[tuple[str, str], object],
+        chunk_bytes: int = 1024 * 1024,
+    ) -> dict[str, object]:
+        """Execute an operator-selected transfer plan in its declared order.
+
+        Every destination is supplied by the caller and keyed by the exact
+        (session, filename) pair. Transfers are sequential and resumable; the
+        first failure stops execution and leaves later files explicitly pending.
+        No file is selected, decoded, filtered, or interpreted by this method.
+        The returned receipt is JSON-serializable and contains no destination
+        paths. The caller owns durable receipt storage and atomic publication.
+        """
+        if type(chunk_bytes) is not int or chunk_bytes < 1:
+            raise ValueError("chunk_bytes must be a positive integer")
+        resolved = self.validate_transfer_plan(plan)
+        if not isinstance(destinations, dict):
+            raise TypeError("destinations must map (session, filename) pairs to binary targets")
+        planned_keys = [(item.session, item.name) for item in resolved]
+        supplied_keys = set(destinations)
+        if supplied_keys != set(planned_keys):
+            missing = [key for key in planned_keys if key not in supplied_keys]
+            extra = [key for key in supplied_keys if key not in set(planned_keys)]
+            raise ValueError(f"destination mapping mismatch: missing={missing}, extra={extra}")
+        for key in planned_keys:
+            target = destinations[key]
+            if not all(callable(getattr(target, attr, None))
+                       for attr in ("read", "write", "seek", "tell", "flush")):
+                raise TypeError(f"destination for {key[0]}/{key[1]} must be seekable binary read/write")
+
+        entries: list[dict[str, object]] = []
+        stopped = False
+        for index, item in enumerate(resolved):
+            key = (item.session, item.name)
+            if stopped:
+                entries.append({
+                    "session": item.session, "name": item.name,
+                    "bytes": item.bytes, "sha256": item.sha256,
+                    "status": "pending", "bytes_present": None, "error": None,
+                })
+                continue
+            target = destinations[key]
+            try:
+                copied = self.resume_stream_file_to(
+                    session=item.session, name=item.name, destination=target,
+                    max_bytes=int(plan["max_file_bytes"]), chunk_bytes=chunk_bytes,
+                )
+                entries.append({
+                    "session": item.session, "name": item.name,
+                    "bytes": item.bytes, "sha256": item.sha256,
+                    "status": "verified", "bytes_present": copied, "error": None,
+                })
+            except Exception as exc:
+                try:
+                    present = target.seek(0, os.SEEK_END)
+                    present = target.tell()
+                except Exception:
+                    present = None
+                entries.append({
+                    "session": item.session, "name": item.name,
+                    "bytes": item.bytes, "sha256": item.sha256,
+                    "status": "failed", "bytes_present": present,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+                stopped = True
+
+        complete = all(entry["status"] == "verified" for entry in entries)
+        return {
+            "schema_version": 1,
+            "kind": "drive_transfer_execution_receipt",
+            "complete": complete,
+            "plan_sha256": plan["plan_sha256"],
+            "files": entries,
+        }
+
     def stream_file_to(
         self,
         *,
