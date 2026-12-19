@@ -17,7 +17,12 @@ import stat
 import tempfile
 from typing import Callable, Iterator
 
-from .archive_integrity import (ArchiveIntegrityError, _open_directory_no_follow,\n                                parse_manifest, verify_parts_fd)
+from .archive_integrity import (
+    ArchiveIntegrityError,
+    _open_directory_no_follow,
+    parse_manifest,
+    verify_parts_fd,
+)
 
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
