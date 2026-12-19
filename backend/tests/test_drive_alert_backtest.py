@@ -53,7 +53,7 @@ def test_fetch_only_reports_gaps_without_running_replay(monkeypatch, tmp_path):
     assert result.failed_sessions == ((day2, "drive: ArchiveIntegrityError"),)
 
 
-def test_fetch_only_rejects_unsupported_instrument_before_drive_access(monkeypatch, tmp_path):
+def test_fetch_only_rejects_unsafe_instrument_before_drive_access(monkeypatch, tmp_path):
     def forbidden(**kwargs):
         raise AssertionError("Drive discovery must not run")
 
@@ -61,5 +61,23 @@ def test_fetch_only_rejects_unsupported_instrument_before_drive_access(monkeypat
     with pytest.raises(ValueError, match="instrument"):
         module.fetch_drive_historical_data(
             cache_root=tmp_path / "cache", guard=lambda: True,
-            instrument="SENSEX",
+            instrument="../SENSEX",
         )
+
+
+def test_fetch_only_accepts_operator_selected_instrument(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, 128)
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+        instrument="FINNIFTY", start=day, end=day,
+    )
+    assert result.complete
+    assert result.instrument == "FINNIFTY"
