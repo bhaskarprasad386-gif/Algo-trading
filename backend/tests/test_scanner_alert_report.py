@@ -1,0 +1,87 @@
+import pytest
+
+from app.backtesting.routed_timeline_execution import TimelineExecution
+from app.backtesting.scanner_alert_report import build_native_alert_report
+from app.backtesting.verified_replay_router import (
+    EARLY_IMPULSE_JOURNAL,
+    POSITIONING_JOURNAL,
+    VPTX_MAILBOX,
+)
+
+
+def result(session, source, scanner, **fields):
+    return {
+        "replay_route": {
+            "session": session,
+            "source_kind": source,
+            "scanner": scanner,
+            "parts": ["archive.part"],
+        },
+        **fields,
+    }
+
+
+def execution(*results):
+    return TimelineExecution(True, tuple(results), len(results), None)
+
+
+def test_vptx_counts_visible_notification_transitions_and_gaps():
+    report = build_native_alert_report(execution(result(
+        "2026-12-16", VPTX_MAILBOX, "vptx-reversal",
+        transitions=[
+            {"direction": "BUY", "status": "ARMED", "count": 2},
+            {"direction": "SELL", "status": "TRIGGERED", "count": 1},
+        ],
+        notification_ring_gaps=1,
+    )))
+    metrics = report["sessions"][0]["metrics"]
+    assert metrics["notification_transitions"] == 3
+    assert metrics["by_direction"] == {"BUY": 2, "SELL": 1}
+    assert metrics["notification_ring_gaps"] == 1
+    assert metrics["count_complete"] is False
+
+
+def test_positioning_counts_confirmed_alerts_not_actionable_observations():
+    report = build_native_alert_report(execution(result(
+        "2026-12-16", POSITIONING_JOURNAL, "positioning",
+        confirmed_entries=4,
+        notification_faults=0,
+        entry_diagnostics=[{"underlying": "NIFTY", "bullish": 99}],
+    )))
+    assert report["scanner_totals"]["positioning"]["confirmed_entry_alerts"] == 4
+    assert "entry_diagnostics" not in report["scanner_totals"]["positioning"]
+
+
+def test_early_impulse_keeps_signal_and_warning_counts_separate():
+    report = build_native_alert_report(execution(result(
+        "2026-12-16", EARLY_IMPULSE_JOURNAL, "early-impulse",
+        counts={"admitted_signals": 5},
+        warning_replay={"admitted": 2},
+    )))
+    metrics = report["sessions"][0]["metrics"]
+    assert metrics["admitted_signal_alerts"] == 5
+    assert metrics["admitted_warning_alerts"] == 2
+
+
+def test_incomplete_execution_cannot_publish_report():
+    partial = TimelineExecution(False, (), 1, "archive failure")
+    with pytest.raises(ValueError, match="incomplete"):
+        build_native_alert_report(partial)
+
+
+def test_duplicate_session_or_mismatched_route_is_rejected():
+    one = result("2026-12-16", POSITIONING_JOURNAL, "positioning",
+                 confirmed_entries=1)
+    with pytest.raises(ValueError, match="duplicate"):
+        build_native_alert_report(execution(one, one))
+    wrong = result("2026-12-16", VPTX_MAILBOX, "positioning",
+                   transitions=[], notification_ring_gaps=0)
+    with pytest.raises(ValueError, match="provenance"):
+        build_native_alert_report(execution(wrong))
+
+
+def test_negative_or_boolean_counts_are_rejected():
+    bad = result("2026-12-16", POSITIONING_JOURNAL, "positioning",
+                 confirmed_entries=True)
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        build_native_alert_report(execution(bad))
