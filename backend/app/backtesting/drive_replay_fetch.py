@@ -10,6 +10,7 @@ import stat
 from pathlib import Path
 import re
 import subprocess
+import shutil
 from typing import Callable
 
 from .archive_integrity import ArchiveIntegrityError, parse_manifest
@@ -35,9 +36,12 @@ class DriveReplayFetcher:
         self.remote, self.archive = remote, archive
         self.timeout_seconds, self.runner = timeout_seconds, runner
 
-    def __call__(self, session: str, stage: Path, *, guard: Callable[[], bool] | None = None) -> None:
+    def __call__(self, session: str, stage: Path, *, guard: Callable[[], bool] | None = None,
+                 min_free_bytes: int = 0) -> None:
         if not _SESSION.fullmatch(session):
             raise ValueError("invalid session")
+        if type(min_free_bytes) is not int or min_free_bytes < 0:
+            raise ValueError("min_free_bytes must be a non-negative integer")
         # Date validity and archive limits are checked by parse_manifest.
         stage = Path(stage)
         if stage.is_symlink() or not stage.is_dir():
@@ -68,6 +72,12 @@ class DriveReplayFetcher:
             os.close(fd)
         if manifest.session != session:
             raise ArchiveIntegrityError("remote session mismatch")
+        # Reserve enough space for every declared part before starting any part download.
+        # The cache performs a second reserve check before atomic publication.
+        free_bytes = shutil.disk_usage(stage).free
+        if free_bytes < manifest.total_bytes + min_free_bytes:
+            from .verified_replay_cache import CacheDeferred
+            raise CacheDeferred("insufficient free space for declared Drive session")
         for part in manifest.parts:
             self._copy(f"{origin}/{part.name}", stage / part.name, guard=guard)
         # The cache orchestrator independently verifies every SHA256 and size
@@ -109,5 +119,10 @@ def resolve_drive_session(cache, *, session: str, instrument: str,
     if not callable(guard):
         raise ValueError("backup-idle guard is mandatory")
     fetcher = fetcher or DriveReplayFetcher()
-    return cache.resolve(f"{instrument}-{session}", session,
-                         lambda stage: fetcher(session, stage, guard=guard), guard=guard)
+    return cache.resolve(
+        f"{instrument}-{session}", session,
+        lambda stage: fetcher(
+            session, stage, guard=guard, min_free_bytes=cache.min_free_bytes
+        ),
+        guard=guard,
+    )
