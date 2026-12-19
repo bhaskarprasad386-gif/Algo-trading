@@ -75,15 +75,21 @@ class DriveDataFetchResult:
             except OSError as exc:
                 raise ValueError(f"verified session manifest is no longer available: {session.session}") from exc
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode):
                     raise ValueError(f"verified session manifest is not a regular file: {session.session}")
-                chunks = []
-                while True:
-                    block = os.read(fd, 1024 * 1024)
-                    if not block:
-                        break
-                    chunks.append(block)
-                manifest = parse_manifest(b"".join(chunks))
+                # parse_manifest caps manifests at 1 MiB. Enforce the same
+                # bound while reading so a replaced/hostile cache file cannot
+                # cause an unbounded allocation before the parser runs.
+                if before.st_size > 1024 * 1024:
+                    raise ValueError(f"verified session manifest is too large: {session.session}")
+                payload = os.read(fd, 1024 * 1024 + 1)
+                after = os.fstat(fd)
+                if (len(payload) != before.st_size or
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                    raise ValueError(f"verified session manifest changed during read: {session.session}")
+                manifest = parse_manifest(payload)
             finally:
                 os.close(fd)
 
