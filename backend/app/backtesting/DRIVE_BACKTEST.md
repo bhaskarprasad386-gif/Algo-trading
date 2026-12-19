@@ -556,3 +556,8 @@ validated = result.validate_fetch_receipt(saved)
 ```
 
 This binds the receipt to the current result's exact instrument cache namespace, session ledger, file paths, sizes, and SHA-256 fingerprints. It rejects edited receipts even when an editor recomputes the unkeyed digest, because the rebuilt live receipt must also match. The digest is not a signature or authentication mechanism; this validation requires the original fetch result/cache context and does not parse data or run a backtest.
+
+
+## Atomically persisting a fetch receipt
+
+Use `write_fetch_receipt(path)` to write the freshly verified JSON hand-off receipt to an operator-selected existing directory. It stages and fsyncs the file before atomic publication, refuses to overwrite by default, and accepts `replace=True` only when the operator explicitly requests replacement. Symlinked path components are rejected. The receipt remains integrity metadata; it does not interpret archive contents or run a backtest.
