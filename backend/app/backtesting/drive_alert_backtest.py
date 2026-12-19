@@ -106,20 +106,6 @@ def run_drive_alert_backtest(
             "Drive preparation incomplete; inspect per-session failures",
         )
 
-    segments = dict(early_impulse_segments or {})
-    if source_kind == EARLY_IMPULSE_JOURNAL:
-        from .early_impulse_recorded_bridge import EarlyImpulseSegment
-        if set(segments) != {item.session for item in prepared.ready}:
-            raise ValueError("Early Impulse segment required for every selected session")
-        if any(
-            not isinstance(segment, EarlyImpulseSegment)
-            or segment.underlying != instrument
-            for segment in segments.values()
-        ):
-            raise ValueError("Early Impulse segment underlying must match instrument")
-    elif segments:
-        raise ValueError("Early Impulse segments apply only to Early Impulse archives")
-
     source_kinds = {item.session: source_kind for item in prepared.ready}
     timeline = preflight_routed_timeline(
         prepared, source_kinds=source_kinds, guard=guard,
@@ -156,6 +142,7 @@ class NativeDriveBacktestResult:
     def complete(self) -> bool:
         return (
             self.execution is not None
+            and getattr(self.execution, "complete", False) is True
             and self.report is not None
             and self.error is None
         )
@@ -234,6 +221,20 @@ def run_drive_native_alert_backtest(
         return NativeDriveBacktestResult(
             discovered, prepared, None, None, None,
             "Drive preparation incomplete; inspect per-session failures")
+
+    segments = dict(early_impulse_segments or {})
+    if source_kind == EARLY_IMPULSE_JOURNAL:
+        from .early_impulse_recorded_bridge import EarlyImpulseSegment
+        if set(segments) != {item.session for item in prepared.ready}:
+            raise ValueError("Early Impulse segment required for every selected session")
+        if any(
+            not isinstance(segment, EarlyImpulseSegment)
+            or segment.underlying != instrument
+            for segment in segments.values()
+        ):
+            raise ValueError("Early Impulse segment underlying must match instrument")
+    elif segments:
+        raise ValueError("Early Impulse segments apply only to Early Impulse archives")
 
     source_kinds = {item.session: source_kind for item in prepared.ready}
     timeline = preflight_routed_timeline(
