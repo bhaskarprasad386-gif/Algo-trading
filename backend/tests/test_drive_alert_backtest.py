@@ -889,6 +889,7 @@ def test_execute_transfer_plan_streams_in_plan_order_and_returns_receipt(monkeyp
     destinations = {key: io.BytesIO() for key in selections}
     receipt = result.execute_transfer_plan(
         plan=plan, destinations=destinations, chunk_bytes=2,
+        lock_root=tmp_path / "transfer-locks",
     )
 
     assert receipt["complete"] is True
@@ -942,6 +943,7 @@ def test_execute_transfer_plan_stops_on_failure_and_marks_remaining_pending(monk
     }
     receipt = result.execute_transfer_plan(
         plan=plan, destinations=destinations, chunk_bytes=2,
+        lock_root=tmp_path / "transfer-locks",
     )
 
     assert receipt["complete"] is False
@@ -1020,6 +1022,7 @@ def test_saved_execution_receipt_validates_and_resumes_partial_transfer(monkeypa
     interrupted = InterruptAfterPrefix()
     failed = result.execute_transfer_plan(
         plan=plan, destinations={key: interrupted}, chunk_bytes=3,
+        lock_root=tmp_path / "transfer-locks",
     )
     assert failed["complete"] is False
     assert failed["files"][0]["status"] == "failed"
@@ -1031,6 +1034,7 @@ def test_saved_execution_receipt_validates_and_resumes_partial_transfer(monkeypa
     resumed_target = io.BytesIO(interrupted.getvalue())
     resumed = result.execute_transfer_plan(
         plan=plan, destinations={key: resumed_target}, chunk_bytes=2,
+        lock_root=tmp_path / "transfer-locks",
         prior_receipt=failed,
     )
     assert resumed["complete"] is True
@@ -1066,6 +1070,7 @@ def test_execution_receipt_rejects_tampering_and_wrong_plan(monkeypatch, tmp_pat
     )
     receipt = result.execute_transfer_plan(
         plan=plan, destinations={key: io.BytesIO()}, chunk_bytes=4,
+        lock_root=tmp_path / "transfer-locks",
     )
 
     edited = json.loads(json.dumps(receipt))
