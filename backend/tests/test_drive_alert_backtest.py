@@ -1901,3 +1901,45 @@ def test_write_fetch_receipt_rejects_symlinked_path_and_invalid_replace(monkeypa
     link.symlink_to(actual, target_is_directory=True)
     with pytest.raises(ValueError, match="symlink component"):
         result.write_fetch_receipt(link / "receipt.json")
+
+
+
+def test_load_fetch_receipt_bounded_duplicate_safe_and_live_bound(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"load-receipt-payload"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "data.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "data.bin").write_bytes(payload)
+
+    target = tmp_path / "receipt.json"
+    result.write_fetch_receipt(target)
+    assert result.load_fetch_receipt(target) == result.to_receipt()
+    with pytest.raises(ValueError, match="max_bytes"):
+        result.load_fetch_receipt(target, max_bytes=8)
+
+    target.write_text('{"a":1,"a":2}')
+    with pytest.raises(ValueError, match="duplicate JSON keys"):
+        result.load_fetch_receipt(target)
+
+    actual = tmp_path / "actual.json"
+    result.write_fetch_receipt(actual)
+    link = tmp_path / "receipt-link.json"
+    link.symlink_to(actual)
+    with pytest.raises(ValueError, match="symlink component"):
+        result.load_fetch_receipt(link)
