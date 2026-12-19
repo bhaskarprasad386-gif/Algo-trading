@@ -561,3 +561,8 @@ This binds the receipt to the current result's exact instrument cache namespace,
 ## Atomically persisting a fetch receipt
 
 Use `write_fetch_receipt(path)` to write the freshly verified JSON hand-off receipt to an operator-selected existing directory. It stages and fsyncs the file before atomic publication, refuses to overwrite by default, and accepts `replace=True` only when the operator explicitly requests replacement. Symlinked path components are rejected. The receipt remains integrity metadata; it does not interpret archive contents or run a backtest.
+
+
+## Loading and re-verifying a persisted fetch receipt
+
+Use `load_fetch_receipt(path, max_bytes=...)` to read a saved receipt with a caller-controlled size cap. It rejects symlink paths, non-regular files, oversized or changing files, invalid UTF-8/JSON, and duplicate JSON keys, then validates the receipt against the current fetch result and re-verifies the cached archive files. This is a live-context hand-off check, not a standalone trust signature; it does not parse market data or run a backtest.
