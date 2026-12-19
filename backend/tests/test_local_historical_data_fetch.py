@@ -66,3 +66,15 @@ def test_local_fetch_midrun_guard_never_publishes_unverified_day(tmp_path):
     assert result.deferred
     assert result.verified_sessions == ()
     assert result.files == ()
+
+def test_local_fetch_defers_if_backup_starts_during_hashing(tmp_path):
+    make_archive(tmp_path, payload=b"x" * (2 * 1024 * 1024))
+    # initial guard, per-session guard, then first chunk guard;
+    # subsequent chunk guard detects a newly active backup.
+    checks = iter((True, True, True, False))
+    result = fetch_local_historical_data(
+        archive_root=tmp_path, guard=lambda: next(checks),
+    )
+    assert result.deferred
+    assert result.verified_sessions == ()
+    assert result.files == ()
