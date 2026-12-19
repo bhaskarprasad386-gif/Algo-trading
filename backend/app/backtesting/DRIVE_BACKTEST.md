@@ -382,3 +382,44 @@ cooperating publishers must share the same lock root.
 
 This is a byte-integrity hand-off only. The method does not inspect file
 formats, infer columns, choose data, or execute any scanner/backtest logic.
+
+
+
+## Durable publication reconciliation and restart audit
+
+After a transfer or atomic publication, persist the returned reconciliation
+receipt with the operator's own workflow state. On restart, pass the saved
+receipt as `prior_receipt`; it is schema- and plan-validated, but every
+destination is still opened and hashed again. A prior `verified` status is
+never accepted as proof that the file remains intact.
+
+```python
+audit = result.reconcile_published_files(
+    plan=plan,
+    destinations={
+        ("2026-12-16", "ticks-part-0001.parquet"): "/data/backtests/day1.parquet",
+        ("2026-12-17", "ticks-part-0002.parquet"): "/data/backtests/day2.parquet",
+    },
+    lock_root="/var/lock/algo-drive-transfers",
+    chunk_bytes=4 * 1024 * 1024,
+    prior_receipt=saved_publication_receipt,  # omit on first audit
+)
+# Persist audit as JSON. It contains verified/missing/mismatch per-file states.
+```
+
+Use `validate_publication_reconciliation_receipt(plan=..., receipt=...)`
+when only validating the saved receipt's schema, plan binding, ordered file
+fingerprints, destination paths, state fields, and completion flag. This is
+structural consistency validation, not authentication and not a live disk
+check; call `reconcile_published_files` for a fresh audit.
+
+Each planned item must have a distinct, explicit destination path. The audit
+rejects symlinks in any existing path component, opens only regular files,
+checks exact size and SHA-256 in bounded chunks, and detects metadata changes
+during the read. It is read-only: missing or mismatched files are reported,
+never silently repaired, replaced, or removed. All cooperating processes
+must use the same POSIX lock root. The receipt digest/plan digest are not
+cryptographic signatures; protect persisted workflow state separately.
+
+No file contents are parsed and no scanner, strategy, alert rule, or
+backtesting instruction is selected or executed.
