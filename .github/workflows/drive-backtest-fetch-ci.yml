@@ -24,7 +24,7 @@ jobs:
       run:
         working-directory: backend
     env:
-      PYTHONPATH: backend
+      PYTHONPATH: .
       SECRET_KEY: ci-test-secret-key-not-for-production
       DATABASE_URL: "sqlite:///:memory:"
       LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
