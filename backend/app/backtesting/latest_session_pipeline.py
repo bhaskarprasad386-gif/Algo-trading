@@ -72,8 +72,10 @@ def replay_finalized_sessions(
             expected = tuple(scanners)
             if not expected:
                 raise ValueError("scanner selection cannot be empty")
+        # Strict mode checks the actual adapter protocol before archive I/O,
+        # not merely whether a factory name was registered.
         coverage = audit_offline_scanner_coverage(
-            registry, required_scanners=expected, instantiate=False)
+            registry, required_scanners=expected, instantiate=True)
         if not coverage.ready:
             return ContinuousReplayResult(
                 False, None, (), "missing offline scanner adapters: " +
