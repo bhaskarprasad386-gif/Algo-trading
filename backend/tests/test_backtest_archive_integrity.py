@@ -1,6 +1,7 @@
 """Regression tests for fail-closed replay archive integrity."""
 import hashlib
 import json
+import os
 
 import pytest
 
@@ -69,3 +70,12 @@ def test_bool_size_rejected():
     x["parts"][0]["bytes"] = True
     with pytest.raises(ArchiveIntegrityError):
         parse_manifest(json.dumps(x).encode())
+
+
+
+def test_fifo_part_rejected_without_blocking(tmp_path):
+    fifo = tmp_path / "000001.gz"
+    os.mkfifo(fifo)
+    m = parse_manifest(json.dumps(manifest()).encode())
+    with pytest.raises(ArchiveIntegrityError, match="cannot safely open"):
+        verify_parts(tmp_path, m)
