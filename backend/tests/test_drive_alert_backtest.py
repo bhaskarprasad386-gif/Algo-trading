@@ -1829,3 +1829,75 @@ def test_persisted_fetch_receipt_digest_and_live_result_binding(monkeypatch, tmp
     (ready.path / "data.bin").write_bytes(b"changed-payload")
     with pytest.raises(ValueError, match="size|checksum"):
         result.validate_fetch_receipt(receipt)
+
+
+
+def test_write_fetch_receipt_is_atomic_no_clobber_and_validated(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"persisted-receipt-payload"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "data.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "data.bin").write_bytes(payload)
+
+    target = tmp_path / "handoff" / "fetch-receipt.json"
+    target.parent.mkdir()
+    written = result.write_fetch_receipt(target)
+    saved = json.loads(target.read_text())
+    assert saved == written
+    assert result.validate_fetch_receipt(saved) == saved
+    with pytest.raises(FileExistsError):
+        result.write_fetch_receipt(target)
+
+    changed = dict(saved)
+    changed["complete"] = False
+    with pytest.raises(ValueError, match="does not match current"):
+        result.validate_fetch_receipt({
+            **changed,
+            "receipt_sha256": hashlib.sha256(
+                json.dumps(
+                    {key: value for key, value in changed.items()
+                     if key != "receipt_sha256"},
+                    sort_keys=True, separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest(),
+        })
+
+    replacement = result.write_fetch_receipt(target, replace=True)
+    assert json.loads(target.read_text()) == replacement
+
+
+def test_write_fetch_receipt_rejects_symlinked_path_and_invalid_replace(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: ())
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((), (), None),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    with pytest.raises(TypeError, match="replace"):
+        result.write_fetch_receipt(tmp_path / "receipt.json", replace=1)
+
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    link = tmp_path / "linked"
+    link.symlink_to(actual, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink component"):
+        result.write_fetch_receipt(link / "receipt.json")
