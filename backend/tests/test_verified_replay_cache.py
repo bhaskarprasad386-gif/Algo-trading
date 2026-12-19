@@ -1,5 +1,6 @@
 """Replay cache must never publish corrupt, incomplete or interrupted data."""
 import hashlib
+import io
 import json
 
 import pytest
@@ -198,3 +199,50 @@ def test_open_verified_session_rejects_unlisted_file(tmp_path):
     with cache.open_verified_session("listed-only", "2026-12-16") as verified:
         with pytest.raises(ArchiveIntegrityError, match="not listed"):
             verified.read_part("../outside", max_bytes=100)
+
+
+def test_pinned_streaming_uses_bounded_chunks_and_keeps_directory_binding(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    payload = b"0123456789abcdef"
+
+    def fetch(stage):
+        (stage / "ticks.bin").write_bytes(payload)
+        (stage / "manifest.json").write_text(json.dumps({
+            "version": 1, "session": "2026-12-16", "parts": [{
+                "name": "ticks.bin", "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }],
+        }))
+
+    cache.resolve("stream-pinned", "2026-12-16", fetch)
+    destination = io.BytesIO()
+    with cache.open_verified_session("stream-pinned", "2026-12-16") as verified:
+        assert verified.stream_part_to(
+            "ticks.bin", destination=destination, max_bytes=32, chunk_bytes=3
+        ) == len(payload)
+        with pytest.raises(CacheBusy):
+            cache.resolve("unrelated", "2026-12-16", fetch)
+    assert destination.getvalue() == payload
+
+
+def test_pinned_resume_rejects_prefix_mismatch_without_overwriting_prefix(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    payload = b"0123456789abcdef"
+
+    def fetch(stage):
+        (stage / "ticks.bin").write_bytes(payload)
+        (stage / "manifest.json").write_text(json.dumps({
+            "version": 1, "session": "2026-12-16", "parts": [{
+                "name": "ticks.bin", "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }],
+        }))
+
+    cache.resolve("resume-pinned", "2026-12-16", fetch)
+    destination = io.BytesIO(b"wrong-prefix")
+    with cache.open_verified_session("resume-pinned", "2026-12-16") as verified:
+        with pytest.raises(ValueError, match="does not match"):
+            verified.resume_part_to(
+                "ticks.bin", destination=destination, max_bytes=32, chunk_bytes=2
+            )
+    assert destination.getvalue() == b"wrong-prefix"
