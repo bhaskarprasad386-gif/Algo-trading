@@ -174,6 +174,8 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
             "session": session,
             "scanner": scanner,
             "source_kind": source_kind,
+            "timestamp_detail_available": False,
+            "timestamp_detail_reason": "native replay result exposes session aggregates, not per-alert timestamps",
             "metrics": metrics,
         })
 
@@ -181,6 +183,7 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
     return {
         "replay_execution_complete": True,
         "alert_coverage": "NOT_PROVEN",
+        "timestamp_coverage": "NOT_AVAILABLE_NATIVE_SESSION_AGGREGATES",
         "scope": "historical_scanner_alert_counts_only",
         "scanner_totals": {
             scanner: dict(sorted(values.items()))
@@ -192,6 +195,7 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
             "Metrics retain each native scanner's exact event definition.",
             "Positioning entry diagnostics are observations, not distinct alerts.",
             "VPT-X counts are limited to visible notification transitions; ring gaps or incomplete arrival coverage make them incomplete.",
+            "Native VPT-X, Positioning, and Early Impulse result contracts expose session aggregates rather than per-alert timestamps.",
             "Replay execution completion does not prove complete historical alert-delivery coverage.",
             "No cross-scanner grand total is reported because event definitions differ.",
         ],
