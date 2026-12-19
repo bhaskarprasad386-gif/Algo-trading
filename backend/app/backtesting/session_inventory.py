@@ -22,6 +22,20 @@ class InventoryDiscoveryError(RuntimeError):
     pass
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject ambiguous duplicate keys in the remote inventory response."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise InventoryDiscoveryError("duplicate key in remote inventory")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise InventoryDiscoveryError("non-standard constant in remote inventory")
+
+
 def _session(name: str) -> bool:
     if not isinstance(name, str) or not _SESSION.fullmatch(name):
         return False
@@ -59,11 +73,19 @@ def discover_drive_sessions(*, remote: str = "gdrive",
                            timeout=timeout_seconds)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise InventoryDiscoveryError("remote inventory unavailable") from exc
-    if completed.returncode != 0 or len(completed.stdout) > 4 * 1024 * 1024:
+    stdout = getattr(completed, "stdout", None)
+    if (completed.returncode != 0 or not isinstance(stdout, str)
+            or len(stdout) > 4 * 1024 * 1024):
         raise InventoryDiscoveryError("remote inventory failed or too large")
     try:
-        entries = json.loads(completed.stdout)
-    except (ValueError, TypeError) as exc:
+        entries = json.loads(
+            stdout,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except InventoryDiscoveryError:
+        raise
+    except (ValueError, TypeError, RecursionError) as exc:
         raise InventoryDiscoveryError("malformed remote inventory") from exc
     if not isinstance(entries, list) or len(entries) > 100000:
         raise InventoryDiscoveryError("invalid remote inventory")
@@ -72,6 +94,10 @@ def discover_drive_sessions(*, remote: str = "gdrive",
         if not isinstance(entry, dict):
             raise InventoryDiscoveryError("invalid inventory entry")
         name = entry.get("Name")
-        if entry.get("IsDir") is True and _session(name):
+        if _session(name):
+            if entry.get("IsDir") is not True:
+                raise InventoryDiscoveryError("date-shaped inventory entry is not a directory")
+            if name in names:
+                raise InventoryDiscoveryError("duplicate session in remote inventory")
             names.add(name)
     return tuple(SessionSource(name, "drive", False, False) for name in sorted(names))
