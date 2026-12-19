@@ -2137,3 +2137,24 @@ def test_backup_busy_defers_drive_discovery_without_running_any_fetch(monkeypatc
     assert result.fetched_sessions == ()
     assert result.discovered_sessions == ()
     assert "backup guard deferred" in result.error
+
+
+def test_backup_starting_during_discovery_defers_cache_and_transfer(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    guard_calls = iter((True, False))
+    def guard():
+        return next(guard_calls)
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("cache preparation must not start after backup becomes busy")
+    monkeypatch.setattr(module, "prepare_historical_replay", forbidden)
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=guard,
+        sessions=[day],
+    )
+    assert not result.complete
+    assert result.fetched_sessions == ()
+    assert "backup guard deferred historical data preparation" == result.error
+    assert not (tmp_path / "cache").exists()
