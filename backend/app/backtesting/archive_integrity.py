@@ -111,6 +111,26 @@ def parse_manifest(data: bytes, *, max_parts: int = 4096,
     return VerifiedArchive(session, tuple(result), total)
 
 
+def _open_directory_no_follow(path: str | Path) -> int:
+    """Open a directory by walking each component without following symlinks."""
+    absolute = os.path.abspath(os.fspath(path))
+    parts = [part for part in absolute.split(os.sep) if part]
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        current = os.open(os.sep, flags)
+        for part in parts:
+            next_fd = os.open(part, flags, dir_fd=current)
+            os.close(current)
+            current = next_fd
+        return current
+    except OSError as exc:
+        try:
+            os.close(current)
+        except (OSError, UnboundLocalError):
+            pass
+        raise ArchiveIntegrityError("archive root contains an unsafe directory component") from exc
+
+
 def verify_parts(root: str | Path, manifest: VerifiedArchive,
                  *, chunk_bytes: int = 1024 * 1024) -> None:
     """Stream-verify each regular file; reject symlinks and changed files.
@@ -120,14 +140,18 @@ def verify_parts(root: str | Path, manifest: VerifiedArchive,
     """
     if type(chunk_bytes) is not int or chunk_bytes <= 0:
         raise ValueError("chunk_bytes must be positive")
-    root = Path(root)
-    for part in manifest.parts:
-        path = root / part.name
-        try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        except OSError as exc:
-            raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
-        try:
+    root_fd = _open_directory_no_follow(root)
+    try:
+        for part in manifest.parts:
+            try:
+                fd = os.open(
+                    part.name,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                    dir_fd=root_fd,
+                )
+            except OSError as exc:
+                raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
+            try:
             import stat
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
@@ -148,8 +172,10 @@ def verify_parts(root: str | Path, manifest: VerifiedArchive,
                 raise ArchiveIntegrityError(f"part changed during verification: {part.name}")
             if sha.hexdigest() != part.sha256:
                 raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
-        finally:
-            os.close(fd)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(root_fd)
 
 
 def write_manifest_atomic(path: str | Path, manifest: Mapping[str, object]) -> None:
