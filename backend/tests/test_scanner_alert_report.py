@@ -64,9 +64,11 @@ def test_early_impulse_keeps_signal_and_warning_counts_separate():
         warning_replay={"enabled": True, "admitted": 2},
     )))
     metrics = report["sessions"][0]["metrics"]
-    assert metrics["admitted_signal_alerts"] == 5
-    assert metrics["admitted_warning_alerts"] == 2
+    assert metrics["replay_admitted_signals"] == 5
+    assert metrics["replay_admitted_warnings"] == 2
     assert metrics["warning_measurement_enabled"] is True
+    assert metrics["live_accuracy_verified"] is False
+    assert metrics["count_complete"] is False
 
 
 def test_incomplete_execution_cannot_publish_report():
@@ -146,7 +148,8 @@ def test_early_impulse_reports_when_warning_measurement_is_enabled():
     )))
     metrics = report["sessions"][0]["metrics"]
     assert metrics["warning_measurement_enabled"] is True
-    assert metrics["admitted_warning_alerts"] == 0
+    assert metrics["replay_admitted_warnings"] == 0
+    assert metrics["count_complete"] is False
 
 
 
@@ -158,7 +161,7 @@ def test_early_impulse_disabled_warning_measurement_is_not_misreported():
     )))
     metrics = report["sessions"][0]["metrics"]
     assert metrics["warning_measurement_enabled"] is False
-    assert metrics["admitted_warning_alerts"] == 0
+    assert metrics["replay_admitted_warnings"] == 0
 
 
 
