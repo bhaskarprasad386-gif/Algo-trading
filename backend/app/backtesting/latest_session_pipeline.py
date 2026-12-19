@@ -47,6 +47,9 @@ def replay_finalized_sessions(
     # immutable selection, rather than replaying an exhausted iterator.
     if scanners != "ALL_SCANNERS" and not isinstance(scanners, str):
         scanners = tuple(scanners)
+    # Required scanners may also be supplied as a generator. Reuse the
+    # identical requirement set for early coverage and actual replay.
+    required_scanners = tuple(required_scanners)
     if require_adapter_preflight:
         # Scanner readiness is a precondition, not a post-download discovery.
         # Fail before any archive/cache resolution or Drive fetch is attempted.
