@@ -61,6 +61,8 @@ class DriveDataFetchResult:
     def files(self) -> tuple[FetchedFile, ...]:
         """Return an inventory verified while holding the cache publication lock."""
         if self._cache is None:
+            if not self.fetched_sessions:
+                return ()
             raise ValueError("cache lock is unavailable for file inventory verification")
         with self._cache.locked():
             items = []
