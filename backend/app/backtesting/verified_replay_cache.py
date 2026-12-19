@@ -66,7 +66,7 @@ class VerifiedCacheSession:
         if part is None:
             raise ArchiveIntegrityError("file is not listed in verified manifest")
         if part.bytes > max_bytes:
-            raise ArchiveIntegrityError("file exceeds caller byte limit (byte cap)")
+            raise ArchiveIntegrityError("file exceeds caller limit (byte cap)")
         try:
             fd = os.open(
                 part.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
