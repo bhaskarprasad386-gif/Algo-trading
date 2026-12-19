@@ -582,3 +582,13 @@ The caller-supplied part-count and per-part byte limits are themselves checked
 as positive, non-boolean integers before the manifest is accepted. This
 prevents ambiguous metadata from being interpreted differently by separate
 tools in the fetch and hand-off chain.
+
+
+Archive part verification now opens the archive root by walking every
+directory component with directory file descriptors and no-follow semantics.
+Each manifest-listed part is then opened relative to that already-open root
+descriptor, also with no-follow and non-blocking flags. This prevents a
+symlinked archive root or ancestor from redirecting verification to a
+different directory, and avoids re-resolving the root path for every part.
+The archive root must therefore be a real directory on a POSIX-style
+deployment; symlinked roots and ancestors are rejected.
