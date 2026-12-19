@@ -72,7 +72,25 @@ def test_missing_guard_rejected(tmp_path):
                               instrument="NIFTY", guard=None)
 
 
-def test_wrong_instrument_rejected(tmp_path):
+def test_operator_selected_instrument_identifier_is_supported(tmp_path):
+    payload = b"archived ticks"
+    manifest = json.dumps({"version": 1, "session": "2026-12-16", "parts": [
+        {"name": "part.gz", "bytes": len(payload),
+         "sha256": hashlib.sha256(payload).hexdigest()}]}).encode()
+    def runner(cmd, **kwargs):
+        with open(cmd[4], "wb") as output:
+            output.write(manifest if cmd[3].endswith("manifest.json") else payload)
+        return subprocess.CompletedProcess(cmd, 0)
+    entry = resolve_drive_session(
+        VerifiedReplayCache(tmp_path, min_free_bytes=0), session="2026-12-16",
+        instrument="FINNIFTY", guard=lambda: True,
+        fetcher=DriveReplayFetcher(runner=runner),
+    )
+    assert entry.session == "2026-12-16"
+    assert entry.path.name == "FINNIFTY-2026-12-16"
+
+
+def test_unsafe_instrument_identifier_rejected(tmp_path):
     with pytest.raises(ValueError, match="instrument"):
         resolve_drive_session(VerifiedReplayCache(tmp_path), session="2026-12-16",
-                              instrument="FINNIFTY", guard=lambda: True)
+                              instrument="../NIFTY", guard=lambda: True)
