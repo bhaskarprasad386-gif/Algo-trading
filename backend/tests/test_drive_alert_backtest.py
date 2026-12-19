@@ -977,3 +977,104 @@ def test_execute_transfer_plan_requires_exact_destination_mapping(monkeypatch, t
 
     with pytest.raises(ValueError, match="destination mapping mismatch"):
         result.execute_transfer_plan(plan=plan, destinations={})
+
+
+def test_saved_execution_receipt_validates_and_resumes_partial_transfer(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"alpha-payload"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "data.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "data.bin").write_bytes(payload)
+    key = (day, "data.bin")
+    plan = result.create_transfer_plan(
+        selections=[key], max_file_bytes=32, max_total_bytes=32,
+    )
+
+    class InterruptAfterPrefix(io.BytesIO):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def write(self, data):
+            self.calls += 1
+            if self.calls > 1:
+                raise OSError("simulated interruption")
+            return super().write(data)
+
+    interrupted = InterruptAfterPrefix()
+    failed = result.execute_transfer_plan(
+        plan=plan, destinations={key: interrupted}, chunk_bytes=3,
+    )
+    assert failed["complete"] is False
+    assert failed["files"][0]["status"] == "failed"
+    assert failed["files"][0]["bytes_present"] == 3
+    assert result.validate_transfer_execution_receipt(
+        plan=plan, receipt=failed,
+    )[0]["status"] == "failed"
+
+    resumed_target = io.BytesIO(interrupted.getvalue())
+    resumed = result.execute_transfer_plan(
+        plan=plan, destinations={key: resumed_target}, chunk_bytes=2,
+        prior_receipt=failed,
+    )
+    assert resumed["complete"] is True
+    assert resumed["files"][0]["status"] == "verified"
+    assert resumed_target.getvalue() == payload
+
+
+def test_execution_receipt_rejects_tampering_and_wrong_plan(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"receipt-check"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "data.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "data.bin").write_bytes(payload)
+    key = (day, "data.bin")
+    plan = result.create_transfer_plan(
+        selections=[key], max_file_bytes=32, max_total_bytes=32,
+    )
+    receipt = result.execute_transfer_plan(
+        plan=plan, destinations={key: io.BytesIO()}, chunk_bytes=4,
+    )
+
+    edited = json.loads(json.dumps(receipt))
+    edited["files"][0]["bytes_present"] = 1
+    with pytest.raises(ValueError, match="invalid verified"):
+        result.validate_transfer_execution_receipt(plan=plan, receipt=edited)
+
+    other_plan = result.create_transfer_plan(
+        selections=[key], max_file_bytes=64, max_total_bytes=64,
+    )
+    with pytest.raises(ValueError, match="different transfer plan"):
+        result.validate_transfer_execution_receipt(plan=other_plan, receipt=receipt)
