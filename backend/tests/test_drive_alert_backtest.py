@@ -1110,3 +1110,130 @@ def test_transfer_target_locks_are_exclusive_and_released_after_exit(tmp_path):
                 with pytest.raises(BlockingIOError):
                     with module._locked_transfer_targets(lock_root, [(key[0], key[1], second)]):
                         pass
+
+
+
+def test_publish_verified_file_atomically_publishes_only_manifest_match(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"atomic-publish-payload"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "ticks.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "ticks.bin").write_bytes(payload)
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    staged = output_dir / ".ticks.bin.partial"
+    destination = output_dir / "ticks.bin"
+    staged.write_bytes(payload)
+
+    published = result.publish_verified_file(
+        session=day, name="ticks.bin", staged_path=staged,
+        destination_path=destination, lock_root=tmp_path / "publish-locks",
+        max_bytes=64, chunk_bytes=4,
+    )
+    assert published == destination
+    assert destination.read_bytes() == payload
+    assert not staged.exists()
+
+
+def test_publish_verified_file_rejects_bad_stage_and_preserves_existing(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"expected-payload"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "ticks.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "ticks.bin").write_bytes(payload)
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    staged = output_dir / ".ticks.bin.partial"
+    destination = output_dir / "ticks.bin"
+    staged.write_bytes(b"tampered-payload")
+    destination.write_bytes(b"keep-existing")
+
+    with pytest.raises(FileExistsError):
+        result.publish_verified_file(
+            session=day, name="ticks.bin", staged_path=staged,
+            destination_path=destination, lock_root=tmp_path / "publish-locks",
+            max_bytes=64,
+        )
+    assert destination.read_bytes() == b"keep-existing"
+    assert staged.read_bytes() == b"tampered-payload"
+
+    with pytest.raises(ValueError, match="checksum"):
+        result.publish_verified_file(
+            session=day, name="ticks.bin", staged_path=staged,
+            destination_path=destination, lock_root=tmp_path / "publish-locks",
+            max_bytes=64, replace=True,
+        )
+    assert destination.read_bytes() == b"keep-existing"
+
+
+def test_publish_verified_file_explicit_replace_is_atomic_after_verification(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"new-verified-content"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "ticks.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "ticks.bin").write_bytes(payload)
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    staged = output_dir / ".ticks.bin.partial"
+    destination = output_dir / "ticks.bin"
+    staged.write_bytes(payload)
+    destination.write_bytes(b"old-content")
+
+    result.publish_verified_file(
+        session=day, name="ticks.bin", staged_path=staged,
+        destination_path=destination, lock_root=tmp_path / "publish-locks",
+        max_bytes=64, replace=True,
+    )
+    assert destination.read_bytes() == payload
+    assert not staged.exists()
