@@ -38,6 +38,64 @@ class CacheEntry:
     cache_hit: bool
 
 
+class VerifiedCacheSession:
+    """Read-only, descriptor-pinned access to one verified cache session."""
+
+    def __init__(self, root_fd: int, manifest: object):
+        self._root_fd = root_fd
+        self.manifest = manifest
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            os.close(self._root_fd)
+            self._closed = True
+
+    def read_part(self, name: str, *, max_bytes: int) -> bytes:
+        """Read one listed part, enforcing a caller cap and fresh SHA-256 check."""
+        if self._closed:
+            raise ValueError("verified session handle is closed")
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
+        part = next((item for item in self.manifest.parts if item.name == name), None)
+        if part is None:
+            raise ArchiveIntegrityError("file is not listed in verified manifest")
+        if part.bytes > max_bytes:
+            raise ArchiveIntegrityError("file exceeds caller byte limit")
+        try:
+            fd = os.open(
+                part.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=self._root_fd,
+            )
+        except OSError as exc:
+            raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
+                raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
+            payload = bytearray()
+            digest = __import__("hashlib").sha256()
+            while len(payload) < part.bytes:
+                block = os.read(fd, min(1024 * 1024, part.bytes - len(payload)))
+                if not block:
+                    raise ArchiveIntegrityError(f"truncated part: {part.name}")
+                payload.extend(block)
+                digest.update(block)
+            after = os.fstat(fd)
+            identity_before = (before.st_dev, before.st_ino, before.st_size,
+                               before.st_mtime_ns, before.st_ctime_ns)
+            identity_after = (after.st_dev, after.st_ino, after.st_size,
+                              after.st_mtime_ns, after.st_ctime_ns)
+            if identity_before != identity_after:
+                raise ArchiveIntegrityError(f"part changed during hand-off: {part.name}")
+            if digest.hexdigest() != part.sha256:
+                raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
+            return bytes(payload)
+        finally:
+            os.close(fd)
+
+
 class VerifiedReplayCache:
     """Publish a fully verified session via an atomic directory rename.
 
@@ -95,6 +153,50 @@ class VerifiedReplayCache:
         finally:
             os.close(fd)
 
+    def _verify_fd(self, folder: Path, root_fd: int, expected_session: str, *,
+                   cache_hit: bool) -> tuple[CacheEntry, object]:
+        """Verify all cache metadata and parts through a caller-owned directory fd."""
+        root_before = os.fstat(root_fd)
+        if not stat.S_ISDIR(root_before.st_mode):
+            raise ArchiveIntegrityError("cache entry is not a real directory")
+        manifest = parse_manifest(self._read_manifest_at(root_fd))
+        if manifest.session != expected_session:
+            raise ArchiveIntegrityError("wrong session in cache entry")
+        expected = {"manifest.json", *(part.name for part in manifest.parts)}
+        try:
+            actual_names = set(os.listdir(root_fd))
+        except OSError as exc:
+            raise ArchiveIntegrityError("cannot inspect cache entry") from exc
+        if actual_names != expected:
+            unexpected = sorted(actual_names - expected)
+            missing = sorted(expected - actual_names)
+            raise ArchiveIntegrityError(
+                f"cache directory inventory mismatch: unexpected={unexpected}, missing={missing}"
+            )
+        for name in actual_names:
+            try:
+                item_stat = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise ArchiveIntegrityError(f"cannot inspect cache entry: {name}") from exc
+            if not stat.S_ISREG(item_stat.st_mode):
+                raise ArchiveIntegrityError(f"cache entry is not a regular file: {name}")
+        verify_parts_fd(root_fd, manifest, expected_session=expected_session)
+        root_after = os.fstat(root_fd)
+        try:
+            path_after = os.stat(folder, follow_symlinks=False)
+        except OSError as exc:
+            raise ArchiveIntegrityError("cache directory path changed during verification") from exc
+        if (
+            (root_before.st_dev, root_before.st_ino)
+            != (root_after.st_dev, root_after.st_ino)
+            or (root_after.st_dev, root_after.st_ino)
+            != (path_after.st_dev, path_after.st_ino)
+            or not stat.S_ISDIR(path_after.st_mode)
+        ):
+            raise ArchiveIntegrityError("cache directory identity changed during verification")
+        return (CacheEntry(folder, manifest.session, len(manifest.parts),
+                           manifest.total_bytes, cache_hit), manifest)
+
     def _verify(self, folder: Path, expected_session: str, *, cache_hit: bool) -> CacheEntry:
         """Verify manifest, inventory and parts through one directory fd."""
         try:
@@ -102,48 +204,43 @@ class VerifiedReplayCache:
         except (OSError, ArchiveIntegrityError) as exc:
             raise ArchiveIntegrityError("cache entry is not a real directory") from exc
         try:
-            root_before = os.fstat(root_fd)
-            if not stat.S_ISDIR(root_before.st_mode):
-                raise ArchiveIntegrityError("cache entry is not a real directory")
-            manifest = parse_manifest(self._read_manifest_at(root_fd))
-            if manifest.session != expected_session:
-                raise ArchiveIntegrityError("wrong session in cache entry")
-            expected = {"manifest.json", *(part.name for part in manifest.parts)}
-            try:
-                actual_names = set(os.listdir(root_fd))
-            except OSError as exc:
-                raise ArchiveIntegrityError("cannot inspect cache entry") from exc
-            if actual_names != expected:
-                unexpected = sorted(actual_names - expected)
-                missing = sorted(expected - actual_names)
-                raise ArchiveIntegrityError(
-                    f"cache directory inventory mismatch: unexpected={unexpected}, missing={missing}"
-                )
-            for name in actual_names:
-                try:
-                    item_stat = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
-                except OSError as exc:
-                    raise ArchiveIntegrityError(f"cannot inspect cache entry: {name}") from exc
-                if not stat.S_ISREG(item_stat.st_mode):
-                    raise ArchiveIntegrityError(f"cache entry is not a regular file: {name}")
-            verify_parts_fd(root_fd, manifest, expected_session=expected_session)
-            root_after = os.fstat(root_fd)
-            try:
-                path_after = os.stat(folder, follow_symlinks=False)
-            except OSError as exc:
-                raise ArchiveIntegrityError("cache directory path changed during verification") from exc
-            if (
-                (root_before.st_dev, root_before.st_ino)
-                != (root_after.st_dev, root_after.st_ino)
-                or (root_after.st_dev, root_after.st_ino)
-                != (path_after.st_dev, path_after.st_ino)
-                or not stat.S_ISDIR(path_after.st_mode)
-            ):
-                raise ArchiveIntegrityError("cache directory identity changed during verification")
-            return CacheEntry(folder, manifest.session, len(manifest.parts),
-                              manifest.total_bytes, cache_hit)
+            entry, _manifest = self._verify_fd(
+                folder, root_fd, expected_session, cache_hit=cache_hit
+            )
+            return entry
         finally:
             os.close(root_fd)
+
+    @contextmanager
+    def open_verified_session(self, key: str, session: str) -> Iterator["VerifiedCacheSession"]:
+        """Yield a descriptor-pinned verified session while retaining the cache lock.
+
+        The yielded handle reads only manifest-listed files relative to its open
+        directory descriptor. Each read is bounded and re-hashes the bytes before
+        returning them. Keep all downstream reads inside this context.
+        """
+        key = self._key(key)
+        if not isinstance(session, str) or not re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", session):
+            raise ValueError("invalid session date")
+        with self._lock():
+            folder = self.root / key
+            try:
+                root_fd = _open_directory_no_follow(folder)
+            except (OSError, ArchiveIntegrityError) as exc:
+                raise ArchiveIntegrityError("cache entry is not a real directory") from exc
+            handle = None
+            try:
+                _entry, manifest = self._verify_fd(
+                    folder, root_fd, session, cache_hit=True
+                )
+                handle = VerifiedCacheSession(root_fd, manifest)
+                root_fd = -1
+                yield handle
+            finally:
+                if handle is not None:
+                    handle.close()
+                if root_fd >= 0:
+                    os.close(root_fd)
 
     @contextmanager
     def locked(self) -> Iterator[None]:
