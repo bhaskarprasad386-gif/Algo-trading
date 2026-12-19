@@ -159,22 +159,23 @@ class DriveDataFetchResult:
             raise ValueError("name must be a manifest-listed part filename")
         if self._cache is None:
             raise ValueError("cache lock is unavailable for file reads")
+        matched = next((item for item in self.fetched_sessions
+                        if item.session == session), None)
+        if matched is None:
+            raise KeyError(f"session is not verified in this result: {session}")
+        # First obtain a complete locked manifest/inventory/checksum audit.
+        inventory = self.files
+        item = next((entry for entry in inventory
+                     if entry.session == session and entry.name == name), None)
+        if item is None:
+            raise KeyError(f"file is not listed in the verified manifest: {session}/{name}")
+        if item.bytes > max_bytes:
+            raise ValueError(
+                f"file exceeds caller limit: {item.bytes} bytes > {max_bytes} bytes"
+            )
+        # Then hold the cache lock across the bounded read and verify the
+        # exact bytes again, closing the gap between inventory and hand-off.
         with self._cache.locked():
-            matched = next((item for item in self.fetched_sessions
-                            if item.session == session), None)
-            if matched is None:
-                raise KeyError(f"session is not verified in this result: {session}")
-            # Reuse the same manifest/inventory/checksum validation as the
-            # public file inventory before opening the requested part.
-            inventory = self.files
-            item = next((entry for entry in inventory
-                         if entry.session == session and entry.name == name), None)
-            if item is None:
-                raise KeyError(f"file is not listed in the verified manifest: {session}/{name}")
-            if item.bytes > max_bytes:
-                raise ValueError(
-                    f"file exceeds caller limit: {item.bytes} bytes > {max_bytes} bytes"
-                )
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(item.local_path, flags)
             try:
