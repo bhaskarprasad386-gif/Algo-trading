@@ -44,11 +44,12 @@ class DriveDataFetchResult:
     discovered_sessions: tuple[str, ...]
     preparation: PreparationReport
     error: str | None = None
+    pending_sessions: tuple[str, ...] = ()
     _cache: VerifiedReplayCache | None = field(default=None, repr=False, compare=False)
 
     @property
     def complete(self) -> bool:
-        return self.preparation.complete and self.error is None
+        return self.preparation.complete and self.error is None and not self.pending_sessions
 
     @property
     def fetched_sessions(self):
@@ -98,6 +99,7 @@ class DriveDataFetchResult:
                 for session, reason in self.failed_sessions
             ],
             "retryable_sessions": list(self.retryable_sessions),
+            "pending_sessions": list(self.pending_sessions),
             "files": [
                 {
                     "session": item.session,
@@ -194,6 +196,7 @@ def fetch_drive_historical_data(
     start: str | None = None,
     end: str | None = None,
     sessions: Sequence[str] | None = None,
+    batch_size: int | None = None,
     remote: str = "gdrive",
     archive: str = "AlgoTrading-Historical",
     inventory_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
@@ -209,6 +212,8 @@ def fetch_drive_historical_data(
     """
     if not callable(guard):
         raise TypeError("backup-idle guard required")
+    if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
+        raise ValueError("batch_size must be a positive integer")
     if not isinstance(instrument, str) or not _INSTRUMENT.fullmatch(instrument):
         raise ValueError("invalid instrument identifier")
     if sessions is not None:
@@ -248,6 +253,23 @@ def fetch_drive_historical_data(
         )
         inventory = tuple(item for item in inventory if item.session in requested_set)
 
+    # Batch selection is deterministic (oldest discovered session first).
+    # The receipt's pending_sessions is the durable continuation cursor: callers
+    # may persist it wherever they keep their run metadata and pass it as the
+    # next invocation's explicit sessions list.
+    lower = date.fromisoformat(start) if start is not None else None
+    upper = date.fromisoformat(end) if end is not None else None
+    if lower is not None and upper is not None and lower > upper:
+        raise ValueError("start is after end")
+    candidate_sessions = tuple(sorted({
+        item.session for item in inventory
+        if (lower is None or date.fromisoformat(item.session) >= lower)
+        and (upper is None or date.fromisoformat(item.session) <= upper)
+    }))
+    selected_sessions = candidate_sessions if batch_size is None else candidate_sessions[:batch_size]
+    selected_set = set(selected_sessions)
+    batch_inventory = tuple(item for item in inventory if item.session in selected_set)
+
     cache = VerifiedReplayCache(cache_root)
     drive_fetcher = fetcher or DriveReplayFetcher(remote=remote, archive=archive)
 
@@ -262,8 +284,8 @@ def fetch_drive_historical_data(
     # Fetch every selected session so the caller receives a complete gap
     # report rather than stopping at the first failed archive date.
     preparation = prepare_historical_replay(
-        inventory, resolve=resolve, guard=guard,
-        start=start, end=end, stop_on_error=False,
+        batch_inventory, resolve=resolve, guard=guard,
+        stop_on_error=False,
     )
     if missing:
         preparation = PreparationReport(
@@ -275,4 +297,15 @@ def fetch_drive_historical_data(
         error = "no discovered sessions matched the requested selection"
     elif preparation.failed:
         error = "one or more requested sessions could not be fetched and verified"
-    return DriveDataFetchResult(instrument, discovered, preparation, error, cache)
+    ready_sessions = {item.session for item in preparation.ready}
+    pending_sessions = tuple(
+        session for session in candidate_sessions if session not in ready_sessions
+    )
+    return DriveDataFetchResult(
+        instrument=instrument,
+        discovered_sessions=discovered,
+        preparation=preparation,
+        error=error,
+        pending_sessions=pending_sessions,
+        _cache=cache,
+    )
