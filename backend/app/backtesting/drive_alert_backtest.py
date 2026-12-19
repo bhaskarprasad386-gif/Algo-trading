@@ -736,8 +736,9 @@ class DriveDataFetchResult:
     ) -> Path:
         """Atomically publish a staged file only after manifest verification.
 
-        The caller creates and closes staged_path in the destination directory.
-        This method checks it against the current verified Drive inventory,
+        The caller creates and closes staged_path in the destination directory
+        and must not modify it during publication. This method checks it against
+        the current verified Drive inventory,
         fsyncs it, then atomically renames it into place and fsyncs the parent.
         Existing destinations are preserved unless replace=True. The caller
         owns cleanup of an unpublished staging file.
@@ -777,7 +778,11 @@ class DriveDataFetchResult:
         # Path identity makes concurrent publishers of the same final path
         # coordinate even before that destination exists.
         with _locked_transfer_targets(
-            lock_root, [(session, name, destination.absolute())]
+            lock_root,
+            [
+                (session, name, staged.absolute()),
+                (session, name, destination.absolute()),
+            ],
         ):
             if staged.is_symlink() or not staged.is_file():
                 raise ValueError("staged path must be a regular non-symlink file")
