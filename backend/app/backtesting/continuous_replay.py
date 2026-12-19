@@ -78,10 +78,13 @@ def replay_continuous_jsonl(
     elif isinstance(scanners, str):
         requested = {scanners}
     else:
+        # Materialize a one-shot generator exactly once. Reusing the original
+        # iterable after preflight silently executes zero scanners.
         selected = tuple(scanners)
         if len(set(selected)) != len(selected):
             raise ValueError("duplicate scanner selection")
         requested = set(selected)
+        scanners = selected
     if not requested:
         return ContinuousReplayResult(False, None, dates, "no scanner selected")
     unavailable = []
