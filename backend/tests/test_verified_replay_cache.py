@@ -128,3 +128,31 @@ def test_cache_hit_rejects_unlisted_file(tmp_path):
     with pytest.raises(ArchiveIntegrityError, match="inventory mismatch"):
         cache.resolve("extra-cache-file", "2026-12-16", write_valid)
 
+
+
+
+def test_cache_rejects_session_directory_replacement_during_verification(tmp_path, monkeypatch):
+    from app.backtesting import verified_replay_cache as cache_module
+
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    stage_ref = {}
+    original_verify = cache_module.verify_parts_fd
+
+    def replace_path_while_fd_remains_open(root_fd, manifest, **kwargs):
+        stage = stage_ref["path"]
+        moved = stage.with_name(stage.name + "-original")
+        stage.rename(moved)
+        stage.mkdir()
+        # The fd still references the original directory. Verification must
+        # stay bound to it, then reject that its published pathname was swapped.
+        original_verify(root_fd, manifest, **kwargs)
+
+    monkeypatch.setattr(cache_module, "verify_parts_fd", replace_path_while_fd_remains_open)
+
+    def fetch(stage):
+        stage_ref["path"] = stage
+        write_valid(stage)
+
+    with pytest.raises(ArchiveIntegrityError, match="directory identity changed"):
+        cache.resolve("directory-swap", "2026-12-16", fetch)
+    assert not (tmp_path / "directory-swap").exists()
