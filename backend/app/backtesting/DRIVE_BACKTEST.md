@@ -35,6 +35,28 @@ result = fetch_drive_historical_data(
     sessions=["2026-01-05", "2026-01-12", "2026-02-03"],
 )
 
+# Optional bounded batches for large archives. The receipt contains the
+# remaining discovered dates; persist that JSON with the operator's run
+# metadata and pass pending_sessions back as sessions on the next invocation.
+batch = fetch_drive_historical_data(
+    cache_root="/var/lib/algo-replay/cache",
+    guard=backup_idle_guard,
+    start="2026-01-01",
+    end="2026-03-31",
+    batch_size=20,
+)
+batch_receipt = batch.to_receipt()
+while batch_receipt["pending_sessions"]:
+    # Save batch_receipt before continuing so an interrupted operator
+    # workflow can resume from exactly this continuation cursor.
+    batch = fetch_drive_historical_data(
+        cache_root="/var/lib/algo-replay/cache",
+        guard=backup_idle_guard,
+        sessions=batch_receipt["pending_sessions"],
+        batch_size=20,
+    )
+    batch_receipt = batch.to_receipt()
+
 if not result.complete:
     raise RuntimeError({
         "error": result.error,
