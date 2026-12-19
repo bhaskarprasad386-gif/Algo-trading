@@ -1344,3 +1344,114 @@ def test_reconcile_published_files_rejects_wrong_mapping_and_symlink(monkeypatch
     assert receipt["complete"] is False
     assert receipt["files"][0]["status"] == "mismatch"
     assert "symlink" in receipt["files"][0]["error"]
+
+
+
+def test_publication_receipt_validation_and_restart_reconciliation(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"durable-publication-receipt"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "ticks.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "ticks.bin").write_bytes(payload)
+    key = (day, "ticks.bin")
+    plan = result.create_transfer_plan(
+        selections=[key], max_file_bytes=64, max_total_bytes=64,
+    )
+    output = tmp_path / "published.bin"
+    output.write_bytes(payload)
+    destinations = {key: output}
+
+    first = result.reconcile_published_files(
+        plan=plan, destinations=destinations, lock_root=tmp_path / "locks",
+    )
+    assert first["complete"] is True
+    validated = result.validate_publication_reconciliation_receipt(
+        plan=plan, receipt=first,
+    )
+    assert validated[0]["status"] == "verified"
+
+    # A persisted receipt is checked structurally, but the actual file is
+    # re-opened and hashed again; the old "verified" claim is not trusted.
+    output.write_bytes(b"changed-after-receipt")
+    second = result.reconcile_published_files(
+        plan=plan, destinations=destinations, lock_root=tmp_path / "locks",
+        prior_receipt=first,
+    )
+    assert second["complete"] is False
+    assert second["files"][0]["status"] == "mismatch"
+
+    edited = json.loads(json.dumps(first))
+    edited["files"][0]["destination_path"] = "relative/path.bin"
+    with pytest.raises(ValueError, match="absolute path"):
+        result.validate_publication_reconciliation_receipt(plan=plan, receipt=edited)
+
+    other_plan = result.create_transfer_plan(
+        selections=[key], max_file_bytes=128, max_total_bytes=128,
+    )
+    with pytest.raises(ValueError, match="different plan"):
+        result.validate_publication_reconciliation_receipt(plan=other_plan, receipt=first)
+
+
+def test_reconciliation_rejects_symlinked_parent_and_aliased_destinations(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payloads = {"one.bin": b"one", "two.bin": b"two"}
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 2, 6)
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    parts = []
+    for name, data in payloads.items():
+        (ready.path / name).write_bytes(data)
+        parts.append({"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": parts,
+    }))
+    keys = [(day, name) for name in payloads]
+    plan = result.create_transfer_plan(
+        selections=keys, max_file_bytes=16, max_total_bytes=32,
+    )
+
+    actual_dir = tmp_path / "actual"
+    actual_dir.mkdir()
+    for name, data in payloads.items():
+        (actual_dir / name).write_bytes(data)
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual_dir, target_is_directory=True)
+    symlink_result = result.reconcile_published_files(
+        plan=plan,
+        destinations={keys[0]: alias / "one.bin", keys[1]: actual_dir / "two.bin"},
+        lock_root=tmp_path / "locks",
+    )
+    assert symlink_result["files"][0]["status"] == "mismatch"
+    assert "symlink component" in symlink_result["files"][0]["error"]
+
+    with pytest.raises(ValueError, match="distinct destination"):
+        result.reconcile_published_files(
+            plan=plan,
+            destinations={keys[0]: actual_dir / "one.bin", keys[1]: actual_dir / "one.bin"},
+            lock_root=tmp_path / "locks",
+        )
