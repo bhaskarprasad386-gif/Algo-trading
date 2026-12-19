@@ -242,3 +242,23 @@ def test_invalid_scanner_selections_fail_before_archive_resolution():
                 source_kinds={"2026-12-18": "normalized_replay_jsonl"},
                 **selection,
             )
+
+
+def test_strict_preflight_rejects_broken_adapter_before_archive_fetch():
+    registry = ScannerRegistry()
+    registry.register("vptx-reversal", lambda: object())
+
+    def forbidden(day, source):
+        raise AssertionError("broken adapter must not trigger archive fetch")
+
+    result = replay_finalized_sessions(
+        (SessionSource("2026-12-18", "local", False, False),),
+        registry, completed_through="2026-12-18",
+        resolve=forbidden, guard=lambda: True,
+        source_kinds={"2026-12-18": "normalized_replay_jsonl"},
+        scanners=("vptx-reversal",), require_adapter_preflight=True,
+    )
+    assert not result.complete
+    assert result.report is None
+    assert "missing offline scanner adapters" in result.error
+    assert "vptx-reversal" in result.error
