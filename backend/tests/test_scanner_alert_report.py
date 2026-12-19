@@ -50,7 +50,10 @@ def test_positioning_counts_confirmed_alerts_not_actionable_observations():
         notification_faults=0,
         entry_diagnostics=[{"underlying": "NIFTY", "bullish": 99}],
     )))
-    assert report["scanner_totals"]["positioning"]["confirmed_entry_alerts"] == 4
+    assert report["scanner_totals"]["positioning"]["replay_confirmed_entry_events"] == 4
+    assert report["scanner_totals"]["positioning"]["original_alert_delivery_verified"] is False
+    assert report["scanner_totals"]["positioning"]["corpus_complete_proven"] is False
+    assert report["scanner_totals"]["positioning"]["count_complete"] is False
     assert "entry_diagnostics" not in report["scanner_totals"]["positioning"]
 
 
@@ -156,3 +159,17 @@ def test_early_impulse_disabled_warning_measurement_is_not_misreported():
     metrics = report["sessions"][0]["metrics"]
     assert metrics["warning_measurement_enabled"] is False
     assert metrics["admitted_warning_alerts"] == 0
+
+
+
+def test_positioning_count_complete_requires_capture_and_delivery_evidence():
+    report = build_native_alert_report(execution(result(
+        "2026-12-18", POSITIONING_JOURNAL, "positioning",
+        confirmed_entries=2,
+        notification_faults=0,
+        corpus_complete_proven=True,
+        original_alert_delivery_verified=True,
+    )))
+    metrics = report["sessions"][0]["metrics"]
+    assert metrics["count_complete"] is True
+    assert metrics["replay_confirmed_entry_events"] == 2
