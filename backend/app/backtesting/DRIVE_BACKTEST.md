@@ -370,7 +370,9 @@ non-regular staging files, enforces the byte ceiling, verifies exact size and
 SHA-256 while checking stable file metadata, fsyncs the staged file, and uses
 same-filesystem `os.replace` followed by a parent-directory fsync. The staging
 file and destination must share a filesystem and their parent directories must
-already exist. The caller owns cleanup of a failed staging file.
+already exist. Both staging and final paths are locked while publication runs;
+the caller must not modify the staged file concurrently and owns cleanup of a
+failed staging file.
 
 An existing destination is preserved by default. Replacing one requires the
 explicit `replace=True` argument; verification happens before the rename, so
