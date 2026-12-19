@@ -90,12 +90,15 @@ def _early_impulse_metrics(result: dict) -> dict[str, Any]:
     counts = result.get("counts")
     if not isinstance(counts, dict):
         raise ValueError("Early Impulse report missing counts")
+    warning_replay = result.get("warning_replay", {})
+    if not isinstance(warning_replay, dict):
+        raise ValueError("Early Impulse report has invalid warning_replay")
     return {
         "admitted_signal_alerts": _count(
             counts.get("admitted_signals", 0), "Early Impulse admitted_signals"),
+        "warning_measurement_enabled": warning_replay.get("enabled") is True,
         "admitted_warning_alerts": _count(
-            result.get("warning_replay", {}).get("admitted", 0)
-            if isinstance(result.get("warning_replay", {}), dict) else 0,
+            warning_replay.get("admitted", 0),
             "Early Impulse warning_replay.admitted"),
     }
 
