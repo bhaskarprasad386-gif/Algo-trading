@@ -45,7 +45,7 @@ def test_vptx_counts_visible_notification_transitions_and_gaps():
     assert metrics["count_complete"] is False
 
 
-def test_positioning_counts_confirmed_alerts_not_actionable_observations():
+def test_positioning_counts_replay_events_not_actionable_observations():
     report = build_native_alert_report(execution(result(
         "2026-12-16", POSITIONING_JOURNAL, "positioning",
         confirmed_entries=4,
@@ -119,6 +119,7 @@ def test_vptx_coverage_requires_explicit_complete_arrival_evidence():
         notification_ring_gaps=0,
         observed_arrival_coverage_complete=False,
     )))
+    assert report["sessions"][0]["metrics"]["replay_transition_count_complete"] is False
     assert report["sessions"][0]["metrics"]["count_complete"] is False
 
 
@@ -169,6 +170,7 @@ def test_early_impulse_disabled_warning_measurement_is_not_misreported():
     metrics = report["sessions"][0]["metrics"]
     assert metrics["warning_measurement_enabled"] is False
     assert metrics["replay_admitted_warnings"] == 0
+    assert metrics["count_complete"] is False
 
 
 
