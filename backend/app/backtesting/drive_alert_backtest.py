@@ -144,6 +144,62 @@ class DriveDataFetchResult:
             ],
         }
 
+    def read_file(self, *, session: str, name: str, max_bytes: int) -> bytes:
+        """Read one verified archive part as opaque bytes with a caller-set cap.
+
+        No CSV/JSON schema, columns, indicators, or strategy assumptions are
+        applied. The cache lock is held while the manifest and bytes are
+        re-verified and read, preventing concurrent cache publication.
+        """
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
+        if not isinstance(session, str) or not isinstance(name, str):
+            raise TypeError("session and name must be strings")
+        if name in {"", ".", "..", "manifest.json"} or "/" in name or "\\\\" in name:
+            raise ValueError("name must be a manifest-listed part filename")
+        if self._cache is None:
+            raise ValueError("cache lock is unavailable for file reads")
+        with self._cache.locked():
+            matched = next((item for item in self.fetched_sessions
+                            if item.session == session), None)
+            if matched is None:
+                raise KeyError(f"session is not verified in this result: {session}")
+            # Reuse the same manifest/inventory/checksum validation as the
+            # public file inventory before opening the requested part.
+            inventory = self.files
+            item = next((entry for entry in inventory
+                         if entry.session == session and entry.name == name), None)
+            if item is None:
+                raise KeyError(f"file is not listed in the verified manifest: {session}/{name}")
+            if item.bytes > max_bytes:
+                raise ValueError(
+                    f"file exceeds caller limit: {item.bytes} bytes > {max_bytes} bytes"
+                )
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(item.local_path, flags)
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_size != item.bytes:
+                    raise ValueError("verified file changed before read")
+                chunks = []
+                remaining = max_bytes + 1
+                while remaining:
+                    chunk = os.read(fd, min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                payload = b"".join(chunks)
+                after = os.fstat(fd)
+                if (len(payload) != item.bytes or
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) or
+                    __import__("hashlib").sha256(payload).hexdigest() != item.sha256):
+                    raise ValueError("verified file changed during read or checksum mismatch")
+                return payload
+            finally:
+                os.close(fd)
+
     @property
     def files(self) -> tuple[FetchedFile, ...]:
         """Return an inventory verified while holding the cache publication lock."""
