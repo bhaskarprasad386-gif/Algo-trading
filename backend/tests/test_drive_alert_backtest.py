@@ -122,3 +122,35 @@ def test_file_inventory_rechecks_bytes_and_rejects_post_fetch_tampering(monkeypa
     (ready.path / "ticks.bin").write_bytes(b"evil")
     with pytest.raises(ValueError, match="size|checksum"):
         _ = result.files
+
+
+
+def test_file_inventory_rejects_unlisted_files_and_non_regular_entries(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, 4)
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    payload = b"good"
+    manifest = {"version": 1, "session": day, "parts": [
+        {"name": "ticks.bin", "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
+    ]}
+    (ready.path / "manifest.json").write_text(json.dumps(manifest))
+    (ready.path / "ticks.bin").write_bytes(payload)
+
+    (ready.path / "unlisted.bin").write_bytes(b"not in manifest")
+    with pytest.raises(ValueError, match="inventory mismatch"):
+        _ = result.files
+
+    (ready.path / "unlisted.bin").unlink()
+    (ready.path / "nested").mkdir()
+    with pytest.raises(ValueError, match="inventory mismatch|regular file"):
+        _ = result.files
