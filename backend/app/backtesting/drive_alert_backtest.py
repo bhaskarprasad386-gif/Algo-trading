@@ -203,6 +203,78 @@ class DriveDataFetchResult:
                 os.close(fd)
 
 
+    def stream_file_to(
+        self,
+        *,
+        session: str,
+        name: str,
+        destination: object,
+        max_bytes: int,
+        chunk_bytes: int = 1024 * 1024,
+    ) -> int:
+        """Stream one verified opaque file to a caller-owned binary writer.
+
+        Memory use is bounded by chunk_bytes. The destination is deliberately
+        caller-owned: if an I/O or integrity error occurs after writing starts,
+        it may contain a partial payload. Callers needing atomic publication
+        should stream to a temporary file and rename it only after this method
+        returns successfully.
+        """
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
+        if type(chunk_bytes) is not int or chunk_bytes < 1 or chunk_bytes > max_bytes:
+            raise ValueError("chunk_bytes must be positive and no greater than max_bytes")
+        writer = getattr(destination, "write", None)
+        if not callable(writer):
+            raise TypeError("destination must provide a binary write(bytes) method")
+        if not isinstance(session, str) or not isinstance(name, str):
+            raise TypeError("session and name must be strings")
+        if name in {"", ".", "..", "manifest.json"} or "/" in name or "\\" in name:
+            raise ValueError("name must be a manifest-listed part filename")
+        if self._cache is None:
+            raise ValueError("cache lock is unavailable for file reads")
+        inventory = self.files
+        item = next((entry for entry in inventory
+                     if entry.session == session and entry.name == name), None)
+        if item is None:
+            raise KeyError(f"file is not listed in the verified manifest: {session}/{name}")
+        if item.bytes > max_bytes:
+            raise ValueError(
+                f"file exceeds caller limit: {item.bytes} bytes > {max_bytes} bytes"
+            )
+
+        digest = hashlib.sha256()
+        written = 0
+        with self._cache.locked():
+            fd = os.open(
+                item.local_path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            )
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_size != item.bytes:
+                    raise ValueError("verified file changed before streaming")
+                while True:
+                    chunk = os.read(fd, chunk_bytes)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes or written > item.bytes:
+                        raise ValueError("verified file exceeded its declared size while streaming")
+                    result = writer(chunk)
+                    if result != len(chunk):
+                        raise OSError("destination performed a short binary write")
+                    digest.update(chunk)
+                after = os.fstat(fd)
+                if (written != item.bytes or
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) or
+                    digest.hexdigest() != item.sha256):
+                    raise ValueError("verified file changed during streaming or checksum mismatch")
+            finally:
+                os.close(fd)
+        return written
+
     def read_files(
         self,
         *,
