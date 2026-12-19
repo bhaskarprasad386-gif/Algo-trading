@@ -346,3 +346,37 @@ deployment environments.
 
 This protects transfer concurrency only. It does not choose files, parse
 market data, select scanners, or define any backtest conditions.
+
+
+## Atomic verified-file publication
+
+For a normal file hand-off, stage the complete transfer in a temporary file
+inside the final destination directory, close it, then call
+`result.publish_verified_file(...)`:
+
+```python
+published = result.publish_verified_file(
+    session="2026-12-16",
+    name="ticks.bin",
+    staged_path="/data/backtests/.ticks.bin.partial",
+    destination_path="/data/backtests/ticks.bin",
+    lock_root="/var/lock/algo-drive-transfers",
+    max_bytes=2_000_000_000,
+)
+```
+
+The method rechecks the current Drive manifest inventory, rejects symlinks and
+non-regular staging files, enforces the byte ceiling, verifies exact size and
+SHA-256 while checking stable file metadata, fsyncs the staged file, and uses
+same-filesystem `os.replace` followed by a parent-directory fsync. The staging
+file and destination must share a filesystem and their parent directories must
+already exist. The caller owns cleanup of a failed staging file.
+
+An existing destination is preserved by default. Replacing one requires the
+explicit `replace=True` argument; verification happens before the rename, so
+an invalid stage never replaces the existing file. The final path is locked
+using a canonical path identity, including while it does not yet exist. All
+cooperating publishers must share the same lock root.
+
+This is a byte-integrity hand-off only. The method does not inspect file
+formats, infer columns, choose data, or execute any scanner/backtest logic.
