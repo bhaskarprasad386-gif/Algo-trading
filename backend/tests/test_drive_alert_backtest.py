@@ -379,6 +379,15 @@ def test_receipt_has_per_session_progress_for_verified_failed_pending_and_missin
     ]
 
 
+def _seal_resume_receipt(receipt):
+    unsigned = dict(receipt)
+    unsigned.pop("receipt_sha256", None)
+    receipt["receipt_sha256"] = hashlib.sha256(
+        json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return receipt
+
+
 def test_resume_receipt_returns_only_valid_pending_sessions():
     receipt = {
         "schema_version": 1,
@@ -391,6 +400,7 @@ def test_resume_receipt_returns_only_valid_pending_sessions():
             {"session": "2026-12-16", "status": "pending", "retryable": False, "reason": None},
         ],
     }
+    _seal_resume_receipt(receipt)
     assert module.resume_sessions_from_receipt(
         receipt, discovered_sessions=["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"]
     ) == ("2026-12-15", "2026-12-16")
@@ -413,6 +423,7 @@ def test_resume_receipt_rejects_modified_or_inconsistent_cursor(mutation, messag
             {"session": "2026-12-15", "status": "failed"},
         ],
     }
+    _seal_resume_receipt(receipt)
     mutation(receipt)
     with pytest.raises(ValueError, match=message):
         module.resume_sessions_from_receipt(
@@ -431,6 +442,7 @@ def test_resume_receipt_rejects_pending_date_missing_from_current_drive():
             {"session": "2026-12-15", "status": "pending"},
         ],
     }
+    _seal_resume_receipt(receipt)
     with pytest.raises(ValueError, match="no longer present in Drive"):
         module.resume_sessions_from_receipt(
             receipt, discovered_sessions=["2026-12-14"]
@@ -448,6 +460,7 @@ def test_resume_receipt_rejects_invalid_or_duplicate_progress_entries():
             {"session": "2026-12-14", "status": "verified"},
         ],
     }
+    _seal_resume_receipt(receipt)
     with pytest.raises(ValueError, match="duplicate"):
         module.resume_sessions_from_receipt(
             receipt, discovered_sessions=["2026-12-14"]
