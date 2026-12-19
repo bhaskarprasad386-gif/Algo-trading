@@ -27,6 +27,14 @@ result = fetch_drive_historical_data(
     end="2026-03-31",          # inclusive; None means latest discovered
 )
 
+# Or fetch only explicitly selected, non-contiguous dates (do not combine
+# this argument with start/end):
+selected = fetch_drive_historical_data(
+    cache_root="/var/lib/algo-replay/cache",
+    guard=backup_idle_guard,
+    sessions=["2026-01-05", "2026-01-12", "2026-02-03"],
+)
+
 if not result.complete:
     raise RuntimeError({
         "error": result.error,
@@ -53,7 +61,7 @@ operator instruction, never an assumed predefined filter.
 ## What this layer does
 
 1. Discovers available date folders on the configured read-only Drive remote.
-2. Selects discovered date folders in the requested inclusive date range; the instrument value only namespaces local cache entries.
+2. Selects discovered date folders either by the inclusive `start`/`end` range or by the exact operator-supplied `sessions=[...]` date list. The explicit list supports non-contiguous dates, is validated as unique ISO dates, and cannot be combined with `start`/`end`; the instrument value only namespaces local cache entries.
 3. Downloads each selected session into an isolated staging/cache area.
 4. Verifies manifest, file sizes and SHA-256 digests before publishing cache
    entries.
