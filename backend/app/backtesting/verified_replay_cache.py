@@ -75,6 +75,17 @@ class VerifiedReplayCache:
                           manifest.total_bytes, cache_hit)
 
     @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold the exclusive cache lock while inspecting published entries.
+
+        Callers that hand cache files to another component must keep this lock
+        for the complete verification/inventory operation so a concurrent
+        publisher cannot replace the directory during that operation.
+        """
+        with self._lock():
+            yield
+
+    @contextmanager
     def _lock(self) -> Iterator[None]:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.root.is_symlink():
