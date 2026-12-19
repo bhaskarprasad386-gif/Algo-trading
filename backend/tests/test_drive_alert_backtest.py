@@ -2121,3 +2121,19 @@ def test_fetch_result_session_handoff_rejects_unfetched_session(tmp_path):
     with pytest.raises(KeyError, match="not verified"):
         with result.open_session(session="2026-12-16"):
             pass
+
+
+def test_backup_busy_defers_drive_discovery_without_running_any_fetch(monkeypatch, tmp_path):
+    def forbidden(**kwargs):
+        raise AssertionError("busy backup must prevent remote inventory access")
+
+    monkeypatch.setattr(module, "discover_drive_sessions", forbidden)
+    monkeypatch.setattr(module, "prepare_historical_replay", forbidden)
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: False,
+        sessions=["2026-12-16"],
+    )
+    assert not result.complete
+    assert result.fetched_sessions == ()
+    assert result.discovered_sessions == ()
+    assert "backup guard deferred" in result.error
