@@ -150,3 +150,24 @@ def test_symlinked_ancestor_of_archive_root_rejected(tmp_path):
     m = parse_manifest(json.dumps(manifest()).encode())
     with pytest.raises(ArchiveIntegrityError, match="unsafe directory component"):
         verify_parts(alias_parent / "archive", m)
+
+
+
+def test_requested_session_mismatch_rejected_before_part_open(tmp_path):
+    m = parse_manifest(json.dumps(manifest(session="2026-12-16")).encode())
+    with pytest.raises(ArchiveIntegrityError, match="does not match requested session"):
+        verify_parts(tmp_path, m, expected_session="2026-12-17")
+
+
+def test_requested_session_match_is_verified(tmp_path):
+    data = b"replay"
+    (tmp_path / "000001.gz").write_bytes(data)
+    m = parse_manifest(json.dumps(manifest(content=data, session="2026-12-16")).encode())
+    verify_parts(tmp_path, m, expected_session="2026-12-16")
+
+
+@pytest.mark.parametrize("expected_session", ["2026-2-16", "2026-02-30", "", 20261216, True])
+def test_requested_session_must_be_canonical_iso_date(tmp_path, expected_session):
+    m = parse_manifest(json.dumps(manifest()).encode())
+    with pytest.raises(ArchiveIntegrityError, match="does not match requested session"):
+        verify_parts(tmp_path, m, expected_session=expected_session)
