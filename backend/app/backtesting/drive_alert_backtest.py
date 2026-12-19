@@ -53,7 +53,7 @@ def _locked_transfer_targets(
     for session, name, target in targets:
         identity = None
         if isinstance(target, (str, Path)):
-            identity = f"path:{Path(target).absolute()}"
+            identity = f"path:{Path(target).resolve(strict=False)}"
         fileno = getattr(target, "fileno", None)
         if callable(fileno):
             try:
