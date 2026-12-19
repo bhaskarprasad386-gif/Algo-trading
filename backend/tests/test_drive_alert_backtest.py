@@ -2031,6 +2031,9 @@ def test_fetch_result_exposes_descriptor_pinned_session_handoff(tmp_path):
 
     with result.open_session(session=day) as verified:
         assert verified.read_part("ticks.bin", max_bytes=16) == b"ticks"
+        # The exclusive cache lock remains held for the complete hand-off.
+        with pytest.raises(CacheBusy):
+            cache.resolve("another-key", day, fetch)
     assert result.read_file(session=day, name="ticks.bin", max_bytes=16) == b"ticks"
 
 
