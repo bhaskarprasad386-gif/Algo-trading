@@ -1347,6 +1347,111 @@ def test_reconcile_published_files_rejects_wrong_mapping_and_symlink(monkeypatch
 
 
 
+
+def test_publication_batch_commit_is_atomic_and_requires_complete_audit(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payloads = {"one.bin": b"first-batch-part", "two.bin": b"second-batch-part"}
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 2,
+                            sum(len(value) for value in payloads.values()))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    parts = []
+    for name, payload in payloads.items():
+        (ready.path / name).write_bytes(payload)
+        parts.append({"name": name, "bytes": len(payload),
+                      "sha256": hashlib.sha256(payload).hexdigest()})
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": parts,
+    }))
+    keys = [(day, name) for name in payloads]
+    plan = result.create_transfer_plan(
+        selections=keys, max_file_bytes=64, max_total_bytes=128,
+    )
+    output = tmp_path / "published"
+    output.mkdir()
+    destinations = {}
+    for name, payload in payloads.items():
+        path = output / name
+        path.write_bytes(payload)
+        destinations[(day, name)] = path
+
+    marker = output / "BATCH-COMMITTED.json"
+    committed = result.commit_publication_batch(
+        plan=plan, destinations=destinations, receipt_path=marker,
+        lock_root=tmp_path / "locks", chunk_bytes=3,
+    )
+    assert marker.exists()
+    assert committed["committed_files"] == 2
+    assert committed["total_bytes"] == sum(map(len, payloads.values()))
+    assert result.validate_publication_batch_commit(
+        plan=plan, receipt=json.loads(marker.read_text()),
+    )["plan_sha256"] == plan["plan_sha256"]
+    with pytest.raises(FileExistsError):
+        result.commit_publication_batch(
+            plan=plan, destinations=destinations, receipt_path=marker,
+            lock_root=tmp_path / "locks",
+        )
+
+    # A changed output cannot produce or replace a commit marker.
+    marker.unlink()
+    destinations[keys[1]].write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="incomplete publication batch"):
+        result.commit_publication_batch(
+            plan=plan, destinations=destinations, receipt_path=marker,
+            lock_root=tmp_path / "locks",
+        )
+    assert not marker.exists()
+
+
+def test_publication_batch_commit_receipt_rejects_wrong_plan(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"batch-plan-binding"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "data.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "data.bin").write_bytes(payload)
+    key = (day, "data.bin")
+    plan = result.create_transfer_plan(
+        selections=[key], max_file_bytes=64, max_total_bytes=64,
+    )
+    output = tmp_path / "data.bin"
+    output.write_bytes(payload)
+    receipt = result.commit_publication_batch(
+        plan=plan, destinations={key: output},
+        receipt_path=tmp_path / "COMMITTED.json",
+        lock_root=tmp_path / "locks",
+    )
+    other_plan = result.create_transfer_plan(
+        selections=[key], max_file_bytes=128, max_total_bytes=128,
+    )
+    with pytest.raises(ValueError, match="different transfer plan"):
+        result.validate_publication_batch_commit(plan=other_plan, receipt=receipt)
+
+
 def test_publication_receipt_validation_and_restart_reconciliation(monkeypatch, tmp_path):
     day = "2026-12-16"
     payload = b"durable-publication-receipt"
