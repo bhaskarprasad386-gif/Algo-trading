@@ -61,3 +61,43 @@ for scanner in result.replay.report.summaries:
   calendar and complete archive inventory are still required for that claim.
 - The output counts replay-produced BUY/SELL/WATCH signals by scanner. It is
   not proof that every original live alert was delivered.
+
+
+## Native scanner archive replay
+
+For archives that use the scanner's native recorded format, use
+`run_drive_native_alert_backtest`. This path supports VPT-X accepted-mailbox
+JSONL, Positioning detached SQLite journals, and Early Impulse detached
+SQLite journals. It runs the existing native offline engines and reports
+their native scanner-specific session aggregates.
+
+```python
+from app.backtesting.drive_alert_backtest import run_drive_native_alert_backtest
+from app.backtesting.verified_replay_router import VPTX_MAILBOX
+
+result = run_drive_native_alert_backtest(
+    cache_root="/var/lib/algo-replay/cache",
+    guard=backup_idle_guard,
+    source_kind=VPTX_MAILBOX,
+    instrument="NIFTY",
+    start="2026-01-01",
+    end="2026-03-31",
+    advanced_entry=False,
+)
+if not result.complete:
+    raise RuntimeError(result.error)
+print(result.report["scanner_totals"])
+```
+
+Use `POSITIONING_JOURNAL` for Positioning and
+`EARLY_IMPULSE_JOURNAL` for Early Impulse. Early Impulse additionally
+requires an explicit `early_impulse_segments` mapping keyed by every selected
+session; each value pins the contract roles and any required structure
+context. Positioning's futures-intelligence comparison is opt-in and
+scanner-specific. VPT-X's advanced-entry mode is likewise opt-in.
+
+Native reports deliberately label original alert-delivery coverage as
+unproven and timestamp-level detail unavailable where the engine only emits
+session aggregates. Do not compare unlike scanner counters as a single
+grand-total alert count. The continuous normalized-JSONL path remains
+separate and requires registered deterministic adapters.
