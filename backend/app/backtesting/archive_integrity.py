@@ -154,7 +154,7 @@ def verify_parts(root: str | Path, manifest: VerifiedArchive,
         raise ValueError("chunk_bytes must be positive")
     if expected_session is not None and (
         not isinstance(expected_session, str)
-        or not re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", expected_session)
+        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expected_session)
         or manifest.session != expected_session
     ):
         raise ArchiveIntegrityError("archive manifest session does not match requested session")
