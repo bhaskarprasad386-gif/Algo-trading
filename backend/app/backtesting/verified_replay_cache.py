@@ -221,7 +221,7 @@ class VerifiedReplayCache:
         returning them. Keep all downstream reads inside this context.
         """
         key = self._key(key)
-        if not isinstance(session, str) or not re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", session):
+        if not isinstance(session, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", session):
             raise ValueError("invalid session date")
         with self._lock():
             folder = self.root / key
