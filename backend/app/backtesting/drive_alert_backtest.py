@@ -14,6 +14,7 @@ import subprocess
 import re
 import os
 import stat
+import hashlib
 from typing import Callable, Sequence
 
 from .archive_integrity import parse_manifest, verify_parts
@@ -155,7 +156,7 @@ class DriveDataFetchResult:
             raise ValueError("max_bytes must be a positive integer")
         if not isinstance(session, str) or not isinstance(name, str):
             raise TypeError("session and name must be strings")
-        if name in {"", ".", "..", "manifest.json"} or "/" in name or "\\\\" in name:
+        if name in {"", ".", "..", "manifest.json"} or "/" in name or "\\" in name:
             raise ValueError("name must be a manifest-listed part filename")
         if self._cache is None:
             raise ValueError("cache lock is unavailable for file reads")
@@ -195,7 +196,7 @@ class DriveDataFetchResult:
                 if (len(payload) != item.bytes or
                     (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
                     (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) or
-                    __import__("hashlib").sha256(payload).hexdigest() != item.sha256):
+                    hashlib.sha256(payload).hexdigest() != item.sha256):
                     raise ValueError("verified file changed during read or checksum mismatch")
                 return payload
             finally:
