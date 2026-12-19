@@ -248,7 +248,7 @@ class DriveDataFetchResult:
             if component.is_symlink():
                 raise ValueError("fetch receipt path contains a symlink component")
         receipt = self.to_receipt()
-        encoded = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\\n").encode("utf-8")
+        encoded = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         temporary = None
         lock_root = target.parent / ".drive-fetch-receipt-locks"
         with _locked_transfer_targets(
