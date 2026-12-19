@@ -108,7 +108,7 @@ class DriveReplayFetcher:
             if result.returncode != 0:
                 raise ArchiveIntegrityError("rclone download failed")
         if destination.is_symlink() or not destination.is_file():
-            raise ArchiveIntegrityError("rclone did not create a regular file")
+            raise ArchiveIntegrityError("rclone did not create a regular file; cannot safely open downloaded manifest")
 
 
 def resolve_drive_session(cache, *, session: str, instrument: str,
