@@ -459,3 +459,36 @@ by non-cooperating processes. Consumers must re-run
 whenever freshness matters. The marker is an integrity record, not a digital
 signature or authentication mechanism. No data is decoded, parsed, filtered,
 or sent through a scanner/backtest.
+
+
+## Persisted publication snapshot verification
+
+A batch commit receipt can also serve as a durable, plan-bound snapshot of
+which exact files and destination paths were verified at publication time.
+After a restart, validate that snapshot against the same operator-selected
+transfer plan and exact destination map, then re-hash every destination:
+
+```python
+snapshot_check = result.verify_publication_batch_snapshot(
+    plan=plan,
+    snapshot=saved_batch_commit_receipt,
+    destinations=operator_destination_map,
+    lock_root="/var/lock/algo-drive-transfers",
+    chunk_bytes=4 * 1024 * 1024,
+)
+if not snapshot_check["matches_snapshot"]:
+    # Do not hand this dataset to the next user-directed stage.
+    inspect(snapshot_check["reconciliation"])
+```
+
+The verifier rejects a changed plan, missing/extra destination keys, or any
+destination path that differs from the committed snapshot. It then performs
+a fresh bounded read and SHA-256 check; a saved `verified` status is never
+trusted as current proof. The result reports `matches_snapshot` plus the
+fresh per-file reconciliation ledger. This detects post-commit mutation but
+does not prevent it; use the shared lock protocol for cooperating writers
+and re-run verification immediately before downstream use.
+
+The snapshot is an integrity/provenance record, not a cryptographic signature,
+immutable storage guarantee, or data-format parser. No strategy, scanner,
+alert condition, or backtest instruction is selected or executed.
