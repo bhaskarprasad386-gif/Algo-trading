@@ -5,8 +5,8 @@ must provide a verified backup-idle guard to VerifiedReplayCache.resolve.
 """
 from __future__ import annotations
 
-import json
 import os
+import stat
 from pathlib import Path
 import re
 import subprocess
@@ -45,9 +45,27 @@ class DriveReplayFetcher:
         origin = f"{self.remote}:{self.archive}/{session}"
         manifest_path = stage / "manifest.json"
         self._copy(f"{origin}/manifest.json", manifest_path, guard=guard)
-        if manifest_path.is_symlink() or not manifest_path.is_file():
-            raise ArchiveIntegrityError("missing manifest")
-        manifest = parse_manifest(manifest_path.read_bytes())
+        try:
+            fd = os.open(manifest_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            raise ArchiveIntegrityError("cannot safely open downloaded manifest") from exc
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ArchiveIntegrityError("downloaded manifest is not a regular file")
+            if before.st_size > 1024 * 1024:
+                raise ArchiveIntegrityError("downloaded manifest too large")
+            payload = os.read(fd, 1024 * 1024 + 1)
+            after = os.fstat(fd)
+            identity_before = (before.st_dev, before.st_ino, before.st_size,
+                               before.st_mtime_ns, before.st_ctime_ns)
+            identity_after = (after.st_dev, after.st_ino, after.st_size,
+                              after.st_mtime_ns, after.st_ctime_ns)
+            if len(payload) != before.st_size or identity_before != identity_after:
+                raise ArchiveIntegrityError("downloaded manifest changed during read")
+            manifest = parse_manifest(payload)
+        finally:
+            os.close(fd)
         if manifest.session != session:
             raise ArchiveIntegrityError("remote session mismatch")
         for part in manifest.parts:
