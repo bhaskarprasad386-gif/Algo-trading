@@ -471,7 +471,7 @@ class DriveDataFetchResult:
         # exact bytes again, closing the gap between inventory and hand-off.
         with self._cache.locked():
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(item.local_path, flags)
+            fd = os.open(item.local_path, flags | getattr(os, "O_NONBLOCK", 0))
             try:
                 before = os.fstat(fd)
                 if not stat.S_ISREG(before.st_mode) or before.st_size != item.bytes:
@@ -817,7 +817,7 @@ class DriveDataFetchResult:
         with self._cache.locked():
             fd = os.open(
                 item.local_path,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
             )
             try:
                 before = os.fstat(fd)
@@ -893,7 +893,7 @@ class DriveDataFetchResult:
         digest = hashlib.sha256()
         copied = 0
         with self._cache.locked():
-            fd = os.open(item.local_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(item.local_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
             try:
                 before = os.fstat(fd)
                 if not stat.S_ISREG(before.st_mode) or before.st_size != item.bytes:
@@ -1059,7 +1059,7 @@ class DriveDataFetchResult:
                     for component in (path, *path.parents):
                         if component.is_symlink():
                             raise ValueError("destination path contains a symlink component")
-                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
                     try:
                         before = os.fstat(fd)
                         if not stat.S_ISREG(before.st_mode):
@@ -1513,7 +1513,7 @@ class DriveDataFetchResult:
             if destination.exists() and not replace:
                 raise FileExistsError(destination)
 
-            fd = os.open(staged, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(staged, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
             try:
                 before = os.fstat(fd)
                 if not stat.S_ISREG(before.st_mode) or before.st_size != item.bytes:
@@ -1628,7 +1628,7 @@ class DriveDataFetchResult:
 
                 manifest_path = session.path / "manifest.json"
                 try:
-                    fd = os.open(manifest_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    fd = os.open(manifest_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
                 except OSError as exc:
                     raise ValueError(f"verified session manifest is no longer available: {session.session}") from exc
                 try:
