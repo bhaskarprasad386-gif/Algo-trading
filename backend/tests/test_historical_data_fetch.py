@@ -154,3 +154,13 @@ def test_unified_fetch_preserves_both_source_errors(tmp_path):
     assert not report.complete
     assert "local: ArchiveIntegrityError" in report.failed[0][1]
     assert "drive: not on Drive" in report.failed[0][1]
+
+def test_unified_fetch_rejects_unsafe_instrument_before_source_access(tmp_path):
+    def forbidden(**kwargs):
+        raise AssertionError("invalid instrument must not access archives")
+    with pytest.raises(ValueError, match="instrument"):
+        fetch_historical_sessions(
+            archive_root=tmp_path, cache_root=tmp_path / "cache",
+            guard=lambda: True, sessions=["2026-12-16"],
+            instrument="../unsafe", local_fetch=forbidden, drive_fetch=forbidden,
+        )
