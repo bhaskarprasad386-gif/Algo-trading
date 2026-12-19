@@ -1,4 +1,4 @@
-"""Explicit, read-only byte verification. No SQLite restore or coverage claims."""
+"""Explicit, read-only byte verification. Optional detached SQLite audit."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -58,7 +58,7 @@ def _child(cmd, stdin=subprocess.DEVNULL):
                 child.wait()
 
 
-def _verify_component(part, guard, deadline):
+def _verify_component(part, guard, deadline, *, write=None):
     decoder = (["zstd", "-dc", "--memory=64MB"] if part.remote.endswith(".zst")
                else ["gzip", "-dc"])
     digest = hashlib.sha256()
@@ -95,6 +95,8 @@ def _verify_component(part, guard, deadline):
                     if size > part.uncompressed_bytes:
                         raise VerificationError("component exceeds declared size")
                     digest.update(chunk)
+                    if write is not None:
+                        write(chunk)
             for proc in (decoded, source):
                 while proc.poll() is None:
                     try:
@@ -110,9 +112,10 @@ def _verify_component(part, guard, deadline):
 
 
 def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
-                          max_session_bytes=32 * 1024**3, timeout_seconds=3600):
+                          max_session_bytes=32 * 1024**3, timeout_seconds=3600, audit_sqlite=False):
     """Preflight all dates, then stream one component at a time into SHA-256.
 
+    audit_sqlite=True temporarily restores one DB and WAL under state_dir.
     pins maps ISO dates to snapshot IDs. Nothing is written to the catalog.
     A failure raises without returning a partial batch as successful.
     """
@@ -143,10 +146,16 @@ def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
         if (snapshot.records != row["declared_records"] or
                 sum(p.uncompressed_bytes for p in snapshot.components) != row["declared_bytes"]):
             raise VerificationError("catalog metadata mismatch")
-        count = sum(_verify_component(p, guard, deadline) for p in snapshot.components)
+        details = dict(sqlite_consistent=None, coverage_status="UNKNOWN")
+        if audit_sqlite:
+            from .journal_audit import audit_snapshot
+            details = audit_snapshot(state_dir, snapshot, guard, deadline, _verify_component)
+            count = row["declared_bytes"]
+        else:
+            count = sum(_verify_component(p, guard, deadline) for p in snapshot.components)
         _idle(guard)
         receipts[day] = dict(snapshot_id=row["snapshot_id"], manifest_remote=remote,
                              manifest_sha256=row["manifest_sha256"], verified_bytes=count,
                              components=len(snapshot.components), payload_sha256_verified=True,
-                             sqlite_consistent=None, coverage_status="UNKNOWN")
+                             **details)
     return receipts
