@@ -1755,3 +1755,29 @@ def test_publication_snapshot_comparison_reports_added_removed_changed_unchanged
         "c.bin": "unchanged", "d.bin": "added",
     }
     assert compared["live_files_verified"] is False
+    assert len(compared["comparison_sha256"]) == 64
+    saved = json.loads(json.dumps(compared))
+    validated = result.validate_publication_snapshot_comparison(
+        older_plan=old_plan, older_snapshot=old_receipt,
+        newer_plan=new_plan, newer_snapshot=new_receipt,
+        comparison=saved,
+    )
+    assert validated == compared
+
+    tampered = json.loads(json.dumps(compared))
+    tampered["counts"]["added"] = 99
+    with pytest.raises(ValueError, match="digest mismatch"):
+        result.validate_publication_snapshot_comparison(
+            older_plan=old_plan, older_snapshot=old_receipt,
+            newer_plan=new_plan, newer_snapshot=new_receipt,
+            comparison=tampered,
+        )
+
+    wrong_sources = dict(compared)
+    wrong_sources["comparison_sha256"] = compared["comparison_sha256"]
+    with pytest.raises(ValueError, match="different transfer plan|does not match"):
+        result.validate_publication_snapshot_comparison(
+            older_plan=new_plan, older_snapshot=old_receipt,
+            newer_plan=new_plan, newer_snapshot=new_receipt,
+            comparison=wrong_sources,
+        )
