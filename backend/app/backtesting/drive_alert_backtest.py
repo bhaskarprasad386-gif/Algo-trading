@@ -994,8 +994,15 @@ class DriveDataFetchResult:
             else:
                 os.close(fd)
             try:
-                os.replace(temporary, target)
-                temporary = None
+                if replace:
+                    os.replace(temporary, target)
+                    temporary = None
+                else:
+                    # link() publishes without replacing an entry that may
+                    # have appeared after the earlier existence check.
+                    os.link(temporary, target, follow_symlinks=False)
+                    temporary.unlink()
+                    temporary = None
                 directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
                 try:
                     os.fsync(directory_fd)
