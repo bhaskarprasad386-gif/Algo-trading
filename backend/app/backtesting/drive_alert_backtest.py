@@ -13,7 +13,6 @@ import subprocess
 from typing import Callable
 
 from .drive_replay_fetch import DriveReplayFetcher, resolve_drive_session
-from .historical_timeline import SessionSource
 from .multi_session_prepare import PreparationReport, prepare_historical_replay
 from .session_inventory import discover_drive_sessions
 from .verified_replay_cache import VerifiedReplayCache
