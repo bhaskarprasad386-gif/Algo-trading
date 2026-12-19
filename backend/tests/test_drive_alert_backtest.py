@@ -510,3 +510,113 @@ def test_read_file_rejects_tampered_bytes_and_path_traversal(monkeypatch, tmp_pa
     (ready.path / "opaque.bin").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="checksum|size"):
         result.read_file(session=day, name="opaque.bin", max_bytes=1024)
+
+
+def test_read_files_returns_operator_selected_verified_payloads_in_order(monkeypatch, tmp_path):
+    day1, day2 = "2026-12-16", "2026-12-17"
+    payloads = {(day1, "a.bin"): b"alpha", (day2, "b.bin"): b"bravo!!"}
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day1, "drive", False, False),
+        SessionSource(day2, "drive", False, False),
+    ))
+    ready = tuple(
+        PreparedSession(day, "drive", tmp_path / day, 1, len(payload))
+        for (day, _), payload in payloads.items()
+    )
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport(ready, (), day2),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    for session in ready:
+        session.path.mkdir()
+        parts = []
+        for (day, name), payload in payloads.items():
+            if day != session.session:
+                continue
+            (session.path / name).write_bytes(payload)
+            parts.append({
+                "name": name, "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            })
+        (session.path / "manifest.json").write_text(json.dumps({
+            "version": 1, "session": session.session, "parts": parts,
+        }))
+
+    selected = [(day2, "b.bin"), (day1, "a.bin")]
+    output = result.read_files(
+        selections=selected, max_file_bytes=16, max_total_bytes=12,
+    )
+    assert [(item.session, item.name, data) for item, data in output] == [
+        (day2, "b.bin", b"bravo!!"), (day1, "a.bin", b"alpha"),
+    ]
+
+
+def test_read_files_rejects_duplicates_unknown_files_and_size_budgets(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"payload"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "data.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "data.bin").write_bytes(payload)
+
+    with pytest.raises(ValueError, match="duplicate"):
+        result.read_files(
+            selections=[(day, "data.bin"), (day, "data.bin")],
+            max_file_bytes=10, max_total_bytes=20,
+        )
+    with pytest.raises(KeyError, match="not listed"):
+        result.read_files(
+            selections=[(day, "missing.bin")],
+            max_file_bytes=10, max_total_bytes=20,
+        )
+    with pytest.raises(ValueError, match="per-file limit"):
+        result.read_files(
+            selections=[(day, "data.bin")],
+            max_file_bytes=3, max_total_bytes=20,
+        )
+    with pytest.raises(ValueError, match="aggregate limit"):
+        result.read_files(
+            selections=[(day, "data.bin")],
+            max_file_bytes=10, max_total_bytes=3,
+        )
+
+
+def test_read_files_requires_explicit_positive_limits(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 0, 0)
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    for kwargs in (
+        {"max_file_bytes": 0, "max_total_bytes": 10},
+        {"max_file_bytes": 10, "max_total_bytes": 0},
+        {"max_file_bytes": True, "max_total_bytes": 10},
+    ):
+        with pytest.raises(ValueError):
+            result.read_files(selections=[(day, "x.bin")], **kwargs)
+
