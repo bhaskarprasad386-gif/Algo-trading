@@ -284,3 +284,31 @@ bytes in bounded chunks, and checks the complete SHA-256 and byte count before
 success. The caller owns the partial destination and its final atomic publish;
 this API does not persist a separate resume cursor or infer parsing/backtest
 semantics.
+
+
+## Portable manifest-bound transfer plans
+
+For a multi-step or interrupted operator workflow, create a small JSON-serializable
+plan from the exact file selections. Save it with the caller's own workflow
+state, then validate it against the current verified cache before resuming.
+The plan records names, byte lengths, SHA-256 fingerprints, explicit size
+ceilings, and selection order; it contains no parsed market data.
+
+```python
+plan = result.create_transfer_plan(
+    selections=[
+        ("2026-12-16", "ticks-part-0001.parquet"),
+        ("2026-12-17", "ticks-part-0002.parquet"),
+    ],
+    max_file_bytes=8 * 1024 * 1024 * 1024,
+    max_total_bytes=16 * 1024 * 1024 * 1024,
+)
+# Persist plan as JSON in the operator's own workflow state.
+validated_files = result.validate_transfer_plan(plan)
+```
+
+Validation rejects edited plans, duplicate or missing entries, changed file
+fingerprints, and plans that exceed their recorded limits. The plan digest is
+an integrity checksum against accidental edits, not a signature or trusted
+identity mechanism. Re-validate after fetching/re-discovering the archive;
+the current verified cache remains authoritative.
