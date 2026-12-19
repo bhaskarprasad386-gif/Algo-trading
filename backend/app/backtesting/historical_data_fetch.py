@@ -7,6 +7,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+import hashlib
+import os
+import stat
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -95,6 +98,7 @@ def fetch_historical_sessions(
             (), True, requested,
         )
     missing = tuple(day for day in requested if day not in chosen)
+    local_failed = dict(local.failed_sessions)
     drive_failed: dict[str, str] = {}
     if missing:
         remote_result = drive_fetch(
@@ -113,10 +117,62 @@ def fetch_historical_sessions(
         if remote_result.error and not drive_failed:
             drive_failed = {day: remote_result.error for day in missing if day not in chosen}
     failures = tuple(
-        (day, drive_failed.get(day, "historical session unavailable or unverified"))
+        (day, "; ".join(filter(None, ("local: " + local_failed[day] if day in local_failed else "", "drive: " + drive_failed[day] if day in drive_failed else ""))) or "historical session unavailable or unverified")
         for day in requested if day not in chosen
     )
     return HistoricalFetchReport(
         tuple(chosen[day] for day in requested if day in chosen),
         failures, not guard(), requested,
     )
+
+def read_verified_historical_file(
+    report: HistoricalFetchReport, *, session: str, name: str,
+    max_bytes: int, guard: Callable[[], bool],
+) -> bytes:
+    """Bounded, opaque SHA256 re-verification at handoff time.
+
+    File paths in a previous report are not durable proof of unchanged bytes.
+    No format parsing, indicators, scanner execution or live-feed access.
+    """
+    if not callable(guard) or not guard():
+        raise RuntimeError("backup guard deferred historical handoff")
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    selected = next((item for item in report.sessions if item.session == session), None)
+    if selected is None:
+        raise KeyError("session not verified in report")
+    part = next((item for item in selected.files if item.name == name), None)
+    if part is None:
+        raise KeyError("file not listed in verified session")
+    if type(part.bytes) is not int or part.bytes < 0 or part.bytes > max_bytes:
+        raise ValueError("file exceeds caller byte limit")
+    if not isinstance(part.sha256, str) or len(part.sha256) != 64:
+        raise ValueError("invalid expected checksum")
+    path = getattr(part, "local_path", None)
+    if path is None:
+        path = part.path
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                 getattr(os, "O_NONBLOCK", 0))
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
+            raise ValueError("historical file size or type changed")
+        digest = hashlib.sha256()
+        payload = bytearray()
+        while len(payload) < part.bytes:
+            if not guard():
+                raise RuntimeError("backup guard interrupted historical handoff")
+            block = os.read(fd, min(1024 * 1024, part.bytes - len(payload)))
+            if not block:
+                raise ValueError("historical file truncated")
+            digest.update(block)
+            payload.extend(block)
+        after = os.fstat(fd)
+        identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        if identity(before) != identity(after) or digest.hexdigest() != part.sha256:
+            raise ValueError("historical file changed or checksum mismatch")
+        if not guard():
+            raise RuntimeError("backup guard interrupted historical handoff")
+        return bytes(payload)
+    finally:
+        os.close(fd)
