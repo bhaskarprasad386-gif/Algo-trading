@@ -16,7 +16,7 @@ import stat
 import tempfile
 from typing import Callable, Iterator
 
-from .archive_integrity import ArchiveIntegrityError, parse_manifest, verify_parts
+from .archive_integrity import ArchiveIntegrityError, parse_manifest, verify_parts_fd
 
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
@@ -62,10 +62,14 @@ class VerifiedReplayCache:
             raise CacheDeferred("replay guard declined work")
 
     @staticmethod
-    def _read_manifest(path: Path) -> bytes:
-        """Read a manifest without following links or allowing unbounded reads."""
+    def _read_manifest_at(root_fd: int) -> bytes:
+        """Read manifest relative to the already-open session directory."""
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(
+                "manifest.json",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=root_fd,
+            )
         except OSError as exc:
             raise ArchiveIntegrityError("cannot safely open cache manifest") from exc
         try:
@@ -74,7 +78,12 @@ class VerifiedReplayCache:
                 raise ArchiveIntegrityError("cache manifest is not a regular file")
             if before.st_size > 1024 * 1024:
                 raise ArchiveIntegrityError("cache manifest too large")
-            payload = os.read(fd, 1024 * 1024 + 1)
+            payload = bytearray()
+            while len(payload) <= 1024 * 1024:
+                block = os.read(fd, min(64 * 1024, 1024 * 1024 + 1 - len(payload)))
+                if not block:
+                    break
+                payload.extend(block)
             after = os.fstat(fd)
             identity_before = (before.st_dev, before.st_ino, before.st_size,
                                before.st_mtime_ns, before.st_ctime_ns)
@@ -82,37 +91,52 @@ class VerifiedReplayCache:
                               after.st_mtime_ns, after.st_ctime_ns)
             if len(payload) != before.st_size or identity_before != identity_after:
                 raise ArchiveIntegrityError("cache manifest changed during read")
-            return payload
+            return bytes(payload)
         finally:
             os.close(fd)
 
     def _verify(self, folder: Path, expected_session: str, *, cache_hit: bool) -> CacheEntry:
-        if folder.is_symlink() or not folder.is_dir():
-            raise ArchiveIntegrityError("cache entry is not a real directory")
-        manifest = parse_manifest(self._read_manifest(folder / "manifest.json"))
-        if manifest.session != expected_session:
-            raise ArchiveIntegrityError("wrong session in cache entry")
-        expected = {"manifest.json", *(part.name for part in manifest.parts)}
+        """Verify manifest, inventory and parts through one directory fd."""
         try:
-            entries = list(os.scandir(folder))
-        except OSError as exc:
-            raise ArchiveIntegrityError("cannot inspect cache entry") from exc
-        actual = {entry.name for entry in entries}
-        if actual != expected:
-            unexpected = sorted(actual - expected)
-            missing = sorted(expected - actual)
-            raise ArchiveIntegrityError(
-                f"cache directory inventory mismatch: unexpected={unexpected}, missing={missing}"
+            root_fd = os.open(
+                folder,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
             )
-        for entry in entries:
+        except OSError as exc:
+            raise ArchiveIntegrityError("cache entry is not a real directory") from exc
+        try:
+            root_before = os.fstat(root_fd)
+            if not stat.S_ISDIR(root_before.st_mode):
+                raise ArchiveIntegrityError("cache entry is not a real directory")
+            manifest = parse_manifest(self._read_manifest_at(root_fd))
+            if manifest.session != expected_session:
+                raise ArchiveIntegrityError("wrong session in cache entry")
+            expected = {"manifest.json", *(part.name for part in manifest.parts)}
             try:
-                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                    raise ArchiveIntegrityError(f"cache entry is not a regular file: {entry.name}")
+                actual_names = set(os.listdir(root_fd))
             except OSError as exc:
-                raise ArchiveIntegrityError(f"cannot inspect cache entry: {entry.name}") from exc
-        verify_parts(folder, manifest, expected_session=expected_session)
-        return CacheEntry(folder, manifest.session, len(manifest.parts),
-                          manifest.total_bytes, cache_hit)
+                raise ArchiveIntegrityError("cannot inspect cache entry") from exc
+            if actual_names != expected:
+                unexpected = sorted(actual_names - expected)
+                missing = sorted(expected - actual_names)
+                raise ArchiveIntegrityError(
+                    f"cache directory inventory mismatch: unexpected={unexpected}, missing={missing}"
+                )
+            for name in actual_names:
+                try:
+                    item_stat = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                except OSError as exc:
+                    raise ArchiveIntegrityError(f"cannot inspect cache entry: {name}") from exc
+                if not stat.S_ISREG(item_stat.st_mode):
+                    raise ArchiveIntegrityError(f"cache entry is not a regular file: {name}")
+            verify_parts_fd(root_fd, manifest, expected_session=expected_session)
+            root_after = os.fstat(root_fd)
+            if (root_before.st_dev, root_before.st_ino) != (root_after.st_dev, root_after.st_ino):
+                raise ArchiveIntegrityError("cache directory identity changed during verification")
+            return CacheEntry(folder, manifest.session, len(manifest.parts),
+                              manifest.total_bytes, cache_hit)
+        finally:
+            os.close(root_fd)
 
     @contextmanager
     def locked(self) -> Iterator[None]:
