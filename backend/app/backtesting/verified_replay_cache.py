@@ -66,7 +66,7 @@ class VerifiedCacheSession:
         if part is None:
             raise ArchiveIntegrityError("file is not listed in verified manifest")
         if part.bytes > max_bytes:
-            raise ArchiveIntegrityError("file exceeds caller limit (byte cap)")
+            raise ArchiveIntegrityError("file exceeds caller byte limit (byte cap)")
         try:
             fd = os.open(
                 part.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -302,7 +302,7 @@ class VerifiedReplayCache:
             os.close(root_fd)
 
     @contextmanager
-    def open_verified_session(self, key: str, session: str) -> Iterator["VerifiedCacheSession"]:
+    def open_verified_session(self, key: str, session: str, *, folder: str | Path | None = None) -> Iterator["VerifiedCacheSession"]:
         """Yield a descriptor-pinned verified session while retaining the cache lock.
 
         The yielded handle reads only manifest-listed files relative to its open
@@ -313,7 +313,7 @@ class VerifiedReplayCache:
         if not isinstance(session, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", session):
             raise ValueError("invalid session date")
         with self._lock():
-            folder = self.root / key
+            folder = Path(folder) if folder is not None else self.root / key
             try:
                 root_fd = _open_directory_no_follow(folder)
             except (OSError, ArchiveIntegrityError) as exc:
