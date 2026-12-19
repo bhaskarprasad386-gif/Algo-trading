@@ -125,3 +125,28 @@ def test_unknown_part_fields_rejected():
 def test_invalid_manifest_resource_limits_rejected(kwargs):
     with pytest.raises(ArchiveIntegrityError):
         parse_manifest(json.dumps(manifest()).encode(), **kwargs)
+
+
+
+def test_symlinked_archive_root_rejected(tmp_path):
+    real_root = tmp_path / "real-archive"
+    real_root.mkdir()
+    (real_root / "000001.gz").write_bytes(b"replay")
+    alias = tmp_path / "archive-alias"
+    alias.symlink_to(real_root, target_is_directory=True)
+    m = parse_manifest(json.dumps(manifest()).encode())
+    with pytest.raises(ArchiveIntegrityError, match="unsafe directory component"):
+        verify_parts(alias, m)
+
+
+def test_symlinked_ancestor_of_archive_root_rejected(tmp_path):
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    archive = real_parent / "archive"
+    archive.mkdir()
+    (archive / "000001.gz").write_bytes(b"replay")
+    alias_parent = tmp_path / "parent-alias"
+    alias_parent.symlink_to(real_parent, target_is_directory=True)
+    m = parse_manifest(json.dumps(manifest()).encode())
+    with pytest.raises(ArchiveIntegrityError, match="unsafe directory component"):
+        verify_parts(alias_parent / "archive", m)
