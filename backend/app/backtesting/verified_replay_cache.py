@@ -343,15 +343,30 @@ class VerifiedReplayCache:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.root.is_symlink():
             raise ArchiveIntegrityError("cache root cannot be a symlink")
-        with (self.root / ".replay.lock").open("a+b") as handle:
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise ArchiveIntegrityError("platform cannot safely open the cache lock")
+        lock_path = self.root / ".replay.lock"
+        try:
+            lock_fd = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+        except OSError as exc:
+            raise ArchiveIntegrityError("cache lock file cannot be opened safely") from exc
+        try:
+            if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                raise ArchiveIntegrityError("cache lock is not a regular file")
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise CacheBusy("another replay cache worker holds the lock") from exc
             try:
                 yield
             finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
     def resolve(self, key: str, session: str,
                 fetch: Callable[[Path], None], *,
