@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 
 import pytest
@@ -620,3 +621,76 @@ def test_read_files_requires_explicit_positive_limits(monkeypatch, tmp_path):
         with pytest.raises(ValueError):
             result.read_files(selections=[(day, "x.bin")], **kwargs)
 
+
+def test_stream_file_to_writes_bounded_chunks_and_returns_verified_size(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"0123456789abcdef"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "ticks.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "ticks.bin").write_bytes(payload)
+
+    destination = io.BytesIO()
+    written = result.stream_file_to(
+        session=day, name="ticks.bin", destination=destination,
+        max_bytes=32, chunk_bytes=3,
+    )
+    assert written == len(payload)
+    assert destination.getvalue() == payload
+
+
+def test_stream_file_to_rejects_limits_and_short_writes(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"stream-me"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "ticks.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "ticks.bin").write_bytes(payload)
+
+    with pytest.raises(ValueError, match="caller limit"):
+        result.stream_file_to(
+            session=day, name="ticks.bin", destination=io.BytesIO(),
+            max_bytes=3, chunk_bytes=2,
+        )
+    with pytest.raises(ValueError, match="chunk_bytes"):
+        result.stream_file_to(
+            session=day, name="ticks.bin", destination=io.BytesIO(),
+            max_bytes=16, chunk_bytes=17,
+        )
+    with pytest.raises(OSError, match="short binary write"):
+        result.stream_file_to(
+            session=day, name="ticks.bin", destination=type("ShortWriter", (), {
+                "write": lambda self, data: 0,
+            })(),
+            max_bytes=16, chunk_bytes=2,
+        )
