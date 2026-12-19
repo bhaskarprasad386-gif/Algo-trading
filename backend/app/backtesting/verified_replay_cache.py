@@ -52,8 +52,7 @@ class VerifiedCacheSession:
             os.close(self._root_fd)
             self._closed = True
 
-    def read_part(self, name: str, *, max_bytes: int) -> bytes:
-        """Read one listed part, enforcing a caller cap and fresh SHA-256 check."""
+    def _open_part(self, name: str, max_bytes: int):
         if self._closed:
             raise ValueError("verified session handle is closed")
         if type(max_bytes) is not int or max_bytes < 0:
@@ -65,16 +64,34 @@ class VerifiedCacheSession:
             raise ArchiveIntegrityError("file exceeds caller byte limit")
         try:
             fd = os.open(
-                part.name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                part.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                 dir_fd=self._root_fd,
             )
         except OSError as exc:
             raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
+            os.close(fd)
+            raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
+        return part, fd, before
+
+    @staticmethod
+    def _finish_part(part: object, fd: int, before: os.stat_result, digest: object,
+                     count: int) -> None:
+        after = os.fstat(fd)
+        identity_before = (before.st_dev, before.st_ino, before.st_size,
+                           before.st_mtime_ns, before.st_ctime_ns)
+        identity_after = (after.st_dev, after.st_ino, after.st_size,
+                          after.st_mtime_ns, after.st_ctime_ns)
+        if count != part.bytes or identity_before != identity_after:
+            raise ArchiveIntegrityError(f"part changed during hand-off: {part.name}")
+        if digest.hexdigest() != part.sha256:
+            raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
+
+    def read_part(self, name: str, *, max_bytes: int) -> bytes:
+        """Read one listed part, enforcing a caller cap and fresh SHA-256 check."""
+        part, fd, before = self._open_part(name, max_bytes)
         try:
-            before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
-                raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
             payload = bytearray()
             digest = hashlib.sha256()
             while len(payload) < part.bytes:
@@ -83,18 +100,85 @@ class VerifiedCacheSession:
                     raise ArchiveIntegrityError(f"truncated part: {part.name}")
                 payload.extend(block)
                 digest.update(block)
-            after = os.fstat(fd)
-            identity_before = (before.st_dev, before.st_ino, before.st_size,
-                               before.st_mtime_ns, before.st_ctime_ns)
-            identity_after = (after.st_dev, after.st_ino, after.st_size,
-                              after.st_mtime_ns, after.st_ctime_ns)
-            if identity_before != identity_after:
-                raise ArchiveIntegrityError(f"part changed during hand-off: {part.name}")
-            if digest.hexdigest() != part.sha256:
-                raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
+            self._finish_part(part, fd, before, digest, len(payload))
             return bytes(payload)
         finally:
             os.close(fd)
+
+    def stream_part_to(self, name: str, *, destination: object, max_bytes: int,
+                       chunk_bytes: int = 1024 * 1024) -> int:
+        """Stream verified opaque bytes from the pinned directory in bounded chunks."""
+        if type(chunk_bytes) is not int or chunk_bytes < 1:
+            raise ValueError("chunk_bytes must be positive")
+        writer = getattr(destination, "write", None)
+        if not callable(writer):
+            raise TypeError("destination must provide write(bytes)")
+        part, fd, before = self._open_part(name, max_bytes)
+        try:
+            digest = hashlib.sha256()
+            count = 0
+            while count < part.bytes:
+                chunk = os.read(fd, min(chunk_bytes, part.bytes - count))
+                if not chunk:
+                    raise ArchiveIntegrityError(f"truncated part: {part.name}")
+                result = writer(chunk)
+                if result != len(chunk):
+                    raise OSError("destination performed a short binary write")
+                count += len(chunk)
+                digest.update(chunk)
+            self._finish_part(part, fd, before, digest, count)
+            return count
+        finally:
+            os.close(fd)
+
+    def resume_part_to(self, name: str, *, destination: object, max_bytes: int,
+                       chunk_bytes: int = 1024 * 1024) -> int:
+        """Resume only when the existing destination is an exact source prefix."""
+        required = ("read", "write", "seek", "tell")
+        if any(not callable(getattr(destination, attr, None)) for attr in required):
+            raise TypeError("destination must be a seekable binary read/write file")
+        if type(chunk_bytes) is not int or chunk_bytes < 1:
+            raise ValueError("chunk_bytes must be positive")
+        part, fd, before = self._open_part(name, max_bytes)
+        try:
+            destination.seek(0, os.SEEK_END)
+            existing = destination.tell()
+            if type(existing) is not int or existing < 0 or existing > part.bytes:
+                raise ValueError("partial destination length is outside verified file size")
+            digest = hashlib.sha256()
+            copied = 0
+            destination.seek(0)
+            while copied < existing:
+                amount = min(chunk_bytes, existing - copied)
+                source_chunk = os.read(fd, amount)
+                target_chunk = destination.read(amount)
+                if (len(source_chunk) != amount or
+                    not isinstance(target_chunk, (bytes, bytearray)) or
+                    bytes(target_chunk) != source_chunk):
+                    raise ValueError("partial destination does not match verified source prefix")
+                digest.update(source_chunk)
+                copied += amount
+            destination.seek(existing)
+            while copied < part.bytes:
+                chunk = os.read(fd, min(chunk_bytes, part.bytes - copied))
+                if not chunk:
+                    raise ArchiveIntegrityError(f"truncated part: {part.name}")
+                result = destination.write(chunk)
+                if result != len(chunk):
+                    raise OSError("destination performed a short binary write")
+                digest.update(chunk)
+                copied += len(chunk)
+            flush = getattr(destination, "flush", None)
+            if callable(flush):
+                flush()
+            self._finish_part(part, fd, before, digest, copied)
+            destination.seek(0, os.SEEK_END)
+            if destination.tell() != part.bytes:
+                raise ValueError("destination size does not match verified source")
+            return copied
+        finally:
+            os.close(fd)
+
 
 
 class VerifiedReplayCache:
