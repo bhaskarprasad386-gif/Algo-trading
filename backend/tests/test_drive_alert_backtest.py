@@ -1245,3 +1245,102 @@ def test_publish_verified_file_explicit_replace_is_atomic_after_verification(mon
     )
     assert destination.read_bytes() == payload
     assert not staged.exists()
+
+
+
+def test_reconcile_published_files_reports_verified_missing_and_mismatch(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payloads = {"good.bin": b"verified-bytes", "bad.bin": b"expected-bad"}
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    total = sum(map(len, payloads.values()))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 2, total)
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    parts = []
+    for name, payload in payloads.items():
+        (ready.path / name).write_bytes(payload)
+        parts.append({
+            "name": name, "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        })
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": parts,
+    }))
+    keys = [(day, name) for name in payloads]
+    plan = result.create_transfer_plan(
+        selections=keys, max_file_bytes=64, max_total_bytes=128,
+    )
+    output = tmp_path / "published"
+    output.mkdir()
+    good = output / "good.bin"
+    bad = output / "bad.bin"
+    absent = output / "absent.bin"
+    good.write_bytes(payloads["good.bin"])
+    bad.write_bytes(b"tampered")
+    destinations = {keys[0]: good, keys[1]: bad}
+    receipt = result.reconcile_published_files(
+        plan=plan, destinations=destinations,
+        lock_root=tmp_path / "reconcile-locks", chunk_bytes=3,
+    )
+    assert receipt["complete"] is False
+    assert [entry["status"] for entry in receipt["files"]] == ["verified", "mismatch"]
+    assert receipt["files"][0]["bytes_present"] == len(payloads["good.bin"])
+    assert "SHA-256" in receipt["files"][1]["error"]
+
+    destinations[keys[1]] = absent
+    missing = result.reconcile_published_files(
+        plan=plan, destinations=destinations,
+        lock_root=tmp_path / "reconcile-locks",
+    )
+    assert [entry["status"] for entry in missing["files"]] == ["verified", "missing"]
+
+
+def test_reconcile_published_files_rejects_wrong_mapping_and_symlink(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"symlink-target"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "data.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "data.bin").write_bytes(payload)
+    key = (day, "data.bin")
+    plan = result.create_transfer_plan(
+        selections=[key], max_file_bytes=64, max_total_bytes=64,
+    )
+    with pytest.raises(ValueError, match="destination mapping mismatch"):
+        result.reconcile_published_files(
+            plan=plan, destinations={}, lock_root=tmp_path / "locks",
+        )
+
+    target = tmp_path / "actual.bin"
+    target.write_bytes(payload)
+    link = tmp_path / "linked.bin"
+    link.symlink_to(target)
+    receipt = result.reconcile_published_files(
+        plan=plan, destinations={key: link}, lock_root=tmp_path / "locks",
+    )
+    assert receipt["complete"] is False
+    assert receipt["files"][0]["status"] == "mismatch"
+    assert "symlink" in receipt["files"][0]["error"]
