@@ -46,16 +46,17 @@ batch = fetch_drive_historical_data(
     batch_size=20,
 )
 batch_receipt = batch.to_receipt()
-while batch_receipt["pending_sessions"]:
-    # Save batch_receipt before continuing so an interrupted operator
-    # workflow can resume from exactly this continuation cursor.
-    batch = fetch_drive_historical_data(
+# Persist batch_receipt before the next call. Inspect failed_sessions and
+# pending_sessions; retry/resume explicitly rather than looping forever on a
+# date that may be persistently unavailable or corrupt.
+if batch_receipt["pending_sessions"]:
+    next_batch = fetch_drive_historical_data(
         cache_root="/var/lib/algo-replay/cache",
         guard=backup_idle_guard,
         sessions=batch_receipt["pending_sessions"],
         batch_size=20,
     )
-    batch_receipt = batch.to_receipt()
+    next_receipt = next_batch.to_receipt()
 
 if not result.complete:
     raise RuntimeError({
