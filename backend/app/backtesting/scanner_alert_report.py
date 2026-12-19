@@ -71,7 +71,11 @@ def _vptx_metrics(result: dict) -> dict[str, Any]:
         ],
         "notification_ring_gaps": gaps,
         "arrival_coverage_complete": result.get("observed_arrival_coverage_complete") is True,
-        "count_complete": gaps == 0 and result.get("observed_arrival_coverage_complete") is True,
+        "replay_transition_count_complete": (
+            gaps == 0 and result.get("observed_arrival_coverage_complete") is True
+        ),
+        "original_alert_delivery_verified": False,
+        "count_complete": False,
     }
 
 
