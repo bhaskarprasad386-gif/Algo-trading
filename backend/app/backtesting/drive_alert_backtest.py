@@ -275,6 +275,99 @@ class DriveDataFetchResult:
                 os.close(fd)
         return written
 
+    def resume_stream_file_to(
+        self,
+        *,
+        session: str,
+        name: str,
+        destination: object,
+        max_bytes: int,
+        chunk_bytes: int = 1024 * 1024,
+    ) -> int:
+        """Resume a verified file transfer into a seekable binary read/write target.
+
+        Existing destination bytes must exactly match the source prefix. A
+        mismatch or oversized partial target fails closed without truncating
+        or overwriting it. On success the complete destination content is
+        byte-for-byte verified against the manifest SHA-256. If interrupted,
+        call again with the same open mode (for example r+b) and target.
+        """
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
+        if type(chunk_bytes) is not int or chunk_bytes < 1 or chunk_bytes > max_bytes:
+            raise ValueError("chunk_bytes must be positive and no greater than max_bytes")
+        if not isinstance(session, str) or not isinstance(name, str):
+            raise TypeError("session and name must be strings")
+        if name in {"", ".", "..", "manifest.json"} or "/" in name or "\\" in name:
+            raise ValueError("name must be a manifest-listed part filename")
+        required = ("read", "write", "seek", "tell")
+        if any(not callable(getattr(destination, attr, None)) for attr in required):
+            raise TypeError("destination must be a seekable binary read/write file")
+        if self._cache is None:
+            raise ValueError("cache lock is unavailable for file reads")
+
+        inventory = self.files
+        item = next((entry for entry in inventory
+                     if entry.session == session and entry.name == name), None)
+        if item is None:
+            raise KeyError(f"file is not listed in the verified manifest: {session}/{name}")
+        if item.bytes > max_bytes:
+            raise ValueError(
+                f"file exceeds caller limit: {item.bytes} bytes > {max_bytes} bytes"
+            )
+
+        destination.seek(0, os.SEEK_END)
+        existing = destination.tell()
+        if type(existing) is not int or existing < 0 or existing > item.bytes:
+            raise ValueError("partial destination length is outside the verified file size")
+
+        digest = hashlib.sha256()
+        copied = 0
+        with self._cache.locked():
+            fd = os.open(item.local_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_size != item.bytes:
+                    raise ValueError("verified file changed before resume")
+                destination.seek(0)
+                while copied < existing:
+                    amount = min(chunk_bytes, existing - copied)
+                    source_chunk = os.read(fd, amount)
+                    target_chunk = destination.read(amount)
+                    if (len(source_chunk) != amount or
+                        not isinstance(target_chunk, (bytes, bytearray)) or
+                        bytes(target_chunk) != source_chunk):
+                        raise ValueError("partial destination does not match verified source prefix")
+                    digest.update(source_chunk)
+                    copied += amount
+
+                destination.seek(existing)
+                while True:
+                    chunk = os.read(fd, chunk_bytes)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > max_bytes or copied > item.bytes:
+                        raise ValueError("verified file exceeded its declared size while resuming")
+                    result = destination.write(chunk)
+                    if result != len(chunk):
+                        raise OSError("destination performed a short binary write")
+                    digest.update(chunk)
+
+                destination.flush()
+                after = os.fstat(fd)
+                if (copied != item.bytes or
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) or
+                    digest.hexdigest() != item.sha256):
+                    raise ValueError("verified file changed during resume or checksum mismatch")
+                destination.seek(0, os.SEEK_END)
+                if destination.tell() != item.bytes:
+                    raise ValueError("destination size does not match verified source")
+            finally:
+                os.close(fd)
+        return copied
+
     def read_files(
         self,
         *,
