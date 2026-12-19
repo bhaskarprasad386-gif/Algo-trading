@@ -5,7 +5,8 @@ from app.backtesting.continuous_replay import ContinuousReplayResult
 from app.backtesting.historical_timeline import SessionSource
 from app.backtesting.multi_session_prepare import PreparationReport, PreparedSession
 from app.backtesting.routed_timeline_preflight import RoutedTimeline
-from app.backtesting.scanner_registry import ScannerRegistry
+from app.backtesting.scanner_registry import ReplaySignal, ScannerRegistry
+from app.backtesting.alert_selection import SignalCondition
 from app.backtesting.verified_replay_router import NORMALIZED_JSONL
 
 
@@ -30,7 +31,17 @@ def test_drive_workflow_forwards_custom_range_scanners_and_limits(monkeypatch, t
 
     def replay(value, registry, **kwargs):
         seen["replay"] = kwargs
-        return ContinuousReplayResult(True, None, (day,), None)
+        emitted = ReplaySignal(
+            scanner="custom-alert", session=day, timestamp_ns=123,
+            instrument="BANKNIFTY", direction="BUY", pattern="breakout",
+            metadata={"strength": 0.8},
+        )
+        from app.backtesting.universal_replay import UniversalReplayReport
+        report = UniversalReplayReport(
+            ("custom-alert",), ("custom-alert",), (),
+            (), (emitted,),
+        )
+        return ContinuousReplayResult(True, report, (day,), None)
 
     monkeypatch.setattr(module, "prepare_historical_replay", prepare)
     monkeypatch.setattr(module, "preflight_routed_timeline", preflight)
@@ -41,6 +52,10 @@ def test_drive_workflow_forwards_custom_range_scanners_and_limits(monkeypatch, t
         guard=lambda: True, instrument="BANKNIFTY",
         start="2026-12-15", end=day, scanners=("custom-alert",),
         source_kind=NORMALIZED_JSONL, max_events=1234, max_signals=567,
+        conditions=(
+            SignalCondition("direction", "eq", "BUY"),
+            SignalCondition("metadata.strength", "gte", 0.7),
+        ),
     )
 
     assert result.complete
@@ -50,6 +65,8 @@ def test_drive_workflow_forwards_custom_range_scanners_and_limits(monkeypatch, t
     assert seen["replay"]["scanners"] == ("custom-alert",)
     assert seen["replay"]["max_events"] == 1234
     assert seen["replay"]["max_signals"] == 567
+    assert result.selection_report.matched == 1
+    assert result.selection_report.by_scanner == {"custom-alert": 1}
 
 
 def test_incomplete_drive_preparation_never_replays(monkeypatch, tmp_path):
