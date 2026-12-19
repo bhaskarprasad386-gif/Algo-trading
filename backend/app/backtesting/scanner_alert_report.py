@@ -140,6 +140,7 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
 
     sessions = []
     totals: dict[str, Counter[str]] = {}
+    coverage_flags: dict[str, dict[str, bool]] = {}
     seen_routes: set[tuple[str, str]] = set()
     for result in execution.results:
         if not isinstance(result, dict):
@@ -167,8 +168,13 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
             raise ValueError("unsupported native alert report source")
 
         scanner_totals = totals.setdefault(scanner, Counter())
+        scanner_flags = coverage_flags.setdefault(scanner, {})
         for key, value in metrics.items():
-            if isinstance(value, int) and not isinstance(value, bool):
+            if type(value) is bool:
+                # Evidence is conjunctive across sessions. Missing proof in
+                # any session must never be hidden by another verified day.
+                scanner_flags[key] = scanner_flags.get(key, True) and value
+            elif type(value) is int:
                 scanner_totals[key] += value
         sessions.append({
             "session": session,
@@ -186,7 +192,7 @@ def build_native_alert_report(execution: TimelineExecution) -> dict[str, Any]:
         "timestamp_coverage": "NOT_AVAILABLE_NATIVE_SESSION_AGGREGATES",
         "scope": "historical_scanner_alert_counts_only",
         "scanner_totals": {
-            scanner: dict(sorted(values.items()))
+            scanner: dict(sorted({**values, **coverage_flags.get(scanner, {})}.items()))
             for scanner, values in sorted(totals.items())
         },
         "sessions": sessions,
