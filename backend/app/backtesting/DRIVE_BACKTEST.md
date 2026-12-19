@@ -571,3 +571,5 @@ Use `load_fetch_receipt(path, max_bytes=...)` to read a saved receipt with a cal
 Receipt loading also walks directory components through open directory descriptors with no-follow semantics, so a path swap cannot redirect the final open through a symlinked ancestor. Non-standard JSON constants and excessive JSON nesting are rejected as invalid receipt input.
 
 The final receipt file is opened in non-blocking mode before its type is checked, so a FIFO substituted for the receipt cannot stall the loader; non-regular files are rejected immediately.
+
+All manifest-listed archive part reads and publication-destination audits use non-blocking, no-follow opens before checking the file type. A FIFO or other special-file substitution is rejected instead of stalling a fetch verification or data hand-off operation.
