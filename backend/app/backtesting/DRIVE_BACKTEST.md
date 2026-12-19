@@ -257,3 +257,30 @@ success. The destination is caller-owned and can contain partial bytes if an
 I/O or integrity error occurs; use a temporary destination and publish it only
 after successful return. Parsing and all downstream backtest instructions
 remain the operator's responsibility.
+
+
+## Resumable verified file transfer
+
+If a downstream copy is interrupted, reopen its partial destination in binary
+read/write mode (for example, `r+b`) and call `resume_stream_file_to` again.
+The existing bytes are compared with the source prefix before any append.
+Corrupt or oversized partial destinations are rejected without being silently
+truncated or overwritten.
+
+```python
+with open("/data/staging/ticks.bin.part", "r+b") as destination:
+    total = result.resume_stream_file_to(
+        session="2026-12-16",
+        name="ticks-part-0001.parquet",
+        destination=destination,
+        max_bytes=8 * 1024 * 1024 * 1024,
+        chunk_bytes=4 * 1024 * 1024,
+    )
+# Only after success: atomically rename the .part file to its final name.
+```
+
+The resume operation validates the existing prefix, appends remaining opaque
+bytes in bounded chunks, and checks the complete SHA-256 and byte count before
+success. The caller owns the partial destination and its final atomic publish;
+this API does not persist a separate resume cursor or infer parsing/backtest
+semantics.
