@@ -694,3 +694,74 @@ def test_stream_file_to_rejects_limits_and_short_writes(monkeypatch, tmp_path):
             })(),
             max_bytes=16, chunk_bytes=2,
         )
+
+
+def test_resume_stream_file_to_verifies_prefix_and_completes_transfer(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"0123456789abcdef"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "ticks.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "ticks.bin").write_bytes(payload)
+
+    destination = io.BytesIO(payload[:7])
+    copied = result.resume_stream_file_to(
+        session=day, name="ticks.bin", destination=destination,
+        max_bytes=32, chunk_bytes=3,
+    )
+    assert copied == len(payload)
+    assert destination.getvalue() == payload
+
+
+def test_resume_stream_file_to_rejects_corrupt_or_oversized_partial(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"resume-safely"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "ticks.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "ticks.bin").write_bytes(payload)
+
+    corrupt = io.BytesIO(b"wrong")
+    with pytest.raises(ValueError, match="does not match"):
+        result.resume_stream_file_to(
+            session=day, name="ticks.bin", destination=corrupt,
+            max_bytes=32, chunk_bytes=2,
+        )
+    assert corrupt.getvalue() == b"wrong"
+
+    oversized = io.BytesIO(payload + b"x")
+    with pytest.raises(ValueError, match="length"):
+        result.resume_stream_file_to(
+            session=day, name="ticks.bin", destination=oversized,
+            max_bytes=32, chunk_bytes=2,
+        )
