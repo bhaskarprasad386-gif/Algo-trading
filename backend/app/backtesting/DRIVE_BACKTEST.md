@@ -47,6 +47,13 @@ for session in result.fetched_sessions:
 # File-level inventory: name, declared bytes, SHA-256 and local path.
 for item in result.files:
     print(item.session, item.name, item.bytes, item.sha256, item.local_path)
+
+# Machine-readable hand-off receipt (JSON serializable).
+# Creating it re-verifies the file inventory under the cache lock.
+import json
+receipt = result.to_receipt()
+receipt_json = json.dumps(receipt, indent=2, sort_keys=True)
+print(receipt_json)
 ```
 
 The instrument argument is currently only a cache namespace (for example,
@@ -68,6 +75,11 @@ operator instruction, never an assumed predefined filter.
    per-session failures so missing or corrupt dates remain visible.
 6. Exposes `result.files`, a file-level inventory sourced from each verified
    session manifest: session, filename, declared size, SHA-256 and local path.
+   Exposes `result.to_receipt()`, a JSON-serializable versioned hand-off
+   object containing completion status, discovered/fetched/failed sessions,
+   per-session local paths and sizes, and each file's name, size, SHA-256 and
+   local path. Receipt creation calls the same locked, fresh file verification
+   as `result.files`; it does not serialize strategy or backtest results.
    Accessing this inventory acquires the cache's exclusive publication lock,
    rechecks each cached part's size and SHA-256, and detects post-fetch
    modification before the files are handed off. If another cache operation
