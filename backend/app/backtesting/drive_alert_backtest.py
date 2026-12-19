@@ -14,6 +14,7 @@ import subprocess
 import re
 import os
 import stat
+import errno
 import hashlib
 import json
 import fcntl
@@ -371,6 +372,12 @@ class DriveDataFetchResult:
             )
             if stable_before != stable_after or len(raw) != after.st_size:
                 raise ValueError("fetch receipt changed while being read")
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(
+                    "fetch receipt path contains a symlink component"
+                ) from exc
+            raise
         finally:
             if fd is not None:
                 os.close(fd)
