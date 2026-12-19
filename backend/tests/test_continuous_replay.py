@@ -165,3 +165,33 @@ def test_signal_limit_is_enforced_without_partial_results(monkeypatch, tmp_path)
     assert not result.complete
     assert result.report is None
     assert result.error == "ValueError"
+
+
+def test_generator_scanner_selection_survives_preflight(monkeypatch, tmp_path):
+    from app.backtesting.routed_timeline_preflight import RoutedSession
+    from app.backtesting.verified_replay_cache import CacheEntry
+    from app.backtesting.verified_replay_router import ReplayRoute, NORMALIZED_JSONL
+    from app.backtesting.scanner_registry import ReplayEvent
+    import app.backtesting.continuous_replay as module
+
+    day = "2026-12-18"
+    route = ReplayRoute("universal", NORMALIZED_JSONL, day, ("events.jsonl",))
+    entry = CacheEntry(tmp_path, day, 1, 100, True)
+    timeline = RoutedTimeline((RoutedSession(day, "local", route, entry),), True, None)
+    monkeypatch.setattr(module, "iter_verified_jsonl_archive",
+        lambda *args, **kwargs: iter((ReplayEvent(day, 1, "NIFTY", {}),)))
+
+    class Noop:
+        def on_event(self, event):
+            return ()
+        def finish(self):
+            return ()
+
+    registry = ScannerRegistry()
+    registry.register("vptx-reversal", Noop)
+    selected = (name for name in ("vptx-reversal",))
+    result = replay_continuous_jsonl(
+        timeline, registry, guard=lambda: True, scanners=selected)
+    assert result.complete
+    assert result.report.executed == ("vptx-reversal",)
+    assert result.sessions == (day,)
