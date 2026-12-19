@@ -78,11 +78,21 @@ def _vptx_metrics(result: dict) -> dict[str, Any]:
 def _positioning_metrics(result: dict) -> dict[str, Any]:
     # confirmed_entries increments only for TRIGGERED notification events.
     # entry_diagnostics are actionable observations, not distinct alerts.
+    notification_faults = _count(
+        result.get("notification_faults", 0), "Positioning notification_faults")
     return {
-        "confirmed_entry_alerts": _count(
+        # These are events reconstructed by the offline engine, not proof of
+        # what the live notification channel originally delivered.
+        "replay_confirmed_entry_events": _count(
             result.get("confirmed_entries", 0), "Positioning confirmed_entries"),
-        "notification_faults": _count(
-            result.get("notification_faults", 0), "Positioning notification_faults"),
+        "notification_faults": notification_faults,
+        "corpus_complete_proven": result.get("corpus_complete_proven") is True,
+        "original_alert_delivery_verified": result.get("original_alert_delivery_verified") is True,
+        "count_complete": (
+            result.get("corpus_complete_proven") is True
+            and result.get("original_alert_delivery_verified") is True
+            and notification_faults == 0
+        ),
     }
 
 
