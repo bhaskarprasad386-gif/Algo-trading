@@ -431,6 +431,38 @@ def test_resume_receipt_rejects_modified_or_inconsistent_cursor(mutation, messag
         )
 
 
+def test_resume_receipt_rejects_progress_inventory_status_contradictions():
+    base = {
+        "schema_version": 1,
+        "kind": "drive_historical_data_fetch",
+        "discovered_sessions": ["2026-12-14"],
+        "pending_sessions": [],
+        "session_progress": [
+            {"session": "2026-12-14", "status": "unavailable"},
+        ],
+    }
+    _seal_resume_receipt(base)
+    with pytest.raises(ValueError, match="discovered Drive date as unavailable"):
+        module.resume_sessions_from_receipt(
+            base, discovered_sessions=["2026-12-14"]
+        )
+
+    outside = {
+        "schema_version": 1,
+        "kind": "drive_historical_data_fetch",
+        "discovered_sessions": ["2026-12-14"],
+        "pending_sessions": [],
+        "session_progress": [
+            {"session": "2026-12-15", "status": "verified"},
+        ],
+    }
+    _seal_resume_receipt(outside)
+    with pytest.raises(ValueError, match="outside discovered inventory"):
+        module.resume_sessions_from_receipt(
+            outside, discovered_sessions=["2026-12-14"]
+        )
+
+
 def test_resume_receipt_rejects_pending_date_missing_from_current_drive():
     receipt = {
         "schema_version": 1,
