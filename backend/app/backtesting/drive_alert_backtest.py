@@ -314,6 +314,72 @@ class DriveDataFetchResult:
                         pass
         return receipt
 
+    def load_fetch_receipt(
+        self, path: str | Path, *, max_bytes: int = 4 * 1024 * 1024
+    ) -> dict[str, object]:
+        """Read a bounded persisted receipt and bind it to this live fetch result.
+
+        Rejects symlink components, non-regular files, oversized or changing
+        files, invalid UTF-8/JSON, and duplicate JSON object keys. The receipt
+        is then checked against the current verified cache via
+        validate_fetch_receipt().
+        """
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
+        target = Path(os.path.abspath(Path(path)))
+        for component in (target, *target.parents):
+            if component.is_symlink():
+                raise ValueError("fetch receipt path contains a symlink component")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(target, flags)
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("fetch receipt must be a regular file")
+            if before.st_size > max_bytes:
+                raise ValueError("fetch receipt exceeds max_bytes")
+            chunks = []
+            remaining = max_bytes + 1
+            while remaining:
+                chunk = os.read(fd, min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(fd)
+            raw = b"".join(chunks)
+            if len(raw) > max_bytes:
+                raise ValueError("fetch receipt exceeds max_bytes")
+            stable_before = (
+                before.st_dev, before.st_ino, before.st_size,
+                before.st_mtime_ns, before.st_ctime_ns,
+            )
+            stable_after = (
+                after.st_dev, after.st_ino, after.st_size,
+                after.st_mtime_ns, after.st_ctime_ns,
+            )
+            if stable_before != stable_after or len(raw) != after.st_size:
+                raise ValueError("fetch receipt changed while being read")
+        finally:
+            os.close(fd)
+
+        def reject_duplicate_keys(pairs):
+            parsed = {}
+            for key, value in pairs:
+                if key in parsed:
+                    raise ValueError("fetch receipt contains duplicate JSON keys")
+                parsed[key] = value
+            return parsed
+
+        try:
+            receipt = json.loads(
+                raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("fetch receipt is not valid UTF-8 JSON") from exc
+        return self.validate_fetch_receipt(receipt)
+
     def validate_fetch_receipt(self, receipt: object) -> dict[str, object]:
         """Validate a persisted fetch hand-off receipt against this live result.
 
