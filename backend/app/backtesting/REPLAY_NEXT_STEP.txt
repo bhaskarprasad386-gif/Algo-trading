@@ -1,1 +1,27 @@
-Paired Cash-Future replay endpoint is staged in cash_future_replay_routes.py. Existing strategy router still needs wiring.
+PR #1002 replay readiness — implementation audit (2026-12-19)
+
+Implemented in this branch:
+- Read-only Drive inventory and guarded archive fetch into an isolated cache.
+- SHA-256/size verification, fail-closed route selection, multi-session preflight,
+  replay execution, checkpoint primitives, and scanner-specific alert aggregation.
+- Native replay reporting deliberately distinguishes replay events from proof of
+  original alert delivery. No P&L, orders, or portfolio simulation is in scope.
+- Existing live scanner code/settings and backup services are not modified.
+
+Remaining acceptance gates (must not be represented as complete):
+1. Register and validate deterministic offline adapters for every required
+   scanner before ALL_SCANNERS replay can be complete. Do not add no-op adapters
+   or infer strategy parity from a registration-only check.
+2. Supply the real archive inventory, per-session source-kind declarations,
+   trusted finalization/controller records, and a functioning backup-idle guard.
+3. Run a real read-only archive replay and retain per-scanner/session alert-count
+   output plus missing/duplicate-session and coverage-gap evidence.
+4. Run the full PR CI and backend/integration tests on the final head. Do not merge
+   until required checks pass and the replay evidence is reviewed.
+
+Operational boundary:
+- Replay fetch is read-only and cache-owned; it must never write to the source
+  archive or stop/reconfigure backup services.
+- No live broker, VPS, order execution, P&L, or scanner logic changes.
+- Native session aggregate engines do not expose per-alert timestamps; do not
+  fabricate timestamp-level reports.
