@@ -16,7 +16,7 @@ import stat
 import tempfile
 from typing import Callable, Iterator
 
-from .archive_integrity import ArchiveIntegrityError, parse_manifest, verify_parts_fd
+from .archive_integrity import (ArchiveIntegrityError, _open_directory_no_follow,\n                                parse_manifest, verify_parts_fd)
 
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
@@ -98,11 +98,8 @@ class VerifiedReplayCache:
     def _verify(self, folder: Path, expected_session: str, *, cache_hit: bool) -> CacheEntry:
         """Verify manifest, inventory and parts through one directory fd."""
         try:
-            root_fd = os.open(
-                folder,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-            )
-        except OSError as exc:
+            root_fd = _open_directory_no_follow(folder)
+        except (OSError, ArchiveIntegrityError) as exc:
             raise ArchiveIntegrityError("cache entry is not a real directory") from exc
         try:
             root_before = os.fstat(root_fd)
