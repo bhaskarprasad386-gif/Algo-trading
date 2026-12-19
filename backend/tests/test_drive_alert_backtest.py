@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 import pytest
 
 import app.backtesting.drive_alert_backtest as module
@@ -29,6 +32,16 @@ def test_fetch_only_facade_returns_verified_local_sessions(monkeypatch, tmp_path
     assert result.discovered_sessions == (day,)
     assert result.fetched_sessions == (ready,)
     assert result.failed_sessions == ()
+    manifest = {"version": 1, "session": day, "parts": [
+        {"name": "ticks-01.bin", "bytes": 4, "sha256": hashlib.sha256(b"data").hexdigest()},
+        {"name": "ticks-02.bin", "bytes": 3, "sha256": hashlib.sha256(b"xyz").hexdigest()},
+    ]}
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps(manifest))
+    files = result.files
+    assert [(item.name, item.bytes) for item in files] == [("ticks-01.bin", 4), ("ticks-02.bin", 3)]
+    assert files[0].sha256 == hashlib.sha256(b"data").hexdigest()
+    assert files[0].local_path == ready.path / "ticks-01.bin"
     assert seen["start"] == day
     assert seen["end"] == day
     assert seen["stop_on_error"] is False
