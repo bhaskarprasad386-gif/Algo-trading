@@ -156,3 +156,41 @@ def test_cache_rejects_session_directory_replacement_during_verification(tmp_pat
     with pytest.raises(ArchiveIntegrityError, match="directory identity changed"):
         cache.resolve("directory-swap", "2026-12-16", fetch)
     assert not (tmp_path / "directory-swap").exists()
+
+
+def test_open_verified_session_pins_directory_and_holds_verified_handoff(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    cache.resolve("pinned", "2026-12-16", write_valid)
+    original = tmp_path / "pinned"
+
+    with cache.open_verified_session("pinned", "2026-12-16") as verified:
+        moved = tmp_path / "pinned-original"
+        original.rename(moved)
+        original.mkdir()
+        (original / "000001.gz").write_bytes(b"replacement")
+        # The open descriptor remains bound to the verified original directory.
+        assert verified.read_part("000001.gz", max_bytes=16) == b"ticks"
+
+    with pytest.raises(ArchiveIntegrityError, match="not listed"):
+        with cache.open_verified_session("pinned", "2026-12-16") as verified:
+            verified.read_part("../outside", max_bytes=100)
+
+
+def test_open_verified_session_enforces_read_limit_and_rechecks_mutation(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    cache.resolve("bounded", "2026-12-16", write_valid)
+
+    with cache.open_verified_session("bounded", "2026-12-16") as verified:
+        with pytest.raises(ArchiveIntegrityError, match="caller byte limit"):
+            verified.read_part("000001.gz", max_bytes=2)
+        part = tmp_path / "bounded" / "000001.gz"
+        part.write_bytes(b"other")
+        with pytest.raises(ArchiveIntegrityError):
+            verified.read_part("000001.gz", max_bytes=16)
+
+
+def test_open_verified_session_rejects_missing_cache_entry(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    with pytest.raises(ArchiveIntegrityError, match="real directory"):
+        with cache.open_verified_session("missing", "2026-12-16"):
+            pass
