@@ -140,59 +140,71 @@ def _open_directory_no_follow(path: str | Path) -> int:
             os.close(current)
 
 
-def verify_parts(root: str | Path, manifest: VerifiedArchive,
-                 *, expected_session: str | None = None,
-                 chunk_bytes: int = 1024 * 1024) -> None:
-    """Stream-verify each regular file; reject symlinks and changed files.
+def verify_parts_fd(root_fd: int, manifest: VerifiedArchive, *,
+                    expected_session: str | None = None,
+                    chunk_bytes: int = 1024 * 1024) -> None:
+    """Verify parts relative to one already-open archive directory descriptor.
 
-    When supplied, expected_session binds this directory's contents to the
-    caller's requested session instead of trusting the manifest alone. The
-    caller must hold an exclusive cache publication lock. Validation cannot
-    protect against a hostile concurrent writer without that lock.
+    The caller owns root_fd and must keep it open for the complete operation.
+    Using one descriptor binds every part lookup to the same directory object,
+    even if its pathname is concurrently renamed or replaced.
     """
     if type(chunk_bytes) is not int or chunk_bytes <= 0:
         raise ValueError("chunk_bytes must be positive")
     if expected_session is not None and (
         not isinstance(expected_session, str)
-        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expected_session)
+        or not re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", expected_session)
         or manifest.session != expected_session
     ):
         raise ArchiveIntegrityError("archive manifest session does not match requested session")
+    try:
+        root_stat = os.fstat(root_fd)
+    except OSError as exc:
+        raise ArchiveIntegrityError("archive directory descriptor is invalid") from exc
+    import stat
+    if not stat.S_ISDIR(root_stat.st_mode):
+        raise ArchiveIntegrityError("archive root descriptor is not a directory")
+    for part in manifest.parts:
+        try:
+            fd = os.open(
+                part.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=root_fd,
+            )
+        except OSError as exc:
+            raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
+                raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
+            sha = hashlib.sha256()
+            remaining = part.bytes
+            while remaining:
+                block = os.read(fd, min(chunk_bytes, remaining))
+                if not block:
+                    raise ArchiveIntegrityError(f"truncated part: {part.name}")
+                sha.update(block)
+                remaining -= len(block)
+            after = os.fstat(fd)
+            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+                 before.st_ctime_ns) !=
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+                 after.st_ctime_ns)):
+                raise ArchiveIntegrityError(f"part changed during verification: {part.name}")
+            if sha.hexdigest() != part.sha256:
+                raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
+        finally:
+            os.close(fd)
+
+
+def verify_parts(root: str | Path, manifest: VerifiedArchive,
+                 *, expected_session: str | None = None,
+                 chunk_bytes: int = 1024 * 1024) -> None:
+    """Open an archive directory once, then verify all parts through its fd."""
     root_fd = _open_directory_no_follow(root)
     try:
-        for part in manifest.parts:
-            try:
-                fd = os.open(
-                    part.name,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-                    dir_fd=root_fd,
-                )
-            except OSError as exc:
-                raise ArchiveIntegrityError(f"cannot safely open {part.name}") from exc
-            try:
-                import stat
-                before = os.fstat(fd)
-                if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
-                    raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
-                sha = hashlib.sha256()
-                remaining = part.bytes
-                while remaining:
-                    block = os.read(fd, min(chunk_bytes, remaining))
-                    if not block:
-                        raise ArchiveIntegrityError(f"truncated part: {part.name}")
-                    sha.update(block)
-                    remaining -= len(block)
-                after = os.fstat(fd)
-                if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
-                     before.st_ctime_ns) !=
-                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
-                     after.st_ctime_ns)):
-                    raise ArchiveIntegrityError(f"part changed during verification: {part.name}")
-                if sha.hexdigest() != part.sha256:
-                    raise ArchiveIntegrityError(f"checksum mismatch: {part.name}")
-
-            finally:
-                os.close(fd)
+        verify_parts_fd(root_fd, manifest, expected_session=expected_session,
+                        chunk_bytes=chunk_bytes)
     finally:
         os.close(root_fd)
 
