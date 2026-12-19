@@ -647,3 +647,18 @@ now delegates to this descriptor-pinned context, so single-file reads no longer
 reopen a pathname after a separate inventory pass. The context manager is the
 preferred interface when an operator-directed consumer needs more than one
 file from the same session.
+
+
+### Pro-plus pinned streaming and resume
+
+`DriveDataFetchResult.stream_file_to()` and
+`resume_stream_file_to()` now use the descriptor-pinned `open_session()`
+boundary rather than reopening a cached file by pathname. The source directory
+descriptor and cache lock remain held throughout the transfer. Streaming reads
+in caller-bounded chunks, checks exact manifest size, stable file identity and
+SHA-256, and rejects short destination writes. Resuming first compares every
+existing destination byte with the source prefix; only a matching prefix can
+be extended. No format decoding or strategy interpretation occurs. As with
+other caller-owned streaming destinations, a failed transfer may leave newly
+written partial bytes; callers needing atomic publication should stage to a
+temporary destination and publish only after successful return.
