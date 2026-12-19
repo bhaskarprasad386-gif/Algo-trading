@@ -637,3 +637,13 @@ the open handle to a replacement directory; reads remain pinned to the original
 verified directory. Consumers should perform all reads inside the context and
 close it promptly. This is still data access only: no decoding, scanner,
 strategy, alert rule, or backtest condition is selected or executed.
+
+
+The fetch facade exposes this boundary directly as
+`DriveDataFetchResult.open_session(session=...)`. It rejects sessions that
+were not verified in the current result and binds the cache key to the
+result's instrument namespace. Existing `read_file(session=..., name=..., max_bytes=...)`
+now delegates to this descriptor-pinned context, so single-file reads no longer
+reopen a pathname after a separate inventory pass. The context manager is the
+preferred interface when an operator-directed consumer needs more than one
+file from the same session.
