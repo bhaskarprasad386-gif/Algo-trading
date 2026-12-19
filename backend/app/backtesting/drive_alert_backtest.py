@@ -58,6 +58,46 @@ class DriveDataFetchResult:
     def failed_sessions(self):
         return self.preparation.failed
 
+    def to_receipt(self) -> dict[str, object]:
+        """Return a JSON-serializable, freshly verified data hand-off receipt.
+
+        The receipt describes fetched files and gaps only; it contains no
+        strategy, scanner, signal, or backtest interpretation.
+        """
+        files = self.files
+        return {
+            "schema_version": 1,
+            "kind": "drive_historical_data_fetch",
+            "complete": self.complete,
+            "instrument_cache_namespace": self.instrument,
+            "error": self.error,
+            "discovered_sessions": list(self.discovered_sessions),
+            "fetched_sessions": [
+                {
+                    "session": item.session,
+                    "source": item.source,
+                    "local_path": str(item.path),
+                    "part_count": item.part_count,
+                    "total_bytes": item.total_bytes,
+                }
+                for item in self.fetched_sessions
+            ],
+            "failed_sessions": [
+                {"session": session, "reason": reason}
+                for session, reason in self.failed_sessions
+            ],
+            "files": [
+                {
+                    "session": item.session,
+                    "name": item.name,
+                    "bytes": item.bytes,
+                    "sha256": item.sha256,
+                    "local_path": str(item.local_path),
+                }
+                for item in files
+            ],
+        }
+
     @property
     def files(self) -> tuple[FetchedFile, ...]:
         """Return an inventory verified while holding the cache publication lock."""
