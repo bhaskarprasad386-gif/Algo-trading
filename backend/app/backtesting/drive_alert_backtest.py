@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 from typing import Callable, Iterable
 
+from .alert_selection import AlertSelectionReport, SignalCondition, build_alert_selection_report
 from .continuous_replay import ContinuousReplayResult, replay_continuous_jsonl
 from .drive_replay_fetch import DriveReplayFetcher, resolve_drive_session
 from .historical_timeline import SessionSource
@@ -30,6 +31,7 @@ class DriveBacktestResult:
     timeline: RoutedTimeline | None
     replay: ContinuousReplayResult | None
     error: str | None
+    selection_report: AlertSelectionReport | None = None
 
     @property
     def complete(self) -> bool:
@@ -50,6 +52,8 @@ def run_drive_alert_backtest(
     archive: str = "AlgoTrading-Historical",
     max_events: int = 2_000_000,
     max_signals: int = 2_000_000,
+    conditions: Iterable[SignalCondition] = (),
+    match_mode: str = "all",
     inventory_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     fetcher: DriveReplayFetcher | None = None,
 ) -> DriveBacktestResult:
@@ -76,6 +80,11 @@ def run_drive_alert_backtest(
         raise ValueError("max_events must be positive")
     if type(max_signals) is not int or max_signals < 1:
         raise ValueError("max_signals must be positive")
+    if match_mode not in {"all", "any"}:
+        raise ValueError("match_mode must be 'all' or 'any'")
+    conditions = tuple(conditions)
+    if any(not isinstance(item, SignalCondition) for item in conditions):
+        raise TypeError("conditions must contain SignalCondition values")
 
     inventory = discover_drive_sessions(
         remote=remote, archive=archive, runner=inventory_runner,
@@ -120,9 +129,16 @@ def run_drive_alert_backtest(
         timeline, registry, guard=guard,
         scanners=scanners, max_events=max_events, max_signals=max_signals,
     )
+    selection_report = (
+        build_alert_selection_report(
+            replay.report.signals, conditions=conditions, match_mode=match_mode,
+        )
+        if replay.complete and replay.report is not None else None
+    )
     return DriveBacktestResult(
         discovered, prepared, timeline, replay,
         None if replay.complete else (replay.error or "replay incomplete"),
+        selection_report,
     )
 
 
