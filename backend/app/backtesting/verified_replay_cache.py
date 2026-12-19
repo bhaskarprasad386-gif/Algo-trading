@@ -92,6 +92,24 @@ class VerifiedReplayCache:
         manifest = parse_manifest(self._read_manifest(folder / "manifest.json"))
         if manifest.session != expected_session:
             raise ArchiveIntegrityError("wrong session in cache entry")
+        expected = {"manifest.json", *(part.name for part in manifest.parts)}
+        try:
+            entries = list(os.scandir(folder))
+        except OSError as exc:
+            raise ArchiveIntegrityError("cannot inspect cache entry") from exc
+        actual = {entry.name for entry in entries}
+        if actual != expected:
+            unexpected = sorted(actual - expected)
+            missing = sorted(expected - actual)
+            raise ArchiveIntegrityError(
+                f"cache directory inventory mismatch: unexpected={unexpected}, missing={missing}"
+            )
+        for entry in entries:
+            try:
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    raise ArchiveIntegrityError(f"cache entry is not a regular file: {entry.name}")
+            except OSError as exc:
+                raise ArchiveIntegrityError(f"cannot inspect cache entry: {entry.name}") from exc
         verify_parts(folder, manifest)
         return CacheEntry(folder, manifest.session, len(manifest.parts),
                           manifest.total_bytes, cache_hit)
