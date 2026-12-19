@@ -288,6 +288,9 @@ def test_batched_fetch_exposes_durable_continuation_sessions(monkeypatch, tmp_pa
     days = ("2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17")
     inventory = tuple(SessionSource(day, "drive", False, False) for day in days)
     monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: inventory)
+    # This test isolates batch-cursor semantics from the separately tested
+    # on-disk checksum inventory implementation.
+    monkeypatch.setattr(module.DriveDataFetchResult, "files", property(lambda self: ()))
     calls = []
 
     def prepare(selected, **kwargs):
