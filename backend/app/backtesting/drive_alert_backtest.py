@@ -8,12 +8,13 @@ The caller decides what analysis/backtest to perform after data is fetched.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 import subprocess
 import re
 import os
 import stat
-from typing import Callable
+from typing import Callable, Sequence
 
 from .archive_integrity import parse_manifest, verify_parts
 from .drive_replay_fetch import DriveReplayFetcher, resolve_drive_session
@@ -140,6 +141,7 @@ def fetch_drive_historical_data(
     instrument: str = "NIFTY",
     start: str | None = None,
     end: str | None = None,
+    sessions: Sequence[str] | None = None,
     remote: str = "gdrive",
     archive: str = "AlgoTrading-Historical",
     inventory_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
@@ -147,7 +149,8 @@ def fetch_drive_historical_data(
 ) -> DriveDataFetchResult:
     """Fetch and verify Drive data for the requested instrument/date range.
 
-    start/end are inclusive archive-session dates. The function only returns
+    start/end are inclusive archive-session dates. Alternatively, sessions
+    accepts an explicit list of exact ISO archive dates. The function only returns
     verified cache locations and per-session integrity metadata. It does not
     select scanners, build conditions, calculate indicators, replay alerts,
     count signals, or execute any predefined backtest.
@@ -156,6 +159,22 @@ def fetch_drive_historical_data(
         raise TypeError("backup-idle guard required")
     if not isinstance(instrument, str) or not _INSTRUMENT.fullmatch(instrument):
         raise ValueError("invalid instrument identifier")
+    if sessions is not None:
+        if start is not None or end is not None:
+            raise ValueError("use either sessions or the start/end date range, not both")
+        if isinstance(sessions, (str, bytes)):
+            raise ValueError("sessions must be a sequence of ISO date strings")
+        requested = tuple(sessions)
+        if not requested:
+            raise ValueError("sessions must contain at least one date")
+        for value in requested:
+            if (not isinstance(value, str) or len(value) != 10 or
+                date.fromisoformat(value).isoformat() != value):
+                raise ValueError(f"invalid session date: {value!r}")
+        if len(set(requested)) != len(requested):
+            raise ValueError("sessions must not contain duplicate dates")
+    else:
+        requested = None
 
     inventory = discover_drive_sessions(
         remote=remote, archive=archive, runner=inventory_runner,
@@ -166,6 +185,10 @@ def fetch_drive_historical_data(
         return DriveDataFetchResult(
             instrument, (), empty, "no Drive session folders discovered",
         )
+
+    if requested is not None:
+        requested_set = set(requested)
+        inventory = tuple(item for item in inventory if item.session in requested_set)
 
     cache = VerifiedReplayCache(cache_root)
     drive_fetcher = fetcher or DriveReplayFetcher(remote=remote, archive=archive)
