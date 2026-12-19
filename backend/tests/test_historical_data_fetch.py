@@ -1,0 +1,87 @@
+from pathlib import Path
+import pytest
+
+from app.backtesting.historical_data_fetch import fetch_historical_sessions
+from app.backtesting.local_historical_data_fetch import LocalArchiveFile, LocalDataFetchResult
+from app.backtesting.multi_session_prepare import PreparedSession
+
+
+class DriveResult:
+    def __init__(self, dates, files=(), failed=(), error=None):
+        self.fetched_sessions = tuple(PreparedSession(d, "drive", Path("/cache") / d, 1, 5) for d in dates)
+        self.files = tuple(files)
+        self.failed_sessions = tuple(failed)
+        self.error = error
+
+
+def local_result(*days):
+    return LocalDataFetchResult(
+        tuple(days),
+        tuple(LocalArchiveFile(day, "ticks.bin", 5, "a" * 64, Path("/archive") / day / "ticks.bin") for day in days),
+        (), False,
+    )
+
+
+def test_unified_fetch_local_first_drive_only_missing_dates(tmp_path):
+    requested = ["2026-12-16", "2026-12-17"]
+    seen = []
+    def drive(**kwargs):
+        seen.append(kwargs["sessions"])
+        return DriveResult(
+            ("2026-12-16",),
+            (LocalArchiveFile("2026-12-16", "ticks.bin", 5, "a" * 64, tmp_path / "cached"),),
+        )
+    report = fetch_historical_sessions(
+        archive_root=tmp_path, cache_root=tmp_path / "cache",
+        guard=lambda: True, sessions=requested,
+        local_fetch=lambda **kwargs: local_result("2026-12-17"),
+        drive_fetch=drive,
+    )
+    assert report.complete
+    assert seen == [("2026-12-16",)]
+    assert [(s.session, s.source) for s in report.sessions] == [
+        ("2026-12-16", "drive"), ("2026-12-17", "local"),
+    ]
+
+
+def test_unified_fetch_does_not_contact_drive_when_local_complete(tmp_path):
+    def forbidden(**kwargs):
+        raise AssertionError("Drive must not be contacted")
+    report = fetch_historical_sessions(
+        archive_root=tmp_path, cache_root=tmp_path / "cache",
+        guard=lambda: True, sessions=["2026-12-17"],
+        local_fetch=lambda **kwargs: local_result("2026-12-17"),
+        drive_fetch=forbidden,
+    )
+    assert report.complete
+
+
+def test_unified_fetch_reports_missing_date_instead_of_silent_success(tmp_path):
+    report = fetch_historical_sessions(
+        archive_root=tmp_path, cache_root=tmp_path / "cache",
+        guard=lambda: True, sessions=["2026-12-16"],
+        local_fetch=lambda **kwargs: local_result(),
+        drive_fetch=lambda **kwargs: DriveResult((), failed=(("2026-12-16", "not on Drive"),)),
+    )
+    assert not report.complete
+    assert report.failed == (("2026-12-16", "not on Drive"),)
+
+
+def test_unified_fetch_guard_defers_before_any_source_access(tmp_path):
+    def forbidden(**kwargs):
+        raise AssertionError("busy backup must prevent access")
+    report = fetch_historical_sessions(
+        archive_root=tmp_path, cache_root=tmp_path / "cache",
+        guard=lambda: False, sessions=["2026-12-16"],
+        local_fetch=forbidden, drive_fetch=forbidden,
+    )
+    assert report.deferred
+    assert not report.complete
+
+
+def test_unified_fetch_invalid_dates_rejected_before_io(tmp_path):
+    with pytest.raises(ValueError):
+        fetch_historical_sessions(
+            archive_root=tmp_path, cache_root=tmp_path / "cache",
+            guard=lambda: True, sessions=["2026-12-16", "2026-12-16"],
+        )
