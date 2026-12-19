@@ -492,3 +492,32 @@ and re-run verification immediately before downstream use.
 The snapshot is an integrity/provenance record, not a cryptographic signature,
 immutable storage guarantee, or data-format parser. No strategy, scanner,
 alert condition, or backtest instruction is selected or executed.
+
+
+## Comparing persisted publication snapshots
+
+When a later operator-directed fetch selects a different set of files, compare
+its committed publication receipt with an earlier one. The comparison reports
+files as `added`, `removed`, `changed`, or `unchanged`. A file is changed
+when its manifest size, SHA-256, or recorded destination path differs:
+
+```python
+comparison = result.compare_publication_snapshots(
+    older_plan=previous_plan,
+    older_snapshot=previous_batch_commit,
+    newer_plan=current_plan,
+    newer_snapshot=current_batch_commit,
+)
+print(comparison["counts"])
+for item in comparison["changes"]:
+    print(item["session"], item["name"], item["status"])
+```
+
+Both saved commit receipts are validated against their respective transfer
+plans and the current verified Drive inventory. This is a historical
+fingerprint/path comparison only: it does not read or re-hash destination
+files, and `live_files_verified` is always false. Before handing a dataset to
+any downstream step, call `verify_publication_batch_snapshot` for the
+corresponding snapshot and exact destination mapping to perform a fresh disk
+audit. No file content is decoded or interpreted, and no scanner or backtest
+condition is selected.
