@@ -342,8 +342,11 @@ class DriveDataFetchResult:
                 )
                 os.close(parent_fd)
                 parent_fd = next_fd
+            # Non-blocking open ensures a FIFO/device substituted at the
+            # final path cannot hang the receipt loader before fstat rejects it.
             file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
             file_flags |= getattr(os, "O_CLOEXEC", 0)
+            file_flags |= getattr(os, "O_NONBLOCK", 0)
             fd = os.open(target.name, file_flags, dir_fd=parent_fd)
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode):
