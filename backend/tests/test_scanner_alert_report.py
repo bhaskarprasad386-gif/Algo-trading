@@ -85,3 +85,25 @@ def test_negative_or_boolean_counts_are_rejected():
                  confirmed_entries=True)
     with pytest.raises(ValueError, match="nonnegative integer"):
         build_native_alert_report(execution(bad))
+
+
+def test_same_session_can_contain_different_scanners():
+    report = build_native_alert_report(execution(
+        result("2026-12-16", POSITIONING_JOURNAL, "positioning",
+               confirmed_entries=2, notification_faults=0),
+        result("2026-12-16", EARLY_IMPULSE_JOURNAL, "early-impulse",
+               counts={"admitted_signals": 3}, warning_replay={"admitted": 1}),
+    ))
+    assert len(report["sessions"]) == 2
+    assert report["replay_execution_complete"] is True
+    assert report["alert_coverage"] == "NOT_PROVEN"
+
+
+def test_vptx_coverage_requires_explicit_complete_arrival_evidence():
+    report = build_native_alert_report(execution(result(
+        "2026-12-17", VPTX_MAILBOX, "vptx-reversal",
+        transitions=[],
+        notification_ring_gaps=0,
+        observed_arrival_coverage_complete=False,
+    )))
+    assert report["sessions"][0]["metrics"]["count_complete"] is False
