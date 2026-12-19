@@ -178,3 +178,42 @@ def test_file_inventory_rejects_oversized_manifest_before_reading_parts(monkeypa
     (ready.path / "manifest.json").write_bytes(b" " * (1024 * 1024 + 1))
     with pytest.raises(ValueError, match="too large"):
         _ = result.files
+
+
+
+def test_fetch_only_accepts_operator_selected_non_contiguous_sessions(monkeypatch, tmp_path):
+    day1, day2, day3 = "2026-12-15", "2026-12-16", "2026-12-18"
+    inventory = (
+        SessionSource(day1, "drive", False, False),
+        SessionSource(day2, "drive", False, False),
+        SessionSource(day3, "drive", False, False),
+    )
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: inventory)
+    seen = {}
+
+    def prepare(selected, **kwargs):
+        seen["sessions"] = tuple(item.session for item in selected)
+        return PreparationReport((), (), None)
+
+    monkeypatch.setattr(module, "prepare_historical_replay", prepare)
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+        sessions=[day3, day1],
+    )
+    assert result.discovered_sessions == (day1, day2, day3)
+    assert seen["sessions"] == (day1, day3)
+    assert not result.complete
+
+
+def test_fetch_only_rejects_ambiguous_or_invalid_session_selection(monkeypatch, tmp_path):
+    def forbidden(**kwargs):
+        raise AssertionError("validation must happen before Drive discovery")
+
+    monkeypatch.setattr(module, "discover_drive_sessions", forbidden)
+    common = {"cache_root": tmp_path / "cache", "guard": lambda: True}
+    with pytest.raises(ValueError, match="either sessions"):
+        module.fetch_drive_historical_data(**common, start="2026-12-15", sessions=["2026-12-16"])
+    with pytest.raises(ValueError, match="duplicate"):
+        module.fetch_drive_historical_data(**common, sessions=["2026-12-16", "2026-12-16"])
+    with pytest.raises(ValueError):
+        module.fetch_drive_historical_data(**common, sessions=["2026-02-30"])
