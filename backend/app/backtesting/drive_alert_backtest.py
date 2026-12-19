@@ -1411,13 +1411,14 @@ class DriveDataFetchResult:
         max_total_bytes: int,
         max_file_bytes: int,
     ) -> tuple[tuple[FetchedFile, bytes], ...]:
-        """Read an operator-selected set of verified files as opaque bytes.
+        """Read selected opaque files, pinning one verified snapshot per session.
 
-        Selection order is preserved. Both per-file and aggregate byte ceilings
-        are mandatory and checked against the verified manifest before payloads
-        are allocated. Each file is then independently revalidated by
-        read_file() immediately before its bytes are returned. No format,
-        schema, filtering, or backtest semantics are inferred.
+        Selection order is preserved. Per-file and aggregate caps are checked
+        against the verified inventory before reading. All selected files from
+        a session are read through one descriptor-pinned session handle, so a
+        concurrent cache replacement cannot mix versions within that session.
+        Different sessions are pinned independently; no cross-session atomic
+        snapshot is implied.
         """
         if type(max_total_bytes) is not int or max_total_bytes < 1:
             raise ValueError("max_total_bytes must be a positive integer")
@@ -1460,89 +1461,39 @@ class DriveDataFetchResult:
                 )
             selected.append(item)
 
-        # Keep the aggregate allocation bounded. read_file() repeats the
-        # integrity check for each item at the point of hand-off.
-        return tuple(
-            (item, self.read_file(
-                session=item.session, name=item.name, max_bytes=max_file_bytes
-            ))
-            for item in selected
-        )
+        # Hold each session's pinned descriptor while reading every selected
+        # part from that session. Restore the caller's original selection order.
+        payloads: dict[tuple[str, str], bytes] = {}
+        grouped: dict[str, list[FetchedFile]] = {}
+        for item in selected:
+            grouped.setdefault(item.session, []).append(item)
+        for session, entries in grouped.items():
+            with self.open_session(session=session) as verified:
+                for item in entries:
+                    payloads[(item.session, item.name)] = verified.read_part(
+                        item.name, max_bytes=max_file_bytes
+                    )
+        return tuple((item, payloads[(item.session, item.name)]) for item in selected)
 
     @property
     def files(self) -> tuple[FetchedFile, ...]:
-        """Return an inventory verified while holding the cache publication lock."""
+        """Return manifest inventory from descriptor-pinned verified sessions."""
         if self._cache is None:
             if not self.fetched_sessions:
                 return ()
             raise ValueError("cache lock is unavailable for file inventory verification")
-        with self._cache.locked():
-            items = []
-            for session in self.fetched_sessions:
-                if session.path.is_symlink() or not session.path.is_dir():
-                    raise ValueError(f"verified session directory is no longer safe: {session.session}")
-
-                manifest_path = session.path / "manifest.json"
-                try:
-                    fd = os.open(manifest_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-                except OSError as exc:
-                    raise ValueError(f"verified session manifest is no longer available: {session.session}") from exc
-                try:
-                    before = os.fstat(fd)
-                    if not stat.S_ISREG(before.st_mode):
-                        raise ValueError(f"verified session manifest is not a regular file: {session.session}")
-                    # parse_manifest caps manifests at 1 MiB. Enforce the same
-                    # bound while reading so a replaced/hostile cache file cannot
-                    # cause an unbounded allocation before the parser runs.
-                    if before.st_size > 1024 * 1024:
-                        raise ValueError(f"verified session manifest is too large: {session.session}")
-                    payload = os.read(fd, 1024 * 1024 + 1)
-                    after = os.fstat(fd)
-                    if (len(payload) != before.st_size or
-                        (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
-                        (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-                        raise ValueError(f"verified session manifest changed during read: {session.session}")
-                    manifest = parse_manifest(payload)
-                finally:
-                    os.close(fd)
-
-                if manifest.session != session.session:
-                    raise ValueError(f"session manifest changed after fetch: {session.session}")
-
-                # A valid checksum for listed parts is not enough if unlisted files
-                # can silently enter the hand-off directory. Require an exact,
-                # flat inventory: manifest.json plus its declared regular files.
-                expected = {"manifest.json", *(part.name for part in manifest.parts)}
-                try:
-                    entries = list(os.scandir(session.path))
-                except OSError as exc:
-                    raise ValueError(f"cannot inspect verified session directory: {session.session}") from exc
-                actual = {entry.name for entry in entries}
-                if actual != expected:
-                    unexpected = sorted(actual - expected)
-                    missing = sorted(expected - actual)
-                    raise ValueError(
-                        f"session directory inventory mismatch for {session.session}: "
-                        f"unexpected={unexpected}, missing={missing}"
-                    )
-                for entry in entries:
-                    try:
-                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                            raise ValueError(
-                                f"session entry is not a regular file: {session.session}/{entry.name}"
-                            )
-                    except OSError as exc:
-                        raise ValueError(
-                            f"cannot safely inspect session entry: {session.session}/{entry.name}"
-                        ) from exc
-
-                verify_parts(session.path, manifest)
-                for part in manifest.parts:
+        items: list[FetchedFile] = []
+        for session in self.fetched_sessions:
+            with self.open_session(session=session.session) as verified:
+                for part in verified.manifest.parts:
                     items.append(FetchedFile(
-                        session=session.session, name=part.name, bytes=part.bytes,
-                        sha256=part.sha256, local_path=session.path / part.name,
+                        session=session.session,
+                        name=part.name,
+                        bytes=part.bytes,
+                        sha256=part.sha256,
+                        local_path=session.path / part.name,
                     ))
-            return tuple(items)
+        return tuple(items)
 
 
 
