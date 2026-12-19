@@ -230,6 +230,90 @@ class DriveDataFetchResult:
             "receipt_sha256": hashlib.sha256(canonical).hexdigest(),
         }
 
+    def write_fetch_receipt(
+        self, path: str | Path, *, replace: bool = False
+    ) -> dict[str, object]:
+        """Persist a freshly verified fetch receipt with atomic publication.
+
+        The receipt is staged in the destination directory, fsynced, then
+        published without clobbering an existing file unless replace=True.
+        The caller owns the receipt location and its later retention.
+        """
+        if type(replace) is not bool:
+            raise TypeError("replace must be a boolean")
+        target = Path(os.path.abspath(Path(path)))
+        if not target.parent.is_dir():
+            raise ValueError("fetch receipt parent directory must already exist")
+        for component in (target, *target.parents):
+            if component.is_symlink():
+                raise ValueError("fetch receipt path contains a symlink component")
+        receipt = self.to_receipt()
+        encoded = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\\n").encode("utf-8")
+        temporary = None
+        lock_root = target.parent / ".drive-fetch-receipt-locks"
+        with _locked_transfer_targets(
+            lock_root, [("__fetch_receipt__", "receipt", target)]
+        ):
+            for component in (target, *target.parents):
+                if component.is_symlink():
+                    raise ValueError("fetch receipt path contains a symlink component")
+            if target.exists() and not replace:
+                raise FileExistsError(target)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            for attempt in range(10):
+                suffix = hashlib.sha256(
+                    (str(os.getpid()) + ":" + str(attempt) + ":" + str(id(encoded))).encode()
+                ).hexdigest()[:16]
+                candidate = target.parent / ("." + target.name + "." + suffix + ".tmp")
+                try:
+                    fd = os.open(candidate, flags, 0o600)
+                    temporary = candidate
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise FileExistsError("could not allocate a unique fetch receipt staging file")
+            try:
+                view = memoryview(encoded)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write while creating fetch receipt")
+                    view = view[written:]
+                os.fsync(fd)
+            except Exception:
+                os.close(fd)
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+                raise
+            else:
+                os.close(fd)
+            try:
+                if replace:
+                    os.replace(temporary, target)
+                    temporary = None
+                else:
+                    os.link(temporary, target, follow_symlinks=False)
+                    temporary.unlink()
+                    temporary = None
+                directory_fd = os.open(
+                    target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                )
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                if temporary is not None:
+                    try:
+                        temporary.unlink()
+                    except OSError:
+                        pass
+        return receipt
+
     def validate_fetch_receipt(self, receipt: object) -> dict[str, object]:
         """Validate a persisted fetch hand-off receipt against this live result.
 
