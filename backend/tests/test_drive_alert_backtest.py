@@ -765,3 +765,87 @@ def test_resume_stream_file_to_rejects_corrupt_or_oversized_partial(monkeypatch,
             session=day, name="ticks.bin", destination=oversized,
             max_bytes=32, chunk_bytes=2,
         )
+
+
+def test_transfer_plan_is_portable_ordered_and_validated_against_inventory(monkeypatch, tmp_path):
+    day1, day2 = "2026-12-16", "2026-12-17"
+    payloads = {(day1, "a.bin"): b"alpha", (day2, "b.bin"): b"bravo"}
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: tuple(
+        SessionSource(day, "drive", False, False) for day in (day1, day2)
+    ))
+    ready = tuple(
+        PreparedSession(day, "drive", tmp_path / day, 1, len(payload))
+        for (day, _), payload in payloads.items()
+    )
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport(ready, (), day2),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    for session in ready:
+        session.path.mkdir()
+        parts = []
+        for (day, name), payload in payloads.items():
+            if day == session.session:
+                (session.path / name).write_bytes(payload)
+                parts.append({
+                    "name": name, "bytes": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                })
+        (session.path / "manifest.json").write_text(json.dumps({
+            "version": 1, "session": session.session, "parts": parts,
+        }))
+
+    selections = [(day2, "b.bin"), (day1, "a.bin")]
+    plan = result.create_transfer_plan(
+        selections=selections, max_file_bytes=10, max_total_bytes=10,
+    )
+    resolved = result.validate_transfer_plan(plan)
+    assert [(item.session, item.name) for item in resolved] == selections
+    assert plan["total_bytes"] == 10
+    assert plan["plan_sha256"] == result.create_transfer_plan(
+        selections=selections, max_file_bytes=10, max_total_bytes=10,
+    )["plan_sha256"]
+
+
+def test_transfer_plan_rejects_tampering_and_changed_inventory(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"original"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    manifest_path = ready.path / "manifest.json"
+    data_path = ready.path / "ticks.bin"
+    def publish(data):
+        data_path.write_bytes(data)
+        manifest_path.write_text(json.dumps({
+            "version": 1, "session": day, "parts": [{
+                "name": "ticks.bin", "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }],
+        }))
+    publish(payload)
+    plan = result.create_transfer_plan(
+        selections=[(day, "ticks.bin")],
+        max_file_bytes=32, max_total_bytes=32,
+    )
+
+    edited = dict(plan)
+    edited["total_bytes"] = 1
+    with pytest.raises(ValueError, match="digest"):
+        result.validate_transfer_plan(edited)
+
+    publish(b"changed")
+    with pytest.raises(ValueError, match="fingerprint changed"):
+        result.validate_transfer_plan(plan)
