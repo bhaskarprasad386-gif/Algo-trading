@@ -60,6 +60,37 @@ class DriveDataFetchResult:
         return self.preparation.failed
 
     @property
+    def session_progress(self) -> tuple[dict[str, object], ...]:
+        """Return a stable per-session state ledger for this fetch invocation.
+
+        States are limited to data acquisition: verified, failed, pending,
+        or unavailable. Failed discovered sessions remain pending for explicit
+        retry, while dates absent from Drive are never marked retryable.
+        """
+        discovered = set(self.discovered_sessions)
+        ready = {item.session for item in self.fetched_sessions}
+        failures = dict(self.failed_sessions)
+        sessions = sorted(ready | set(failures) | set(self.pending_sessions))
+        progress = []
+        for session in sessions:
+            if session in ready:
+                state = "verified"
+                reason = None
+            elif session in failures:
+                reason = failures[session]
+                state = "failed" if session in discovered else "unavailable"
+            else:
+                state = "pending"
+                reason = None
+            progress.append({
+                "session": session,
+                "status": state,
+                "retryable": state == "failed",
+                "reason": reason,
+            })
+        return tuple(progress)
+
+    @property
     def retryable_sessions(self) -> tuple[str, ...]:
         """Discovered sessions that failed and can be explicitly retried.
 
@@ -100,6 +131,7 @@ class DriveDataFetchResult:
             ],
             "retryable_sessions": list(self.retryable_sessions),
             "pending_sessions": list(self.pending_sessions),
+            "session_progress": list(self.session_progress),
             "files": [
                 {
                     "session": item.session,
