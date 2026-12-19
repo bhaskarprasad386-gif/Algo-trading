@@ -29,7 +29,7 @@ result = fetch_drive_historical_data(
 
 # Or fetch only explicitly selected, non-contiguous dates (do not combine
 # this argument with start/end):
-selected = fetch_drive_historical_data(
+result = fetch_drive_historical_data(
     cache_root="/var/lib/algo-replay/cache",
     guard=backup_idle_guard,
     sessions=["2026-01-05", "2026-01-12", "2026-02-03"],
