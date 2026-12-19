@@ -1549,6 +1549,16 @@ def resume_sessions_from_receipt(
             raise ValueError("receipt session_progress contains duplicate dates")
         progress_by_date[session] = status
 
+    # The ledger may cover only a requested range/batch, so it need not list
+    # every discovered Drive date. But every ledger entry marked available
+    # (verified/failed/pending) must belong to the discovered inventory, and
+    # an unavailable entry must not claim to exist there.
+    for session, status in progress_by_date.items():
+        if status == "unavailable" and session in prior_discovered:
+            raise ValueError("receipt marks a discovered Drive date as unavailable")
+        if status != "unavailable" and session not in prior_discovered:
+            raise ValueError("receipt progress references a date outside discovered inventory")
+
     pending_set = set(pending)
     resumable_states = {session for session, status in progress_by_date.items()
                         if status in {"failed", "pending"}}
