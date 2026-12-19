@@ -67,7 +67,7 @@ class DriveDataFetchResult:
             for session in self.fetched_sessions:
                 if session.path.is_symlink() or not session.path.is_dir():
                     raise ValueError(f"verified session directory is no longer safe: {session.session}")
-    
+
                 manifest_path = session.path / "manifest.json"
                 try:
                     fd = os.open(manifest_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -91,10 +91,10 @@ class DriveDataFetchResult:
                     manifest = parse_manifest(payload)
                 finally:
                     os.close(fd)
-    
+
                 if manifest.session != session.session:
                     raise ValueError(f"session manifest changed after fetch: {session.session}")
-    
+
                 # A valid checksum for listed parts is not enough if unlisted files
                 # can silently enter the hand-off directory. Require an exact,
                 # flat inventory: manifest.json plus its declared regular files.
@@ -121,7 +121,7 @@ class DriveDataFetchResult:
                         raise ValueError(
                             f"cannot safely inspect session entry: {session.session}/{entry.name}"
                         ) from exc
-    
+
                 verify_parts(session.path, manifest)
                 for part in manifest.parts:
                     items.append(FetchedFile(
