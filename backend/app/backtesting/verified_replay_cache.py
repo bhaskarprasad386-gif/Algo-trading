@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -75,7 +76,7 @@ class VerifiedCacheSession:
             if not stat.S_ISREG(before.st_mode) or before.st_size != part.bytes:
                 raise ArchiveIntegrityError(f"invalid file size/type: {part.name}")
             payload = bytearray()
-            digest = __import__("hashlib").sha256()
+            digest = hashlib.sha256()
             while len(payload) < part.bytes:
                 block = os.read(fd, min(1024 * 1024, part.bytes - len(payload)))
                 if not block:
