@@ -143,12 +143,12 @@ def query_catalog(path: str | Path, *, start: str, end: str,
         total = con.execute("SELECT COUNT(*) FROM snapshots WHERE generation_id=? AND session BETWEEN ? AND ?",
                             (generation, start, end)).fetchone()[0]
         records = con.execute(
-            """SELECT session,archive_format,snapshot_id,manifest_remote,metadata_status,
+            """SELECT session,archive_format,snapshot_id,manifest_remote,manifest_sha256,metadata_status,
                       payload_status,coverage_status,declared_records,declared_bytes
                FROM snapshots WHERE generation_id=? AND session BETWEEN ? AND ?
                ORDER BY session,archive_format,snapshot_id LIMIT ?""",
             (generation, start, end, limit)).fetchall()
-    fields = ("session","archive_format","snapshot_id","manifest_remote","metadata_status",
+    fields = ("session","archive_format","snapshot_id","manifest_remote","manifest_sha256","metadata_status",
               "payload_status","coverage_status","declared_records","declared_bytes")
     return {"generation": generation, "total": total, "truncated": total > len(records),
             "records": [dict(zip(fields, row)) for row in records],
