@@ -946,7 +946,7 @@ def test_execute_transfer_plan_stops_on_failure_and_marks_remaining_pending(monk
 
     assert receipt["complete"] is False
     assert [entry["status"] for entry in receipt["files"]] == ["failed", "pending"]
-    assert destinations[1 if False else selections[1]].getvalue() == b""
+    assert destinations[selections[1]].getvalue() == b""
 
 
 def test_execute_transfer_plan_requires_exact_destination_mapping(monkeypatch, tmp_path):
