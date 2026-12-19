@@ -107,6 +107,9 @@ def test_same_session_can_contain_different_scanners():
     assert len(report["sessions"]) == 2
     assert report["replay_execution_complete"] is True
     assert report["alert_coverage"] == "NOT_PROVEN"
+    assert report["timestamp_coverage"] == "NOT_AVAILABLE_NATIVE_SESSION_AGGREGATES"
+    assert all(item["timestamp_detail_available"] is False for item in report["sessions"])
+    assert all("per-alert timestamps" in item["timestamp_detail_reason"] for item in report["sessions"])
 
 
 def test_vptx_coverage_requires_explicit_complete_arrival_evidence():
