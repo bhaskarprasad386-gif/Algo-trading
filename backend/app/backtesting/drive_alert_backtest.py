@@ -15,6 +15,7 @@ import re
 import os
 import stat
 import hashlib
+import json
 from typing import Callable, Sequence
 
 from .archive_integrity import parse_manifest, verify_parts
@@ -202,6 +203,124 @@ class DriveDataFetchResult:
             finally:
                 os.close(fd)
 
+
+    def create_transfer_plan(
+        self,
+        *,
+        selections: Sequence[tuple[str, str]],
+        max_file_bytes: int,
+        max_total_bytes: int,
+    ) -> dict[str, object]:
+        """Create a portable, manifest-bound plan for an operator's exact files.
+
+        The plan records only selected filenames, sizes, and SHA-256 values.
+        Its digest detects accidental edits; it is not a cryptographic
+        signature or proof of who created the plan.
+        """
+        if type(max_file_bytes) is not int or max_file_bytes < 1:
+            raise ValueError("max_file_bytes must be a positive integer")
+        if type(max_total_bytes) is not int or max_total_bytes < 1:
+            raise ValueError("max_total_bytes must be a positive integer")
+        if isinstance(selections, (str, bytes)) or not isinstance(selections, Sequence):
+            raise TypeError("selections must be a sequence of (session, filename) pairs")
+        requested = tuple(selections)
+        if not requested:
+            raise ValueError("selections must contain at least one file")
+        inventory = self.files
+        by_key = {(entry.session, entry.name): entry for entry in inventory}
+        selected = []
+        seen = set()
+        total = 0
+        for selection in requested:
+            if (not isinstance(selection, (tuple, list)) or len(selection) != 2 or
+                not all(isinstance(value, str) for value in selection)):
+                raise TypeError("each selection must be a (session, filename) string pair")
+            key = (selection[0], selection[1])
+            if key in seen:
+                raise ValueError(f"duplicate file selection: {key[0]}/{key[1]}")
+            seen.add(key)
+            entry = by_key.get(key)
+            if entry is None:
+                raise KeyError(f"file is not listed in the verified manifest: {key[0]}/{key[1]}")
+            if entry.bytes > max_file_bytes:
+                raise ValueError(f"file exceeds per-file limit: {key[0]}/{key[1]}")
+            total += entry.bytes
+            if total > max_total_bytes:
+                raise ValueError("selected files exceed aggregate limit")
+            selected.append({
+                "session": entry.session,
+                "name": entry.name,
+                "bytes": entry.bytes,
+                "sha256": entry.sha256,
+            })
+        payload = {
+            "schema_version": 1,
+            "kind": "operator_selected_drive_transfer_plan",
+            "max_file_bytes": max_file_bytes,
+            "max_total_bytes": max_total_bytes,
+            "total_bytes": total,
+            "files": selected,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return {**payload, "plan_sha256": hashlib.sha256(canonical).hexdigest()}
+
+    def validate_transfer_plan(
+        self, plan: object
+    ) -> tuple[FetchedFile, ...]:
+        """Validate a saved transfer plan against current verified cache contents."""
+        if not isinstance(plan, dict):
+            raise TypeError("transfer plan must be a dictionary")
+        required = {
+            "schema_version", "kind", "max_file_bytes", "max_total_bytes",
+            "total_bytes", "files", "plan_sha256",
+        }
+        if set(plan) != required:
+            raise ValueError("transfer plan fields do not match schema")
+        if plan["schema_version"] != 1 or plan["kind"] != "operator_selected_drive_transfer_plan":
+            raise ValueError("unsupported transfer plan schema or kind")
+        for key in ("max_file_bytes", "max_total_bytes", "total_bytes"):
+            if type(plan[key]) is not int or plan[key] < 0:
+                raise ValueError(f"invalid transfer plan {key}")
+        if plan["max_file_bytes"] < 1 or plan["max_total_bytes"] < 1:
+            raise ValueError("transfer plan limits must be positive")
+        if not isinstance(plan["files"], list) or not plan["files"]:
+            raise ValueError("transfer plan files must be a non-empty list")
+        unsigned = {key: plan[key] for key in required if key != "plan_sha256"}
+        canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        expected_digest = hashlib.sha256(canonical).hexdigest()
+        if not isinstance(plan["plan_sha256"], str) or plan["plan_sha256"] != expected_digest:
+            raise ValueError("transfer plan digest mismatch")
+
+        inventory = self.files
+        by_key = {(entry.session, entry.name): entry for entry in inventory}
+        resolved = []
+        seen = set()
+        total = 0
+        for item in plan["files"]:
+            if not isinstance(item, dict) or set(item) != {"session", "name", "bytes", "sha256"}:
+                raise ValueError("invalid transfer plan file entry")
+            session, name = item["session"], item["name"]
+            if not isinstance(session, str) or not isinstance(name, str):
+                raise ValueError("invalid transfer plan file identity")
+            key = (session, name)
+            if key in seen:
+                raise ValueError("duplicate file in transfer plan")
+            seen.add(key)
+            current = by_key.get(key)
+            if current is None:
+                raise ValueError(f"planned file is no longer in verified inventory: {session}/{name}")
+            if (type(item["bytes"]) is not int or item["bytes"] != current.bytes or
+                item["sha256"] != current.sha256):
+                raise ValueError(f"planned file fingerprint changed: {session}/{name}")
+            if current.bytes > plan["max_file_bytes"]:
+                raise ValueError("planned file exceeds per-file limit")
+            total += current.bytes
+            if total > plan["max_total_bytes"]:
+                raise ValueError("planned files exceed aggregate limit")
+            resolved.append(current)
+        if total != plan["total_bytes"]:
+            raise ValueError("transfer plan total_bytes does not match selected files")
+        return tuple(resolved)
 
     def stream_file_to(
         self,
