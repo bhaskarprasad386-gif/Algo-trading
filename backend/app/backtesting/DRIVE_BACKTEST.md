@@ -62,7 +62,7 @@ operator instruction, never an assumed predefined filter.
 6. Exposes `result.files`, a file-level inventory sourced from each verified
    session manifest: session, filename, declared size, SHA-256 and local path.
    Accessing this inventory rechecks each cached part's size and SHA-256 so
-   post-fetch modification is detected before the files are handed off.
+   post-fetch modification is detected before the files are handed off. The session directory must contain exactly the manifest and its declared regular files; unlisted files, symlinks, directories, and other entry types are rejected.
 
 The returned `fetched_sessions` entries are the data hand-off to the next
 step. The caller can inspect or parse those files according to the operator's
