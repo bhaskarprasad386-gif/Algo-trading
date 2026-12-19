@@ -131,7 +131,17 @@ class VerifiedReplayCache:
                     raise ArchiveIntegrityError(f"cache entry is not a regular file: {name}")
             verify_parts_fd(root_fd, manifest, expected_session=expected_session)
             root_after = os.fstat(root_fd)
-            if (root_before.st_dev, root_before.st_ino) != (root_after.st_dev, root_after.st_ino):
+            try:
+                path_after = os.stat(folder, follow_symlinks=False)
+            except OSError as exc:
+                raise ArchiveIntegrityError("cache directory path changed during verification") from exc
+            if (
+                (root_before.st_dev, root_before.st_ino)
+                != (root_after.st_dev, root_after.st_ino)
+                or (root_after.st_dev, root_after.st_ino)
+                != (path_after.st_dev, path_after.st_ino)
+                or not stat.S_ISDIR(path_after.st_mode)
+            ):
                 raise ArchiveIntegrityError("cache directory identity changed during verification")
             return CacheEntry(folder, manifest.session, len(manifest.parts),
                               manifest.total_bytes, cache_hit)
