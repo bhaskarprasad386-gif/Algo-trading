@@ -112,10 +112,12 @@ def _verify_component(part, guard, deadline, *, write=None):
 
 
 def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
-                          max_session_bytes=32 * 1024**3, timeout_seconds=3600, audit_sqlite=False):
+                          max_session_bytes=32 * 1024**3, timeout_seconds=3600, audit_sqlite=False,
+                          export_parquet=False):
     """Preflight all dates, then stream one component at a time into SHA-256.
 
     audit_sqlite=True temporarily restores one DB and WAL under state_dir.
+    export_parquet=True implies audit and publishes one local partition.
     pins maps ISO dates to snapshot IDs. Nothing is written to the catalog.
     A failure raises without returning a partial batch as successful.
     """
@@ -125,6 +127,11 @@ def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
         raise ValueError("invalid timeout")
     _idle(guard)
     plan = plan_drive_verification(state_dir, sessions=sessions, pins=pins)
+    if export_parquet:
+        from .journal_parquet import preflight
+        if len(plan) != 1:
+            raise ValueError("export one session at a time")
+        preflight(next(iter(plan)))
     if any(not 0 < row["declared_bytes"] <= max_session_bytes for row in plan.values()):
         raise VerificationError("session exceeds byte budget")
     reader = rclone_manifest_reader(runner=partial(_run, guard=guard),
@@ -147,9 +154,10 @@ def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
                 sum(p.uncompressed_bytes for p in snapshot.components) != row["declared_bytes"]):
             raise VerificationError("catalog metadata mismatch")
         details = dict(sqlite_consistent=None, coverage_status="UNKNOWN")
-        if audit_sqlite:
+        if audit_sqlite or export_parquet:
             from .journal_audit import audit_snapshot
-            details = audit_snapshot(state_dir, snapshot, guard, deadline, _verify_component)
+            details = audit_snapshot(state_dir, snapshot, guard, deadline, _verify_component,
+                                     export_hash=row["manifest_sha256"] if export_parquet else None)
             count = row["declared_bytes"]
         else:
             count = sum(_verify_component(p, guard, deadline) for p in snapshot.components)

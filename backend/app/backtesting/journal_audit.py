@@ -93,7 +93,7 @@ def _inspect(path, snapshot, guard, deadline):
                 coverage_status="UNKNOWN", replay_qualified=False)
 
 
-def audit_snapshot(state_dir, snapshot, guard, deadline, verify):
+def audit_snapshot(state_dir, snapshot, guard, deadline, verify, *, export_hash=None):
     total = sum(p.uncompressed_bytes for p in snapshot.components)
     if shutil.disk_usage(state_dir).free < RESERVE + total:
         raise OSError("insufficient scratch space for detached journal")
@@ -113,7 +113,12 @@ def audit_snapshot(state_dir, snapshot, guard, deadline, verify):
 
                 verify(part, guard, deadline, write=write)
         _idle(guard)
-        return _inspect(folder / snapshot.database, snapshot, guard, deadline)
+        path = folder / snapshot.database
+        details = _inspect(path, snapshot, guard, deadline)
+        if export_hash is not None:
+            from .journal_parquet import export_detached
+            details["parquet"] = export_detached(path, snapshot, details, export_hash, guard, deadline)
+        return details
 
 
 def format_journal_audit(day, result):
