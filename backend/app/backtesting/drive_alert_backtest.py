@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 import re
+import os
+import stat
 from typing import Callable
 
 from .archive_integrity import parse_manifest, verify_parts
@@ -64,14 +66,57 @@ class DriveDataFetchResult:
         """
         items = []
         for session in self.fetched_sessions:
-            manifest_path = session.path / "manifest.json"
-            if manifest_path.is_symlink() or not manifest_path.is_file():
-                raise ValueError(f"verified session manifest is no longer available: {session.session}")
-            manifest = parse_manifest(manifest_path.read_bytes())
-            if manifest.session != session.session:
-                raise ValueError(f"session manifest changed after fetch: {session.session}")
             if session.path.is_symlink() or not session.path.is_dir():
                 raise ValueError(f"verified session directory is no longer safe: {session.session}")
+
+            manifest_path = session.path / "manifest.json"
+            try:
+                fd = os.open(manifest_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError as exc:
+                raise ValueError(f"verified session manifest is no longer available: {session.session}") from exc
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError(f"verified session manifest is not a regular file: {session.session}")
+                chunks = []
+                while True:
+                    block = os.read(fd, 1024 * 1024)
+                    if not block:
+                        break
+                    chunks.append(block)
+                manifest = parse_manifest(b"".join(chunks))
+            finally:
+                os.close(fd)
+
+            if manifest.session != session.session:
+                raise ValueError(f"session manifest changed after fetch: {session.session}")
+
+            # A valid checksum for listed parts is not enough if unlisted files
+            # can silently enter the hand-off directory. Require an exact,
+            # flat inventory: manifest.json plus its declared regular files.
+            expected = {"manifest.json", *(part.name for part in manifest.parts)}
+            try:
+                entries = list(os.scandir(session.path))
+            except OSError as exc:
+                raise ValueError(f"cannot inspect verified session directory: {session.session}") from exc
+            actual = {entry.name for entry in entries}
+            if actual != expected:
+                unexpected = sorted(actual - expected)
+                missing = sorted(expected - actual)
+                raise ValueError(
+                    f"session directory inventory mismatch for {session.session}: "
+                    f"unexpected={unexpected}, missing={missing}"
+                )
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        raise ValueError(
+                            f"session entry is not a regular file: {session.session}/{entry.name}"
+                        )
+                except OSError as exc:
+                    raise ValueError(
+                        f"cannot safely inspect session entry: {session.session}/{entry.name}"
+                    ) from exc
+
             verify_parts(session.path, manifest)
             for part in manifest.parts:
                 items.append(FetchedFile(
