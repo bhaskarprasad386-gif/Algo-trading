@@ -58,6 +58,17 @@ class DriveDataFetchResult:
     def failed_sessions(self):
         return self.preparation.failed
 
+    @property
+    def retryable_sessions(self) -> tuple[str, ...]:
+        """Discovered sessions that failed and can be explicitly retried.
+
+        Dates absent from Drive are excluded: they cannot be fetched until
+        they appear in the remote archive inventory.
+        """
+        discovered = set(self.discovered_sessions)
+        return tuple(session for session, _ in self.failed_sessions
+                     if session in discovered)
+
     def to_receipt(self) -> dict[str, object]:
         """Return a JSON-serializable, freshly verified data hand-off receipt.
 
@@ -86,6 +97,7 @@ class DriveDataFetchResult:
                 {"session": session, "reason": reason}
                 for session, reason in self.failed_sessions
             ],
+            "retryable_sessions": list(self.retryable_sessions),
             "files": [
                 {
                     "session": item.session,
