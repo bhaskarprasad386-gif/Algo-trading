@@ -136,6 +136,8 @@ def read_verified_historical_file(
     File paths in a previous report are not durable proof of unchanged bytes.
     No format parsing, indicators, scanner execution or live-feed access.
     """
+    if not report.complete:
+        raise RuntimeError("historical fetch report incomplete; verified handoff unavailable")
     if not callable(guard) or not guard():
         raise RuntimeError("backup guard deferred historical handoff")
     if type(max_bytes) is not int or max_bytes < 0:
