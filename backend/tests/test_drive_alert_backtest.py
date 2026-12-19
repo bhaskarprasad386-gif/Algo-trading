@@ -978,7 +978,7 @@ def test_execute_transfer_plan_requires_exact_destination_mapping(monkeypatch, t
     )
 
     with pytest.raises(ValueError, match="destination mapping mismatch"):
-        result.execute_transfer_plan(plan=plan, destinations={})
+        result.execute_transfer_plan(plan=plan, destinations={}, lock_root=tmp_path / "transfer-locks")
 
 
 def test_saved_execution_receipt_validates_and_resumes_partial_transfer(monkeypatch, tmp_path):
@@ -1083,3 +1083,19 @@ def test_execution_receipt_rejects_tampering_and_wrong_plan(monkeypatch, tmp_pat
     )
     with pytest.raises(ValueError, match="different transfer plan"):
         result.validate_transfer_execution_receipt(plan=other_plan, receipt=receipt)
+
+
+
+def test_transfer_target_locks_are_exclusive_and_released_after_exit(tmp_path):
+    key = ("2026-12-16", "ticks.bin")
+    lock_root = tmp_path / "transfer-locks"
+
+    with module._locked_transfer_targets(lock_root, [key]):
+        with pytest.raises(BlockingIOError):
+            with module._locked_transfer_targets(lock_root, [key]):
+                pass
+
+    # The OS lock is released when the owning scope closes its descriptor;
+    # the persistent lock file is intentionally reused, never unlinked.
+    with module._locked_transfer_targets(lock_root, [key]):
+        assert list(lock_root.glob("*.lock"))
