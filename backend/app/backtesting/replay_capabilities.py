@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-_NAME = re.compile(r"[a-z][a-z0-9_-]{1,63}\\Z")
+_NAME = re.compile(r"[a-z][a-z0-9_-]{1,63}\Z")
 
 
 def _validate_names(value: object, label: str, *, nonempty: bool) -> frozenset[str]:
