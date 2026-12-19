@@ -6,6 +6,7 @@ cannot replace the last committed generation. No recorder DB is ever opened.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import os
@@ -84,7 +85,7 @@ def publish_catalog(path: str | Path, candidates: tuple[ArchiveCandidate, ...],
         if m.manifest_remote in checked:
             raise CatalogStoreError("duplicate inspection")
         checked[m.manifest_remote] = m
-    with _connect(path) as con:
+    with closing(_connect(path)) as con:
         try:
             con.execute("BEGIN IMMEDIATE")
             cur = con.execute("INSERT INTO generations(created_at,candidate_count,inspected_count) VALUES(?,?,?)",
@@ -117,7 +118,7 @@ def query_catalog(path: str | Path, *, start: str, end: str,
     if path.is_symlink() or not path.is_file():
         raise CatalogStoreError("catalog unavailable")
     uri = f"file:{path.resolve().as_posix()}?mode=ro"
-    with sqlite3.connect(uri, uri=True, timeout=10) as con:
+    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as con:
         row = con.execute("SELECT MAX(id) FROM generations").fetchone()
         if row is None or row[0] is None:
             raise CatalogStoreError("no committed catalog")
