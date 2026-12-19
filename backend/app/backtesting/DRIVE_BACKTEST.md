@@ -592,3 +592,13 @@ symlinked archive root or ancestor from redirecting verification to a
 different directory, and avoids re-resolving the root path for every part.
 The archive root must therefore be a real directory on a POSIX-style
 deployment; symlinked roots and ancestors are rejected.
+
+
+
+Archive verification also binds the manifest session to the caller's requested
+session at the cache boundary. The directory contents are therefore not
+accepted merely because their own manifest is internally consistent: a
+manifest for one date presented while resolving another date is rejected
+before any part is opened. Descriptor-relative directory verification now
+fails closed when the platform cannot provide both directory-only and
+no-follow opens; it does not silently fall back to weaker path resolution.
