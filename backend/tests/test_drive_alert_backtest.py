@@ -1943,3 +1943,42 @@ def test_load_fetch_receipt_bounded_duplicate_safe_and_live_bound(monkeypatch, t
     link.symlink_to(actual)
     with pytest.raises(ValueError, match="symlink component"):
         result.load_fetch_receipt(link)
+
+
+
+def test_load_fetch_receipt_rejects_nonstandard_and_deep_json(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: ())
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((), (), None),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    target = tmp_path / "receipt.json"
+    target.write_text('{"value":NaN}')
+    with pytest.raises(ValueError, match="non-standard JSON constant"):
+        result.load_fetch_receipt(target)
+
+    target.write_text("[" * 2000 + "0" + "]" * 2000)
+    with pytest.raises(ValueError, match="bounded UTF-8 JSON"):
+        result.load_fetch_receipt(target)
+
+
+def test_load_fetch_receipt_rejects_symlinked_ancestor(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: ())
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((), (), None),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    receipt = actual / "receipt.json"
+    result.write_fetch_receipt(receipt)
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    with pytest.raises(OSError):
+        result.load_fetch_receipt(alias / "receipt.json")
