@@ -1980,5 +1980,5 @@ def test_load_fetch_receipt_rejects_symlinked_ancestor(tmp_path, monkeypatch):
     result.write_fetch_receipt(receipt)
     alias = tmp_path / "alias"
     alias.symlink_to(actual, target_is_directory=True)
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match="symlink component"):
         result.load_fetch_receipt(alias / "receipt.json")
