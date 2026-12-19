@@ -573,3 +573,12 @@ Receipt loading also walks directory components through open directory descripto
 The final receipt file is opened in non-blocking mode before its type is checked, so a FIFO substituted for the receipt cannot stall the loader; non-regular files are rejected immediately.
 
 All manifest-listed archive part reads and publication-destination audits use non-blocking, no-follow opens before checking the file type. A FIFO or other special-file substitution is rejected instead of stalling a fetch verification or data hand-off operation.
+
+
+Archive manifest parsing is strict: duplicate JSON keys and non-standard JSON
+constants are rejected, and both the top-level manifest and each part must
+match the supported schema exactly. Unknown fields are not silently ignored.
+The caller-supplied part-count and per-part byte limits are themselves checked
+as positive, non-boolean integers before the manifest is accepted. This
+prevents ambiguous metadata from being interpreted differently by separate
+tools in the fetch and hand-off chain.
