@@ -619,3 +619,21 @@ lock for cooperating workers. This does not make the filesystem immutable
 against non-cooperating writers, so consumers must retain the lock across
 verification and hand-off. No archive data is parsed and no scanner or
 backtest condition is selected.
+
+
+### Pro-plus descriptor-pinned verified data hand-off
+
+`VerifiedReplayCache.open_verified_session(key, session)` now provides
+a context-managed read boundary for downstream consumers. It opens and verifies
+the published session directory once, then yields a handle whose file reads are
+relative to that pinned directory descriptor. The exclusive replay-cache lock
+remains held until the context exits, so cooperating cache publishers cannot
+replace the entry during the hand-off. Each `read_part(name, max_bytes=...)`
+call accepts only a manifest-listed filename, enforces the caller's explicit
+byte ceiling, opens without following symlinks or blocking on special files,
+and rechecks file type, exact size, stable metadata, and SHA-256 before returning
+opaque bytes. A directory renamed by a non-cooperating process does not redirect
+the open handle to a replacement directory; reads remain pinned to the original
+verified directory. Consumers should perform all reads inside the context and
+close it promptly. This is still data access only: no decoding, scanner,
+strategy, alert rule, or backtest condition is selected or executed.
