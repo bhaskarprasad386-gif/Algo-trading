@@ -220,6 +220,69 @@ class DriveDataFetchResult:
             return tuple(items)
 
 
+
+def resume_sessions_from_receipt(
+    receipt: dict[str, object],
+    *,
+    discovered_sessions: Sequence[str],
+) -> tuple[str, ...]:
+    """Validate a saved fetch receipt against the current Drive inventory.
+
+    Returns only the receipt's explicit pending dates. This is consistency
+    validation, not a digital signature: callers must keep receipts in a
+    trusted location and the current Drive inventory remains authoritative.
+    """
+    if not isinstance(receipt, dict):
+        raise TypeError("receipt must be a mapping")
+    if receipt.get("schema_version") != 1 or receipt.get("kind") != "drive_historical_data_fetch":
+        raise ValueError("unsupported historical-data fetch receipt")
+
+    def dates(value: object, field_name: str) -> tuple[str, ...]:
+        if not isinstance(value, (list, tuple)) or isinstance(value, (str, bytes)):
+            raise ValueError(f"receipt {field_name} must be a date list")
+        normalized = tuple(value)
+        for item in normalized:
+            if (not isinstance(item, str) or len(item) != 10 or
+                date.fromisoformat(item).isoformat() != item):
+                raise ValueError(f"receipt {field_name} contains an invalid ISO date")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError(f"receipt {field_name} contains duplicate dates")
+        return normalized
+
+    prior_discovered = set(dates(receipt.get("discovered_sessions"), "discovered_sessions"))
+    pending = dates(receipt.get("pending_sessions"), "pending_sessions")
+    current = set(dates(list(discovered_sessions), "current discovered_sessions"))
+    if not set(pending).issubset(prior_discovered):
+        raise ValueError("receipt pending dates were not in its discovered inventory")
+    missing_now = sorted(set(pending) - current)
+    if missing_now:
+        raise ValueError(f"receipt pending dates are no longer present in Drive: {missing_now}")
+
+    progress = receipt.get("session_progress")
+    if not isinstance(progress, list):
+        raise ValueError("receipt session_progress must be a list")
+    progress_by_date: dict[str, str] = {}
+    for item in progress:
+        if not isinstance(item, dict):
+            raise ValueError("receipt session_progress contains an invalid entry")
+        session = dates([item.get("session")], "session_progress")[0]
+        status = item.get("status")
+        if status not in {"verified", "failed", "pending", "unavailable"}:
+            raise ValueError(f"receipt has an unknown session status: {status!r}")
+        if session in progress_by_date:
+            raise ValueError("receipt session_progress contains duplicate dates")
+        progress_by_date[session] = status
+
+    pending_set = set(pending)
+    resumable_states = {session for session, status in progress_by_date.items()
+                        if status in {"failed", "pending"}}
+    if pending_set != resumable_states:
+        raise ValueError("receipt pending_sessions do not match its progress ledger")
+    if pending_set & {session for session, status in progress_by_date.items()
+                      if status in {"verified", "unavailable"}}:
+        raise ValueError("receipt attempts to resume a verified or unavailable date")
+    return pending
+
 def fetch_drive_historical_data(
     *,
     cache_root: str | Path,
