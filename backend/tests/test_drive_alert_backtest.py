@@ -375,3 +375,78 @@ def test_receipt_has_per_session_progress_for_verified_failed_pending_and_missin
             "reason": "drive: requested session not discovered",
         },
     ]
+
+
+def test_resume_receipt_returns_only_valid_pending_sessions():
+    receipt = {
+        "schema_version": 1,
+        "kind": "drive_historical_data_fetch",
+        "discovered_sessions": ["2026-12-14", "2026-12-15", "2026-12-16"],
+        "pending_sessions": ["2026-12-15", "2026-12-16"],
+        "session_progress": [
+            {"session": "2026-12-14", "status": "verified", "retryable": False, "reason": None},
+            {"session": "2026-12-15", "status": "failed", "retryable": True, "reason": "checksum"},
+            {"session": "2026-12-16", "status": "pending", "retryable": False, "reason": None},
+        ],
+    }
+    assert module.resume_sessions_from_receipt(
+        receipt, discovered_sessions=["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"]
+    ) == ("2026-12-15", "2026-12-16")
+
+
+@pytest.mark.parametrize("mutation, message", [
+    (lambda r: r.update(schema_version=99), "unsupported"),
+    (lambda r: r.update(pending_sessions=["2026-12-14"]), "do not match"),
+    (lambda r: r.update(pending_sessions=["2026-12-17"]), "not in its discovered"),
+    (lambda r: r.update(pending_sessions=["2026-12-15", "2026-12-15"]), "duplicate"),
+])
+def test_resume_receipt_rejects_modified_or_inconsistent_cursor(mutation, message):
+    receipt = {
+        "schema_version": 1,
+        "kind": "drive_historical_data_fetch",
+        "discovered_sessions": ["2026-12-14", "2026-12-15"],
+        "pending_sessions": ["2026-12-15"],
+        "session_progress": [
+            {"session": "2026-12-14", "status": "verified"},
+            {"session": "2026-12-15", "status": "failed"},
+        ],
+    }
+    mutation(receipt)
+    with pytest.raises(ValueError, match=message):
+        module.resume_sessions_from_receipt(
+            receipt, discovered_sessions=["2026-12-14", "2026-12-15", "2026-12-17"]
+        )
+
+
+def test_resume_receipt_rejects_pending_date_missing_from_current_drive():
+    receipt = {
+        "schema_version": 1,
+        "kind": "drive_historical_data_fetch",
+        "discovered_sessions": ["2026-12-14", "2026-12-15"],
+        "pending_sessions": ["2026-12-15"],
+        "session_progress": [
+            {"session": "2026-12-14", "status": "verified"},
+            {"session": "2026-12-15", "status": "pending"},
+        ],
+    }
+    with pytest.raises(ValueError, match="no longer present in Drive"):
+        module.resume_sessions_from_receipt(
+            receipt, discovered_sessions=["2026-12-14"]
+        )
+
+
+def test_resume_receipt_rejects_invalid_or_duplicate_progress_entries():
+    receipt = {
+        "schema_version": 1,
+        "kind": "drive_historical_data_fetch",
+        "discovered_sessions": ["2026-12-14"],
+        "pending_sessions": [],
+        "session_progress": [
+            {"session": "2026-12-14", "status": "verified"},
+            {"session": "2026-12-14", "status": "verified"},
+        ],
+    }
+    with pytest.raises(ValueError, match="duplicate"):
+        module.resume_sessions_from_receipt(
+            receipt, discovered_sessions=["2026-12-14"]
+        )
