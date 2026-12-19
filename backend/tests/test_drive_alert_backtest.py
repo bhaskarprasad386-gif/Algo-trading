@@ -1670,3 +1670,88 @@ def test_reconciliation_rejects_symlinked_parent_and_aliased_destinations(monkey
             destinations={keys[0]: actual_dir / "one.bin", keys[1]: actual_dir / "one.bin"},
             lock_root=tmp_path / "locks",
         )
+
+
+def test_publication_snapshot_comparison_reports_added_removed_changed_unchanged(
+    monkeypatch, tmp_path,
+):
+    day = "2026-12-16"
+    payloads = {
+        "a.bin": b"snapshot-a",
+        "b.bin": b"snapshot-b",
+        "c.bin": b"snapshot-c",
+        "d.bin": b"snapshot-d",
+    }
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(
+        day, "drive", tmp_path / "verified", len(payloads),
+        sum(len(data) for data in payloads.values()),
+    )
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    parts = []
+    for name, data in payloads.items():
+        (ready.path / name).write_bytes(data)
+        parts.append({
+            "name": name, "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": parts,
+    }))
+
+    old_keys = [(day, name) for name in ("a.bin", "b.bin", "c.bin")]
+    new_keys = [(day, name) for name in ("b.bin", "c.bin", "d.bin")]
+    old_plan = result.create_transfer_plan(
+        selections=old_keys, max_file_bytes=64, max_total_bytes=128,
+    )
+    new_plan = result.create_transfer_plan(
+        selections=new_keys, max_file_bytes=64, max_total_bytes=128,
+    )
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    old_destinations = {}
+    new_destinations = {}
+    for key in old_keys:
+        path = old_dir / key[1]
+        path.write_bytes(payloads[key[1]])
+        old_destinations[key] = path
+    for key in new_keys:
+        # b.bin moves to a different destination; c.bin remains unchanged.
+        path = (new_dir if key[1] == "b.bin" else old_dir) / key[1]
+        if not path.exists():
+            path.write_bytes(payloads[key[1]])
+        new_destinations[key] = path
+
+    old_receipt = result.commit_publication_batch(
+        plan=old_plan, destinations=old_destinations,
+        receipt_path=old_dir / "COMMITTED.json",
+        lock_root=tmp_path / "locks",
+    )
+    new_receipt = result.commit_publication_batch(
+        plan=new_plan, destinations=new_destinations,
+        receipt_path=new_dir / "COMMITTED.json",
+        lock_root=tmp_path / "locks",
+    )
+    compared = result.compare_publication_snapshots(
+        older_plan=old_plan, older_snapshot=old_receipt,
+        newer_plan=new_plan, newer_snapshot=new_receipt,
+    )
+    assert compared["counts"] == {
+        "added": 1, "removed": 1, "changed": 1, "unchanged": 1,
+    }
+    statuses = {entry["name"]: entry["status"] for entry in compared["changes"]}
+    assert statuses == {
+        "a.bin": "removed", "b.bin": "changed",
+        "c.bin": "unchanged", "d.bin": "added",
+    }
+    assert compared["live_files_verified"] is False
