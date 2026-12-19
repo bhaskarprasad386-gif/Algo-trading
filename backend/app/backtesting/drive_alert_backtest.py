@@ -927,7 +927,7 @@ class DriveDataFetchResult:
                         present = before.st_size
                         if present != item.bytes:
                             raise ValueError(
-                                f"size mismatch: expected {item.bytes}, found {present}"
+                                f"size mismatch or SHA-256 mismatch: expected {item.bytes}, found {present}"
                             )
                         digest = hashlib.sha256()
                         total = 0
