@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import pytest
 
 import app.backtesting.drive_alert_backtest as module
