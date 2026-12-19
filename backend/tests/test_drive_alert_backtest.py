@@ -1781,3 +1781,51 @@ def test_publication_snapshot_comparison_reports_added_removed_changed_unchanged
             newer_plan=new_plan, newer_snapshot=new_receipt,
             comparison=wrong_sources,
         )
+
+
+
+def test_persisted_fetch_receipt_digest_and_live_result_binding(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"receipt-bound-data"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": [{
+            "name": "data.bin", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+    }))
+    (ready.path / "data.bin").write_bytes(payload)
+
+    receipt = json.loads(json.dumps(result.to_receipt()))
+    assert len(receipt["receipt_sha256"]) == 64
+    assert result.validate_fetch_receipt(receipt) == receipt
+
+    tampered = json.loads(json.dumps(receipt))
+    tampered["files"][0]["bytes"] += 1
+    with pytest.raises(ValueError, match="digest mismatch"):
+        result.validate_fetch_receipt(tampered)
+
+    rehashed_edit = json.loads(json.dumps(receipt))
+    rehashed_edit["instrument_cache_namespace"] = "OTHER"
+    unsigned = {key: value for key, value in rehashed_edit.items()
+                if key != "receipt_sha256"}
+    rehashed_edit["receipt_sha256"] = hashlib.sha256(
+        json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    with pytest.raises(ValueError, match="does not match current"):
+        result.validate_fetch_receipt(rehashed_edit)
+
+    (ready.path / "data.bin").write_bytes(b"changed-payload")
+    with pytest.raises(ValueError, match="size|checksum"):
+        result.validate_fetch_receipt(receipt)
