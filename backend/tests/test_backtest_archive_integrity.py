@@ -77,5 +77,5 @@ def test_fifo_part_rejected_without_blocking(tmp_path):
     fifo = tmp_path / "000001.gz"
     os.mkfifo(fifo)
     m = parse_manifest(json.dumps(manifest()).encode())
-    with pytest.raises(ArchiveIntegrityError, match="cannot safely open"):
+    with pytest.raises(ArchiveIntegrityError, match="invalid file size/type"):
         verify_parts(tmp_path, m)
