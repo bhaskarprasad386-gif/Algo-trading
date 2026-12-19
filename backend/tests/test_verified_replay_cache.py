@@ -19,6 +19,19 @@ def write_valid(stage, data=b"ticks", session="2026-12-16"):
     }))
 
 
+def test_cache_lock_symlink_is_rejected_without_touching_target(tmp_path):
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    outside = tmp_path / "outside-lock-target"
+    outside.write_bytes(b"do-not-modify")
+    (cache_root / ".replay.lock").symlink_to(outside)
+
+    cache = VerifiedReplayCache(cache_root, min_free_bytes=0)
+    with pytest.raises(ArchiveIntegrityError, match="lock file"):
+        cache.resolve("day", "2026-12-16", write_valid)
+    assert outside.read_bytes() == b"do-not-modify"
+
+
 def test_cache_hit_skips_download(tmp_path):
     cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
     calls = []
