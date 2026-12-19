@@ -1163,7 +1163,7 @@ class DriveDataFetchResult:
             status: sum(item["status"] == status for item in changes)
             for status in ("added", "removed", "changed", "unchanged")
         }
-        return {
+        comparison = {
             "schema_version": 1,
             "kind": "drive_publication_snapshot_comparison",
             "older_plan_sha256": older["plan_sha256"],
@@ -1172,6 +1172,62 @@ class DriveDataFetchResult:
             "changes": changes,
             "live_files_verified": False,
         }
+        canonical = json.dumps(
+            comparison, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return {
+            **comparison,
+            "comparison_sha256": hashlib.sha256(canonical).hexdigest(),
+        }
+
+    def validate_publication_snapshot_comparison(
+        self,
+        *,
+        older_plan: object,
+        older_snapshot: object,
+        newer_plan: object,
+        newer_snapshot: object,
+        comparison: object,
+    ) -> dict[str, object]:
+        """Rebuild and validate a saved snapshot comparison against both sources.
+
+        This detects accidental edits and stale/wrong-plan comparisons. It
+        does not authenticate who created the receipt or verify live output
+        files; use verify_publication_batch_snapshot for that separate check.
+        """
+        if not isinstance(comparison, dict) or set(comparison) != {
+            "schema_version", "kind", "older_plan_sha256", "newer_plan_sha256",
+            "counts", "changes", "live_files_verified", "comparison_sha256",
+        }:
+            raise ValueError("snapshot comparison fields do not match schema")
+        if (
+            comparison["schema_version"] != 1
+            or comparison["kind"] != "drive_publication_snapshot_comparison"
+            or comparison["live_files_verified"] is not False
+        ):
+            raise ValueError("unsupported snapshot comparison schema or state")
+        supplied_digest = comparison["comparison_sha256"]
+        if not isinstance(supplied_digest, str):
+            raise ValueError("snapshot comparison digest must be a string")
+        unsigned = {
+            key: value for key, value in comparison.items()
+            if key != "comparison_sha256"
+        }
+        canonical = json.dumps(
+            unsigned, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        if hashlib.sha256(canonical).hexdigest() != supplied_digest:
+            raise ValueError("snapshot comparison digest mismatch")
+
+        expected = self.compare_publication_snapshots(
+            older_plan=older_plan,
+            older_snapshot=older_snapshot,
+            newer_plan=newer_plan,
+            newer_snapshot=newer_snapshot,
+        )
+        if comparison != expected:
+            raise ValueError("snapshot comparison does not match its source snapshots")
+        return dict(comparison)
 
     def publish_verified_file(
         self,
