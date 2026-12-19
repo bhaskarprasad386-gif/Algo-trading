@@ -1412,6 +1412,48 @@ def test_publication_batch_commit_is_atomic_and_requires_complete_audit(monkeypa
     assert not marker.exists()
 
 
+
+def test_publication_batch_no_replace_is_race_safe(monkeypatch, tmp_path):
+    # Simulate a non-cooperating process creating the marker after the
+    # preflight exists() check but before publication.
+    target = tmp_path / "COMMITTED.json"
+    original_link = module.os.link
+
+    def competing_create(source, destination, *, follow_symlinks=True):
+        target.write_text("external-writer")
+        return original_link(source, destination, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(module.os, "link", competing_create)
+    # Exercise the publication primitive in isolation with a minimal fake
+    # result whose reconciliation is already complete.
+    class CompleteResult:
+        def reconcile_published_files(self, **kwargs):
+            return {
+                "complete": True,
+                "plan_sha256": "a" * 64,
+                "files": [{
+                    "session": "2026-12-16", "name": "ticks.bin",
+                    "bytes": 4, "sha256": "b" * 64,
+                    "destination_path": str(tmp_path / "ticks.bin"),
+                    "status": "verified", "bytes_present": 4, "error": None,
+                }],
+            }
+
+    result = CompleteResult()
+    # Bind the real method so the test isolates no-clobber publication.
+    result.commit_publication_batch = module.DriveDataFetchResult.commit_publication_batch.__get__(
+        result, CompleteResult,
+    )
+    # Supply the plan validator expected by the method's receipt validation
+    # only after publication; here the race must fail before that point.
+    with pytest.raises(FileExistsError):
+        result.commit_publication_batch(
+            plan={}, destinations={}, receipt_path=target,
+            lock_root=tmp_path / "locks",
+        )
+    assert target.read_text() == "external-writer"
+
+
 def test_publication_batch_commit_receipt_rejects_wrong_plan(monkeypatch, tmp_path):
     day = "2026-12-16"
     payload = b"batch-plan-binding"
