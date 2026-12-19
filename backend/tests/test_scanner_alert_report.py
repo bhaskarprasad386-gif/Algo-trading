@@ -185,3 +185,19 @@ def test_positioning_count_complete_requires_capture_and_delivery_evidence():
     metrics = report["sessions"][0]["metrics"]
     assert metrics["count_complete"] is True
     assert metrics["replay_confirmed_entry_events"] == 2
+
+
+def test_multiday_delivery_evidence_requires_every_session():
+    report = build_native_alert_report(execution(
+        result("2026-12-16", POSITIONING_JOURNAL, "positioning",
+               confirmed_entries=2, corpus_complete_proven=True,
+               original_alert_delivery_verified=True),
+        result("2026-12-17", POSITIONING_JOURNAL, "positioning",
+               confirmed_entries=3, corpus_complete_proven=True,
+               original_alert_delivery_verified=False),
+    ))
+    totals = report["scanner_totals"]["positioning"]
+    assert totals["replay_confirmed_entry_events"] == 5
+    assert totals["corpus_complete_proven"] is True
+    assert totals["original_alert_delivery_verified"] is False
+    assert totals["count_complete"] is False
