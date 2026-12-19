@@ -312,3 +312,34 @@ fingerprints, and plans that exceed their recorded limits. The plan digest is
 an integrity checksum against accidental edits, not a signature or trusted
 identity mechanism. Re-validate after fetching/re-discovering the archive;
 the current verified cache remains authoritative.
+
+
+## Multi-process safe destination transfers
+
+Every `execute_transfer_plan` call now requires an explicit `lock_root`.
+All cooperating processes that may write the same logical session/file must
+use the same lock directory (normally on the same local filesystem):
+
+```python
+receipt = result.execute_transfer_plan(
+    plan=plan,
+    destinations=operator_opened_destinations,
+    lock_root="/var/lock/algo-drive-transfers",
+    chunk_bytes=4 * 1024 * 1024,
+    prior_receipt=saved_execution_receipt,
+)
+```
+
+Before writing any destination, the executor acquires an exclusive OS
+`flock` for every planned file, in deterministic lock-name order. If any
+target is already locked, the call fails before it writes the first byte.
+Locks are kernel-managed and are released when the process exits or crashes.
+Small, empty lock files intentionally remain in the lock directory: removing
+them after unlock can create an inode race between waiters. The lock directory
+must be writable and shared by every cooperating worker; separate lock roots
+do not coordinate, and non-cooperating programs can still modify destinations.
+This implementation uses POSIX `fcntl.flock` and therefore targets POSIX
+deployment environments.
+
+This protects transfer concurrency only. It does not choose files, parse
+market data, select scanners, or define any backtest conditions.
