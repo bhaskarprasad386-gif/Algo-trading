@@ -108,3 +108,23 @@ def test_cache_rejects_symlinked_manifest_on_cache_hit(tmp_path):
     with pytest.raises(ArchiveIntegrityError, match="cannot safely open cache manifest"):
         cache.resolve("linked", "2026-12-16", write_valid)
 
+def test_cache_rejects_unlisted_file_before_publish(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+
+    def fetch(stage):
+        write_valid(stage)
+        (stage / "unlisted.csv").write_text("not in manifest")
+
+    with pytest.raises(ArchiveIntegrityError, match="inventory mismatch"):
+        cache.resolve("extra-stage-file", "2026-12-16", fetch)
+    assert not (tmp_path / "extra-stage-file").exists()
+
+
+def test_cache_hit_rejects_unlisted_file(tmp_path):
+    cache = VerifiedReplayCache(tmp_path, min_free_bytes=0)
+    cache.resolve("extra-cache-file", "2026-12-16", write_valid)
+    (tmp_path / "extra-cache-file" / "unlisted.csv").write_text("unexpected")
+
+    with pytest.raises(ArchiveIntegrityError, match="inventory mismatch"):
+        cache.resolve("extra-cache-file", "2026-12-16", write_valid)
+
