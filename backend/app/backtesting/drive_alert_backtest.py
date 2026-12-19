@@ -1047,6 +1047,54 @@ class DriveDataFetchResult:
             raise ValueError("batch commit receipt contains an unverified file")
         return dict(receipt)
 
+    def verify_publication_batch_snapshot(
+        self,
+        *,
+        plan: object,
+        snapshot: object,
+        destinations: dict[tuple[str, str], str | Path],
+        lock_root: str | Path,
+        chunk_bytes: int = 1024 * 1024,
+    ) -> dict[str, object]:
+        """Revalidate an immutable batch snapshot against current destination bytes.
+
+        The caller supplies the exact destination mapping again. The method
+        validates the saved commit record, rejects any destination remapping,
+        then performs a fresh bounded SHA-256 audit. It never trusts the saved
+        "verified" statuses as evidence of current disk state.
+        """
+        validated = self.validate_publication_batch_commit(plan=plan, receipt=snapshot)
+        saved_entries = validated["reconciliation"]["files"]
+        resolved = self.validate_transfer_plan(plan)
+        expected_keys = [(item.session, item.name) for item in resolved]
+        if not isinstance(destinations, dict) or set(destinations) != set(expected_keys):
+            raise ValueError("snapshot destination mapping must exactly match the transfer plan")
+        for key, entry in zip(expected_keys, saved_entries):
+            value = destinations[key]
+            if not isinstance(value, (str, Path)):
+                raise TypeError("snapshot destinations must be filesystem paths")
+            path = Path(value)
+            if not path.is_absolute():
+                path = Path.cwd() / path
+            canonical = os.path.abspath(path)
+            if canonical != entry["destination_path"]:
+                raise ValueError("snapshot destination mapping differs from committed snapshot")
+
+        audit = self.reconcile_published_files(
+            plan=plan,
+            destinations=destinations,
+            lock_root=lock_root,
+            chunk_bytes=chunk_bytes,
+            prior_receipt=validated["reconciliation"],
+        )
+        return {
+            "schema_version": 1,
+            "kind": "drive_publication_snapshot_verification",
+            "snapshot_plan_sha256": validated["plan_sha256"],
+            "matches_snapshot": audit["complete"],
+            "reconciliation": audit,
+        }
+
     def publish_verified_file(
         self,
         *,
