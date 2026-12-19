@@ -450,3 +450,63 @@ def test_resume_receipt_rejects_invalid_or_duplicate_progress_entries():
         module.resume_sessions_from_receipt(
             receipt, discovered_sessions=["2026-12-14"]
         )
+
+
+def test_read_file_returns_opaque_verified_bytes_with_explicit_limit(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"operator-defined,opaque\\nbytes\\n"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    manifest = {"version": 1, "session": day, "parts": [{
+        "name": "opaque.bin", "bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }]}
+    (ready.path / "manifest.json").write_text(json.dumps(manifest))
+    (ready.path / "opaque.bin").write_bytes(payload)
+
+    assert result.read_file(session=day, name="opaque.bin", max_bytes=len(payload)) == payload
+    with pytest.raises(ValueError, match="max_bytes"):
+        result.read_file(session=day, name="opaque.bin", max_bytes=0)
+    with pytest.raises(ValueError, match="caller limit"):
+        result.read_file(session=day, name="opaque.bin", max_bytes=len(payload) - 1)
+    with pytest.raises(KeyError, match="not listed"):
+        result.read_file(session=day, name="invented.csv", max_bytes=1024)
+
+
+def test_read_file_rejects_tampered_bytes_and_path_traversal(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payload = b"original"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 1, len(payload))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    manifest = {"version": 1, "session": day, "parts": [{
+        "name": "opaque.bin", "bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }]}
+    (ready.path / "manifest.json").write_text(json.dumps(manifest))
+    (ready.path / "opaque.bin").write_bytes(payload)
+
+    with pytest.raises(ValueError, match="manifest-listed"):
+        result.read_file(session=day, name="../opaque.bin", max_bytes=1024)
+    (ready.path / "opaque.bin").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="checksum|size"):
+        result.read_file(session=day, name="opaque.bin", max_bytes=1024)
