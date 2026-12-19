@@ -164,3 +164,18 @@ def test_unified_fetch_rejects_unsafe_instrument_before_source_access(tmp_path):
             guard=lambda: True, sessions=["2026-12-16"],
             instrument="../unsafe", local_fetch=forbidden, drive_fetch=forbidden,
         )
+
+def test_handoff_rejects_partial_report_even_when_one_day_verified(tmp_path):
+    path = tmp_path / "ticks.bin"
+    path.write_bytes(b"valid")
+    part = LocalArchiveFile("2026-12-16", "ticks.bin", 5, hashlib.sha256(b"valid").hexdigest(), path)
+    partial = HistoricalFetchReport(
+        (HistoricalSession("2026-12-16", "local", (part,)),),
+        (("2026-12-17", "unavailable"),), False,
+        ("2026-12-16", "2026-12-17"),
+    )
+    with pytest.raises(RuntimeError, match="report incomplete"):
+        read_verified_historical_file(
+            partial, session="2026-12-16", name="ticks.bin",
+            max_bytes=5, guard=lambda: True,
+        )
