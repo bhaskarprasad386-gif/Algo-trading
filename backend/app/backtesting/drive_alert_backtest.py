@@ -1665,6 +1665,15 @@ def fetch_drive_historical_data(
     inventory = discover_drive_sessions(
         remote=remote, archive=archive, runner=inventory_runner,
     )
+    # Discovery may take time; a backup can start while rclone lists dates.
+    # Recheck before touching the verified cache or scheduling transfers.
+    if not guard():
+        return DriveDataFetchResult(
+            instrument=instrument,
+            discovered_sessions=(),
+            preparation=PreparationReport((), (), None),
+            error="backup guard deferred historical data preparation",
+        )
     discovered = tuple(sorted({item.session for item in inventory}))
     if not inventory:
         missing = tuple((day, "drive: requested session not discovered") for day in (requested or ()))
