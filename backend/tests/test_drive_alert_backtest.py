@@ -331,3 +331,47 @@ def test_batch_size_must_be_positive_integer_before_drive_access(monkeypatch, tm
     for invalid in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="batch_size"):
             module.fetch_drive_historical_data(**common, batch_size=invalid)
+
+
+def test_receipt_has_per_session_progress_for_verified_failed_pending_and_missing(
+    monkeypatch, tmp_path
+):
+    day1, day2, day3, absent = (
+        "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-18"
+    )
+    inventory = tuple(
+        SessionSource(day, "drive", False, False) for day in (day1, day2, day3)
+    )
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: inventory)
+    monkeypatch.setattr(module.DriveDataFetchResult, "files", property(lambda self: ()))
+    ready = PreparedSession(day1, "drive", tmp_path / "verified", 1, 10)
+    monkeypatch.setattr(
+        module,
+        "prepare_historical_replay",
+        lambda *a, **k: PreparationReport(
+            (ready,), ((day2, "drive: ArchiveIntegrityError"),), day1
+        ),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache",
+        guard=lambda: True,
+        sessions=[day1, day2, day3, absent],
+        batch_size=2,
+    )
+    progress = result.to_receipt()["session_progress"]
+    assert progress == [
+        {"session": day1, "status": "verified", "retryable": False, "reason": None},
+        {
+            "session": day2,
+            "status": "failed",
+            "retryable": True,
+            "reason": "drive: ArchiveIntegrityError",
+        },
+        {"session": day3, "status": "pending", "retryable": False, "reason": None},
+        {
+            "session": absent,
+            "status": "unavailable",
+            "retryable": False,
+            "reason": "drive: requested session not discovered",
+        },
+    ]
