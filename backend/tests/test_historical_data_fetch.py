@@ -65,7 +65,7 @@ def test_unified_fetch_reports_missing_date_instead_of_silent_success(tmp_path):
         drive_fetch=lambda **kwargs: DriveResult((), failed=(("2026-12-16", "not on Drive"),)),
     )
     assert not report.complete
-    assert report.failed == (("2026-12-16", "not on Drive"),)
+    assert report.failed == (("2026-12-16", "drive: not on Drive"),)
 
 
 def test_unified_fetch_guard_defers_before_any_source_access(tmp_path):
