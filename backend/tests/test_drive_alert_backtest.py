@@ -1982,3 +1982,19 @@ def test_load_fetch_receipt_rejects_symlinked_ancestor(tmp_path, monkeypatch):
     alias.symlink_to(actual, target_is_directory=True)
     with pytest.raises(ValueError, match="symlink component"):
         result.load_fetch_receipt(alias / "receipt.json")
+
+
+
+def test_load_fetch_receipt_rejects_fifo_without_blocking(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: ())
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((), (), None),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    fifo = tmp_path / "receipt.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        result.load_fetch_receipt(fifo)
