@@ -35,6 +35,10 @@ if not result.complete:
 
 for session in result.fetched_sessions:
     print(session.session, session.path, session.part_count, session.total_bytes)
+
+# File-level inventory: name, declared bytes, SHA-256 and local path.
+for item in result.files:
+    print(item.session, item.name, item.bytes, item.sha256, item.local_path)
 ```
 
 The instrument argument is currently only a cache namespace (for example,
@@ -55,6 +59,8 @@ operator instruction, never an assumed predefined filter.
    entries.
 5. Returns each verified local path, part count, byte count, and any
    per-session failures so missing or corrupt dates remain visible.
+6. Exposes `result.files`, a file-level inventory sourced from each verified
+   session manifest: session, filename, declared size, SHA-256 and local path.
 
 The returned `fetched_sessions` entries are the data hand-off to the next
 step. The caller can inspect or parse those files according to the operator's
