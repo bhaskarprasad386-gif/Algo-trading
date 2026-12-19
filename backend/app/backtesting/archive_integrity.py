@@ -112,34 +112,52 @@ def parse_manifest(data: bytes, *, max_parts: int = 4096,
 
 
 def _open_directory_no_follow(path: str | Path) -> int:
-    """Open a directory by walking each component without following symlinks."""
+    """Open a directory by walking each component without following symlinks.
+
+    Fail closed on platforms that cannot provide the required descriptor-
+    relative, no-follow semantics; silently weakening this check is unsafe.
+    """
+    required = ("O_DIRECTORY", "O_NOFOLLOW")
+    if any(not hasattr(os, name) for name in required) or os.open not in os.supports_dir_fd:
+        raise ArchiveIntegrityError("platform lacks safe descriptor-relative directory opens")
     absolute = os.path.abspath(os.fspath(path))
     parts = [part for part in absolute.split(os.sep) if part]
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    current: int | None = None
     try:
         current = os.open(os.sep, flags)
         for part in parts:
             next_fd = os.open(part, flags, dir_fd=current)
             os.close(current)
             current = next_fd
-        return current
+        result = current
+        current = None
+        return result
     except OSError as exc:
-        try:
-            os.close(current)
-        except (OSError, UnboundLocalError):
-            pass
         raise ArchiveIntegrityError("archive root contains an unsafe directory component") from exc
+    finally:
+        if current is not None:
+            os.close(current)
 
 
 def verify_parts(root: str | Path, manifest: VerifiedArchive,
-                 *, chunk_bytes: int = 1024 * 1024) -> None:
+                 *, expected_session: str | None = None,
+                 chunk_bytes: int = 1024 * 1024) -> None:
     """Stream-verify each regular file; reject symlinks and changed files.
 
-    The caller must hold an exclusive cache publication lock. Validation
-    cannot protect against a hostile concurrent writer without that lock.
+    When supplied, expected_session binds this directory's contents to the
+    caller's requested session instead of trusting the manifest alone. The
+    caller must hold an exclusive cache publication lock. Validation cannot
+    protect against a hostile concurrent writer without that lock.
     """
     if type(chunk_bytes) is not int or chunk_bytes <= 0:
         raise ValueError("chunk_bytes must be positive")
+    if expected_session is not None and (
+        not isinstance(expected_session, str)
+        or not re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", expected_session)
+        or manifest.session != expected_session
+    ):
+        raise ArchiveIntegrityError("archive manifest session does not match requested session")
     root_fd = _open_directory_no_follow(root)
     try:
         for part in manifest.parts:
