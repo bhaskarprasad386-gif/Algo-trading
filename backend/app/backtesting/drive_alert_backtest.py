@@ -18,7 +18,7 @@ from .multi_session_prepare import PreparationReport, prepare_historical_replay
 from .session_inventory import discover_drive_sessions
 from .verified_replay_cache import VerifiedReplayCache
 
-_INSTRUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\Z")
+_INSTRUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 @dataclass(frozen=True)
