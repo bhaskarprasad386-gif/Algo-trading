@@ -438,62 +438,34 @@ class DriveDataFetchResult:
             raise ValueError("fetch receipt does not match current verified fetch result")
         return dict(receipt)
 
-    def read_file(self, *, session: str, name: str, max_bytes: int) -> bytes:
-        """Read one verified archive part as opaque bytes with a caller-set cap.
+    @contextmanager
+    def open_session(self, *, session: str):
+        """Open one fetched session through a pinned, integrity-checked handle.
 
-        No CSV/JSON schema, columns, indicators, or strategy assumptions are
-        applied. The cache lock is held while the manifest and bytes are
-        re-verified and read, preventing concurrent cache publication.
+        The cache's exclusive lock remains held until the caller exits this
+        context. Use the yielded handle's read_part(name, max_bytes=...) for
+        opaque, bounded bytes; no archive format or backtest behavior is chosen.
         """
+        if self._cache is None:
+            raise ValueError("cache lock is unavailable for session hand-off")
+        if not isinstance(session, str):
+            raise TypeError("session must be a string")
+        if not any(item.session == session for item in self.fetched_sessions):
+            raise KeyError(f"session is not verified in this result: {session}")
+        key = f"{self.instrument}-{session}"
+        with self._cache.open_verified_session(key, session) as verified:
+            yield verified
+
+    def read_file(self, *, session: str, name: str, max_bytes: int) -> bytes:
+        """Read one manifest-listed archive part as opaque bytes with a caller cap."""
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("max_bytes must be a positive integer")
         if not isinstance(session, str) or not isinstance(name, str):
             raise TypeError("session and name must be strings")
         if name in {"", ".", "..", "manifest.json"} or "/" in name or "\\" in name:
             raise ValueError("name must be a manifest-listed part filename")
-        if self._cache is None:
-            raise ValueError("cache lock is unavailable for file reads")
-        matched = next((item for item in self.fetched_sessions
-                        if item.session == session), None)
-        if matched is None:
-            raise KeyError(f"session is not verified in this result: {session}")
-        # First obtain a complete locked manifest/inventory/checksum audit.
-        inventory = self.files
-        item = next((entry for entry in inventory
-                     if entry.session == session and entry.name == name), None)
-        if item is None:
-            raise KeyError(f"file is not listed in the verified manifest: {session}/{name}")
-        if item.bytes > max_bytes:
-            raise ValueError(
-                f"file exceeds caller limit: {item.bytes} bytes > {max_bytes} bytes"
-            )
-        # Then hold the cache lock across the bounded read and verify the
-        # exact bytes again, closing the gap between inventory and hand-off.
-        with self._cache.locked():
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(item.local_path, flags | getattr(os, "O_NONBLOCK", 0))
-            try:
-                before = os.fstat(fd)
-                if not stat.S_ISREG(before.st_mode) or before.st_size != item.bytes:
-                    raise ValueError("verified file changed before read")
-                chunks = []
-                remaining = max_bytes + 1
-                while remaining:
-                    chunk = os.read(fd, min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    remaining -= len(chunk)
-                payload = b"".join(chunks)
-                after = os.fstat(fd)
-                if (len(payload) != item.bytes or
-                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
-                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) or
-                    hashlib.sha256(payload).hexdigest() != item.sha256):
-                    raise ValueError("verified file changed during read or checksum mismatch")
-                return payload
-            finally:
-                os.close(fd)
+        with self.open_session(session=session) as verified:
+            return verified.read_part(name, max_bytes=max_bytes)
 
 
     def create_transfer_plan(
