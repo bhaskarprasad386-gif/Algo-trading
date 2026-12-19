@@ -66,3 +66,45 @@ def test_invalid_adapter_rejected():
     registry.register("broken", lambda: object())
     with pytest.raises(TypeError):
         run_registered_scanners([], registry)
+
+
+def test_invalid_event_session_rejected():
+    registry = ScannerRegistry()
+    registry.register("vptx", lambda: ExampleScanner("vptx"))
+    with pytest.raises(ValueError, match="session"):
+        run_registered_scanners([ReplayEvent("2026-02-30", 1, "NIFTY", {})], registry)
+
+
+def test_non_mapping_event_payload_rejected():
+    registry = ScannerRegistry()
+    registry.register("vptx", lambda: ExampleScanner("vptx"))
+    with pytest.raises(ValueError, match="payload"):
+        run_registered_scanners([ReplayEvent("2026-12-16", 1, "NIFTY", [])], registry)
+
+
+def test_invalid_signal_metadata_rejected():
+    class BadMetadata:
+        def on_event(self, event):
+            return (ReplaySignal("bad-meta", event.session, event.timestamp_ns,
+                                 event.instrument, "BUY", "example", []),)
+        def finish(self):
+            return ()
+
+    registry = ScannerRegistry()
+    registry.register("bad-meta", BadMetadata)
+    with pytest.raises(ValueError, match="metadata"):
+        run_registered_scanners([ReplayEvent("2026-12-16", 1, "NIFTY", {})], registry)
+
+
+def test_invalid_signal_session_rejected():
+    class BadSession:
+        def on_event(self, event):
+            return (ReplaySignal("bad-session", "2026-02-30", event.timestamp_ns,
+                                 event.instrument, "BUY", "example", {}),)
+        def finish(self):
+            return ()
+
+    registry = ScannerRegistry()
+    registry.register("bad-session", BadSession)
+    with pytest.raises(ValueError, match="session"):
+        run_registered_scanners([ReplayEvent("2026-12-16", 1, "NIFTY", {})], registry)
