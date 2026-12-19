@@ -16,6 +16,8 @@ import os
 import stat
 import hashlib
 import json
+import fcntl
+from contextlib import contextmanager
 from typing import Callable, Sequence
 
 from .archive_integrity import parse_manifest, verify_parts
@@ -25,6 +27,52 @@ from .session_inventory import discover_drive_sessions
 from .verified_replay_cache import VerifiedReplayCache
 
 _INSTRUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+@contextmanager
+def _locked_transfer_targets(
+    lock_root: str | Path,
+    keys: Sequence[tuple[str, str]],
+):
+    """Acquire crash-released, cross-process locks for every planned target.
+
+    All cooperating workers must use the same lock_root. Lock files are kept
+    permanently: unlinking a flock inode can let waiters lock different inodes.
+    The kernel releases flock ownership when a process exits or crashes.
+    """
+    root = Path(lock_root)
+    if root.is_symlink():
+        raise ValueError("transfer lock root must not be a symlink")
+    root.mkdir(parents=True, exist_ok=True)
+    if not root.is_dir():
+        raise ValueError("transfer lock root must be a directory")
+
+    lock_names = sorted({
+        hashlib.sha256((session + "\\0" + name).encode("utf-8")).hexdigest() + ".lock"
+        for session, name in keys
+    })
+    descriptors: list[int] = []
+    try:
+        for lock_name in lock_names:
+            path = root / lock_name
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(path, flags, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("transfer lock entry is not a regular file")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except Exception:
+                os.close(fd)
+                raise
+            descriptors.append(fd)
+        yield
+    finally:
+        for fd in reversed(descriptors):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
 
 
 @dataclass(frozen=True)
@@ -390,6 +438,7 @@ class DriveDataFetchResult:
         *,
         plan: object,
         destinations: dict[tuple[str, str], object],
+        lock_root: str | Path,
         chunk_bytes: int = 1024 * 1024,
         prior_receipt: object | None = None,
     ) -> dict[str, object]:
@@ -401,6 +450,9 @@ class DriveDataFetchResult:
         No file is selected, decoded, filtered, or interpreted by this method.
         The returned receipt is JSON-serializable and contains no destination
         paths. The caller owns durable receipt storage and atomic publication.
+        lock_root is a caller-supplied directory shared by cooperating workers;
+        every target lock is acquired in deterministic order before any write.
+        Kernel-managed locks release automatically after a process crash.
         On process restart, pass the saved prior_receipt; it is validated against
         the plan, while destination bytes are independently rechecked rather
         than trusted or skipped based on receipt claims.
@@ -426,39 +478,42 @@ class DriveDataFetchResult:
 
         entries: list[dict[str, object]] = []
         stopped = False
-        for index, item in enumerate(resolved):
-            key = (item.session, item.name)
-            if stopped:
-                entries.append({
-                    "session": item.session, "name": item.name,
-                    "bytes": item.bytes, "sha256": item.sha256,
-                    "status": "pending", "bytes_present": None, "error": None,
-                })
-                continue
-            target = destinations[key]
-            try:
-                copied = self.resume_stream_file_to(
-                    session=item.session, name=item.name, destination=target,
-                    max_bytes=int(plan["max_file_bytes"]), chunk_bytes=chunk_bytes,
-                )
-                entries.append({
-                    "session": item.session, "name": item.name,
-                    "bytes": item.bytes, "sha256": item.sha256,
-                    "status": "verified", "bytes_present": copied, "error": None,
-                })
-            except Exception as exc:
+        # Acquire the complete lock set before the first destination is touched.
+        # Sorted lock identities prevent deadlocks when plans overlap.
+        with _locked_transfer_targets(lock_root, planned_keys):
+            for item in resolved:
+                key = (item.session, item.name)
+                if stopped:
+                    entries.append({
+                        "session": item.session, "name": item.name,
+                        "bytes": item.bytes, "sha256": item.sha256,
+                        "status": "pending", "bytes_present": None, "error": None,
+                    })
+                    continue
+                target = destinations[key]
                 try:
-                    present = target.seek(0, os.SEEK_END)
-                    present = target.tell()
-                except Exception:
-                    present = None
-                entries.append({
-                    "session": item.session, "name": item.name,
-                    "bytes": item.bytes, "sha256": item.sha256,
-                    "status": "failed", "bytes_present": present,
-                    "error": f"{type(exc).__name__}: {exc}",
-                })
-                stopped = True
+                    copied = self.resume_stream_file_to(
+                        session=item.session, name=item.name, destination=target,
+                        max_bytes=int(plan["max_file_bytes"]), chunk_bytes=chunk_bytes,
+                    )
+                    entries.append({
+                        "session": item.session, "name": item.name,
+                        "bytes": item.bytes, "sha256": item.sha256,
+                        "status": "verified", "bytes_present": copied, "error": None,
+                    })
+                except Exception as exc:
+                    try:
+                        target.seek(0, os.SEEK_END)
+                        present = target.tell()
+                    except Exception:
+                        present = None
+                    entries.append({
+                        "session": item.session, "name": item.name,
+                        "bytes": item.bytes, "sha256": item.sha256,
+                        "status": "failed", "bytes_present": present,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    stopped = True
 
         complete = all(entry["status"] == "verified" for entry in entries)
         return {
