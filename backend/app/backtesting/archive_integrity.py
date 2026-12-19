@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Mapping
+from typing import Callable, Mapping
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
@@ -142,7 +142,8 @@ def _open_directory_no_follow(path: str | Path) -> int:
 
 def verify_parts_fd(root_fd: int, manifest: VerifiedArchive, *,
                     expected_session: str | None = None,
-                    chunk_bytes: int = 1024 * 1024) -> None:
+                    chunk_bytes: int = 1024 * 1024,
+                    guard: Callable[[], bool] | None = None) -> None:
     """Verify parts relative to one already-open archive directory descriptor.
 
     The caller owns root_fd and must keep it open for the complete operation.
@@ -151,6 +152,8 @@ def verify_parts_fd(root_fd: int, manifest: VerifiedArchive, *,
     """
     if type(chunk_bytes) is not int or chunk_bytes <= 0:
         raise ValueError("chunk_bytes must be positive")
+    if guard is not None and not callable(guard):
+        raise TypeError("verification guard must be callable")
     if expected_session is not None and (
         not isinstance(expected_session, str)
         or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expected_session)
@@ -180,6 +183,8 @@ def verify_parts_fd(root_fd: int, manifest: VerifiedArchive, *,
             sha = hashlib.sha256()
             remaining = part.bytes
             while remaining:
+                if guard is not None and not guard():
+                    raise ArchiveIntegrityError("backup guard deferred archive verification")
                 block = os.read(fd, min(chunk_bytes, remaining))
                 if not block:
                     raise ArchiveIntegrityError(f"truncated part: {part.name}")
@@ -199,12 +204,13 @@ def verify_parts_fd(root_fd: int, manifest: VerifiedArchive, *,
 
 def verify_parts(root: str | Path, manifest: VerifiedArchive,
                  *, expected_session: str | None = None,
-                 chunk_bytes: int = 1024 * 1024) -> None:
+                 chunk_bytes: int = 1024 * 1024,
+                 guard: Callable[[], bool] | None = None) -> None:
     """Open an archive directory once, then verify all parts through its fd."""
     root_fd = _open_directory_no_follow(root)
     try:
         verify_parts_fd(root_fd, manifest, expected_session=expected_session,
-                        chunk_bytes=chunk_bytes)
+                        chunk_bytes=chunk_bytes, guard=guard)
     finally:
         os.close(root_fd)
 
