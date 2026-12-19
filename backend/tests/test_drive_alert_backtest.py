@@ -1111,6 +1111,14 @@ def test_transfer_target_locks_are_exclusive_and_released_after_exit(tmp_path):
                     with module._locked_transfer_targets(lock_root, [(key[0], key[1], second)]):
                         pass
 
+    # Atomic publishers lock the final path; a normal file-handle transfer
+    # opened on that path must contend on the same path identity.
+    with module._locked_transfer_targets(lock_root, [(key[0], key[1], shared_path)]):
+        with shared_path.open("r+b") as handle:
+            with pytest.raises(BlockingIOError):
+                with module._locked_transfer_targets(lock_root, [(key[0], key[1], handle)]):
+                    pass
+
 
 
 def test_publish_verified_file_atomically_publishes_only_manifest_match(monkeypatch, tmp_path):
