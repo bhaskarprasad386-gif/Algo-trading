@@ -51,22 +51,30 @@ def _locked_transfer_targets(
 
     identities = set()
     for session, name, target in targets:
-        identity = None
+        identity_count = 0
+        target_path = None
         if isinstance(target, (str, Path)):
-            identity = f"path:{Path(target).resolve(strict=False)}"
+            target_path = Path(target)
+        else:
+            target_name = getattr(target, "name", None)
+            if isinstance(target_name, (str, Path)):
+                target_path = Path(target_name)
+        if target_path is not None:
+            identities.add(f"path:{target_path.resolve(strict=False)}")
+            identity_count += 1
         fileno = getattr(target, "fileno", None)
         if callable(fileno):
             try:
                 info = os.fstat(fileno())
                 if stat.S_ISREG(info.st_mode):
-                    identity = f"inode:{info.st_dev}:{info.st_ino}"
+                    identities.add(f"inode:{info.st_dev}:{info.st_ino}")
+                    identity_count += 1
             except (OSError, ValueError):
                 # Memory streams and wrappers without a real descriptor use
                 # their stable source identity as a conservative fallback.
                 pass
-        if identity is None:
-            identity = f"source:{session}\\0{name}"
-        identities.add(identity)
+        if identity_count == 0:
+            identities.add(f"source:{session}\\0{name}")
     lock_names = sorted(
         hashlib.sha256(identity.encode("utf-8")).hexdigest() + ".lock"
         for identity in identities
