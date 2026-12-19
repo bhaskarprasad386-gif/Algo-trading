@@ -1494,6 +1494,74 @@ def test_publication_batch_commit_receipt_rejects_wrong_plan(monkeypatch, tmp_pa
         result.validate_publication_batch_commit(plan=other_plan, receipt=receipt)
 
 
+
+def test_publication_snapshot_verification_rechecks_live_files_and_paths(monkeypatch, tmp_path):
+    day = "2026-12-16"
+    payloads = {"part-a.bin": b"snapshot-part-a", "part-b.bin": b"snapshot-part-b"}
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    ready = PreparedSession(day, "drive", tmp_path / "verified", 2,
+                            sum(len(data) for data in payloads.values()))
+    monkeypatch.setattr(
+        module, "prepare_historical_replay",
+        lambda *a, **k: PreparationReport((ready,), (), day),
+    )
+    result = module.fetch_drive_historical_data(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+    )
+    ready.path.mkdir()
+    parts = []
+    for name, data in payloads.items():
+        (ready.path / name).write_bytes(data)
+        parts.append({"name": name, "bytes": len(data),
+                      "sha256": hashlib.sha256(data).hexdigest()})
+    (ready.path / "manifest.json").write_text(json.dumps({
+        "version": 1, "session": day, "parts": parts,
+    }))
+    keys = [(day, name) for name in payloads]
+    plan = result.create_transfer_plan(
+        selections=keys, max_file_bytes=64, max_total_bytes=128,
+    )
+    output = tmp_path / "snapshot-output"
+    output.mkdir()
+    destinations = {}
+    for name, data in payloads.items():
+        path = output / name
+        path.write_bytes(data)
+        destinations[(day, name)] = path
+
+    snapshot = result.commit_publication_batch(
+        plan=plan, destinations=destinations,
+        receipt_path=output / "SNAPSHOT.json",
+        lock_root=tmp_path / "locks",
+    )
+    verified = result.verify_publication_batch_snapshot(
+        plan=plan, snapshot=snapshot, destinations=destinations,
+        lock_root=tmp_path / "locks", chunk_bytes=2,
+    )
+    assert verified["matches_snapshot"] is True
+    assert all(row["status"] == "verified"
+               for row in verified["reconciliation"]["files"])
+
+    # A persisted commit is historical evidence only; current bytes are hashed again.
+    destinations[keys[1]].write_bytes(b"modified-after-snapshot")
+    changed = result.verify_publication_batch_snapshot(
+        plan=plan, snapshot=snapshot, destinations=destinations,
+        lock_root=tmp_path / "locks", chunk_bytes=2,
+    )
+    assert changed["matches_snapshot"] is False
+    assert changed["reconciliation"]["files"][1]["status"] == "mismatch"
+
+    redirected = dict(destinations)
+    redirected[keys[0]] = output / "renamed-destination.bin"
+    with pytest.raises(ValueError, match="differs from committed snapshot"):
+        result.verify_publication_batch_snapshot(
+            plan=plan, snapshot=snapshot, destinations=redirected,
+            lock_root=tmp_path / "locks",
+        )
+
+
 def test_publication_receipt_validation_and_restart_reconciliation(monkeypatch, tmp_path):
     day = "2026-12-16"
     payload = b"durable-publication-receipt"
