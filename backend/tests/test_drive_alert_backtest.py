@@ -6,6 +6,7 @@ import os
 import pytest
 
 import app.backtesting.drive_alert_backtest as module
+from app.backtesting.archive_integrity import ArchiveIntegrityError
 from app.backtesting.verified_replay_cache import CacheBusy
 from app.backtesting.historical_timeline import SessionSource
 from app.backtesting.multi_session_prepare import PreparationReport, PreparedSession
@@ -542,7 +543,7 @@ def test_read_file_returns_opaque_verified_bytes_with_explicit_limit(monkeypatch
         result.read_file(session=day, name="opaque.bin", max_bytes=0)
     with pytest.raises(ValueError, match="caller limit"):
         result.read_file(session=day, name="opaque.bin", max_bytes=len(payload) - 1)
-    with pytest.raises(KeyError, match="not listed"):
+    with pytest.raises(ArchiveIntegrityError, match="not listed"):
         result.read_file(session=day, name="invented.csv", max_bytes=1024)
 
 
@@ -744,10 +745,19 @@ def test_stream_file_to_rejects_limits_and_short_writes(monkeypatch, tmp_path):
             session=day, name="ticks.bin", destination=io.BytesIO(),
             max_bytes=3, chunk_bytes=2,
         )
+    # chunk_bytes is a per-read upper bound, independent of the caller's
+    # total-file max_bytes cap. A larger chunk setting is still bounded by
+    # the actual remaining file length.
+    destination = io.BytesIO()
+    assert result.stream_file_to(
+        session=day, name="ticks.bin", destination=destination,
+        max_bytes=16, chunk_bytes=17,
+    ) == len(payload)
+    assert destination.getvalue() == payload
     with pytest.raises(ValueError, match="chunk_bytes"):
         result.stream_file_to(
             session=day, name="ticks.bin", destination=io.BytesIO(),
-            max_bytes=16, chunk_bytes=17,
+            max_bytes=16, chunk_bytes=0,
         )
     with pytest.raises(OSError, match="short binary write"):
         result.stream_file_to(
