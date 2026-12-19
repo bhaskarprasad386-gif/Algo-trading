@@ -92,13 +92,17 @@ def fetch_local_historical_data(
                 raise ArchiveIntegrityError("archive inventory mismatch")
             if any(p.is_symlink() or not p.is_file() for p in folder.iterdir()):
                 raise ArchiveIntegrityError("unsafe archive member")
-            verify_parts(folder, manifest)
+            verify_parts(folder, manifest, expected_session=item.session, guard=guard)
             if not guard():
                 return LocalDataFetchResult(tuple(verified), tuple(files), tuple(failed), True)
             files.extend(LocalArchiveFile(item.session, part.name, part.bytes,
                                           part.sha256, folder / part.name)
                          for part in manifest.parts)
             verified.append(item.session)
+        except ArchiveIntegrityError as exc:
+            if "backup guard deferred archive verification" in str(exc):
+                return LocalDataFetchResult(tuple(verified), tuple(files), tuple(failed), True)
+            failed.append((item.session, type(exc).__name__))
         except (OSError, ValueError, RuntimeError) as exc:
             failed.append((item.session, type(exc).__name__))
     return LocalDataFetchResult(tuple(verified), tuple(files), tuple(failed), False)
