@@ -31,11 +31,14 @@ _INSTRUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 @contextmanager
 def _locked_transfer_targets(
     lock_root: str | Path,
-    keys: Sequence[tuple[str, str]],
+    targets: Sequence[tuple[str, str, object]],
 ):
-    """Acquire crash-released, cross-process locks for every planned target.
+    """Acquire crash-released locks keyed to the actual destination inode.
 
-    All cooperating workers must use the same lock_root. Lock files are kept
+    File-backed destinations that refer to the same inode coordinate even if
+    opened independently or selected from different source keys. In-memory
+    streams fall back to the manifest session/name identity. All cooperating
+    workers must use the same lock_root. Lock files are kept
     permanently: unlinking a flock inode can let waiters lock different inodes.
     The kernel releases flock ownership when a process exits or crashes.
     """
@@ -496,7 +499,11 @@ class DriveDataFetchResult:
         stopped = False
         # Acquire the complete lock set before the first destination is touched.
         # Sorted lock identities prevent deadlocks when plans overlap.
-        lock_targets = [\n            (item.session, item.name, destinations[(item.session, item.name)])\n            for item in resolved\n        ]\n        with _locked_transfer_targets(lock_root, lock_targets):
+        lock_targets = [
+            (item.session, item.name, destinations[(item.session, item.name)])
+            for item in resolved
+        ]
+        with _locked_transfer_targets(lock_root, lock_targets):
             for item in resolved:
                 key = (item.session, item.name)
                 if stopped:
