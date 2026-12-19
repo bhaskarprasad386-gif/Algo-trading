@@ -103,13 +103,17 @@ def _early_impulse_metrics(result: dict) -> dict[str, Any]:
     warning_replay = result.get("warning_replay", {})
     if not isinstance(warning_replay, dict):
         raise ValueError("Early Impulse report has invalid warning_replay")
+    # The native engine replays journal admissions; it does not verify the
+    # original external notification delivery or certify corpus completeness.
     return {
-        "admitted_signal_alerts": _count(
+        "replay_admitted_signals": _count(
             counts.get("admitted_signals", 0), "Early Impulse admitted_signals"),
+        "live_accuracy_verified": result.get("live_accuracy_verified") is True,
         "warning_measurement_enabled": warning_replay.get("enabled") is True,
-        "admitted_warning_alerts": _count(
+        "replay_admitted_warnings": _count(
             warning_replay.get("admitted", 0),
             "Early Impulse warning_replay.admitted"),
+        "count_complete": result.get("live_accuracy_verified") is True,
     }
 
 
