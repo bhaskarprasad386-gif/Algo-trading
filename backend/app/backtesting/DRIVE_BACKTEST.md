@@ -521,3 +521,26 @@ any downstream step, call `verify_publication_batch_snapshot` for the
 corresponding snapshot and exact destination mapping to perform a fresh disk
 audit. No file content is decoded or interpreted, and no scanner or backtest
 condition is selected.
+
+
+### Validating a saved snapshot comparison
+
+A comparison can be persisted as JSON and checked later against the two
+original plans and commit receipts:
+
+```python
+validated = result.validate_publication_snapshot_comparison(
+    older_plan=previous_plan,
+    older_snapshot=previous_batch_commit,
+    newer_plan=current_plan,
+    newer_snapshot=current_batch_commit,
+    comparison=saved_comparison,
+)
+```
+
+The comparison includes a SHA-256 consistency digest. Validation checks that
+digest, rebuilds the comparison from both source snapshots, and rejects
+tampered counts, altered file entries, or receipts bound to the wrong plans.
+The digest is not a digital signature or authentication mechanism. This
+remains a historical comparison, not a live destination audit; verify the
+relevant publication snapshot again before downstream use.
