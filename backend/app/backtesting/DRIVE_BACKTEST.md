@@ -101,3 +101,51 @@ unproven and timestamp-level detail unavailable where the engine only emits
 session aggregates. Do not compare unlike scanner counters as a single
 grand-total alert count. The continuous normalized-JSONL path remains
 separate and requires registered deterministic adapters.
+
+
+## Operator-defined conditions (not hard-coded presets)
+
+For normalized replay, pass any supported signal predicates on each run. The
+same verified Drive fetch/replay is reused; predicates are evaluated against
+the alerts emitted by the unchanged offline scanner adapters.
+
+```python
+from app.backtesting.alert_selection import SignalCondition
+
+result = run_drive_alert_backtest(
+    registry=offline_scanner_registry,
+    cache_root="/var/lib/algo-replay/cache",
+    guard=backup_idle_guard,
+    instrument="BANKNIFTY",
+    start="2026-01-01",
+    end="2026-03-31",
+    scanners=("vptx-reversal", "custom-alert"),
+    conditions=(
+        SignalCondition("direction", "in", ["BUY", "SELL"]),
+        SignalCondition("pattern", "eq", "breakout"),
+        SignalCondition("metadata.strength", "gte", 0.75),
+    ),
+    match_mode="all",  # all predicates; use "any" for OR
+)
+if not result.complete:
+    raise RuntimeError(result.error)
+print(result.selection_report.matched)
+print(result.selection_report.by_scanner)
+print(result.selection_report.by_session)
+print(result.selection_report.by_direction)
+```
+
+Available signal fields are `scanner`, `session`, `timestamp_ns`,
+`instrument`, `direction`, and `pattern`. Scanner-provided metadata can
+be selected using `metadata.<key>` or nested paths such as
+`metadata.setup.name`. Operators: `eq`, `ne`, `in`, `not_in`,
+`gt`, `gte`, `lt`, `lte`, `contains`, and `exists`.
+
+**Important boundary:** these predicates select/count alerts after the
+unchanged scanner replay. They do not rewrite scanner entry/exit rules or
+invent market-data fields absent from signal metadata. If a requested
+condition needs a raw historical field that the archive/adapter does not
+expose, it must be added as a separately verified read-only data feature
+before it can be used. Native VPT-X/Positioning/Early Impulse archives expose
+session aggregates, not full per-alert signal objects, so this arbitrary
+predicate engine currently applies to normalized continuous replay only.
