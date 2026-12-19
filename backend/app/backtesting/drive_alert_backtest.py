@@ -722,6 +722,66 @@ class DriveDataFetchResult:
                 os.close(fd)
         return copied
 
+    def validate_publication_reconciliation_receipt(
+        self, *, plan: object, receipt: object
+    ) -> tuple[dict[str, object], ...]:
+        """Validate a persisted publication audit against its exact plan.
+
+        This validates receipt structure and plan binding only. It does not
+        prove the destination still exists or remains unchanged; call
+        reconcile_published_files() to independently inspect live bytes.
+        """
+        resolved = self.validate_transfer_plan(plan)
+        if not isinstance(receipt, dict):
+            raise TypeError("publication reconciliation receipt must be a dictionary")
+        if set(receipt) != {"schema_version", "kind", "complete", "plan_sha256", "files"}:
+            raise ValueError("publication reconciliation receipt fields do not match schema")
+        if (receipt["schema_version"] != 1 or
+            receipt["kind"] != "drive_transfer_publication_reconciliation"):
+            raise ValueError("unsupported publication reconciliation receipt schema or kind")
+        if type(receipt["complete"]) is not bool:
+            raise ValueError("publication reconciliation complete must be a boolean")
+        if receipt["plan_sha256"] != plan["plan_sha256"]:
+            raise ValueError("publication reconciliation receipt belongs to a different plan")
+        entries = receipt["files"]
+        if not isinstance(entries, list) or len(entries) != len(resolved):
+            raise ValueError("publication reconciliation ledger does not match transfer plan")
+
+        normalized: list[dict[str, object]] = []
+        for expected, entry in zip(resolved, entries):
+            required = {
+                "session", "name", "bytes", "sha256", "destination_path",
+                "status", "bytes_present", "error",
+            }
+            if not isinstance(entry, dict) or set(entry) != required:
+                raise ValueError("invalid publication reconciliation file entry")
+            if (entry["session"], entry["name"], entry["bytes"], entry["sha256"]) != (
+                expected.session, expected.name, expected.bytes, expected.sha256
+            ):
+                raise ValueError("publication receipt file order or fingerprint differs from plan")
+            path = entry["destination_path"]
+            if not isinstance(path, str) or not path or not Path(path).is_absolute():
+                raise ValueError("publication receipt destination_path must be an absolute path")
+            status, present, error = entry["status"], entry["bytes_present"], entry["error"]
+            if status == "verified":
+                if present != expected.bytes or type(present) is not int or error is not None:
+                    raise ValueError("invalid verified publication receipt entry")
+            elif status == "missing":
+                if present is not None or error != "destination file is missing":
+                    raise ValueError("invalid missing publication receipt entry")
+            elif status == "mismatch":
+                if (error is None or not isinstance(error, str) or not error or
+                    (present is not None and (type(present) is not int or present < 0))):
+                    raise ValueError("invalid mismatched publication receipt entry")
+            else:
+                raise ValueError(f"unknown publication reconciliation status: {status!r}")
+            normalized.append(dict(entry))
+
+        complete = all(entry["status"] == "verified" for entry in normalized)
+        if receipt["complete"] is not complete:
+            raise ValueError("publication reconciliation complete flag disagrees with ledger")
+        return tuple(normalized)
+
     def reconcile_published_files(
         self,
         *,
@@ -729,6 +789,7 @@ class DriveDataFetchResult:
         destinations: dict[tuple[str, str], str | Path],
         lock_root: str | Path,
         chunk_bytes: int = 1024 * 1024,
+        prior_receipt: object | None = None,
     ) -> dict[str, object]:
         """Reconcile a saved transfer plan with files actually present on disk.
 
@@ -743,6 +804,8 @@ class DriveDataFetchResult:
         if type(chunk_bytes) is not int or chunk_bytes < 1:
             raise ValueError("chunk_bytes must be a positive integer")
         resolved = self.validate_transfer_plan(plan)
+        if prior_receipt is not None:
+            self.validate_publication_reconciliation_receipt(plan=plan, receipt=prior_receipt)
         if not isinstance(destinations, dict):
             raise TypeError("destinations must map (session, filename) pairs to filesystem paths")
         planned_keys = [(item.session, item.name) for item in resolved]
@@ -759,6 +822,9 @@ class DriveDataFetchResult:
             path = Path(value)
             if not path.is_absolute():
                 path = Path.cwd() / path
+            path = Path(os.path.abspath(path))
+            if path in paths.values():
+                raise ValueError("each planned file must have a distinct destination path")
             paths[key] = path
 
         lock_targets = [(item.session, item.name, paths[(item.session, item.name)])
@@ -772,8 +838,12 @@ class DriveDataFetchResult:
                 present = None
                 error = None
                 try:
-                    if path.is_symlink():
-                        raise ValueError("destination is a symlink")
+                    # Reject symlinked ancestors as well as a symlink leaf;
+                    # otherwise a seemingly safe path could escape its intended
+                    # output tree through a redirected parent directory.
+                    for component in (path, *path.parents):
+                        if component.is_symlink():
+                            raise ValueError("destination path contains a symlink component")
                     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                     try:
                         before = os.fstat(fd)
