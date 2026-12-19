@@ -1,7 +1,8 @@
 from pathlib import Path
+import hashlib
 import pytest
 
-from app.backtesting.historical_data_fetch import fetch_historical_sessions
+from app.backtesting.historical_data_fetch import fetch_historical_sessions, read_verified_historical_file, HistoricalFetchReport, HistoricalSession
 from app.backtesting.local_historical_data_fetch import LocalArchiveFile, LocalDataFetchResult
 from app.backtesting.multi_session_prepare import PreparedSession
 
@@ -107,3 +108,49 @@ def test_unified_fetch_rejects_unhashable_date_before_io(tmp_path):
             archive_root=tmp_path, cache_root=tmp_path / "cache",
             guard=lambda: True, sessions=[["2026-12-16"]],
         )
+
+def test_handoff_rehashes_opaque_bytes_and_rejects_tampering(tmp_path):
+    path = tmp_path / "ticks.bin"
+    path.write_bytes(b"valid")
+    part = LocalArchiveFile("2026-12-16", "ticks.bin", 5, hashlib.sha256(b"valid").hexdigest(), path)
+    report = HistoricalFetchReport((HistoricalSession("2026-12-16", "local", (part,)),), (), False, ("2026-12-16",))
+    assert read_verified_historical_file(
+        report, session="2026-12-16", name="ticks.bin",
+        max_bytes=5, guard=lambda: True,
+    ) == b"valid"
+    path.write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="checksum"):
+        read_verified_historical_file(
+            report, session="2026-12-16", name="ticks.bin",
+            max_bytes=5, guard=lambda: True,
+        )
+
+
+def test_handoff_enforces_memory_limit_and_backup_guard(tmp_path):
+    path = tmp_path / "ticks.bin"
+    path.write_bytes(b"valid")
+    part = LocalArchiveFile("2026-12-16", "ticks.bin", 5, hashlib.sha256(b"valid").hexdigest(), path)
+    report = HistoricalFetchReport((HistoricalSession("2026-12-16", "local", (part,)),), (), False, ("2026-12-16",))
+    with pytest.raises(ValueError, match="limit"):
+        read_verified_historical_file(
+            report, session="2026-12-16", name="ticks.bin",
+            max_bytes=4, guard=lambda: True,
+        )
+    with pytest.raises(RuntimeError, match="backup guard"):
+        read_verified_historical_file(
+            report, session="2026-12-16", name="ticks.bin",
+            max_bytes=5, guard=lambda: False,
+        )
+
+
+def test_unified_fetch_preserves_both_source_errors(tmp_path):
+    local = LocalDataFetchResult((), (), (("2026-12-16", "ArchiveIntegrityError"),), False)
+    report = fetch_historical_sessions(
+        archive_root=tmp_path, cache_root=tmp_path / "cache",
+        guard=lambda: True, sessions=["2026-12-16"],
+        local_fetch=lambda **kwargs: local,
+        drive_fetch=lambda **kwargs: DriveResult((), failed=(("2026-12-16", "not on Drive"),)),
+    )
+    assert not report.complete
+    assert "local: ArchiveIntegrityError" in report.failed[0][1]
+    assert "drive: not on Drive" in report.failed[0][1]
