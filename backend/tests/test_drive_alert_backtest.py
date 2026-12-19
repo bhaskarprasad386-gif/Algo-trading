@@ -80,3 +80,58 @@ def test_native_source_without_continuous_reader_rejected(tmp_path):
             registry=ScannerRegistry(), cache_root=tmp_path / "cache",
             guard=lambda: True, source_kind="vptx_accepted_mailbox",
         )
+
+
+def test_native_drive_workflow_executes_verified_vptx_and_builds_native_report(
+    monkeypatch, tmp_path
+):
+    day = "2026-12-16"
+    monkeypatch.setattr(module, "discover_drive_sessions", lambda **kwargs: (
+        SessionSource(day, "drive", False, False),
+    ))
+    prepared = PreparationReport(
+        (PreparedSession(day, "drive", tmp_path, 1, 100),), (), day)
+    monkeypatch.setattr(module, "prepare_historical_replay",
+                        lambda *a, **k: prepared)
+    timeline = RoutedTimeline((), True, None)
+    monkeypatch.setattr(module, "preflight_routed_timeline",
+                        lambda *a, **k: timeline)
+
+    from app.backtesting.routed_timeline_execution import TimelineExecution
+    from app.backtesting.scanner_alert_report import build_native_alert_report
+
+    calls = {}
+
+    def execute(value, **kwargs):
+        calls.update(kwargs)
+        return TimelineExecution(True, ({
+            "replay_route": {
+                "session": day, "source_kind": "vptx_accepted_mailbox",
+                "scanner": "vptx-reversal", "parts": ["mailbox.jsonl"],
+            },
+            "transitions": [],
+            "notification_ring_gaps": 0,
+            "observed_arrival_coverage_complete": True,
+        },), 1, None)
+
+    monkeypatch.setattr(
+        "app.backtesting.routed_timeline_execution.execute_routed_timeline",
+        execute,
+    )
+    result = module.run_drive_native_alert_backtest(
+        cache_root=tmp_path / "cache", guard=lambda: True,
+        source_kind="vptx_accepted_mailbox", instrument="BANKNIFTY",
+        start=day, end=day, advanced_entry=True,
+    )
+    assert result.complete
+    assert result.report["alert_coverage"] == "NOT_PROVEN"
+    assert result.report["timestamp_coverage"] == "NOT_AVAILABLE_NATIVE_SESSION_AGGREGATES"
+    assert calls["max_rows"] == 100_000
+
+
+def test_native_drive_rejects_scanner_specific_flags(tmp_path):
+    with pytest.raises(ValueError, match="only to VPT-X"):
+        module.run_drive_native_alert_backtest(
+            cache_root=tmp_path / "cache", guard=lambda: True,
+            source_kind="positioning_sqlite_journal", advanced_entry=True,
+        )
