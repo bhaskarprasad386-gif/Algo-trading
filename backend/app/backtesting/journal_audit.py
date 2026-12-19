@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from .drive_catalog_refresh import _idle
+from .journal_schedule import schedule_hint
 
 IST = timezone(timedelta(hours=5, minutes=30))
 RESERVE = 5 * 1024**3
@@ -72,7 +73,20 @@ def _inspect(path, snapshot, guard, deadline):
             raise ValueError("restored journal count disagrees with manifest")
         if progress():
             raise TimeoutError("journal inspection timeout")
-    return dict(sqlite_consistent=True, journal_rows=count, prior_trade_rows=prior,
+    schedule = schedule_hint(day)
+    if schedule in ("WEEKEND", "HOLIDAY"):
+        status = "CLOSED_PRIOR_ONLY" if count and prior == count else "CLOSED_REVIEW"
+    elif schedule in ("UNKNOWN", "SEGMENT_REVIEW"):
+        status = "CALENDAR_REVIEW"
+    elif same == 0:
+        status = "NO_SAME_DAY_TRADE_EVIDENCE"
+    else:
+        status = "COVERAGE_REVIEW"
+    return dict(session=snapshot.session, schedule=schedule, audit_status=status,
+                repeated_payload_rows=None if unique is None else count - len(unique),
+                payload_set_sha256=(None if unique is None else
+                                    hashlib.sha256(b"".join(sorted(unique))).hexdigest()),
+                sqlite_consistent=True, journal_rows=count, prior_trade_rows=prior,
                 same_day_trade_rows=same, later_trade_rows=later, unknown_trade_rows=unknown,
                 distinct_broker_payloads=None if unique is None else len(unique),
                 trade_evidence="PRIOR_TRADES_ONLY" if prior == count else "REVIEW_REQUIRED",
@@ -106,7 +120,14 @@ def format_journal_audit(day, result):
     """Separate byte integrity from trading activity for downstream alert adapters."""
     if result.get("payload_sha256_verified") is not True or result.get("sqlite_consistent") is not True:
         raise ValueError("verified journal audit required")
+    if result.get("session") != day:
+        raise ValueError("journal date mismatch")
+    distinct = result["distinct_broker_payloads"]
+    repeats = ("Distinct payload count unavailable" if distinct is None else
+               f"{distinct} distinct broker payloads • {result['repeated_payload_rows']} repeats")
     return (f"Index journal • {day} • {result['journal_rows']} observations\n"
+            f"{result['schedule']} • {result['audit_status']}\n"
+            f"{repeats}\n"
             f"Drive checksum and SQLite quick check passed\n"
             f"Prior trade date {result['prior_trade_rows']} • Same day {result['same_day_trade_rows']} "
             f"• Later {result['later_trade_rows']} • Unknown {result['unknown_trade_rows']}\n"

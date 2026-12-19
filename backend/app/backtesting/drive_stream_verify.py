@@ -159,3 +159,35 @@ def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
                              components=len(snapshot.components), payload_sha256_verified=True,
                              **details)
     return receipts
+
+
+def compare_drive_snapshots(state_dir, *, session, first_id, second_id, guard,
+                            max_session_bytes=32 * 1024**3, timeout_seconds=3600):
+    """Audit two pinned versions sequentially. Compare sets, not callback ordering."""
+    if first_id == second_id:
+        raise ValueError("two different snapshot IDs required")
+    _idle(guard)
+    ids = (first_id, second_id)
+    # Resolve both before spending bandwidth on either version.
+    plans = [plan_drive_verification(state_dir, sessions=[session],
+                                     pins={session: key})[session] for key in ids]
+    if any(row["declared_bytes"] > max_session_bytes for row in plans):
+        raise VerificationError("session exceeds byte budget")
+    results = []
+    for row in plans:
+        result = verify_drive_sessions(
+            state_dir, sessions=[session], pins={session: row["snapshot_id"]},
+            guard=guard, max_session_bytes=max_session_bytes,
+            timeout_seconds=timeout_seconds, audit_sqlite=True)[session]
+        if (result["manifest_sha256"] != row["manifest_sha256"] or
+                result["manifest_remote"] != row["manifest_remote"]):
+            raise VerificationError("snapshot identity changed during comparison")
+        results.append(result)
+    first, second = results
+    a, b = first["payload_set_sha256"], second["payload_set_sha256"]
+    relation = "UNKNOWN"
+    if a and b:
+        relation = "SAME_SET" if a == b else "DIFFERENT_SET"
+    return dict(session=session, first=first, second=second,
+                observation_delta=second["journal_rows"] - first["journal_rows"],
+                broker_payload_relation=relation, replay_qualified=False)

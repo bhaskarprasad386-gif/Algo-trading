@@ -40,6 +40,14 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(result["distinct_broker_payloads"], 1)
         self.assertEqual(result["trade_evidence"], "PRIOR_TRADES_ONLY")
         self.assertFalse(result["replay_qualified"])
+        self.assertEqual(result["audit_status"], "CLOSED_PRIOR_ONLY")
+        self.assertEqual(result["repeated_payload_rows"], 1)
+        self.add("2026-12-18")
+        self.snap.records = 3
+        self.assertEqual(result["payload_set_sha256"], self.inspect()["payload_set_sha256"])
+        self.conn.execute("UPDATE data_catalog SET instrument='Y'")
+        self.conn.commit()
+        self.assertNotEqual(result["payload_set_sha256"], self.inspect()["payload_set_sha256"])
         with self.assertRaises(ValueError):
             audit.format_journal_audit(self.snap.session, result)
         result["payload_sha256_verified"] = True
@@ -52,6 +60,7 @@ class AuditTest(unittest.TestCase):
             self.inspect()
         self.snap.records = 5
         result = self.inspect()
+        self.assertEqual(result["audit_status"], "CLOSED_REVIEW")
         self.assertEqual(result["same_day_trade_rows"], 1)
         self.assertEqual(result["later_trade_rows"], 1)
         self.assertEqual(result["unknown_trade_rows"], 1)
