@@ -201,6 +201,72 @@ class DriveDataFetchResult:
             finally:
                 os.close(fd)
 
+
+    def read_files(
+        self,
+        *,
+        selections: Sequence[tuple[str, str]],
+        max_total_bytes: int,
+        max_file_bytes: int,
+    ) -> tuple[tuple[FetchedFile, bytes], ...]:
+        """Read an operator-selected set of verified files as opaque bytes.
+
+        Selection order is preserved. Both per-file and aggregate byte ceilings
+        are mandatory and checked against the verified manifest before payloads
+        are allocated. Each file is then independently revalidated by
+        read_file() immediately before its bytes are returned. No format,
+        schema, filtering, or backtest semantics are inferred.
+        """
+        if type(max_total_bytes) is not int or max_total_bytes < 1:
+            raise ValueError("max_total_bytes must be a positive integer")
+        if type(max_file_bytes) is not int or max_file_bytes < 1:
+            raise ValueError("max_file_bytes must be a positive integer")
+        if isinstance(selections, (str, bytes)) or not isinstance(selections, Sequence):
+            raise TypeError("selections must be a sequence of (session, filename) pairs")
+        requested = tuple(selections)
+        if not requested:
+            raise ValueError("selections must contain at least one file")
+        normalized: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for selection in requested:
+            if (not isinstance(selection, (tuple, list)) or len(selection) != 2 or
+                not all(isinstance(value, str) for value in selection)):
+                raise TypeError("each selection must be a (session, filename) string pair")
+            pair = (selection[0], selection[1])
+            if pair in seen:
+                raise ValueError(f"duplicate file selection: {pair[0]}/{pair[1]}")
+            seen.add(pair)
+            normalized.append(pair)
+
+        inventory = self.files
+        by_key = {(item.session, item.name): item for item in inventory}
+        selected: list[FetchedFile] = []
+        total = 0
+        for session, name in normalized:
+            item = by_key.get((session, name))
+            if item is None:
+                raise KeyError(f"file is not listed in the verified manifest: {session}/{name}")
+            if item.bytes > max_file_bytes:
+                raise ValueError(
+                    f"file exceeds per-file limit: {session}/{name} "
+                    f"({item.bytes} bytes > {max_file_bytes} bytes)"
+                )
+            total += item.bytes
+            if total > max_total_bytes:
+                raise ValueError(
+                    f"selected files exceed aggregate limit: {total} bytes > {max_total_bytes} bytes"
+                )
+            selected.append(item)
+
+        # Keep the aggregate allocation bounded. read_file() repeats the
+        # integrity check for each item at the point of hand-off.
+        return tuple(
+            (item, self.read_file(
+                session=item.session, name=item.name, max_bytes=max_file_bytes
+            ))
+            for item in selected
+        )
+
     @property
     def files(self) -> tuple[FetchedFile, ...]:
         """Return an inventory verified while holding the cache publication lock."""
