@@ -53,3 +53,42 @@ def test_complete_verified_capability_eligible():
         available_provenance=capability().required_provenance,
         multi_session=True)
     assert result.eligible
+
+
+def test_malformed_capability_flags_are_rejected():
+    from dataclasses import replace
+    import pytest
+
+    with pytest.raises(ValueError, match="capability flags"):
+        check_replay_capability(
+            replace(capability(True), production_parity_verified="yes"),
+            available_fields=capability().required_fields,
+            available_provenance=capability().required_provenance,
+            multi_session=True,
+        )
+
+
+def test_untyped_field_declarations_are_rejected():
+    import pytest
+
+    malformed = ReplayCapability(
+        "early-impulse-pro", {"spot"}, frozenset({"arrival_sequence"}),
+        True, True,
+    )
+    with pytest.raises(TypeError, match="required fields"):
+        check_replay_capability(
+            malformed, available_fields=frozenset({"spot"}),
+            available_provenance=frozenset({"arrival_sequence"}),
+            multi_session=True,
+        )
+
+
+def test_truthy_non_boolean_request_flag_is_rejected():
+    import pytest
+
+    with pytest.raises(ValueError, match="eligibility flags"):
+        check_replay_capability(
+            capability(True), available_fields=capability().required_fields,
+            available_provenance=capability().required_provenance,
+            multi_session="true",
+        )
