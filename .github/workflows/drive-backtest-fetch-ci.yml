@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "backend/app/backtesting/**"
+      - "backend/app/historical_data/**"
+      - "backend/tests/historical_data/**"
       - "backend/tests/test_journal*.py"
       - "backend/tests/test_drive_catalog_refresh.py"
       - "backend/tests/test_drive_stream_verify.py"
@@ -50,6 +52,7 @@ jobs:
             sudo apt-get install -y rclone zstd
           fi
           python -m pip install -r requirements-parquet.txt
+          python -m pytest -q tests/historical_data
           python -m unittest discover -s tests -p 'test_journal*.py'
           python -m unittest discover -s tests -p 'test_drive_catalog_refresh.py'
           python -m unittest discover -s tests -p 'test_drive_stream_verify.py'

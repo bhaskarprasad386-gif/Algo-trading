@@ -16,9 +16,18 @@ from app.backtesting.journal_windows import MINUTE
 from .archive_registry import calendar
 
 
+class DownloadLimitExceeded(RuntimeError):
+    """The next missing range would exceed the caller's transfer allowance."""
+
+
 class BlockCache:
     """Private disposable cache. Resume at verified block boundaries."""
-    def __init__(self, state, budget=512 << 20):
+    def __init__(self, state, budget=512 << 20, *, max_download_bytes=None):
+        if max_download_bytes is not None and (
+                type(max_download_bytes) is not int or max_download_bytes < 0):
+            raise ValueError("expected a nonnegative byte limit")
+        self.max_download_bytes = max_download_bytes
+        self.requested_bytes = 0
         if type(budget) is not int or budget < BLOCK:
             raise ValueError("cache needs at least one block")
         self.root = Path(state) / "verified-blocks-v1"
@@ -42,6 +51,11 @@ class BlockCache:
                     self.hits += 1
                     os.utime(target, None)
                     return data
+            # Reserve before I/O so interrupted requests cannot bypass the cap.
+            if (self.max_download_bytes is not None
+                    and self.requested_bytes + size > self.max_download_bytes):
+                raise DownloadLimitExceeded("historical range download limit reached")
+            self.requested_bytes += size
             data = download()
             if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError("unverified block")
