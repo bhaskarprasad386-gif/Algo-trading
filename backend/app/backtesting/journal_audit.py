@@ -3,14 +3,13 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
-from pathlib import Path
 import shutil
 import sqlite3
-import tempfile
 import time
 
 from .drive_catalog_refresh import _idle
 from .journal_schedule import schedule_hint
+from .journal_scratch import restore_folder, recover_scratch
 from .journal_windows import CoreMinutes
 from .journal_rows import COLUMNS, RowDigest, ordered_rows
 
@@ -133,12 +132,12 @@ def _inspect(path, snapshot, guard, deadline):
 
 
 def audit_snapshot(state_dir, snapshot, guard, deadline, verify, *, export_hash=None, publish=False):
+    recover_scratch(state_dir, guard)
     total = sum(p.uncompressed_bytes for p in snapshot.components)
     plan = scratch_plan(total, shutil.disk_usage(state_dir).free, export=export_hash is not None)
     if plan["shortfall_bytes"]:
         raise ScratchSpaceError(plan)
-    with tempfile.TemporaryDirectory(dir=state_dir, prefix="journal-audit-") as tmp:
-        folder = Path(tmp)
+    with restore_folder(state_dir) as folder:
         for part in snapshot.components:
             with (folder / part.filename).open("xb") as output:
                 checked_at = -1

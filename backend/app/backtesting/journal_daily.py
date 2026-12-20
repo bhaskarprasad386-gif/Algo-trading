@@ -13,6 +13,7 @@ from .drive_parquet import publication_lock
 from .drive_stream_verify import SnapshotTie, VerificationError, resolve_journal_tie, verify_drive_sessions
 from .journal_audit import IST, ScratchSpaceError
 from .journal_schedule import schedule_hint
+from .journal_scratch import recover_scratch
 from .durable_archive_catalog import CatalogStoreError
 from .journal_readiness import journal_readiness
 from .journal_summary import deliver_summary, format_summary
@@ -131,6 +132,8 @@ def run_daily(state_dir, *, guard, today=None, max_sessions=10):
             ready.insert(0, target)
         report["deferred"] = ready[max_sessions:]
         report["attempted"] = []
+        if ready or guard() is True:
+            report["scratch_bytes_removed"] = recover_scratch(state, guard)
         if ready:
             _idle(guard)
             refresh_drive_catalog(state, guard=guard)

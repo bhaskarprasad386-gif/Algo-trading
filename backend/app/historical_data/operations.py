@@ -16,6 +16,7 @@ from app.backtesting.drive_catalog_refresh import RefreshDeferred
 from app.backtesting.drive_parquet import publication_lock, VerificationError
 from app.backtesting.journal_audit import IST, RESERVE
 from app.backtesting.journal_daily import run_daily
+from app.backtesting.journal_scratch import recover_scratch
 from app.backtesting.systemd_backup_guard import SystemdBackupIdleGuard
 from .archive_registry import discover, metadata
 from .certification import run
@@ -147,6 +148,7 @@ def main():
     try:
         if not guard():
             raise RefreshDeferred()
+        removed = recover_scratch(args.state, guard) if args.action == "publish" else 0
         if shutil.disk_usage(args.state).free < RESERVE:
             report, summary, code = {}, dict(error="LOW_DISK_SPACE"), 75
         else:
@@ -162,6 +164,8 @@ def main():
             elif (summary.get("PENDING") or summary.get("deferred")
                   or summary.get("calendar_days_remaining")):
                 code = 75
+        if removed:
+            summary["scratch_bytes_removed"] = removed
     except RefreshDeferred:
         report, summary, code = {}, dict(error="BACKUP_OR_TIME_GUARD"), 75
     except (VerificationError, ValueError, OSError, RuntimeError, sqlite3.Error,

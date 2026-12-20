@@ -194,3 +194,14 @@ size or SHA-256 return exit 1 with UNAVAILABLE. Inspect remote objects and
 trusted receipts before retrying integrity failures. The next invocation
 reuses completed evidence and verifies cached blocks. It restarts the failed
 day without certifying any partial rows. Direct fetch still raises on errors.
+
+## Crash cleanup
+
+Use a private 0700 state directory on local Linux storage with flock support.
+A guarded publication or detached restore checks for abandoned journal-audit-v2
+workspaces before disk admission. Each worker locks its directory before creating
+a private marker. Recovery skips busy directories, missing markers, links,
+unexpected entries and other owners. The reported scratch_bytes_removed counts
+logical file sizes. Actual free space is measured independently. Earlier scratch
+formats and manual validation directories remain untouched. No Drive deletion
+or live database cleanup is performed.
