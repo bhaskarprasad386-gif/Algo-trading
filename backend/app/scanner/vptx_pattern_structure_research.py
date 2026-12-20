@@ -63,7 +63,7 @@ def describe_pattern_structure(rows, *, timeframe, horizons=(5, 15, 30, 45, 60),
                 older_ranges = ranges[-count:-compression_bars-1]
                 ref = median(older_ranges)
                 band = prior_high-prior_low
-                compression = {"status":"OBSERVED","pre_expansion_range_points":band,
+                compression = {"status":"OBSERVED","compression_bars":compression_bars,"pre_expansion_range_points":band,
                                "range_per_bar_vs_prior_median":band/compression_bars/ref if ref>0 else None,
                                "latest_range_vs_prior_median":ranges[-1]/ref if ref>0 else None,
                                "close_outside_range":closes[-1]>prior_high,

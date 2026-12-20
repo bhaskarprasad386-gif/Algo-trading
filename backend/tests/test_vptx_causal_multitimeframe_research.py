@@ -196,3 +196,14 @@ def test_integrated_market_context_is_independent_of_signal_and_futures_absence(
     assert a["market_regime"]["1m"]["windows"][60]["status"]=="OBSERVED"
     assert a["futures_pressure_transfer"]["windows"][15]["status"]=="PARTIAL_OR_INSUFFICIENT"
     assert a["signal"] is None and not a["actionable"]
+
+
+def test_evidence_uses_each_sealed_timeframe_frontier_not_later_ticks():
+    t=START+59*MINUTE+30*SECOND
+    f=[future(START+i*SECOND,25000+i%7,volume=100+i) for i in range(0,3600,3)]
+    a=analyze_causal_context(ticks(),f,session_start_ns=START,session_end_ns=END,as_of_ns=t)
+    assert a["aligned_evidence"]["1m"]["frontier_ns"]==START+59*MINUTE
+    assert a["aligned_evidence"]["5m"]["frontier_ns"]==START+55*MINUTE
+    b=analyze_causal_context(ticks(),f,session_start_ns=START,session_end_ns=END,as_of_ns=START+55*MINUTE)
+    assert a["aligned_evidence"]["5m"]==b["aligned_evidence"]["5m"]
+    assert a["signal"] is None and not a["actionable"] and not a["backtest_executed"]

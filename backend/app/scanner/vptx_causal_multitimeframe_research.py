@@ -13,6 +13,7 @@ from app.scanner.vptx_rsi_timeframe_comparison import compare_timeframes
 from app.scanner.vptx_closed_bar_retest_research import analyze_closed_bar_retest
 from app.scanner.vptx_pattern_structure_research import describe_pattern_structure
 from app.scanner.vptx_market_context_research import describe_market_regime, describe_pressure_transfer
+from app.scanner.vptx_evidence_alignment_research import describe_aligned_evidence, compare_timeframe_context
 
 SECOND = 1_000_000_000
 MINUTE = 60 * SECOND
@@ -297,9 +298,23 @@ def analyze_causal_context(spot_rows, futures_rows, *, session_start_ns, session
             swings[kind] = {"status":"OBSERVED" if previous["status"] == current["status"] == "OBSERVED"
                             else "PARTIAL_OR_INSUFFICIENT","previous":previous,"current":current,
                             "comparison":_compare_legs(previous,current,kind)}
+    # Re-evaluate only the two sealed candle frontiers, not a replay loop.
+    # A later futures quote cannot be joined to an earlier closed-bar turn.
+    aligned={}
+    by_frontier={as_of_ns:transfer}
+    for name,bars,key in (("1m",one,"one_minute"),("5m",five,"five_minute")):
+        f=bars[-1]["available_at_ns"] if bars else None
+        if f is not None and f not in by_frontier:
+            by_frontier[f]=describe_pressure_transfer(ft["rows"],as_of_ns=f,session_start_ns=session_start_ns,
+                                                     session_end_ns=session_end_ns,max_gap_ns=max_gap_ns)
+        aligned[name]=describe_aligned_evidence(
+            bars,timeframe=name,indicators=indicators[key],structure=structures[name],
+            regime=regimes[name],retests=retest[name],swings=swings,transfer=by_frontier.get(f,{}))
     return {"as_of_ns":as_of_ns,"swing_window_minutes":swing_window_minutes,
             "actual_swing_bars":len(window),"contiguous_1m_bars":len(one),"contiguous_5m_bars":len(five),
             "candles":candles,"indicators":indicators,"retests":retest,"swings":swings,
             "rsi_seed_status":seed_status,"pattern_structure":structures,
             "market_regime":regimes,"futures_pressure_transfer":transfer,
+            "aligned_evidence":aligned,
+            "timeframe_context_agreement":compare_timeframe_context(indicators,regimes,aligned),
             "actionable":False,"signal":None,"backtest_executed":False}
