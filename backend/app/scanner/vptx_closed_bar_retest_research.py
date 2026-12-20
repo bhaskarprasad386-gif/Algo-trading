@@ -1,5 +1,6 @@
 """Offline closed-bar swing retest observations; never imported by live scanner."""
 from __future__ import annotations
+from math import isfinite
 from app.scanner.vptx_rsi_bb_research import _closed_bars, _confirmed_pivots
 
 
@@ -9,7 +10,7 @@ def analyze_closed_bar_retest(rows, *, timeframe, pivot_radius=3,
         raise ValueError("invalid pivot radius")
     if type(max_retest_bars) is not int or not 2 <= max_retest_bars <= 240:
         raise ValueError("invalid retest window")
-    if type(tolerance_bps) not in (int, float) or not 0 <= tolerance_bps <= 100:
+    if type(tolerance_bps) not in (int, float) or not isfinite(tolerance_bps) or not 0 <= tolerance_bps <= 100:
         raise ValueError("invalid tolerance")
     bars = _closed_bars(rows, timeframe)
     base = {"timeframe": timeframe, "actionable": False, "signal": None,
