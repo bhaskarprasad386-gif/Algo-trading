@@ -155,11 +155,18 @@ def _select(stream, receipt, guard, start_ns, end_ns, instruments, columns):
             or meta[b"session"].decode() != receipt["session"]
             or file.metadata.num_rows != receipt["records"]):
         raise ValueError("partition identity mismatch")
+    groups = []
     for i in range(file.num_row_groups):
         _idle(guard)
         stats = file.metadata.row_group(i).column(COLUMNS.index("timestamp_ns")).statistics
         if stats and stats.has_min_max and (stats.max < start_ns or stats.min >= end_ns):
             continue
+        groups.append(i)
+    prepare = getattr(stream, "prepare_row_groups", None)
+    if prepare is not None:
+        prepare(file, fields, groups)
+    for i in groups:
+        _idle(guard)
         for batch in file.iter_batches(batch_size=BATCH, row_groups=[i],
                                         columns=fields, use_threads=False):
             ts = batch.column("timestamp_ns")
