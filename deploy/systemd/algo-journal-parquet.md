@@ -42,3 +42,30 @@ publication and are never overwritten by the resume check.
 
 Uninstalling the timer or disabling the job leaves receipts and remote data
 intact. Do not remove the private receipt directory while readers are active.
+
+## Offline readiness report and optional Telegram summary
+
+From the backend directory, inspect the last 365 calendar days ending on an
+explicit IST date with the following command.
+
+```sh
+python3 -m app.backtesting.journal_readiness --state-dir /var/lib/algo-journal-parquet --end 2026-12-19 --days 365
+```
+
+The report reads local catalog metadata and receipt files only. A missing
+physical snapshot means no matching manifest was indexed. The index may omit
+other archive formats and dates before recording began. A matching receipt
+links the selected manifest and declared row count to a previous Parquet
+readback. It cannot establish current remote availability or market coverage.
+Tied snapshots, multiple partition versions and unsupported calendar dates
+remain visible for review.
+
+A completed daily run logs a short summary. Telegram delivery is disabled
+unless JOURNAL_TELEGRAM_ENABLED is exactly 1. Supply JOURNAL_TELEGRAM_TOKEN
+and JOURNAL_TELEGRAM_CHAT_ID through the private environment file only.
+Use a dedicated bot and protect the file with mode 0600. No existing backup
+or trading notifier is reconfigured. A failed or unconfigured enabled sender
+returns exit 3. Successful sends are recorded per date and recipient and an
+unchanged summary is suppressed on the next run. Failure between remote
+acceptance and local commit can still result in duplicate delivery.
+Deferred runs and fatal job errors remain in the service journal.

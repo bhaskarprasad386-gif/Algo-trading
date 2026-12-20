@@ -3,6 +3,7 @@ import argparse
 from datetime import date, datetime, timedelta
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import time
@@ -12,6 +13,9 @@ from .drive_parquet import publication_lock
 from .drive_stream_verify import VerificationError, verify_drive_sessions
 from .journal_audit import IST
 from .journal_schedule import schedule_hint
+from .durable_archive_catalog import CatalogStoreError
+from .journal_readiness import journal_readiness
+from .journal_summary import deliver_summary, format_summary
 from .systemd_backup_guard import SystemdBackupIdleGuard
 
 
@@ -75,6 +79,23 @@ def run_daily(state_dir, *, guard, today=None):
     return report
 
 
+def summarize_daily(state_dir, result):
+    """Always provide a local summary. Delivery requires explicit configuration."""
+    try:
+        report = journal_readiness(state_dir, end=result["target"])
+    except (CatalogStoreError, sqlite3.Error, OSError):
+        report = None
+    summary = dict(message=format_summary(result, report), delivery="DISABLED")
+    if os.environ.get("JOURNAL_TELEGRAM_ENABLED") == "1":
+        from app.notifications.telegram import TelegramConfig, TelegramNotifier
+        notifier = TelegramNotifier(TelegramConfig(
+            bot_token=os.environ.get("JOURNAL_TELEGRAM_TOKEN", ""), enabled=True))
+        summary["delivery"] = deliver_summary(
+            state_dir, result, report, notifier=notifier,
+            chat_id=os.environ.get("JOURNAL_TELEGRAM_CHAT_ID", ""))
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True)
@@ -98,7 +119,10 @@ def main():
     except RefreshDeferred:
         print(json.dumps({"status": "DEFERRED", "reason": "backup guard or time window"}))
         return 75
-    print(json.dumps(result, sort_keys=True))
+    result["summary"] = summarize_daily(args.state_dir, result)
+    print(json.dumps(result, sort_keys=True, ensure_ascii=False))
+    if result["summary"]["delivery"] in ("UNCONFIGURED", "FAILED"):
+        return 3
     return 2 if result["pending"] else 0
 
 
