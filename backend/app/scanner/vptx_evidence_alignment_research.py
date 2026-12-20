@@ -6,6 +6,7 @@ UNKNOWN, never treated as a negative observation or proof of non-divergence.
 from __future__ import annotations
 
 from math import isfinite
+from app.scanner.vptx_market_context_research import describe_market_regime
 
 SECOND=1_000_000_000
 MINUTE=60*SECOND
@@ -246,6 +247,61 @@ def _pressure(transfer,direction,anchor,step,frontier):
     return result
 
 
+def _timing_context(rows,anchor_i,geometry,step,frontier,pattern):
+    """Bar-seal milestones, not historical detection or executable entry time."""
+    anchor=rows[anchor_i]
+    available={r["start_timestamp_ns"]:r["available_at_ns"] for r in rows}
+    sequence=geometry.get("structure_sequence",{})
+    prior=geometry.get("prior_price_breakout_followup") or {}
+    def milestone(timestamp,origin):
+        seal=available.get(timestamp)
+        if type(seal) is not int or not origin<=seal<=frontier:return None
+        return {"bar_start_ns":timestamp,"available_at_ns":seal,
+                "elapsed_from_anchor_seal_ns":seal-origin}
+    origin=anchor["available_at_ns"]
+    milestones={k:milestone(sequence.get(k),origin) for k in (
+        "first_reclaim_bar_start_ns","first_held_retest_bar_start_ns",
+        "first_loss_bar_start_ns","first_adverse_close_bar_start_ns")}
+    episodes=sequence.get("retest_episodes",[])
+    for i,episode in enumerate(episodes[:2],1):
+        milestones["retest_episode_"+str(i)]=milestone(episode["first_touch_bar_start_ns"],origin)
+    prior_origin=available.get(prior.get("anchor_bar_start_ns"))
+    prior_milestones=None
+    if type(prior_origin) is int and prior_origin<=frontier:
+        prior_milestones={k:milestone(prior.get(k),prior_origin) for k in (
+            "first_reclaim_bar_start_ns","first_held_retest_bar_start_ns","first_loss_bar_start_ns")}
+    pivot=None
+    if pattern=="SWING_EXHAUSTION" and type(geometry.get("current_confirmed_age_minutes")) is int:
+        i=len(rows)-1-geometry["current_confirmed_age_minutes"]//(step//MINUTE)
+        if anchor_i<=i<len(rows):pivot=milestone(rows[i]["start_timestamp_ns"],origin)
+    return {"anchor_available_at_ns":origin,"snapshot_available_at_ns":frontier,
+            "elapsed_since_anchor_seal_ns":frontier-origin,"bar_resolution_ns":step,
+            "structure_milestones":milestones,"swing_pivot_confirmation":pivot,
+            "prior_price_breakout_milestones":prior_milestones,
+            "pattern_selected_at_snapshot":True,"historical_first_detection_verified":False,
+            "live_alert_latency_verified":False}
+
+
+def _prior_trend_context(rows,anchor_i,timeframe,direction,cache):
+    # Reuse existing regime calculation on strictly pre-anchor candles.
+    if anchor_i not in cache:
+        prefix=rows[:anchor_i]
+        # A candle sealed after the anchor starts was not known at that time.
+        while prefix and prefix[-1]["available_at_ns"]>rows[anchor_i]["start_timestamp_ns"]:
+            prefix=prefix[:-1]
+        cache[anchor_i]=describe_market_regime(prefix,timeframe=timeframe)["windows"] if (
+            prefix and all(r.get("closed") is True for r in prefix)) else {}
+    result={}
+    for h in (15,30,60):
+        state=cache[anchor_i].get(h,{}).get("regime_geometry","UNKNOWN")
+        aligned="UPTREND_GEOMETRY" if direction=="bullish" else "DOWNTREND_GEOMETRY"
+        opposed="DOWNTREND_GEOMETRY" if direction=="bullish" else "UPTREND_GEOMETRY"
+        relation="WITH_PRIOR_TREND" if state==aligned else "AGAINST_PRIOR_TREND" if state==opposed else (
+            "UNKNOWN" if state=="UNKNOWN" else "NON_DIRECTIONAL")
+        result[h]={"regime":state,"relation":relation}
+    return result
+
+
 def describe_aligned_evidence(rows, *, timeframe, indicators, structure, regime,
                               retests, swings, transfer):
     """One sealed-bar snapshot; all sides and horizons stay separate.
@@ -263,6 +319,7 @@ def describe_aligned_evidence(rows, *, timeframe, indicators, structure, regime,
     frontier=rows[-1]["available_at_ns"]
     last_i=len(rows)-1
     result={}
+    prior_regime_cache={}
     for horizon,window in structure.get("windows",{}).items():
         if window.get("status")!="OBSERVED":
             result[horizon]={"status":"UNKNOWN","reason":"INSUFFICIENT_GEOMETRY_WINDOW"}
@@ -302,7 +359,9 @@ def describe_aligned_evidence(rows, *, timeframe, indicators, structure, regime,
                         if type(i) is int and anchor_i-geometry["compression_bars"]<=i<anchor_i
                         and value is not None else "UNKNOWN")
                 else:
-                    retest=retests.get(kind.lower()+"_retest",{})
+                    exact=retests.get("by_reference",{}).get(kind.lower(),{}).get(anchor_i,{})
+                    retest=exact.get("latest_retest",retests.get(kind.lower()+"_retest",{}))
+                    item["same_anchor_retest_episodes"]=exact
                     item["same_anchor_retest_rejection"]=_state(retest.get("rejection_observed")) if (
                         retest.get("status")=="OBSERVED" and retest.get("reference_pivot_index")==anchor_i
                         and retest.get("retest_on_latest_closed_bar") is True) else "UNKNOWN"
@@ -311,6 +370,13 @@ def describe_aligned_evidence(rows, *, timeframe, indicators, structure, regime,
                         swings,kind,anchor,rows[previous_i]["start_timestamp_ns"],step,frontier)
                 item["futures_pressure"]=_pressure(transfer,direction,anchor,step,frontier)
                 item["confirmation_profile"]=_confirmation_profile(pattern,geometry,item)
+                item["confirmation_profile"]["timing_context"]=_timing_context(
+                    rows,anchor_i,geometry,step,frontier,pattern)
+                item["confirmation_profile"]["pre_anchor_trend_context"]=_prior_trend_context(
+                    rows,anchor_i,timeframe,direction,prior_regime_cache)
+                if pattern=="COMPRESSION_REVERSAL":
+                    item["confirmation_profile"]["prior_price_breakout_followup"]=geometry.get("prior_price_breakout_followup")
+                    item["confirmation_profile"]["prior_breakout_shares_current_indicator_confirmation"]=False
                 patterns[pattern]=item
             r[direction]=patterns
         result[horizon]=r
