@@ -54,6 +54,31 @@ def ro(p,immutable=False):
     db.execute('pragma query_only=on')
     return closing(db)
 
+
+# Both systemd workers run as standalone python -I scripts. Keep the embedded
+# calendar in sync with backtesting/nse_*_holidays.py via test_archive_days.
+CLOSED = frozenset("""
+    2025-02-26 2025-03-14 2025-03-31 2025-04-10 2025-04-14 2025-04-18
+    2025-05-01 2025-08-15 2025-08-27 2025-10-02 2025-10-21 2025-10-22
+    2025-11-05 2025-12-25 2026-01-26 2026-03-03 2026-03-26 2026-03-31
+    2026-04-03 2026-04-14 2026-05-01 2026-05-28 2026-06-26 2026-09-14
+    2026-10-02 2026-10-20 2026-11-10 2026-11-24 2026-12-25
+""".split())
+SPECIAL = ('2025-10-21', '2026-11-08')
+
+
+def skip_closed(p):
+    day = dt.datetime.strptime(p.stem[-10:], '%Y_%m_%d').date()
+    key = day.isoformat()
+    if key in SPECIAL:
+        return False
+    if day.weekday() >= 5 or key in CLOSED:
+        print('SKIP_CLOSED_SESSION', p.name, flush=True)
+        return True
+    if day.year not in (2025, 2026):
+        print('CALENDAR_REVIEW_RAW_ONLY', p.name, flush=True)
+    return False
+
 def inventory():
     today=dt.datetime.now(IST).date()
     found=[]
@@ -62,7 +87,8 @@ def inventory():
         day=dt.datetime.strptime(p.stem[-10:],'%Y_%m_%d').date()
         require(day<=today,'future shard')
         file_id(p)
-        found.append(p)
+        if not skip_closed(p):
+            found.append(p)
     return sorted(found,reverse=True)
 
 def controls(high):
@@ -117,6 +143,8 @@ def verify_remote(p,key,size,sha):
         require(proc.wait()==0 and total==size and h.hexdigest()==sha,'restore mismatch')
 
 def retire(p,latest,db):
+    if skip_closed(p) or skip_closed(latest):
+        return
     with exclusive():
         sig=closed_identity(p)
         require(inventory()[:1]==[latest] and p.name<latest.name,'keep newest')

@@ -60,6 +60,31 @@ Persistent=false
 WantedBy=timers.target
 """
 
+
+# Both systemd workers run as standalone python -I scripts. Keep the embedded
+# calendar in sync with backtesting/nse_*_holidays.py via test_archive_days.
+CLOSED = frozenset("""
+    2025-02-26 2025-03-14 2025-03-31 2025-04-10 2025-04-14 2025-04-18
+    2025-05-01 2025-08-15 2025-08-27 2025-10-02 2025-10-21 2025-10-22
+    2025-11-05 2025-12-25 2026-01-26 2026-03-03 2026-03-26 2026-03-31
+    2026-04-03 2026-04-14 2026-05-01 2026-05-28 2026-06-26 2026-09-14
+    2026-10-02 2026-10-20 2026-11-10 2026-11-24 2026-12-25
+""".split())
+SPECIAL = ('2025-10-21', '2026-11-08')
+
+
+def skip_closed(p):
+    day = dt.datetime.strptime(p.stem[-10:], '%Y_%m_%d').date()
+    key = day.isoformat()
+    if key in SPECIAL:
+        return False
+    if day.weekday() >= 5 or key in CLOSED:
+        print('SKIP_CLOSED_SESSION', p.name, flush=True)
+        return True
+    if day.year not in (2025, 2026):
+        print('CALENDAR_REVIEW_RAW_ONLY', p.name, flush=True)
+    return False
+
 def sources():
     for p in sorted(BASE.glob('shared_index_observations_????_??_??.sqlite3'), reverse=True):
         if not re.fullmatch(r'shared_index_observations_\d{4}_\d{2}_\d{2}\.sqlite3', p.name):
@@ -102,6 +127,8 @@ def transfer(blob,key):
     return total,h.hexdigest()
 
 def snapshot(p,db,*,online=False,limited=False):
+    if skip_closed(p):
+        return
     stamp = signature(p)
     if online:
         stamp = 'point-in-time:' + dt.datetime.now(IST).isoformat()
@@ -285,6 +312,8 @@ def physical_snapshot(p,db):
     streamed independently. Any modification before verification invalidates the
     receipt. The WAL (when present) must travel with the DB on restore.
     """
+    if skip_closed(p):
+        return
     if db.execute('SELECT 1 FROM copies WHERE name=? AND stamp=?',(p.name,signature(p))).fetchone():
         print('PREVIOUSLY_VERIFIED',p.name,flush=True)
         return
@@ -374,6 +403,9 @@ def batch(bootstrap):
     paths = list(sources())
     if not paths:
         raise SystemExit('No journals found')
+    paths = [p for p in paths if not skip_closed(p)]
+    if not paths:
+        return
     failed = False
     with closing(sqlite3.connect(STATE/'evidence.sqlite3')) as db:
         db.execute('PRAGMA synchronous=FULL')
@@ -417,6 +449,7 @@ def bootstrap_install():
 def upgrade_streaming():
     # Preserve the installed units, credentials, evidence, and trading backend.
     if PROGRAM.is_symlink() or digest(PROGRAM) not in (
+            '14045b3469b4735693c1dff0541f8dc240a02e232a5bdf064eb0282fda3cf505',
             '1cd374d864ffc8c85e956a2609c6660270f65fa41f4e1f906846326927be2ea2',
             'c473dd0594e90c74edf35702f45ef0d0d93666d5aef6c93e9ee4dc42555c47bf',
             digest(Path(__file__))):
