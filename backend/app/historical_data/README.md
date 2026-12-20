@@ -147,3 +147,16 @@ stays queued. Completed sessions leave the queue. Both scheduled runs can
 recheck yesterday using the existing remote receipt verification.
 Exit 75 indicates remaining batch work or a guard deferral. Review issues
 take precedence with exit 2 unless delivery fails.
+
+## Trade-date evidence
+
+Quality policy journal-quality-v2 applies to scoped NFO tokens and recorded
+futures and options. Each observed required minute needs at least one quote
+whose broker last_traded_timestamp (Unix seconds) falls on the session date
+in IST. A later-date trade blocks READY even alongside valid rows. Prior-only
+or unknown-only minutes yield PARTIAL. Check trade_day_counts,
+unconfirmed_trade_minutes and later_trade_tokens in the stored evidence.
+This tests the date of the last reported trade, not whether a trade occurred
+in that minute. A valid illiquid quote can lack this evidence. Spot indices
+are exempt. No quotes are dropped or rewritten. The policy version in the
+checkpoint key prevents reuse of earlier quality decisions.

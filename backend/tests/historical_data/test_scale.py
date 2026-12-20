@@ -13,7 +13,8 @@ SCOPE = dict(expected={"NFO:1": [["09:15","09:16"]]})
 
 
 def table(day, payload=12):
-    raw = json.dumps(dict(ltp=payload, token="1"))
+    raw = json.dumps(dict(ltp=payload, token="1", payload={
+        "last_traded_timestamp": c._midnight(day)//10**9 + 555*60}))
     return pa.table(dict(source=["shared-index-runner"], instrument=["NFO:1"], timeframe=["tick"], timestamp_ns=[c._midnight(day)+555*c.MINUTE],
                          sequence=[1], payload_json=[raw], payload_hash=["h"], ingested_at_ns=[1]))
 
@@ -62,3 +63,37 @@ def test_month_missing(tmp_path):
     r = c.run(tmp_path,start="2026-12-01",end="2026-12-31",scopes={},guard=lambda:True)
     assert len(r["days"]) == 31 and r["counts"]["UNAVAILABLE"] > 0
     assert "READY" not in r["counts"]
+
+
+def quote(day, key, stamp, minute=555, seq=1):
+    raw = json.dumps({"ltp": 12, "token": "1", "payload": {"last_traded_timestamp": stamp}})
+    return pa.record_batch(dict(instrument=[key], timestamp_ns=[c._midnight(day)+minute*c.MINUTE],
+                                sequence=[seq], payload_json=[raw]))
+
+
+@pytest.mark.parametrize("value,category", [
+    (None, "unknown"), (True, "unknown"), (1797588893000, "unknown"),
+    (1797588893, "prior"), (c._midnight("2026-12-20")//10**9, "later")])
+def test_closed_day_quotes_cannot_certify(value, category):
+    day = "2026-12-19"
+    r = c.certify([quote(day,"NFO:1",value)],day,SCOPE,lambda:True)
+    assert r["status"] == "PARTIAL"
+    assert r["trade_day_counts"] == {"NFO:1": {category: 1}}
+    assert r["unconfirmed_trade_minutes"] == {"NFO:1": ["09:15-09:16"]}
+
+
+def test_trade_evidence_is_per_minute_not_per_tick():
+    start = c._midnight(DAY)//10**9
+    batches = [quote(DAY,"NFO:1",start-1), quote(DAY,"NFO:1",start,seq=2)]
+    assert c.certify(batches,DAY,SCOPE,lambda:True)["status"] == "READY"
+    batches.append(quote(DAY,"NFO:1",start-1,minute=556))
+    spec = dict(expected={"NFO:1":[["09:15","09:17"]]})
+    r = c.certify(batches,DAY,spec,lambda:True)
+    assert r["unconfirmed_trade_minutes"] == {"NFO:1":["09:16-09:17"]}
+    assert r["status"] == "PARTIAL"
+
+
+def test_index_does_not_require_trade_timestamp():
+    spec = dict(expected={"NSE:1":[["09:15","09:16"]]})
+    r = c.certify([quote(DAY,"NSE:1",None)],DAY,spec,lambda:True)
+    assert r["status"] == "READY" and not r["trade_day_counts"]

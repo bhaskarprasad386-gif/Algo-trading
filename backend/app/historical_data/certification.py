@@ -1,5 +1,5 @@
 """Checkpointed, scope-specific coverage evidence. Never invokes a strategy."""
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 import hashlib
 import json
@@ -10,9 +10,22 @@ from app.backtesting.drive_catalog_refresh import _idle
 from app.backtesting.drive_parquet import _receipt, VerificationError
 from app.backtesting.journal_coverage import instrument_coverage, _midnight, _window
 from app.backtesting.journal_parquet import _select
-from app.backtesting.journal_windows import MINUTE
+from app.backtesting.journal_windows import MINUTE, _ranges
 from .archive_registry import calendar
 from .data_gateway import BlockCache, CachedRanges
+
+
+POLICY = "journal-quality-v2"
+
+
+def _trade_day(obj, midnight):
+    payload = obj.get("payload")
+    stamp = payload.get("last_traded_timestamp") if isinstance(payload, dict) else None
+    if type(stamp) is not int or not 0 < stamp < 10**10:
+        return "unknown"
+    if stamp < midnight:
+        return "prior"
+    return "same" if stamp < midnight + 86400 else "later"
 
 
 def certify(batches, day, specification, guard):
@@ -30,6 +43,9 @@ def certify(batches, day, specification, guard):
     if limits is not None and (type(limits) is not int or limits <= 0):
         raise ValueError("gap limit must be positive seconds")
     gaps = Counter()
+    trades = defaultdict(Counter)
+    derivatives, same_day = defaultdict(set), defaultdict(set)
+    midnight = base // 10**9
 
     def checked():
         prev = None
@@ -49,6 +65,12 @@ def certify(batches, day, specification, guard):
                             if order == prev:
                                 duplicate[key] += 1
                             obj = json.loads(raw)
+                            if key.startswith("NFO:") or obj.get("instrument_type") in ("future", "option"):
+                                category = _trade_day(obj, midnight)
+                                trades[key][category] += 1
+                                derivatives[key].add(minute)
+                                if category == "same":
+                                    same_day[key].add(minute)
                             for field in fields:
                                 if obj.get(field) is None:
                                     missing[key+"/"+field] += 1
@@ -64,12 +86,17 @@ def certify(batches, day, specification, guard):
     report = instrument_coverage(checked(), session=day, start=start, end=end,
                                  guard=guard, expected=expected)
     excessive = [k for k, ns in gaps.items() if limits and ns > limits*10**9]
+    unconfirmed = {k: _ranges(minutes - same_day[k]) for k, minutes in derivatives.items()
+                   if minutes - same_day[k]}
+    later = sorted(k for k, counts in trades.items() if counts["later"])
     ready = (report["coverage_status"] == "MINUTES_OBSERVED"
-             and not missing and not duplicate and not excessive)
+             and not missing and not duplicate and not excessive and not unconfirmed and not later)
     status = "READY" if ready else "PARTIAL"
     if not report["rows"] or (expected and not observed):
         status = "UNAVAILABLE"
-    report.update(status=status, missing_fields=dict(missing), duplicate_keys=dict(duplicate),
+    report.update(policy=POLICY, trade_day_counts={k: dict(v) for k, v in trades.items()},
+                  unconfirmed_trade_minutes=unconfirmed, later_trade_tokens=later,
+                  status=status, missing_fields=dict(missing), duplicate_keys=dict(duplicate),
                   excessive_gaps=excessive, scoped_max_gap_ns=dict(gaps), scope=specification)
     return report
 
@@ -99,7 +126,7 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
             except (VerificationError, ValueError, KeyError, TypeError, OSError):
                 report[day] = dict(status="UNAVAILABLE", reason="RECEIPT_MISSING_OR_INVALID")
                 continue
-            identity = json.dumps([day, r["sha256"], r["manifest_sha256"], spec], sort_keys=True)
+            identity = json.dumps([POLICY, day, r["sha256"], r["manifest_sha256"], spec], sort_keys=True)
             key = hashlib.sha256(identity.encode()).hexdigest()
             row = db.execute("SELECT report FROM evidence WHERE id=?", (key,)).fetchone()
             if row:
