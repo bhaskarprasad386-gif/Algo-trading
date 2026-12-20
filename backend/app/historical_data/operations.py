@@ -143,8 +143,8 @@ def main():
             report, summary, code = {}, dict(error="LOW_DISK_SPACE"), 75
         else:
             report, summary = execute(args, guard)
-            if any(summary.get(k) for k in ("PARTIAL","UNAVAILABLE","REVIEW","missing",
-                                             "coverage_warnings","pending")):
+            if any(bool(summary.get(k)) for k in ("PARTIAL", "UNAVAILABLE", "REVIEW",
+                                               "missing", "coverage_warnings", "pending")):
                 code = 2
             elif summary.get("PENDING") or summary.get("error") == "DOWNLOAD_LIMIT_EXCEEDED":
                 code = 75
