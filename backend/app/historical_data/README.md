@@ -133,3 +133,17 @@ fresh restore including WAL, 5 GiB reserve, 64 MiB writer headroom and 10% of
 uncompressed input for estimated output. Actual compression varies. Exit 75
 indicates insufficient free space. Live checks remain active during processing.
 A failed initial space check leaves the day queued and allows smaller days to run.
+
+## Publication batches
+
+The journal_daily timer defaults to two session attempts per invocation.
+Manual operations publish defaults to ten. Both accept --limit from 1 to 366.
+A session may require multiple component transfers or tie resolution. The limit
+counts attempted dates, including failures. It does not cap bytes or elapsed time.
+When a backlog exceeds the limit, one slot goes to yesterday if eligible and
+the limit exceeds one. Other dates rotate in durable queue order. The pending
+JSON list remains compatible with older queues. A deferred or crashed attempt
+stays queued. Completed sessions leave the queue. Both scheduled runs can
+recheck yesterday using the existing remote receipt verification.
+Exit 75 indicates remaining batch work or a guard deferral. Review issues
+take precedence with exit 2 unless delivery fails.

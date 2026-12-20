@@ -43,10 +43,12 @@ def operational_alert(state, message, notifier, recipient):
 
 def execute(args, guard):
     if args.action == "publish":
-        report = run_daily(args.state, guard=guard)
+        report = run_daily(args.state, guard=guard, max_sessions=args.limit)
         gaps = [d for d, r in report["completed"].items()
                 if (r.get("core_minutes") or {}).get("status") in ("GAPS", "ROSTER_REVIEW")]
         return report, dict(pending=len(report["pending"]), coverage_warnings=len(gaps),
+                            attempted=len(report["attempted"]), deferred=len(report["deferred"]),
+                            review=len(report["review"]),
                             low_disk_sessions=len(report.get("storage", {})),
                             completed=len(report["completed"]), target=report["target"])
     if args.action == "inventory":
@@ -98,6 +100,8 @@ def main():
     parser.add_argument("--max-download-bytes", type=int,
                         help="certify only, zero allows verified cached ranges only")
     args = parser.parse_args()
+    if not 1 <= args.limit <= 366:
+        parser.error("--limit must be between 1 and 366")
     if args.max_download_bytes is not None and (
             args.action != "certify" or args.max_download_bytes < 0):
         parser.error("--max-download-bytes requires certify and a nonnegative limit")
@@ -133,9 +137,10 @@ def main():
         else:
             report, summary = execute(args, guard)
             if any(summary.get(k) for k in ("PARTIAL","UNAVAILABLE","REVIEW","missing",
-                                             "coverage_warnings","pending")):
+                                             "coverage_warnings","review")):
                 code = 2
-            elif summary.get("PENDING") or summary.get("error") == "DOWNLOAD_LIMIT_EXCEEDED":
+            elif (summary.get("PENDING") or summary.get("deferred")
+                  or summary.get("error") == "DOWNLOAD_LIMIT_EXCEEDED"):
                 code = 75
     except RefreshDeferred:
         report, summary, code = {}, dict(error="BACKUP_OR_TIME_GUARD"), 75

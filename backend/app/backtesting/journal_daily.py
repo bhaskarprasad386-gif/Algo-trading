@@ -23,7 +23,7 @@ def _checkpoint(folder, days):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         path = Path(tmp) / "pending"
         with path.open("x") as out:
-            json.dump(sorted(days), out)
+            json.dump(list(days), out)
             out.flush()
             os.fsync(out.fileno())
         os.replace(path, folder / "pending.json")
@@ -51,7 +51,7 @@ def queue_backfill(state_dir, *, start, end, today=None):
             day = first + timedelta(days=offset)
             kind = schedule_hint(day)
             if kind in ("REGULAR", "SPECIAL_SESSION"):
-                pending.add(day.isoformat())
+                pending.setdefault(day.isoformat())
                 queued.append(day.isoformat())
             else:
                 skipped[day.isoformat()] = kind
@@ -65,11 +65,13 @@ def _load_pending(jobs, today):
     if not isinstance(saved, list) or any(date.fromisoformat(d).isoformat() != d
                                          or date.fromisoformat(d) >= today for d in saved):
         raise ValueError("invalid publication queue")
-    return set(saved)
+    return dict.fromkeys(saved)
 
 
-def run_daily(state_dir, *, guard, today=None):
+def run_daily(state_dir, *, guard, today=None, max_sessions=10):
     """Queue yesterday before checking guard. Resume incomplete sessions first."""
+    if type(max_sessions) is not int or not 1 <= max_sessions <= 366:
+        raise ValueError("expected 1 to 366 publication attempts")
     today = today or datetime.now(IST).date()
     day = today - timedelta(days=1)
     state = Path(state_dir)
@@ -80,20 +82,32 @@ def run_daily(state_dir, *, guard, today=None):
     with publication_lock(jobs):
         pending = _load_pending(jobs, today)
         if report["calendar"] not in ("WEEKEND", "HOLIDAY"):
-            pending.add(day.isoformat())
+            pending.setdefault(day.isoformat())
         _checkpoint(jobs, pending)
         ready = []
-        for session in sorted(pending):
+        for session in pending:
             kind = schedule_hint(date.fromisoformat(session))
             if kind in ("REGULAR", "SPECIAL_SESSION"):
                 ready.append(session)
             else:
                 report["review"][session] = kind
+        # Keep one slot for yesterday without starving backfills at a limit of one.
+        target = report["target"]
+        if len(ready) > max_sessions > 1 and target in ready:
+            ready.remove(target)
+            ready.insert(0, target)
+        report["deferred"] = ready[max_sessions:]
+        report["attempted"] = []
         if ready:
             _idle(guard)
             refresh_drive_catalog(state, guard=guard)
-        for session in ready:
+        for session in ready[:max_sessions]:
             _idle(guard)
+            # Persist rotation before transfer. A crash keeps this date queued
+            # while allowing another date to make progress on the next run.
+            pending[session] = pending.pop(session)
+            _checkpoint(jobs, pending)
+            report["attempted"].append(session)
             try:
                 try:
                     item = verify_drive_sessions(state, sessions=[session], guard=guard,
@@ -112,7 +126,7 @@ def run_daily(state_dir, *, guard, today=None):
             report["completed"][session] = dict(publication=item["publication"],
                                                 sha256=item["parquet"]["sha256"],
                                                 core_minutes=item["parquet"].get("core_minutes"))
-            pending.remove(session)
+            del pending[session]
             _checkpoint(jobs, pending)
         report["pending"] = sorted(pending)
     return report
@@ -138,9 +152,13 @@ def summarize_daily(state_dir, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--limit", type=int, default=2,
+                        help="maximum session attempts per publication run (1 to 366)")
     parser.add_argument("--backup-unit", action="append")
     parser.add_argument("--queue-backfill", nargs=2, metavar=("START", "END"))
     args = parser.parse_args()
+    if not 1 <= args.limit <= 366:
+        parser.error("--limit must be between 1 and 366")
     if args.queue_backfill:
         start, end = args.queue_backfill
         print(json.dumps(queue_backfill(args.state_dir, start=start, end=end)))
@@ -161,7 +179,7 @@ def main():
         return True
 
     try:
-        result = run_daily(args.state_dir, guard=guard)
+        result = run_daily(args.state_dir, guard=guard, max_sessions=args.limit)
     except RefreshDeferred:
         print(json.dumps({"status": "DEFERRED", "reason": "backup guard or time window"}))
         return 75
@@ -169,7 +187,9 @@ def main():
     print(json.dumps(result, sort_keys=True, ensure_ascii=False))
     if result["summary"]["delivery"] in ("UNCONFIGURED", "FAILED"):
         return 3
-    return 2 if result["pending"] else 0
+    if result["review"]:
+        return 2
+    return 75 if result["deferred"] else 0
 
 
 if __name__ == "__main__":

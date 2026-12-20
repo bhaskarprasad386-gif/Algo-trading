@@ -35,6 +35,8 @@ def format_summary(report, readiness=None):
                                  ", ".join(evidence["source_data_missing"][:3]))
                 if evidence["unexplained"]:
                     lines.append(f"{token} • Gap " + ", ".join(evidence["unexplained"][:3]))
+    if report.get("deferred"):
+        lines.append(f"Batch limit • {len(report['deferred'])} queued for later")
     storage = report.get("storage", {})
     if storage:
         day_blocked = max(storage, key=lambda d: storage[d]["shortfall_bytes"])
