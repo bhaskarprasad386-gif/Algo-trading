@@ -12,6 +12,7 @@ from app.backtesting.journal_coverage import instrument_coverage, _midnight, _wi
 from app.backtesting.journal_parquet import _select
 from app.backtesting.journal_windows import MINUTE, _ranges
 from .archive_registry import calendar
+from .quality_report import describe
 from .data_gateway import BlockCache, CachedRanges
 
 
@@ -130,7 +131,7 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
             key = hashlib.sha256(identity.encode()).hexdigest()
             row = db.execute("SELECT report FROM evidence WHERE id=?", (key,)).fetchone()
             if row:
-                report[day] = dict(status=json.loads(row[0])["status"], key=key, reused=True)
+                report[day] = describe(json.loads(row[0]), key, reused=True)
                 continue
             if processed >= max_sessions:
                 report[day] = dict(status="PENDING")
@@ -148,6 +149,6 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
                 db.execute("INSERT OR IGNORE INTO evidence VALUES (?,?)",
                            (key, json.dumps(evidence, allow_nan=False)))
             processed += 1
-            report[day] = dict(status=evidence["status"], key=key, reused=False)
+            report[day] = describe(evidence, key, reused=False)
     return dict(days=report, counts=dict(Counter(i["status"] for i in report.values())),
                 processed=processed, replay_qualified=False)

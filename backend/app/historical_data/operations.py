@@ -1,5 +1,6 @@
 """Explicit research worker. No scheduling, order placement or live-service changes."""
 import argparse
+from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import hashlib
@@ -66,6 +67,14 @@ def execute(args, guard):
                      scopes=options.get("scopes", {}), pins=options.get("pins"),
                      max_sessions=args.limit, cache=cache)
         summary = dict(report["counts"])
+        # Only aggregate reason codes go to optional operational notifications.
+        reasons = Counter()
+        for item in report.get("days", {}).values():
+            reasons.update(item.get("reasons", {}).keys())
+            if item.get("reason"):
+                reasons[item["reason"]] += 1
+        if reasons:
+            summary["days_by_reason"] = dict(reasons)
     except DownloadLimitExceeded:
         report = {}
         summary = dict(error="DOWNLOAD_LIMIT_EXCEEDED")

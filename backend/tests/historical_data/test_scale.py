@@ -56,7 +56,14 @@ def test_year_with_interruption(tmp_path, monkeypatch):
     assert result["processed"] == len(days)-3 and calls.count(next(iter(files))) == 1
     assert c.run(tmp_path, **args, guard=lambda: True)["processed"] == 0
     args["scopes"][days[0]] = dict(SCOPE, fields=["oi"])
-    assert c.run(tmp_path, **args, guard=lambda: True)["counts"]["PARTIAL"] == 1
+    fresh = c.run(tmp_path, **args, guard=lambda: True)
+    assert fresh["counts"]["PARTIAL"] == 1
+    item = fresh["days"][days[0]]
+    assert item["reasons"] == {"MISSING_FIELDS": {"NFO:1/oi": 1}}
+    repeated = c.run(tmp_path, **args, guard=lambda: True)["days"][days[0]]
+    assert repeated == dict(item, reused=True)
+    from app.historical_data.quality_report import read_evidence
+    assert read_evidence(tmp_path, item["key"])["session"] == days[0]
 
 
 def test_month_missing(tmp_path):

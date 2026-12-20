@@ -160,3 +160,17 @@ This tests the date of the last reported trade, not whether a trade occurred
 in that minute. A valid illiquid quote can lack this evidence. Spot indices
 are exempt. No quotes are dropped or rewritten. The policy version in the
 checkpoint key prevents reuse of earlier quality decisions.
+
+## Investigate partial sessions
+
+The certify report includes per-day reasons on both new and reused decisions.
+Ranges use half-open IST minutes. Operator-reported gaps remain separate from
+unexplained gaps. A trade-date warning describes observed quotes, not an outage.
+Field and duplicate counts refer to the requested scope. The optional operational
+summary counts affected days per reason, so one date can contribute to multiple
+categories. Read the complete saved evidence without contacting Drive by passing
+the key from report.days to the following command.
+
+```sh
+python3 -m app.historical_data.quality_report --state /var/lib/algo-journal-parquet --key "$REPORT_KEY"
+```
