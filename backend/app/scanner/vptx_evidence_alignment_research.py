@@ -97,6 +97,46 @@ def _confirmation_profile(pattern,geometry,item):
                 "UNCONFIRMED" if geometry.get("close_outside_range") is False else "UNKNOWN")
     else:
         spot="ALIGNED" if item.get("same_anchor_retest_rejection")=="OBSERVED" else "UNCONFIRMED"
+    sequence=geometry.get("structure_sequence",{})
+    sequence_state=sequence.get("sequence_state","UNKNOWN")
+    transition={}
+    for h,window in item["futures_pressure"].items():
+        current=window.get("joint_current_pressure","INCOMPLETE")
+        prior=window.get("joint_previous_pressure","INCOMPLETE")
+        if "CONFLICTING" in (prior,current):
+            state="CONFLICTING"
+        elif "INCOMPLETE" in (prior,current):
+            state="INCOMPLETE"
+        elif prior=="CONTINUATION_PRESSURE" and current=="ALIGNED":
+            state="ADVERSE_TO_ALIGNED"
+        elif prior==current=="CONTINUATION_PRESSURE":
+            state="ADVERSE_PRESSURE_PERSISTS"
+        elif prior==current=="ALIGNED":
+            state="ALIGNED_PRESSURE_PERSISTS"
+        elif prior=="ALIGNED" and current=="CONTINUATION_PRESSURE":
+            state="ALIGNED_TO_ADVERSE"
+        else:
+            state="MIXED_OR_UNCONFIRMED"
+        transition[h]=state
+    sequence_relation={}
+    for h,current in states.items():
+        if current=="CONFLICTING":
+            state="CONFLICTING_PRESSURE"
+        elif current=="INCOMPLETE" or sequence_state=="UNKNOWN":
+            state="INCOMPLETE"
+        elif sequence_state in ("RECLAIM_LOST","ADVERSE_BOUNDARY_CLOSED_THROUGH","BREAKOUT_WICK_ONLY"):
+            state="STRUCTURAL_SETBACK_OBSERVED"
+        elif sequence_state in ("RECLAIM_RETEST_HELD","RECLAIM_NO_CONFIRMED_RETEST") and current=="CONTINUATION_PRESSURE":
+            state="STRUCTURE_PRESSURE_CONFLICT"
+        elif sequence_state=="RECLAIM_RETEST_HELD" and current=="ALIGNED":
+            state="HELD_RETEST_WITH_ALIGNED_PRESSURE"
+        elif sequence_state=="RECLAIM_NO_CONFIRMED_RETEST" and current=="ALIGNED":
+            state="RECLAIM_WITH_ALIGNED_PRESSURE_RETEST_UNCONFIRMED"
+        elif sequence_state=="REFERENCE_NOT_RECLAIMED":
+            state="STRUCTURE_RECLAIM_UNCONFIRMED"
+        else:
+            state="UNCONFIRMED"
+        sequence_relation[h]=state
     cross={}
     for h,future in states.items():
         if future=="CONFLICTING" or spot=="FAILED_BREAKOUT" and future=="ALIGNED" or (
@@ -111,6 +151,10 @@ def _confirmation_profile(pattern,geometry,item):
             cross[h]="UNCONFIRMED"
     return {"price_response":price,"spot_response_state":spot,
             "spot_futures_relation_by_horizon":cross,
+            "structure_sequence":sequence,
+            "pressure_transition_by_horizon":transition,
+            "structure_pressure_relation_by_horizon":sequence_relation,
+            "future_reversal_outcome_verified":False,
             "geometry_is_not_pattern_qualification":True,
             "rsi_divergence":item["rsi"]["divergence"],
             "rsi_extreme":item["rsi"]["rsi_30_or_70_extreme"],
@@ -189,11 +233,15 @@ def _pressure(transfer,direction,anchor,step,frontier):
         side=1 if direction=="bullish" else -1
         price=_signed_state(current.get("price_change"),side)
         book=_current_book(current,side)
+        prior_price=_signed_state(previous.get("price_change"),side)
+        prior_book=_current_book(previous,side)
         result[seconds]={"status":"OBSERVED","price_flip":_direction_state(a.get("price_direction_flip"),b.get("price_direction_flip")),
                          "visible_book_flip":_direction_state(a.get("visible_book_direction_flip"),b.get("visible_book_direction_flip")),
                          "absorption_like_effort_response":_state(a.get("absorption_like_effort_response")),
                          "current_price_direction":price,"current_visible_book_direction":book,
                          "joint_current_pressure":_joint_current(price,book),
+                         "previous_price_direction":prior_price,"previous_visible_book_direction":prior_book,
+                         "joint_previous_pressure":_joint_current(prior_price,prior_book),
                          "aggressor_side_verified":False}
     return result
 
