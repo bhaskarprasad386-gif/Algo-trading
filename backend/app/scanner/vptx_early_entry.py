@@ -27,7 +27,7 @@ def _signed_flow(rows, side):
 def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICKS,
                      fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS, swing_geometry=None,
                      calibrator=calibrate_geometry, patterns=None,
-                     swing_pressure_shadow=False):
+                     swing_pressure_shadow=False, shadow_history_ticks=1200):
     """Six independent directional setups; O(n) capped to the upstream tape.
 
     All price geometry is oriented so the prior adverse trend points down.
@@ -173,8 +173,12 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
                            "scanner_only": True, "order_routing_enabled": False})
     # Disabled by default: research overlay never changes live decisions.
     if swing_pressure_shadow:
+        if (not isinstance(shadow_history_ticks, int) or isinstance(shadow_history_ticks, bool)
+                or not 11 <= shadow_history_ticks <= 1200):
+            raise ValueError('shadow_history_ticks must be between 11 and 1200')
         from app.scanner.vptx_swing_pressure_research import analyze_swing_pair
-        shadow = analyze_swing_pair(context, max_observations=context_ticks)
+        extended_context = ticks[-shadow_history_ticks:]
+        shadow = analyze_swing_pair(extended_context, max_observations=shadow_history_ticks)
         for candidate in result:
             candidate["previous_swing_pressure_shadow"] = {
                 "status": shadow["status"], "high": shadow["high"],
