@@ -1,0 +1,104 @@
+# Historical data worker
+
+Run on a detached research host from backend with Python 3.11+, rclone,
+gzip, zstd and requirements-parquet.txt. No application startup hook is installed.
+Use a private 0700 state directory on persistent storage and an isolated rclone
+configuration. The optional installer for the earlier baseline pins that older
+release and does not install this package. Do not use it to qualify these changes.
+
+## Inventory and publication
+
+Use the actual backup service names for the host. The example assumes two writers.
+The operations CLI defers at or after 08:00 IST or if any configured writer is
+busy or unknown. For interactive Python use the same guarded environment and a
+real backup guard. The guard cannot reserve resources against another host.
+
+```sh
+state=/var/lib/algo-journal-parquet
+units=(--backup-unit algo-drive-snapshot.service --backup-unit algo-drive-retry.service)
+python3 -m app.historical_data.operations inventory --state "$state" "${units[@]}" --start 2026-01-01 --end 2026-12-19
+python3 -m app.backtesting.journal_daily --state-dir "$state" --queue-backfill 2026-12-16 2026-12-18
+python3 -m app.historical_data.operations publish --state "$state" "${units[@]}"
+```
+
+Inventory inspects object names and Drive capacity. Inspect unassigned paths and
+unpaired objects separately. It never promotes a listing to verified data.
+Publication processes the existing queue and yesterday, may write immutable
+research objects and never removes raw snapshots. The physical catalog resolves
+source manifests separately. Checkpointing is per completed day. An interrupted
+raw restore restarts that day. Allow space for DB, WAL, output and 5 GiB extra.
+
+| Input | Discovery | Conversion |
+| --- | --- | --- |
+| SQLite physical v1 and v2 | DB and optional WAL, manifest | Guarded gzip or zstd restore and row reconciliation |
+| Online and closed v1 | Filename inventory | Review only |
+| VPTX dated tick chunks | Filename inventory | Review only |
+| VPTX options with ambiguous date | Unassigned | Review only |
+| Journal Parquet v1 | Blob and marker pairing | Read with pinned trusted receipt |
+
+Blobs are staged at content addresses. Only the marker commits a new remote
+publication. An interrupted upload can leave an uncommitted object. Existing
+pre-marker local receipts remain compatible. Restore with
+`recovery.restore(state, session=day, manifest_sha256=source_hash, sha256=partition_hash, guard=guard)`
+using independent trusted hashes. Never take both pins from an untrusted listing.
+Recovery verifies the full file and all blocks. Regenerate coverage afterwards.
+
+## Fetch, quality and acceptance
+
+```python
+from app.backtesting.systemd_backup_guard import SystemdBackupIdleGuard
+from app.historical_data.data_gateway import fetch
+from app.historical_data.benchmark import benchmark
+
+guard = SystemdBackupIdleGuard(("algo-drive-snapshot.service", "algo-drive-retry.service"))
+state = "/var/lib/algo-journal-parquet"
+query = dict(start="2026-12-18", end="2026-12-18", opening="14:30", closing="14:35",
+             underlying="NIFTY", kind="future", columns=["timestamp_ns","instrument"],
+             fields=["ltp","oi"])
+for session, rows in fetch(state, guard=guard, **query):
+    print(session, len(rows))
+print(benchmark(state, guard=guard, **query))
+```
+
+Use exact symbol or instrument tokens for a contract. Hours are half-open IST.
+Missing JSON fields return null. Day and time pruning precede payload filtering.
+The 512 MiB default disk cache contains verified 4 MiB blocks and resumes at
+block boundaries. Budget applies to cached bytes, excluding receipts and reports.
+Preflight checks all requested receipts. Discard partial output on any error.
+Provide explicit sessions for calendar exceptions and pins for ambiguous partitions.
+
+Sample spec for an audit of two futures only
+
+```json
+{"scopes":{"2026-12-18":{"expected":{"NFO:NFO:58872":[["09:15","15:30"]],"NFO:NFO:58875":[["09:15","15:30"]]},"fields":["ltp","oi"]}}}
+```
+
+```sh
+python3 -m app.historical_data.operations certify --state "$state" "${units[@]}" --start 2026-12-18 --end 2026-12-18 --spec scope.json --limit 10
+```
+
+Use actual active intervals for rotating option contracts. READY covers only
+specified token windows and non-null fields. Set max_gap_seconds to enforce a
+gap threshold. No roster means no READY. The event key uses timestamp, token
+and sequence. Repeated broker payloads with new sequence numbers are distinct
+journal events. Check quality-v1.sqlite3 evidence.report by returned key for
+instrument inventory, missing minutes, fields, and gaps. Reused reports describe
+previous checks. They do not prove current Drive availability.
+
+Operational messages are disabled unless HISTORY_OPS_ENABLED=1. Supply separate
+HISTORY_OPS_TOKEN and HISTORY_OPS_CHAT via a private environment. No live bot is
+reconfigured. Exit 75 means deferred, 2 needs review, 1 failed, 3 delivery issue.
+Monitor the exit code independently for host or notification failures.
+
+## Evidence and open gates
+
+Local rclone alias, real 18 Dec 2026 partition, 892314 rows, 130536363 bytes.
+The example query returned 673 rows twice with equal result SHA-256. First run
+read 17290155 bytes in 1.30 s. Second read zero remote bytes in 0.52 s.
+These single-run timings include local startup and do not measure WAN latency.
+Full-day two-index spot and futures coverage was PARTIAL at 90/375 minutes.
+The 365-day fixture uses 241 one-row regular sessions, calendar exceptions,
+interrupt and restart. It tests control flow only. The month fixture tests missing
+sessions. Run the benchmark on real complete ranges with independent coverage
+checks before claiming monthly or yearly throughput. Validate Drive quota, remote
+readback, alert delivery, disk headroom and live process isolation before rollout.
