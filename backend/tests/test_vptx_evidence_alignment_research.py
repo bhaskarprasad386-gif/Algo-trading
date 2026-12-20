@@ -78,3 +78,115 @@ def test_timeframe_context_disagreement_is_not_a_veto():
     assert not a["actionable"] and a["signal"] is None
     aligned["5m"]["frontier_ns"]=FRONTIER+MINUTE
     assert compare_timeframe_context(indicators,regimes,aligned)["status"]=="UNKNOWN_NONALIGNED_TIMEFRAMES"
+
+
+
+def _current_pressure(t, seconds, *, price=4, bid=.8, ask=.1, imbalance=.4, span=.95, depth=.95):
+    t["windows"][seconds]["current"].update(
+        price_change=price, observed_receipt_span_fraction=span,
+        depth_valid_duration_fraction=depth, visible_bid_dominance_duration_share=bid,
+        visible_ask_dominance_duration_share=ask, visible_imbalance_time_weighted=imbalance)
+    return t
+
+
+def test_joint_confirmation_without_divergence_is_descriptive_not_entry():
+    t=_current_pressure(transfer(seconds=90),90)
+    indicator={"low_swing":{"status":"OBSERVED","current_index":8,"regular_divergence":False}}
+    a=evidence(indicators=indicator,transfer=t)["V_REVERSAL"]
+    p=a["confirmation_profile"]
+    assert p["rsi_divergence"]=="NOT_OBSERVED" and not p["divergence_required"]
+    assert p["futures_joint_by_horizon"]=={90:"ALIGNED"}
+    assert p["futures_horizon_relation"]=="ALIGNED_ON_AVAILABLE_WINDOWS"
+    # Current concurrence need not imply a simultaneous historical flip.
+    assert a["futures_pressure"][90]["visible_book_flip"]=="OPPOSED"
+    assert not p["actionable"] and p["signal"] is None and not p["statistical_reliability_verified"]
+    assert p["source_groups"]["SPOT_CANDLES"]==["geometry","RSI","BB","retest"]
+
+
+def test_same_window_price_book_conflict_and_adverse_continuation():
+    t=_current_pressure(transfer(seconds=90),90,bid=.1,ask=.8,imbalance=-.4)
+    a=evidence(transfer=t)["V_REVERSAL"]
+    assert a["futures_pressure"][90]["joint_current_pressure"]=="CONFLICTING"
+    t["windows"][90]["current"]["price_change"]=-4
+    a=evidence(transfer=t)["V_REVERSAL"]
+    assert a["confirmation_profile"]["futures_horizon_relation"]=="CONTINUATION_ON_AVAILABLE_WINDOWS"
+
+
+def test_missing_or_partial_book_is_not_positive_or_negative_confirmation():
+    t=_current_pressure(transfer(seconds=90),90,span=.6,depth=.7)
+    a=evidence(transfer=t)["V_REVERSAL"]["futures_pressure"][90]
+    assert a["current_visible_book_direction"]=="UNKNOWN"
+    assert a["joint_current_pressure"]=="INCOMPLETE"
+    t=_current_pressure(t,90,span=.8,depth=.8,bid=.7,ask=.2)
+    a=evidence(transfer=t)["V_REVERSAL"]["futures_pressure"][90]
+    assert a["current_visible_book_direction"]=="NO_PROVEN_MAJORITY"
+    assert a["joint_current_pressure"]=="MIXED_OR_UNCONFIRMED"
+    t["windows"][90]["comparison"]["bearish"].pop("price_direction_flip")
+    assert evidence(transfer=t)["V_REVERSAL"]["futures_pressure"][90]["price_flip"]=="UNKNOWN"
+
+
+def test_cross_horizon_conflict_and_no_cross_window_confirmation():
+    t=_current_pressure(transfer(seconds=90),90)
+    second=_current_pressure(transfer(seconds=120),120,price=-3,bid=.1,ask=.8,imbalance=-.4)
+    t["windows"].update(second["windows"])
+    p=evidence(transfer=t)["V_REVERSAL"]["confirmation_profile"]
+    assert p["futures_horizon_relation"]=="CONFLICTING"
+    assert p["overlapping_horizons_are_not_independent"]
+    t["windows"][90]["current"].pop("visible_imbalance_time_weighted")
+    t["windows"][120]["current"].pop("price_change")
+    p=evidence(transfer=t)["V_REVERSAL"]["confirmation_profile"]
+    assert p["futures_joint_by_horizon"]=={90:"INCOMPLETE",120:"INCOMPLETE"}
+    assert p["futures_horizon_relation"]=="UNAVAILABLE"
+
+
+def test_negative_prior_efficiency_is_not_verified_deterioration():
+    s={"LOW":{"previous":{"end_ns":START+3*MINUTE,"confirmed_at_ns":START+5*MINUTE},
+              "current":{"end_ns":START+7*MINUTE,"confirmed_at_ns":FRONTIER},
+              "comparison":{"previous_signed_progress_per_total_volume":-.1,
+                            "current_signed_progress_per_total_volume":-.2,
+                            "signed_progress_per_total_volume_change":-.1}}}
+    a=evidence(swings=s)["SWING_EXHAUSTION"]
+    assert a["previous_current_swing_pressure"]["efficiency_declined"]=="OBSERVED"
+    assert a["confirmation_profile"]["swing_efficiency_deterioration"]=="NOT_OBSERVED"
+    s["LOW"]["comparison"]["previous_signed_progress_per_total_volume"]=.1
+    assert evidence(swings=s)["SWING_EXHAUSTION"]["confirmation_profile"]["swing_efficiency_deterioration"]=="OBSERVED"
+
+
+def test_book_dwell_and_weighted_imbalance_conflict_and_invalid_fields():
+    from app.scanner.vptx_evidence_alignment_research import _current_book
+    t=_current_pressure(transfer(seconds=90),90,imbalance=-.4)
+    current=t["windows"][90]["current"]
+    assert _current_book(current,1)=="CONFLICTING"
+    assert _current_book(current,-1)=="CONFLICTING"
+    current["visible_imbalance_time_weighted"]=float("nan")
+    assert _current_book(current,1)=="UNKNOWN"
+    current["visible_imbalance_time_weighted"]=.4
+    current["visible_ask_dominance_duration_share"]=.8
+    assert _current_book(current,1)=="UNKNOWN"
+
+
+def test_spot_futures_corroboration_and_failed_breakout_remain_distinct():
+    from app.scanner.vptx_evidence_alignment_research import _confirmation_profile
+    item={"rsi":{"divergence":"NOT_OBSERVED","rsi_30_or_70_extreme":"OBSERVED"},
+          "futures_pressure":{90:{"joint_current_pressure":"ALIGNED"}}}
+    assert _confirmation_profile("V_REVERSAL",{"post_extreme_close_change":3},item)[
+        "spot_futures_relation_by_horizon"]=={90:"CORROBORATED_PRICE_RESPONSE"}
+    assert _confirmation_profile("COMPRESSION_REVERSAL",{"failed_breakout":True},item)[
+        "spot_futures_relation_by_horizon"]=={90:"CONFLICTING"}
+    assert _confirmation_profile("SWING_EXHAUSTION",{},item)[
+        "spot_futures_relation_by_horizon"]=={90:"UNCONFIRMED"}
+    item["same_anchor_retest_rejection"]="OBSERVED"
+    assert _confirmation_profile("SWING_EXHAUSTION",{},item)[
+        "spot_futures_relation_by_horizon"]=={90:"CORROBORATED_PRICE_RESPONSE"}
+    item["futures_pressure"][90]["joint_current_pressure"]="CONTINUATION_PRESSURE"
+    assert _confirmation_profile("SWING_EXHAUSTION",{},item)[
+        "spot_futures_relation_by_horizon"]=={90:"CONFLICTING"}
+
+
+def test_swing_rsi_values_do_not_leak_from_other_anchor():
+    indicator={"low_swing":{"status":"OBSERVED","current_index":6,"previous_index":2,
+                           "previous_rsi":25,"current_rsi":41,"regular_divergence":False,
+                           "previous_below_40_current_above_40":True}}
+    a=evidence(indicators=indicator)
+    assert a["V_REVERSAL"]["rsi"]["matched_swing_rsi"]=={}
+    assert a["SWING_EXHAUSTION"]["rsi"]["matched_swing_rsi"]["previous_below_40_current_above_40"]
