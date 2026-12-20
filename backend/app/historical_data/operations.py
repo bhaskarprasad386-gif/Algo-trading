@@ -2,7 +2,7 @@
 import argparse
 from collections import Counter
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 import json
 import os
@@ -125,6 +125,18 @@ def main():
         parser.error("start and end required")
     if args.action == "publish" and (args.start or args.end or args.spec):
         parser.error("publish processes only the existing queue and yesterday")
+    if args.limit < 1:
+        parser.error("--limit must be a positive session count")
+    if args.start and args.end:
+        try:
+            start_day = date.fromisoformat(args.start)
+            end_day = date.fromisoformat(args.end)
+        except ValueError:
+            parser.error("--start and --end must be valid ISO calendar dates")
+        if start_day.isoformat() != args.start or end_day.isoformat() != args.end:
+            parser.error("--start and --end must use YYYY-MM-DD")
+        if start_day > end_day:
+            parser.error("--start must be on or before --end")
     if args.state.is_symlink():
         parser.error("use a private state directory")
     args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
