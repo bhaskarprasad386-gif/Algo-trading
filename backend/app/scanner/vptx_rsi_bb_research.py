@@ -137,11 +137,35 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
     history = [v for v in bandwidth[-squeeze_lookback-1:-1] if v is not None]
     squeeze = (current_width <= min(history)) if len(history) == squeeze_lookback else None
     # No signal is inferred from a squeeze alone; it can precede either direction.
+    # Divergence is NOT a gate. Preserve non-divergent observations as
+    # independent research categories without producing an entry decision.
+    recent = closes[-min(len(closes), 8):]
+    low = min(x[2] for x in bars[-min(len(bars), 8):])
+    high = max(x[1] for x in bars[-min(len(bars), 8):])
+    direct_rebound = (rsi[-1] > rsi[-2] and closes[-1] > closes[-2]
+                      and min(x[2] for x in bars[-4:]) == low)
+    direct_rejection = (rsi[-1] < rsi[-2] and closes[-1] < closes[-2]
+                        and max(x[1] for x in bars[-4:]) == high)
+    high_divergence = pairs["HIGH"].get("regular_divergence") is True
+    low_divergence = pairs["LOW"].get("regular_divergence") is True
+    independent = {
+        "divergence_required": False,
+        "direct_rebound_observed": direct_rebound,
+        "direct_rejection_observed": direct_rejection,
+        "non_divergent_rebound_observed": direct_rebound and not low_divergence,
+        "non_divergent_rejection_observed": direct_rejection and not high_divergence,
+        "squeeze_without_divergence": squeeze is True and not (
+            high_divergence or low_divergence),
+        "retest_confirmation": "NOT_EVALUATED_REQUIRES_EXPLICIT_RETEST_GEOMETRY",
+        "futures_flow_confirmation": "NOT_EVALUATED_NO_FUTURES_INPUT",
+        "interpretation": "DESCRIPTIVE_NOT_ENTRY_CONFIRMATION",
+    }
     return {**base, "status": "OBSERVED", "reason": None,
             "rsi_current": round(rsi[-1], 4),
             "rsi_overbought_70": rsi[-1] >= 70,
             "rsi_oversold_30": rsi[-1] <= 30,
             "high_swing": pairs["HIGH"], "low_swing": pairs["LOW"],
+            "non_divergence_research": independent,
             "bb_relative_bandwidth": round(current_width, 8),
             "bb_new_lookback_low": squeeze,
             "bb_expanding_from_previous": (current_width > bandwidth[-2]
