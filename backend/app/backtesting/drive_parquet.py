@@ -104,6 +104,25 @@ def publish_partition(state_dir, receipt, guard, deadline):
         result["core_minutes"] = receipt["core_minutes"]
     result.update(blocks=blocks, block_size=BLOCK, remote=remote, readback_verified=True,
                   replay_qualified=False)
+    # The content-addressed blob remains uncommitted until its marker is verified.
+    marker = remote.removesuffix(".parquet") + ".manifest.json"
+    encoded = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+    if len(encoded) > 1024**2:
+        raise VerificationError("oversized publication marker")
+    with tempfile.TemporaryDirectory(dir=state_dir) as scratch:
+        local = Path(scratch).resolve() / "manifest.json"
+        local.write_bytes(encoded)
+        _transfer(["rclone", "copyto", str(local), marker, "--immutable", "--checksum",
+                   "--retries", "1"], guard, deadline)
+        check = bytearray()
+        _transfer(["rclone", "cat", marker, "--count", str(len(encoded)+1),
+                   "--retries", "1"], guard, deadline, check.extend)
+        if check != encoded:
+            raise VerificationError("publication marker mismatch")
+    return _commit_receipt(state_dir, result, guard)
+
+
+def _commit_receipt(state_dir, result, guard):
     folder = Path(state_dir) / "parquet-receipts-v1" / result["session"]
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / (result["sha256"] + ".json")
