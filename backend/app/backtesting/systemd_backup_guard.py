@@ -44,7 +44,7 @@ class SystemdBackupIdleGuard:
         for unit in self.units:
             try:
                 proc = self.runner(
-                    ["systemctl", "show", unit,
+                    ["systemctl", "show", unit, "--all",
                      "--property=LoadState,ActiveState,SubState,Job"],
                     check=False, capture_output=True, text=True,
                     timeout=self.timeout_seconds)
@@ -72,3 +72,4 @@ class SystemdBackupIdleGuard:
 
     def __call__(self) -> bool:
         return self.inspect().safe
+

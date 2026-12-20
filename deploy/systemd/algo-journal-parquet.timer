@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily detached Parquet publication with off-market retry
+
+[Timer]
+OnCalendar=*-*-* 05:30:00 Asia/Kolkata
+OnCalendar=*-*-* 06:45:00 Asia/Kolkata
+Persistent=false
+Unit=algo-journal-parquet.service
+
+[Install]
+WantedBy=timers.target

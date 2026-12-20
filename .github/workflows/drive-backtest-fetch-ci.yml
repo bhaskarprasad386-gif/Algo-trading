@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - "backend/app/backtesting/**"
+      - "backend/tests/test_journal*.py"
+      - "backend/tests/test_drive_catalog_refresh.py"
+      - "backend/tests/test_drive_stream_verify.py"
+      - "backend/requirements-parquet.txt"
       - "backend/tests/test_drive_alert_backtest.py"
       - "backend/tests/test_drive_replay_fetch.py"
       - "backend/tests/test_session_inventory.py"
@@ -39,6 +43,16 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pytest pytest-timeout
+      - name: Test detached journal audit and Parquet research partitions
+        run: |
+          if ! command -v rclone >/dev/null || ! command -v zstd >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y rclone zstd
+          fi
+          python -m pip install -r requirements-parquet.txt
+          python -m unittest discover -s tests -p 'test_journal*.py'
+          python -m unittest discover -s tests -p 'test_drive_catalog_refresh.py'
+          python -m unittest discover -s tests -p 'test_drive_stream_verify.py'
       - name: Compile Drive backtest fetch and integrity modules
         run: |
           python -m compileall -q app/backtesting
