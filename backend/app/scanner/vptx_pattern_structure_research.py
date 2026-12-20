@@ -5,6 +5,79 @@ from statistics import median
 from app.scanner.vptx_rsi_bb_research import _closed_bars, _confirmed_pivots
 
 
+def _structure_sequence(w, anchor, side, pivots, radius, *, compression_bars=None):
+    """Closed-bar sequence only, with a reference known before the anchor.
+
+    A reclaim is a close through the reference. A retest must occur on a
+    strictly later candle; neither wick order nor future outcome is inferred.
+    """
+    high=lambda b: b[1] if side==1 else -b[2]
+    low=lambda b: b[2] if side==1 else -b[1]
+    close=lambda b: side*b[3]
+    base={"actionable":False,"signal":None,"future_outcome_verified":False,
+          "anchor_bar_start_ns":w[anchor][0],"post_anchor_closed_bars":len(w)-1-anchor}
+    if compression_bars is not None:
+        prior=w[anchor-compression_bars:anchor]
+        reference=max(map(high,prior))
+        adverse=min(map(low,prior))
+        source="PRE_EXPANSION_RANGE"
+        scan_start=anchor
+        reference_ts=None
+        confirmed_ts=w[anchor-1][0]
+    else:
+        kind="HIGH" if side==1 else "LOW"
+        candidates=[(i,p) for i,k,p in pivots if k==kind and i+radius<anchor]
+        if not candidates:
+            return {**base,"status":"UNKNOWN","reason":"NO_PRE_ANCHOR_CONFIRMED_OPPOSITE_PIVOT"}
+        i,p=candidates[-1]
+        reference=side*p
+        reference_ts=w[i][0]
+        confirmed_ts=w[i+radius][0]
+        adverse=low(w[anchor])
+        source="PRE_ANCHOR_CONFIRMED_OPPOSITE_PIVOT"
+        scan_start=anchor+1
+    base.update({"status":"OBSERVED","reference_source":source,
+                 "reference_price":side*reference,"reference_bar_start_ns":reference_ts,
+                 "reference_confirmation_bar_start_ns":confirmed_ts,
+                 "adverse_boundary_price":side*adverse})
+    # A close already through the level on the extreme candle cannot prove
+    # the sequence of its high and low. Do not manufacture a later reclaim.
+    if compression_bars is None and close(w[anchor])>reference:
+        return {**base,"sequence_state":"REFERENCE_ALREADY_CROSSED_AT_ANCHOR",
+                "intrabar_order_verified":False}
+    crossed=lost=retest=adverse_close=adverse_wick=None
+    for j in range(scan_start,len(w)):
+        b=w[j]
+        if close(b)<adverse and adverse_close is None:adverse_close=j
+        if low(b)<adverse and adverse_wick is None:adverse_wick=j
+        if crossed is None:
+            if close(b)>reference:crossed=j
+        elif j>crossed:
+            if close(b)<=reference and lost is None:lost=j
+            if low(b)<=reference<close(b) and lost is None and retest is None:retest=j
+    if adverse_close is not None:
+        state="ADVERSE_BOUNDARY_CLOSED_THROUGH"
+    elif lost is not None:
+        state="RECLAIM_LOST"
+    elif retest is not None:
+        state="RECLAIM_RETEST_HELD"
+    elif crossed is not None:
+        state="RECLAIM_NO_CONFIRMED_RETEST"
+    elif scan_start==len(w):
+        state="NO_POST_ANCHOR_CLOSE"
+    elif compression_bars is not None and high(w[anchor])>reference:
+        state="BREAKOUT_WICK_ONLY"
+    else:
+        state="REFERENCE_NOT_RECLAIMED"
+    def timestamp(i):return w[i][0] if i is not None else None
+    return {**base,"sequence_state":state,"first_reclaim_bar_start_ns":timestamp(crossed),
+            "first_loss_bar_start_ns":timestamp(lost),"first_held_retest_bar_start_ns":timestamp(retest),
+            "first_adverse_close_bar_start_ns":timestamp(adverse_close),
+            "first_adverse_wick_bar_start_ns":timestamp(adverse_wick),
+            "current_close_beyond_reference":close(w[-1])>reference,
+            "intrabar_order_verified":False}
+
+
 def describe_pattern_structure(rows, *, timeframe, horizons=(5, 15, 30, 45, 60),
                                pivot_radius=3, v_impulse_bars=5, compression_bars=5):
     """Independent V, compression and swing geometry; no threshold optimisation.
@@ -31,6 +104,7 @@ def describe_pattern_structure(rows, *, timeframe, horizons=(5, 15, 30, 45, 60),
         w = bars[-count:]
         scale = median(ranges[-count:])
         result = {"status":"OBSERVED","bars":count,"median_true_range_points":scale}
+        confirmed = _confirmed_pivots(w,pivot_radius)
         for direction, side in (("bullish",1),("bearish",-1)):
             # Orient price so rejection/recovery is upward for either side.
             highs = [h if side==1 else -l for _,h,l,_ in w]
@@ -53,7 +127,8 @@ def describe_pattern_structure(rows, *, timeframe, horizons=(5, 15, 30, 45, 60),
                          "recovery_fraction":recovery/impulse if impulse>0 else None,
                          "impulse_in_median_ranges":impulse/scale if scale>0 else None,
                          "post_extreme_close_change":direction_change,
-                         "prior_high_reclaimed":closes[-1]>peak}
+                         "prior_high_reclaimed":closes[-1]>peak,
+                         "structure_sequence":_structure_sequence(w,i,side,confirmed,pivot_radius)}
             compression = {"status":"INSUFFICIENT_GEOMETRY"}
             if count >= compression_bars+3:
                 # Compression is measured BEFORE the latest bar, never from a window
@@ -67,9 +142,10 @@ def describe_pattern_structure(rows, *, timeframe, horizons=(5, 15, 30, 45, 60),
                                "range_per_bar_vs_prior_median":band/compression_bars/ref if ref>0 else None,
                                "latest_range_vs_prior_median":ranges[-1]/ref if ref>0 else None,
                                "close_outside_range":closes[-1]>prior_high,
-                               "failed_breakout":highs[-1]>prior_high and closes[-1]<=prior_high}
+                               "failed_breakout":highs[-1]>prior_high and closes[-1]<=prior_high,
+                               "structure_sequence":_structure_sequence(w,count-1,side,confirmed,pivot_radius,compression_bars=compression_bars)}
             kind = "LOW" if side==1 else "HIGH"
-            pivots = [(i,p) for i,k,p in _confirmed_pivots(w,pivot_radius) if k==kind]
+            pivots = [(i,p) for i,k,p in confirmed if k==kind]
             swing = {"status":"TWO_CONFIRMED_EXTREMES_REQUIRED"}
             if len(pivots)>=2:
                 (a,p),(b,q) = pivots[-2:]
@@ -78,9 +154,11 @@ def describe_pattern_structure(rows, *, timeframe, horizons=(5, 15, 30, 45, 60),
                          "minutes_between_extremes":(b-a)*step,
                          "current_extreme_age_minutes":(count-1-b)*step,
                          "current_confirmed_age_minutes":(count-1-b-pivot_radius)*step,
-                         "recovery_from_current_extreme":closes[-1]-side*q}
+                         "recovery_from_current_extreme":closes[-1]-side*q,
+                         "structure_sequence":_structure_sequence(w,b,side,confirmed,pivot_radius)}
             result[direction] = {"V_REVERSAL":v,"COMPRESSION_REVERSAL":compression,
                                  "SWING_EXHAUSTION":swing}
         out[minutes] = result
     return {"timeframe":timeframe,"windows":out,"actionable":False,"signal":None,
             "backtest_executed":False,"interpretation":"GEOMETRY_ONLY_NO_PATTERN_QUALIFICATION"}
+
