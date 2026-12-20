@@ -41,4 +41,4 @@ jobs:
           "${elevate[@]}" journalctl -u algo-history-calibrated-20261220.service --no-pager -o cat | grep -E '^(EXISTING_RECEIPT_OK|CALIBRATED_PREFLIGHT|PUBLISHED|LOW_DISK_SPACE|Traceback|[A-Za-z]+Error:)' | tail -12 || true
           REMOTE
 
-# Fifth read-only progress sample.
+# Sixth read-only progress sample.
