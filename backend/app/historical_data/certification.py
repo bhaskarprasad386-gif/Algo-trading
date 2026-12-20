@@ -1,0 +1,126 @@
+"""Checkpointed, scope-specific coverage evidence. Never invokes a strategy."""
+from collections import Counter
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+
+from app.backtesting.drive_catalog_refresh import _idle
+from app.backtesting.drive_parquet import _receipt, VerificationError
+from app.backtesting.journal_coverage import instrument_coverage, _midnight, _window
+from app.backtesting.journal_parquet import _select
+from app.backtesting.journal_windows import MINUTE
+from .archive_registry import calendar
+from .data_gateway import BlockCache, CachedRanges
+
+
+def certify(batches, day, specification, guard):
+    """READY describes only explicitly requested tokens, minutes and fields."""
+    start, end = specification.get("window", ("09:15", "15:30"))
+    expected = specification.get("expected", {})
+    fields = specification.get("fields", ["ltp"])
+    if not isinstance(fields, (list, tuple)) or not fields or not all(
+            isinstance(k, str) and k for k in fields):
+        raise ValueError("require explicit field names")
+    base = _midnight(day)
+    windows = {token: [_window(*w) for w in intervals] for token, intervals in expected.items()}
+    missing, duplicate, observed = Counter(), Counter(), Counter()
+    limits = specification.get("max_gap_seconds")
+    if limits is not None and (type(limits) is not int or limits <= 0):
+        raise ValueError("gap limit must be positive seconds")
+    gaps = Counter()
+
+    def checked():
+        prev = None
+        last = {}
+        for batch in batches:
+            _idle(guard)
+            for t, key, seq, raw in zip(*(batch.column(k).to_pylist() for k in
+                                        ("timestamp_ns", "instrument", "sequence", "payload_json"))):
+                order = (t, key, seq is not None, seq)
+                if prev is not None and order < prev:
+                    raise ValueError("invalid event order")
+                minute = (t-base)//MINUTE
+                if key in windows:
+                    for a, b in windows[key]:
+                        if a <= minute < b:
+                            observed[key] += 1
+                            if order == prev:
+                                duplicate[key] += 1
+                            obj = json.loads(raw)
+                            for field in fields:
+                                if obj.get(field) is None:
+                                    missing[key+"/"+field] += 1
+                            ref = (key, a, b)
+                            gaps[key] = max(gaps[key], t-last.get(ref, base+a*MINUTE))
+                            last[ref] = t
+                            break
+                prev = order
+            yield batch
+        for (key, _, b), stamp in last.items():
+            gaps[key] = max(gaps[key], base+b*MINUTE-stamp)
+
+    report = instrument_coverage(checked(), session=day, start=start, end=end,
+                                 guard=guard, expected=expected)
+    excessive = [k for k, ns in gaps.items() if limits and ns > limits*10**9]
+    ready = (report["coverage_status"] == "MINUTES_OBSERVED"
+             and not missing and not duplicate and not excessive)
+    status = "READY" if ready else "PARTIAL"
+    if not report["rows"] or (expected and not observed):
+        status = "UNAVAILABLE"
+    report.update(status=status, missing_fields=dict(missing), duplicate_keys=dict(duplicate),
+                  excessive_gaps=excessive, scoped_max_gap_ns=dict(gaps), scope=specification)
+    return report
+
+
+def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=None):
+    """Restart from the last committed day. Consume one research partition at a time."""
+    schedule = dict(calendar(start, end))
+    if (set(scopes)-schedule.keys() or set(pins or {})-schedule.keys()
+            or type(max_sessions) is not int or not 1 <= max_sessions <= 366):
+        raise ValueError("invalid plan")
+    _idle(guard)
+    disk = cache if cache is not None else BlockCache(state)
+    report, processed = {}, 0
+    with closing(sqlite3.connect(Path(state)/"quality-v1.sqlite3")) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY, report TEXT NOT NULL)")
+        for day, kind in schedule.items():
+            _idle(guard)
+            if kind != "REGULAR" and day not in scopes:
+                report[day] = dict(status="CLOSED" if kind in ("WEEKEND","HOLIDAY") else "REVIEW")
+                continue
+            spec = scopes.get(day, {})
+            if kind != "REGULAR" and "window" not in spec:
+                report[day] = dict(status="REVIEW")
+                continue
+            try:
+                r = _receipt(state, day, (pins or {}).get(day))
+            except (VerificationError, ValueError, KeyError, TypeError, OSError):
+                report[day] = dict(status="UNAVAILABLE", reason="RECEIPT_MISSING_OR_INVALID")
+                continue
+            identity = json.dumps([day, r["sha256"], r["manifest_sha256"], spec], sort_keys=True)
+            key = hashlib.sha256(identity.encode()).hexdigest()
+            row = db.execute("SELECT report FROM evidence WHERE id=?", (key,)).fetchone()
+            if row:
+                report[day] = dict(status=json.loads(row[0])["status"], key=key, reused=True)
+                continue
+            if processed >= max_sessions:
+                report[day] = dict(status="PENDING")
+                continue
+            base = _midnight(day)
+            with CachedRanges(r, guard, disk) as reader:
+                batches = _select(reader, r, guard, base, base+1440*MINUTE, None,
+                                  ["instrument", "timestamp_ns", "sequence", "payload_json"])
+                evidence = certify(batches, day, spec, guard)
+            if evidence["rows"] != r["records"]:
+                raise VerificationError("incomplete session")
+            evidence["sha256"] = r["sha256"]
+            _idle(guard)
+            with db:
+                db.execute("INSERT OR IGNORE INTO evidence VALUES (?,?)",
+                           (key, json.dumps(evidence, allow_nan=False)))
+            processed += 1
+            report[day] = dict(status=evidence["status"], key=key, reused=False)
+    return dict(days=report, counts=dict(Counter(i["status"] for i in report.values())),
+                processed=processed, replay_qualified=False)

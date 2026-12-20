@@ -148,6 +148,8 @@ def _select(stream, receipt, guard, start_ns, end_ns, instruments, columns):
     fields = list(dict.fromkeys([*columns, "timestamp_ns", "instrument"]))
     wanted = None if instruments is None else pa.array(instruments, type=pa.string())
     file = pq.ParquetFile(stream, page_checksum_verification=True)
+    if tuple(file.schema_arrow.names) != tuple(COLUMNS):
+        raise ValueError("unexpected journal column order")
     meta = file.schema_arrow.metadata
     if (meta[b"manifest_sha256"].decode() != receipt["manifest_sha256"]
             or meta[b"session"].decode() != receipt["session"]
