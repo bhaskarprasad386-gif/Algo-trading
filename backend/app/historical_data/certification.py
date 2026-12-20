@@ -13,7 +13,7 @@ from app.backtesting.journal_parquet import _select
 from app.backtesting.journal_windows import MINUTE, _ranges
 from .archive_registry import calendar
 from .quality_report import describe
-from .data_gateway import BlockCache, CachedRanges
+from .data_gateway import BlockCache, CachedRanges, DownloadLimitExceeded
 
 
 POLICY = "journal-quality-v2"
@@ -111,6 +111,7 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
     _idle(guard)
     disk = cache if cache is not None else BlockCache(state)
     report, processed = {}, 0
+    blocked_day = None
     with closing(sqlite3.connect(Path(state)/"quality-v1.sqlite3")) as db:
         db.execute("CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY, report TEXT NOT NULL)")
         for day, kind in schedule.items():
@@ -133,14 +134,23 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
             if row:
                 report[day] = describe(json.loads(row[0]), key, reused=True)
                 continue
+            if blocked_day is not None:
+                report[day] = dict(status="PENDING", reason="WAITING_FOR_DOWNLOAD_BUDGET")
+                continue
             if processed >= max_sessions:
                 report[day] = dict(status="PENDING")
                 continue
             base = _midnight(day)
-            with CachedRanges(r, guard, disk) as reader:
-                batches = _select(reader, r, guard, base, base+1440*MINUTE, None,
-                                  ["instrument", "timestamp_ns", "sequence", "payload_json"])
-                evidence = certify(batches, day, spec, guard)
+            try:
+                with CachedRanges(r, guard, disk) as reader:
+                    batches = _select(reader, r, guard, base, base+1440*MINUTE, None,
+                                      ["instrument", "timestamp_ns", "sequence", "payload_json"])
+                    evidence = certify(batches, day, spec, guard)
+            except DownloadLimitExceeded:
+                # Keep committed days visible. Never store a partial day's evidence.
+                blocked_day = day
+                report[day] = dict(status="PENDING", reason="DOWNLOAD_LIMIT_EXCEEDED")
+                continue
             if evidence["rows"] != r["records"]:
                 raise VerificationError("incomplete session")
             evidence["sha256"] = r["sha256"]
@@ -151,4 +161,4 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
             processed += 1
             report[day] = describe(evidence, key, reused=False)
     return dict(days=report, counts=dict(Counter(i["status"] for i in report.values())),
-                processed=processed, replay_qualified=False)
+                processed=processed, download_blocked_day=blocked_day, replay_qualified=False)

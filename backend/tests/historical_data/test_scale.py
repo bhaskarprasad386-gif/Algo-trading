@@ -26,10 +26,8 @@ def test_quality(n, price, status):
     assert not result["replay_qualified"]
 
 
-def test_year_with_interruption(tmp_path, monkeypatch):
+def fake_partitions(tmp_path, monkeypatch, days):
     files = {}
-    start, end = "2026-01-01","2026-12-31"
-    days = [day for day, kind in c.calendar(start, end) if kind=="REGULAR"]
     for day in days:
         buf = pa.BufferOutputStream()
         pq.write_table(table(day).replace_schema_metadata({
@@ -48,6 +46,13 @@ def test_year_with_interruption(tmp_path, monkeypatch):
         consume(files[cmd[2]])
 
     monkeypatch.setattr(drive, "_transfer", transfer)
+    return files, calls
+
+
+def test_year_with_interruption(tmp_path, monkeypatch):
+    start, end = "2026-01-01","2026-12-31"
+    days = [day for day, kind in c.calendar(start, end) if kind=="REGULAR"]
+    files, calls = fake_partitions(tmp_path, monkeypatch, days)
     args = dict(start=start, end=end, scopes={day:SCOPE for day in days}, max_sessions=366)
     with pytest.raises(RefreshDeferred):
         c.run(tmp_path, **args, guard=lambda: len(calls)<4)
@@ -104,3 +109,36 @@ def test_index_does_not_require_trade_timestamp():
     spec = dict(expected={"NSE:1":[["09:15","09:16"]]})
     r = c.certify([quote(DAY,"NSE:1",None)],DAY,spec,lambda:True)
     assert r["status"] == "READY" and not r["trade_day_counts"]
+
+
+def test_limit_keeps_finished_days_and_resumes(tmp_path, monkeypatch):
+    days = ["2026-12-16", "2026-12-17", "2026-12-18"]
+    files, calls = fake_partitions(tmp_path, monkeypatch, days)
+    args = dict(start=days[0], end=days[-1], scopes=dict.fromkeys(days, SCOPE), guard=lambda: True)
+    budget = len(next(iter(files.values())))
+    result = c.run(tmp_path, cache=c.BlockCache(tmp_path, max_download_bytes=budget), **args)
+    assert result["counts"] == {"READY": 1, "PENDING": 2}
+    assert result["download_blocked_day"] == days[1]
+    assert result["days"][days[2]]["reason"] == "WAITING_FOR_DOWNLOAD_BUDGET"
+    assert len(calls) == 1
+    resumed = c.run(tmp_path, **args)
+    assert resumed["processed"] == 2 and resumed["counts"] == {"READY": 3}
+    assert resumed["days"][days[0]]["reused"]
+    assert calls == list(files)
+
+
+def test_cache_only_keeps_later_checkpoint(tmp_path, monkeypatch):
+    from app.historical_data.operations import execute
+    from types import SimpleNamespace
+    days = ["2026-12-17", "2026-12-18"]
+    _, calls = fake_partitions(tmp_path, monkeypatch, days)
+    c.run(tmp_path, start=days[1], end=days[1], scopes={days[1]:SCOPE}, guard=lambda: True)
+    spec = tmp_path / "scope.json"
+    spec.write_text(json.dumps(dict(scopes=dict.fromkeys(days, SCOPE))))
+    args = SimpleNamespace(action="certify", state=tmp_path, start=days[0], end=days[1],
+                           spec=spec, limit=10, max_download_bytes=0)
+    report, summary = execute(args, lambda: True)
+    assert report["days"][days[1]]["reused"] and len(calls) == 1
+    assert summary["download_blocked_day"] == days[0]
+    assert summary["READY"] == summary["PENDING"] == 1
+    assert summary["verified_download_bytes"] == 0

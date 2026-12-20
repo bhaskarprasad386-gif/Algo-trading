@@ -67,6 +67,10 @@ def execute(args, guard):
                      scopes=options.get("scopes", {}), pins=options.get("pins"),
                      max_sessions=args.limit, cache=cache)
         summary = dict(report["counts"])
+        if report.get("download_blocked_day"):
+            summary.update(error="DOWNLOAD_LIMIT_EXCEEDED",
+                           download_blocked_day=report["download_blocked_day"],
+                           completed_this_run=report["processed"])
         # Only aggregate reason codes go to optional operational notifications.
         reasons = Counter()
         for item in report.get("days", {}).values():
@@ -147,12 +151,13 @@ def main():
             report, summary, code = {}, dict(error="LOW_DISK_SPACE"), 75
         else:
             report, summary = execute(args, guard)
-            if any(summary.get(k) for k in ("PARTIAL","UNAVAILABLE","REVIEW","missing",
+            if summary.get("error") == "DOWNLOAD_LIMIT_EXCEEDED":
+                code = 75
+            elif any(summary.get(k) for k in ("PARTIAL","UNAVAILABLE","REVIEW","missing",
                                              "coverage_warnings","review")):
                 code = 2
             elif (summary.get("PENDING") or summary.get("deferred")
-                  or summary.get("calendar_days_remaining")
-                  or summary.get("error") == "DOWNLOAD_LIMIT_EXCEEDED"):
+                  or summary.get("calendar_days_remaining")):
                 code = 75
     except RefreshDeferred:
         report, summary, code = {}, dict(error="BACKUP_OR_TIME_GUARD"), 75

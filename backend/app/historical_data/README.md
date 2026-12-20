@@ -174,3 +174,11 @@ the key from report.days to the following command.
 ```sh
 python3 -m app.historical_data.quality_report --state /var/lib/algo-journal-parquet --key "$REPORT_KEY"
 ```
+
+When a certification request hits the download cap, the report retains completed
+days and marks the first blocked date in download_blocked_day. Subsequent dates
+can still use existing certification checkpoints. No further range requests
+are issued. Days waiting for a new allowance are PENDING. The command returns
+75 even if earlier days require review. Rerun the same scope with enough budget
+for the missing blocks. Incomplete days are never certified. Direct fetch still
+raises DownloadLimitExceeded and its incomplete results should be discarded.
