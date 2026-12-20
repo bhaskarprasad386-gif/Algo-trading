@@ -67,3 +67,12 @@ def test_bad_pivot_configuration_raises_value_error():
     import pytest
     with pytest.raises(ValueError):
         align_swing_futures([], [], session_date=SESSION, pivot_radius=1)
+
+
+def test_exact_ns_timestamp_parser_rejects_float_and_accepts_adjacent_ticks():
+    from app.scanner.vptx_swing_futures_alignment import _timestamp
+    base = 1797555600000000000
+    assert _timestamp({"source_timestamp_ns": base}) == base
+    assert _timestamp({"source_timestamp_ns": base + 1}) == base + 1
+    assert _timestamp({"source_timestamp_ns": float(base)}) is None
+    assert _timestamp({"source_timestamp_ns": True}) is None
