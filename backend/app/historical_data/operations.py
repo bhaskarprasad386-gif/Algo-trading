@@ -145,7 +145,7 @@ def main():
 
     def guard():
         nonlocal probe
-        if datetime.now(IST).hour >= 8:
+        if args.action == "publish" and datetime.now(IST).hour >= 8:
             return False
         if time.monotonic() >= probe:
             if not idle():
