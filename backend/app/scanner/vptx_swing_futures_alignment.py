@@ -6,7 +6,6 @@ Both inputs must be source-ordered and share an explicit session.
 from __future__ import annotations
 
 from collections import deque
-from math import isfinite
 
 from app.scanner.vptx_swing_pressure_research import analyze_swing_pair
 from app.scanner.vptx_futures_context_research import compare_futures_context
@@ -31,10 +30,10 @@ def align_swing_futures(spot_ticks, futures_ticks, *, session_date,
     observations inside its inclusive timestamp bounds. Missing coverage
     is explicitly reported, not silently interpreted as flat OI.
     """
-    if not isinstance(max_observations, int) or max_observations < 2*pivot_radius+5:
-        raise ValueError("max_observations too small")
     if not isinstance(pivot_radius, int) or pivot_radius < 2:
         raise ValueError("pivot_radius must be >= 2")
+    if not isinstance(max_observations, int) or max_observations < 2*pivot_radius+5:
+        raise ValueError("max_observations too small")
     spot = tuple(deque(spot_ticks, maxlen=max_observations))
     futures = tuple(deque(futures_ticks, maxlen=max_observations))
     base = {"status": "INSUFFICIENT_DATA", "actionable": False,
@@ -48,8 +47,15 @@ def align_swing_futures(spot_ticks, futures_ticks, *, session_date,
             return {**base, "reason": "INVALID_OR_NONMONOTONIC_TIMESTAMPS"}
         if any(row.get("session_date") != session_date for row in tape):
             return {**base, "reason": "SESSION_MISMATCH"}
-    if futures[-1]["source_timestamp_ns"] > spot[-1]["source_timestamp_ns"]:
+    if _timestamp(futures[-1]) > _timestamp(spot[-1]):
         return {**base, "reason": "FUTURES_AHEAD_OF_SPOT_FRONTIER"}
+    # All records must be from one underlying; cross-index joins are invalid.
+    # Explicit instrument identity is mandatory rather than guessing by price.
+    if any(not row.get("underlying") for row in (*spot, *futures)):
+        return {**base, "reason": "UNDERLYING_IDENTITY_MISSING"}
+    underlyings = {row["underlying"] for row in (*spot, *futures)}
+    if len(underlyings) != 1:
+        return {**base, "reason": "CROSS_UNDERLYING_DATA"}
     pair = analyze_swing_pair(spot, pivot_radius=pivot_radius,
                               max_observations=max_observations,
                               min_coverage=min_coverage)
@@ -80,5 +86,6 @@ def align_swing_futures(spot_ticks, futures_ticks, *, session_date,
         r["status"] == "OBSERVED" for r in result.values())
         else "PARTIAL_OR_INSUFFICIENT",
         "reason": None, "session_date": session_date,
+        "underlying": next(iter(underlyings)),
         "spot_frontier_ns": _timestamp(spot[-1]),
         "high": result["high"], "low": result["low"]}
