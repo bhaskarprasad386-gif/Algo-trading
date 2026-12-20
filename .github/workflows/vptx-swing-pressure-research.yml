@@ -1,0 +1,36 @@
+name: VPT-X Swing Pressure Research Tests
+
+on:
+  push:
+    branches:
+      - feature/vptx-swing-pressure-research-20261220
+    paths:
+      - 'backend/app/scanner/vptx_swing_pressure_research.py'
+      - 'backend/tests/test_vptx_swing_pressure_research.py'
+      - '.github/workflows/vptx-swing-pressure-research.yml'
+  pull_request:
+    paths:
+      - 'backend/app/scanner/vptx_swing_pressure_research.py'
+      - 'backend/tests/test_vptx_swing_pressure_research.py'
+      - '.github/workflows/vptx-swing-pressure-research.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  causal-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install 'pytest>=8,<10'
+      - name: Execute isolated causal contracts
+        run: python -m pytest -q tests/test_vptx_swing_pressure_research.py
