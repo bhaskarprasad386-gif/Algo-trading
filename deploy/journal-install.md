@@ -22,7 +22,7 @@ Only the timer is enabled. The installation rejects existing units and settings.
 After installation, queue the requested dates without starting a daytime job.
 
 ```sh
-cd /opt/algo-journal-c6c97908fa192aa1003412932896d273307eb525/backend
+cd /opt/algo-journal-691abeed4b8372e773622707138925b5cf40a324/backend
 ../venv/bin/python -m app.backtesting.journal_daily --state-dir /var/lib/algo-journal-parquet --queue-backfill 2026-12-16 2026-12-18
 systemctl list-timers algo-journal-parquet.timer
 journalctl -u algo-journal-parquet.service -n 40 --no-pager
