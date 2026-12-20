@@ -205,3 +205,44 @@ unexpected entries and other owners. The reported scratch_bytes_removed counts
 logical file sizes. Actual free space is measured independently. Earlier scratch
 formats and manual validation directories remain untouched. No Drive deletion
 or live database cleanup is performed.
+
+## Production acceptance gate (offline, operator initiated)
+
+Run only after independent deployment, Drive, backup, coverage and benchmark
+checks. The gate does **not** perform those checks, fetch data or infer that a
+GitHub Actions deployment means the archive is READY. It reads a local JSON
+record of results and requires an evidence reference for every PASS. Never
+mark a gate PASS without independently inspecting the referenced log/report.
+
+Create `acceptance-evidence.json` in a private working directory:
+
+```json
+{
+  "gates": {
+    "deployment_sha": {"status": "PASS", "evidence": "actions/run-<id>/deployment.log"},
+    "backup_isolation": {"status": "PENDING"},
+    "live_feed_isolation": {"status": "PENDING"},
+    "drive_readback_sha256": {"status": "PENDING"},
+    "source_row_reconciliation": {"status": "PENDING"},
+    "coverage_16_17_18": {"status": "PENDING"},
+    "disk_reserve": {"status": "PENDING"},
+    "cache_eviction": {"status": "PENDING"},
+    "one_day_benchmark": {"status": "PENDING"},
+    "one_month_benchmark": {"status": "PENDING"},
+    "year_365_benchmark": {"status": "PENDING"},
+    "interrupted_transfer_recovery": {"status": "PENDING"},
+    "restore_sha256": {"status": "PENDING"}
+  }
+}
+```
+
+```sh
+python3 -m app.historical_data.acceptance_gate --evidence acceptance-evidence.json
+```
+
+Exit 0: all gates have explicit PASS plus evidence references. Exit 2:
+incomplete, partial or failed. Exit 1: invalid/unreadable evidence.
+The gate cannot authenticate evidence references: retain immutable job logs,
+SHA256 manifests and benchmark output separately for human review.
+A partial 18 Dec session must remain PARTIAL until independently requalified.
+No scheduled invocation or production service restart is added.
