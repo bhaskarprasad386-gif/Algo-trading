@@ -69,3 +69,29 @@ returns exit 3. Successful sends are recorded per date and recipient and an
 unchanged summary is suppressed on the next run. Failure between remote
 acceptance and local commit can still result in duplicate delivery.
 Deferred runs and fatal job errors remain in the service journal.
+
+## Instrument coverage
+
+Run the audit from a research worker with its configured backup guard.
+The local reader accepts the trusted export receipt. The Drive reader takes
+the publication state directory and an ISO date. A SHA-256 pin selects a
+specific Parquet version when a date has more than one receipt.
+
+```python
+from app.backtesting.journal_coverage import audit_drive_coverage
+
+report = audit_drive_coverage(
+    state_dir, session=session, start="09:15", end="15:30", guard=guard,
+    expected=active_intervals_by_instrument,
+)
+```
+
+Supply the actual session hours for the day. The start minute is included
+and the end minute excluded. The reader checks all rows for the date so it
+can identify tokens seen only outside those hours. A full audit can therefore
+read the entire partition. Each expected instrument maps to a list of IST
+intervals such as `[("09:15", "10:30"), ("11:00", "12:15")]`. Use a historical
+subscription roster for rotating options. If the roster is unavailable,
+omit expected and interpret the output as observed minutes only. A minute
+with a tick gives no assurance of uninterrupted delivery within that minute.
+No audit automatically qualifies a session for replay.

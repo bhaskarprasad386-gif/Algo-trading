@@ -24,6 +24,10 @@ from .drive_stream_verify import (
     verify_drive_sessions as verify_drive_sessions,
 )
 from .drive_parquet import read_drive_batches as read_drive_batches
+from .journal_coverage import (
+    audit_drive_coverage as audit_drive_coverage,
+    audit_journal_coverage as audit_journal_coverage,
+)
 from .journal_parquet import read_journal_batches as read_journal_batches
 from .journal_readiness import journal_readiness as journal_readiness
 from .journal_schedule import plan_journal_range as plan_journal_range
