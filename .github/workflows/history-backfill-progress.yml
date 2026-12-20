@@ -40,3 +40,5 @@ jobs:
           "${elevate[@]}" find /var/lib/algo-journal-parquet -maxdepth 2 -type f \( -name 'shared_index_observations_*.sqlite3*' -o -name 'export.partial' -o -name '*.parquet' \) -printf '%f %s\n'
           "${elevate[@]}" journalctl -u algo-history-calibrated-20261220.service --no-pager -o cat | grep -E '^(EXISTING_RECEIPT_OK|CALIBRATED_PREFLIGHT|PUBLISHED|LOW_DISK_SPACE|Traceback|[A-Za-z]+Error:)' | tail -12 || true
           REMOTE
+
+# Second read-only progress sample.
