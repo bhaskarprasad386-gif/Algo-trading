@@ -78,3 +78,15 @@ def test_session_boundary_rejected_not_silently_joined():
     rows[50]["session_date"] = "2026-12-19"
     with pytest.raises(ValueError, match="mixed"):
         analyze_rsi_bb_bars(rows, timeframe="1m")
+
+
+@pytest.mark.parametrize("timeframe", ["1m", "5m"])
+def test_non_divergence_observations_are_not_blocked(timeframe):
+    result = analyze_rsi_bb_bars(bars(timeframe), timeframe=timeframe)
+    research = result["non_divergence_research"]
+    assert research["divergence_required"] is False
+    assert isinstance(research["direct_rebound_observed"], bool)
+    assert isinstance(research["direct_rejection_observed"], bool)
+    assert result["actionable"] is False
+    assert result["signal"] is None
+    assert research["futures_flow_confirmation"] == "NOT_EVALUATED_NO_FUTURES_INPUT"
