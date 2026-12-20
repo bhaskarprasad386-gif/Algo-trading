@@ -102,3 +102,13 @@ interrupt and restart. It tests control flow only. The month fixture tests missi
 sessions. Run the benchmark on real complete ranges with independent coverage
 checks before claiming monthly or yearly throughput. Validate Drive quota, remote
 readback, alert delivery, disk headroom and live process isolation before rollout.
+
+## Optional range transfer limit
+
+Pass `cache=BlockCache(state, max_download_bytes=64 << 20)` to fetch or
+certification.run for a 64 MiB allowance across calls sharing that instance.
+Import BlockCache and DownloadLimitExceeded from data_gateway. Zero permits
+verified cached blocks only. Failed attempts consume their requested block size.
+On DownloadLimitExceeded discard incomplete query results. The default remains
+unlimited. This counts requested Parquet ranges only, excluding transport overhead,
+internal retries, raw snapshot conversion and any ChatGPT usage.
