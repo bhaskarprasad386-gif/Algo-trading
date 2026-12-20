@@ -13,7 +13,7 @@ def test_missing_evidence_is_never_ready():
 
 
 def test_partial_or_failed_evidence_blocks_readiness():
-    gates = {key: {"status": "PASS", "evidence": "audit/" + key}
+    gates = {key: {"status": "PASS", "evidence": "audit/" + key, "sha256": "a" * 64}
              for key in GATES}
     gates["coverage_16_17_18"] = {"status": "PARTIAL"}
     assert evaluate({"gates": gates})["status"] == "NOT_READY"
@@ -22,7 +22,7 @@ def test_partial_or_failed_evidence_blocks_readiness():
 
 
 def test_all_gates_require_independent_evidence():
-    gates = {key: {"status": "PASS", "evidence": "audit/" + key}
+    gates = {key: {"status": "PASS", "evidence": "audit/" + key, "sha256": "a" * 64}
              for key in GATES}
     assert evaluate({"gates": gates})["status"] == "READY"
     gates["restore_sha256"].pop("evidence")
@@ -48,7 +48,16 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert main(["--evidence", str(path)]) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "INVALID_EVIDENCE"
     path.write_text(json.dumps({"gates": {
-        key: {"status": "PASS", "evidence": "audit/" + key} for key in GATES
+        key: {"status": "PASS", "evidence": "audit/" + key, "sha256": "a" * 64} for key in GATES
     }}))
     assert main(["--evidence", str(path)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "READY"
+
+
+def test_pass_rejects_missing_or_malformed_digest():
+    gates = {key: {"status": "PASS", "evidence": "audit/" + key,
+                   "sha256": "a" * 64} for key in GATES}
+    for bad in (None, "", "A" * 64, "x" * 64, "a" * 63):
+        gates["restore_sha256"]["sha256"] = bad
+        with pytest.raises(ValueError, match="SHA256"):
+            evaluate({"gates": gates})
