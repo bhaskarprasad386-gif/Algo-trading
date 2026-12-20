@@ -211,7 +211,7 @@ or live database cleanup is performed.
 Run only after independent deployment, Drive, backup, coverage and benchmark
 checks. The gate does **not** perform those checks, fetch data or infer that a
 GitHub Actions deployment means the archive is READY. It reads a local JSON
-record of results and requires an evidence reference for every PASS. Never
+record of results and requires an evidence reference and SHA256 digest for every PASS. Never
 mark a gate PASS without independently inspecting the referenced log/report.
 
 Create `acceptance-evidence.json` in a private working directory:
@@ -219,7 +219,7 @@ Create `acceptance-evidence.json` in a private working directory:
 ```json
 {
   "gates": {
-    "deployment_sha": {"status": "PASS", "evidence": "actions/run-<id>/deployment.log"},
+    "deployment_sha": {"status": "PASS", "evidence": "actions/run-<id>/deployment.log", "sha256": "<64 lowercase hex characters>"},
     "backup_isolation": {"status": "PENDING"},
     "live_feed_isolation": {"status": "PENDING"},
     "drive_readback_sha256": {"status": "PENDING"},
@@ -242,7 +242,7 @@ python3 -m app.historical_data.acceptance_gate --evidence acceptance-evidence.js
 
 Exit 0: all gates have explicit PASS plus evidence references. Exit 2:
 incomplete, partial or failed. Exit 1: invalid/unreadable evidence.
-The gate cannot authenticate evidence references: retain immutable job logs,
+The gate validates digest syntax but does not read or authenticate evidence files: retain immutable job logs,
 SHA256 manifests and benchmark output separately for human review.
 A partial 18 Dec session must remain PARTIAL until independently requalified.
 No scheduled invocation or production service restart is added.
