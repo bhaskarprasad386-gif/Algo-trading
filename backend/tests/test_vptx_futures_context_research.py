@@ -44,3 +44,26 @@ def test_unchanged_oi_is_not_positioning_proof():
         _row(2000000000, 25020, 25005, 1000)])
     assert result["oi_unchanged"] is True
     assert result["interpretation"] == "DESCRIPTIVE_ONLY_NOT_POSITIONING_PROOF"
+
+
+def test_distinct_nanosecond_timestamps_do_not_collapse_to_float():
+    from app.scanner.vptx_futures_context_research import compare_futures_context
+    base = 1797555600000000000
+    rows = [
+        {"source_timestamp_ns": base+i, "futures_price": 25010+i,
+         "spot_price": 25000+i, "futures_oi": 1000+i,
+         "contract_id": "NIFTY_DEC", "session_date": "2026-12-18"}
+        for i in (0, 1)]
+    result = compare_futures_context(rows)
+    assert result["status"] == "OBSERVED"
+    assert result["source_end_ns"] - result["source_start_ns"] == 1
+
+
+def test_float_nanosecond_timestamps_rejected():
+    from app.scanner.vptx_futures_context_research import compare_futures_context
+    rows = [
+        {"source_timestamp_ns": float(1797555600000000000+i),
+         "futures_price": 25010, "spot_price": 25000,
+         "futures_oi": 1000, "contract_id": "NIFTY_DEC",
+         "session_date": "2026-12-18"} for i in (0, 1000)]
+    assert compare_futures_context(rows)["reason"] == "NON_MONOTONIC_SOURCE_TIMESTAMPS"
