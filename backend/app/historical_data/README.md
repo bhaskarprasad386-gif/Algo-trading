@@ -3,8 +3,9 @@
 Run on a detached research host from backend with Python 3.11+, rclone,
 gzip, zstd and requirements-parquet.txt. No application startup hook is installed.
 Use a private 0700 state directory on persistent storage and an isolated rclone
-configuration. The optional installer for the earlier baseline pins that older
-release and does not install this package. Do not use it to qualify these changes.
+configuration. The [isolated installer](../../../deploy/journal-install.md) includes this
+package. The timer only runs guarded daily publication. Certification,
+benchmarks and recovery are explicit operator actions.
 
 ## Inventory and publication
 

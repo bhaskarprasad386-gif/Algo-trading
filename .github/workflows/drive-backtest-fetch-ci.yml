@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "backend/app/backtesting/**"
+      - "deploy/install-journal-parquet.sh"
+      - "deploy/test-install-journal-parquet.sh"
       - "backend/app/historical_data/**"
       - "backend/tests/historical_data/**"
       - "backend/tests/test_journal*.py"
@@ -53,6 +55,7 @@ jobs:
           fi
           python -m pip install -r requirements-parquet.txt
           python -m pytest -q tests/historical_data
+          (cd .. && bash deploy/test-install-journal-parquet.sh)
           python -m unittest discover -s tests -p 'test_journal*.py'
           python -m unittest discover -s tests -p 'test_drive_catalog_refresh.py'
           python -m unittest discover -s tests -p 'test_drive_stream_verify.py'
