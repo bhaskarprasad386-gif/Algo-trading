@@ -27,3 +27,28 @@ def test_opt_in_overlay_cannot_change_decision_fields():
     for before, after in zip(baseline, shadow):
         assert after.pop("previous_swing_pressure_shadow")["actionable"] is False
         assert after == before
+
+def test_extended_shadow_sees_more_than_live_context():
+    ticks = _ticks(1200)
+    seen = []
+    def record(rows, **kwargs):
+        seen.append((len(rows), kwargs["max_observations"]))
+        return {"status": "PARTIAL_OR_INSUFFICIENT", "high": {}, "low": {}}
+    with patch("app.scanner.vptx_swing_pressure_research.analyze_swing_pair",
+               side_effect=record):
+        baseline = early_candidates(ticks)
+        extended = early_candidates(ticks, swing_pressure_shadow=True,
+                                    shadow_history_ticks=1200)
+    assert seen == [(1200, 1200)]
+    for before, after in zip(baseline, extended):
+        after.pop("previous_swing_pressure_shadow")
+        assert after == before
+
+
+def test_invalid_extended_history_rejected_only_if_enabled():
+    import pytest
+    ticks = _ticks()
+    assert early_candidates(ticks, shadow_history_ticks=5000) == early_candidates(ticks)
+    with pytest.raises(ValueError):
+        early_candidates(ticks, swing_pressure_shadow=True,
+                         shadow_history_ticks=5000)
