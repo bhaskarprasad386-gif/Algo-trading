@@ -1,0 +1,146 @@
+name: One-time historical backfill 16-17 Dec
+on:
+  push:
+    branches: [codex/history-backfill-20261220]
+    paths: ['.github/workflows/history-backfill-20261220.yml']
+permissions:
+  contents: read
+concurrency:
+  group: historical-backfill-20261220
+  cancel-in-progress: false
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Isolated verified VPS publication
+        env:
+          VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          test -n "$VPS_KEY_B64"
+          test -n "$VPS_USER"
+          printf '%s' "$VPS_KEY_B64" | base64 -d > "$work/key"
+          chmod 600 "$work/key"
+          host=82.41.67.22
+          ssh-keyscan -T 8 -t ed25519 "$host" > "$work/candidate" 2>/dev/null
+          record=$(awk -v h="$host" 'NF && $1 !~ /^#/ {n++; if(NF!=3 || $1!=h || $2!="ssh-ed25519") bad=1; else k=$0} END{if(n==1&&!bad) print k; else exit 1}' "$work/candidate")
+          fingerprint=$(printf '%s\n' "$record" | ssh-keygen -lf /dev/stdin -E sha256 | awk '{print $2}')
+          test "$fingerprint" = 'SHA256:a5Q52Tge7+R/ljivVB4GAgkXN+9pJeSXUHUsPhGOvRw'
+          printf '%s\n' "$record" > "$work/known_hosts"
+          echo SSH_HOST_PIN_OK
+          ssh -T -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o KexAlgorithms=curve25519-sha256 "$VPS_USER@$host" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          release=/opt/algo-journal-e21dd81027c7f1ee19300ff524854938acbec388
+          state=/var/lib/algo-journal-parquet
+          test -d "$release/backend"
+          test -x "$release/venv/bin/python"
+          test -f "$state/rclone.conf"
+          test "$(systemctl show -p WorkingDirectory --value algo-journal-parquet.service)" = "$release/backend"
+          test "$(systemctl show -p ActiveState --value algo-journal-parquet.service)" = inactive
+          echo 'VPS_PREFLIGHT_OK'
+          df -h "$state"
+          code=$(cat <<'PY'
+          from pathlib import Path
+          from datetime import datetime, date, time as clock
+          import hashlib, json, os, shlex, time
+          from app.backtesting.journal_audit import IST, ScratchSpaceError
+          from app.backtesting.journal_schedule import schedule_hint
+          from app.backtesting.systemd_backup_guard import SystemdBackupIdleGuard
+          from app.backtesting.drive_catalog_refresh import refresh_drive_catalog, _idle
+          from app.backtesting.drive_stream_verify import plan_drive_verification, verify_drive_sessions
+          from app.backtesting.drive_parquet import publication_lock, _transfer, _remote, _commit_receipt, _receipt, BLOCK
+          
+          state = Path('/var/lib/algo-journal-parquet')
+          env = Path('/etc/algo-journal-parquet.env').read_text()
+          lines = [x for x in env.splitlines() if x.startswith('BACKUP_UNIT_ARGS=')]
+          assert len(lines) == 1
+          parts = shlex.split(shlex.split(lines[0].split('=',1)[1])[0])
+          assert len(parts) % 2 == 0 and all(x == '--backup-unit' for x in parts[::2])
+          units = tuple(parts[1::2])
+          assert {'algo-drive-snapshot.service','algo-drive-retry.service'} <= set(units)
+          idle = SystemdBackupIdleGuard(units)
+          next_probe = 0.0
+          safe = False
+          def guard():
+              global next_probe, safe
+              now = datetime.now(IST)
+              if now.date() != date(2026,12,20) or schedule_hint(now.date()) != 'WEEKEND' or now.time() >= clock(18,20):
+                  return False
+              if time.monotonic() >= next_probe:
+                  safe = idle()
+                  next_probe = time.monotonic() + .5
+              return safe
+          _idle(guard)
+          jobs = state/'daily-v1'
+          jobs.mkdir(mode=0o700,exist_ok=True)
+          with publication_lock(jobs):
+              refresh_drive_catalog(state,guard=guard)
+              days=['2026-12-16','2026-12-17','2026-12-18']
+              plan=plan_drive_verification(state,sessions=days)
+              expected={'2026-12-16':1852312,'2026-12-17':1880471,'2026-12-18':892320}
+              assert all(plan[d]['declared_records']==expected[d] for d in days)
+              # Import only the specific marker already verified by the independent conversion.
+              d=days[-1]
+              sha='4e93b8355b80350a7f6d1869c77eddfe3d408b559ac339bba90c7d91bc00397e'
+              mh='664ffe879585a87887853c23c09127a0f572340339cdef187fe0511099497ce8'
+              assert plan[d]['manifest_sha256']==mh
+              remote=f'gdrive:AlgoTrading-Historical/journal-parquet-v1/{d}/{mh}/{sha}.parquet'
+              deadline=time.monotonic()+600
+              payload=bytearray()
+              def small(b):
+                  if len(payload)+len(b)>4096:raise ValueError('marker over limit')
+                  payload.extend(b)
+              _transfer(['rclone','cat',remote.removesuffix('.parquet')+'.manifest.json','--count','4097','--retries','1'],guard,deadline,small)
+              assert hashlib.sha256(payload).hexdigest()=='4deb7d3a6d93837ec98d52540acff40124e139c443f52891110f343ee6e5b0ba'
+              r=json.loads(payload)
+              assert _remote(r)==remote and r['remote']==remote and r['sha256']==sha and r['manifest_sha256']==mh and r['records']==892320 and r['bytes']==103190412 and r['readback_verified'] is True and r['block_size']==BLOCK
+              whole=hashlib.sha256();buf=bytearray();blocks=[];n=0
+              def readback(b):
+                  global n
+                  n+=len(b)
+                  assert n<=r['bytes']
+                  whole.update(b);buf.extend(b)
+                  while len(buf)>=BLOCK:
+                      blocks.append(hashlib.sha256(buf[:BLOCK]).hexdigest())
+                      del buf[:BLOCK]
+              _transfer(['rclone','cat',remote,'--retries','1'],guard,deadline,readback)
+              if buf:blocks.append(hashlib.sha256(buf).hexdigest())
+              assert n==r['bytes'] and whole.hexdigest()==sha and blocks==r['blocks']
+              with publication_lock(state):
+                  _commit_receipt(state,r,guard)
+                  _receipt(state,d,sha)
+              print('LOCAL_RECEIPT_VERIFIED',d,r['records'],r['bytes'],flush=True)
+              failures=[]
+              for day in days[:2]:
+                  _idle(guard)
+                  try:
+                      item=verify_drive_sessions(state,sessions=[day],guard=guard,publish_parquet=True)[day]
+                      part=item['parquet']
+                      print('PUBLISHED',day,part['records'],part['bytes'],part['sha256'],item['publication'],flush=True)
+                  except ScratchSpaceError as e:
+                      print('LOW_DISK_SPACE',day,json.dumps(e.plan),flush=True);failures.append(day)
+              if failures: raise SystemExit(2)
+          
+          PY
+          )
+          elevate=()
+          if [[ $EUID != 0 ]]; then elevate=(sudo -n); fi
+          "${elevate[@]}" systemd-run --unit=algo-history-manual-20261220 --wait --collect --pipe \
+            --property=Type=exec --property=RuntimeMaxSec=50min \
+            --property=CPUQuota=35% --property=MemoryMax=768M \
+            --property=Nice=19 --property=IOSchedulingClass=idle \
+            --property=ProtectSystem=strict --property=ProtectHome=yes \
+            --property=NoNewPrivileges=yes --property=PrivateTmp=yes \
+            --property=UMask=0077 --property="ReadWritePaths=$state" \
+            --property="WorkingDirectory=$release/backend" \
+            --setenv="RCLONE_CONFIG=$state/rclone.conf" --setenv=PYTHONDONTWRITEBYTECODE=1 \
+            --setenv="PATH=$release/venv/bin:/usr/local/bin:/usr/bin:/bin" \
+            "$release/venv/bin/python" -E -s -u -c "$code"
+          REMOTE
+          
