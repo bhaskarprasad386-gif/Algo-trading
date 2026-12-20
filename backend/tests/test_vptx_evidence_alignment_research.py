@@ -300,3 +300,72 @@ def test_structure_sequence_is_exposed_from_verified_1m_and_5m_geometry():
         assert seq["post_anchor_closed_bars"]==0
         assert seq["first_held_retest_bar_start_ns"] is None
         assert p["structure_pressure_relation_by_horizon"]=={}
+
+
+def test_distinct_retest_episodes_and_causal_seal_timing():
+    from app.scanner.vptx_pattern_structure_research import _structure_sequence
+    from app.scanner.vptx_evidence_alignment_research import _timing_context
+    values=[(101,98,100),(110,100,106),(105,99,101),(102,95,97),
+            (98,90,94),(112,96,111),(114,109,113),(115,109,114),
+            (117,112,116),(116,109,114)]
+    bars=[(START+i*MINUTE,h,l,c) for i,(h,l,c) in enumerate(values)]
+    seq=_structure_sequence(bars,4,1,[(1,"HIGH",110)],2)
+    assert seq["retest_episode_count"]==2
+    first,second=seq["retest_episodes"]
+    assert first["first_touch_bar_start_ns"]==START+6*MINUTE
+    assert first["last_touch_bar_start_ns"]==START+7*MINUTE
+    assert second["first_touch_bar_start_ns"]==START+9*MINUTE
+    rows=[{"start_timestamp_ns":t,"available_at_ns":t+MINUTE+SECOND} for t,*_ in bars]
+    result=_timing_context(rows,4,{"structure_sequence":seq},MINUTE,rows[-1]["available_at_ns"],"V_REVERSAL")
+    assert result["structure_milestones"]["retest_episode_2"]["elapsed_from_anchor_seal_ns"]==5*MINUTE
+    assert result["structure_milestones"]["retest_episode_2"]["available_at_ns"]==START+10*MINUTE+SECOND
+    assert not result["historical_first_detection_verified"] and not result["live_alert_latency_verified"]
+
+
+def test_exact_pivot_second_retest_is_available_without_relabelling_first():
+    from app.scanner.vptx_closed_bar_retest_research import analyze_closed_bar_retest
+    prices=[105,103,95,101,103,97,97,104,97]
+    rows=[dict(start_timestamp_ns=START+i*MINUTE,closed=True,underlying="NIFTY",
+               session_date="2026-12-18",open=p,high=p+1,low=p-1,close=p) for i,p in enumerate(prices)]
+    # On bars 5, 6 and 8 touch the exact low 94 but close above it.
+    for i in (5,6,8):rows[i]["low"]=94
+    r=analyze_closed_bar_retest(rows,timeframe="1m",pivot_radius=2)
+    record=r["by_reference"]["low"][2]
+    assert record["first_retest"]["retest_index"]==5
+    assert record["latest_retest"]["retest_index"]==8
+    assert record["latest_retest"]["retest_on_latest_closed_bar"]
+    assert record["episode_count"]==2
+    assert record["episodes"][0]["last_touch_index"]==6
+
+
+def test_pre_anchor_trend_excludes_late_seal_and_post_anchor_moves():
+    from app.scanner.vptx_evidence_alignment_research import _prior_trend_context
+    rows=[]
+    for i in range(35):
+        p=100+i if i<30 else 130-5*(i-29)
+        rows.append(dict(start_timestamp_ns=START+i*MINUTE,available_at_ns=START+(i+1)*MINUTE,
+                         closed=True,underlying="NIFTY",session_date="2026-12-18",
+                         open=p,high=p+1,low=p-1,close=p))
+    a=_prior_trend_context(rows,30,"1m","bearish",{})
+    assert a[30]["relation"]=="AGAINST_PRIOR_TREND"
+    assert a==_prior_trend_context(rows[:31],30,"1m","bearish",{})
+    rows[29]["available_at_ns"]+=SECOND
+    assert _prior_trend_context(rows,30,"1m","bearish",{})[30]["relation"]=="UNKNOWN"
+
+
+def test_compression_prior_price_break_followup_is_not_latest_indicator_event():
+    from app.scanner.vptx_pattern_structure_research import describe_pattern_structure
+    prices=[100,100,100,100,100,100,104,105,105,105,105,105,105,105,105]
+    rows=[dict(start_timestamp_ns=START+i*MINUTE,available_at_ns=START+(i+1)*MINUTE,
+               closed=True,underlying="NIFTY",session_date="2026-12-18",
+               open=p,high=p+1,low=p-1,close=p) for i,p in enumerate(prices)]
+    structure=describe_pattern_structure(rows,timeframe="1m",horizons=(15,))
+    out=describe_aligned_evidence(rows,timeframe="1m",indicators={"bb_squeeze_then_expansion":True},
+          structure=structure,regime={},retests={},swings={},transfer={})
+    p=out["windows"][15]["bullish"]["COMPRESSION_REVERSAL"]["confirmation_profile"]
+    earlier=p["prior_price_breakout_followup"]
+    assert earlier["anchor_bar_start_ns"]==START+6*MINUTE
+    assert earlier["post_anchor_closed_bars"]==8
+    assert not p["prior_breakout_shares_current_indicator_confirmation"]
+    assert p["timing_context"]["prior_price_breakout_milestones"]["first_reclaim_bar_start_ns"]["elapsed_from_anchor_seal_ns"]==0
+    assert p["bb_squeeze_then_expansion"]=="OBSERVED"
