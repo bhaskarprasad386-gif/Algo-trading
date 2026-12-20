@@ -39,3 +39,32 @@ def test_mismatched_reads(tmp_path, monkeypatch):
     monkeypatch.setattr(benchmark, "fetch", lambda *a, **kw: [("day", [{"ltp": next(source)}])])
     with pytest.raises(ValueError):
         benchmark.benchmark(tmp_path, guard=lambda: True)
+
+
+def test_interrupted_range_restarts_only_missing_block(tmp_path, monkeypatch):
+    import hashlib
+    from app.historical_data import data_gateway as gw
+    from app.backtesting import drive_parquet as drive
+    from app.backtesting.drive_stream_verify import VerificationError
+
+    blocks = [b"a"*drive.BLOCK, b"b"*11]
+    r = dict(remote="test", blocks=[hashlib.sha256(v).hexdigest() for v in blocks],
+             bytes=sum(map(len, blocks)))
+    calls = []
+
+    def transfer(cmd, guard, deadline, consume):
+        i = int(cmd[cmd.index("--offset")+1]) // drive.BLOCK
+        calls.append(i)
+        if len(calls) == 2:
+            consume(blocks[i][:2])
+            raise VerificationError("simulated disconnect")
+        consume(blocks[i])
+
+    monkeypatch.setattr(drive, "_transfer", transfer)
+    monkeypatch.setattr(gw.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+    with gw.CachedRanges(r, lambda: True, gw.BlockCache(tmp_path)) as stream:
+        with pytest.raises(VerificationError):
+            stream.read()
+    with gw.CachedRanges(r, lambda: True, gw.BlockCache(tmp_path)) as stream:
+        assert stream.read() == b"".join(blocks)
+    assert calls == [0,1,1]
