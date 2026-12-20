@@ -46,6 +46,8 @@ def _structure_sequence(w, anchor, side, pivots, radius, *, compression_bars=Non
         return {**base,"sequence_state":"REFERENCE_ALREADY_CROSSED_AT_ANCHOR",
                 "intrabar_order_verified":False}
     crossed=lost=retest=adverse_close=adverse_wick=None
+    episodes=[]
+    touch_active=False
     for j in range(scan_start,len(w)):
         b=w[j]
         if close(b)<adverse and adverse_close is None:adverse_close=j
@@ -54,7 +56,21 @@ def _structure_sequence(w, anchor, side, pivots, radius, *, compression_bars=Non
             if close(b)>reference:crossed=j
         elif j>crossed:
             if close(b)<=reference and lost is None:lost=j
-            if low(b)<=reference<close(b) and lost is None and retest is None:retest=j
+            # A continuous cluster of touching candles is one retest, not
+            # multiple confirmations. A wholly clear candle separates episodes.
+            touches=low(b)<=reference<=high(b)
+            if touches:
+                if not touch_active:
+                    episodes.append({"first_touch_bar_start_ns":w[j][0],
+                                     "last_touch_bar_start_ns":w[j][0],
+                                     "first_held_close_bar_start_ns":None,
+                                     "first_lost_close_bar_start_ns":None})
+                episode=episodes[-1]
+                episode["last_touch_bar_start_ns"]=w[j][0]
+                key="first_held_close_bar_start_ns" if close(b)>reference else "first_lost_close_bar_start_ns"
+                if episode[key] is None:episode[key]=w[j][0]
+                if close(b)>reference and lost is None and retest is None:retest=j
+            touch_active=touches
     if adverse_close is not None:
         state="ADVERSE_BOUNDARY_CLOSED_THROUGH"
     elif lost is not None:
@@ -75,6 +91,8 @@ def _structure_sequence(w, anchor, side, pivots, radius, *, compression_bars=Non
             "first_adverse_close_bar_start_ns":timestamp(adverse_close),
             "first_adverse_wick_bar_start_ns":timestamp(adverse_wick),
             "current_close_beyond_reference":close(w[-1])>reference,
+            "retest_episodes":episodes,
+            "retest_episode_count":len(episodes),
             "intrabar_order_verified":False}
 
 
@@ -138,12 +156,21 @@ def describe_pattern_structure(rows, *, timeframe, horizons=(5, 15, 30, 45, 60),
                 older_ranges = ranges[-count:-compression_bars-1]
                 ref = median(older_ranges)
                 band = prior_high-prior_low
+                # Separate earlier price breakout from the latest-bar setup.
+                # Do not join today's latest BB/RSI evidence to that older event.
+                prior_break=None
+                for j in range(count-2,compression_bars-1,-1):
+                    if closes[j]>max(highs[j-compression_bars:j]):
+                        prior_break=_structure_sequence(w,j,side,confirmed,pivot_radius,
+                                                        compression_bars=compression_bars)
+                        break
                 compression = {"status":"OBSERVED","compression_bars":compression_bars,"pre_expansion_range_points":band,
                                "range_per_bar_vs_prior_median":band/compression_bars/ref if ref>0 else None,
                                "latest_range_vs_prior_median":ranges[-1]/ref if ref>0 else None,
                                "close_outside_range":closes[-1]>prior_high,
                                "failed_breakout":highs[-1]>prior_high and closes[-1]<=prior_high,
-                               "structure_sequence":_structure_sequence(w,count-1,side,confirmed,pivot_radius,compression_bars=compression_bars)}
+                               "structure_sequence":_structure_sequence(w,count-1,side,confirmed,pivot_radius,compression_bars=compression_bars),
+                               "prior_price_breakout_followup":prior_break}
             kind = "LOW" if side==1 else "HIGH"
             pivots = [(i,p) for i,k,p in confirmed if k==kind]
             swing = {"status":"TWO_CONFIRMED_EXTREMES_REQUIRED"}
