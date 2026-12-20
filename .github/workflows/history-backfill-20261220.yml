@@ -85,37 +85,25 @@ jobs:
               plan=plan_drive_verification(state,sessions=days)
               expected={'2026-12-16':1852312,'2026-12-17':1880471,'2026-12-18':892320}
               assert all(plan[d]['declared_records']==expected[d] for d in days)
-              # Import only the specific marker already verified by the independent conversion.
-              d=days[-1]
-              sha='4e93b8355b80350a7f6d1869c77eddfe3d408b559ac339bba90c7d91bc00397e'
-              mh='664ffe879585a87887853c23c09127a0f572340339cdef187fe0511099497ce8'
-              assert plan[d]['manifest_sha256']==mh
-              remote=f'gdrive:AlgoTrading-Historical/journal-parquet-v1/{d}/{mh}/{sha}.parquet'
-              deadline=time.monotonic()+600
-              payload=bytearray()
-              def small(b):
-                  if len(payload)+len(b)>4096:raise ValueError('marker over limit')
-                  payload.extend(b)
-              _transfer(['rclone','cat',remote.removesuffix('.parquet')+'.manifest.json','--count','4097','--retries','1'],guard,deadline,small)
-              assert hashlib.sha256(payload).hexdigest()=='4deb7d3a6d93837ec98d52540acff40124e139c443f52891110f343ee6e5b0ba'
-              r=json.loads(payload)
-              assert _remote(r)==remote and r['remote']==remote and r['sha256']==sha and r['manifest_sha256']==mh and r['records']==892320 and r['bytes']==103190412 and r['readback_verified'] is True and r['block_size']==BLOCK
-              whole=hashlib.sha256();buf=bytearray();blocks=[];n=0
-              def readback(b):
-                  global n
-                  n+=len(b)
-                  assert n<=r['bytes']
-                  whole.update(b);buf.extend(b)
-                  while len(buf)>=BLOCK:
-                      blocks.append(hashlib.sha256(buf[:BLOCK]).hexdigest())
-                      del buf[:BLOCK]
-              _transfer(['rclone','cat',remote,'--retries','1'],guard,deadline,readback)
-              if buf:blocks.append(hashlib.sha256(buf).hexdigest())
-              assert n==r['bytes'] and whole.hexdigest()==sha and blocks==r['blocks']
-              with publication_lock(state):
-                  _commit_receipt(state,r,guard)
-                  _receipt(state,d,sha)
-              print('LOCAL_RECEIPT_VERIFIED',d,r['records'],r['bytes'],flush=True)
+              # Prior run independently verified and installed the December 18 receipt.
+              r=_receipt(state,days[-1],'4e93b8355b80350a7f6d1869c77eddfe3d408b559ac339bba90c7d91bc00397e')
+              print('EXISTING_RECEIPT_OK',days[-1],r['records'],r['bytes'],flush=True)
+              # Initial estimate is calibrated from the verified 18 Dec level-3 output:
+              # 130536992 / 892320 = 146.29 bytes/row. Budget 192 bytes/row,
+              # rounded up. The installed per-chunk and per-batch 5 GiB reserve checks
+              # remain unchanged; actual compression may vary and may safely abort.
+              import app.backtesting.journal_audit as audit
+              original_plan=audit.scratch_plan
+              budgets={plan[d]['declared_bytes']:((expected[d]*192+1048575)//1048576)*1048576 for d in days[:2]}
+              def calibrated_plan(total, free, *, export):
+                  p=original_plan(total,free,export=export)
+                  if export and total in budgets:
+                      p['output_estimate_bytes']=min(p['output_estimate_bytes'],budgets[total])
+                      p['required_bytes']=total+p['reserve_bytes']+p['write_headroom_bytes']+p['output_estimate_bytes']
+                      p['shortfall_bytes']=max(0,p['required_bytes']-free)
+                      print('CALIBRATED_PREFLIGHT',json.dumps(p),flush=True)
+                  return p
+              audit.scratch_plan=calibrated_plan
               failures=[]
               for day in days[:2]:
                   _idle(guard)
@@ -131,7 +119,7 @@ jobs:
           )
           elevate=()
           if [[ $EUID != 0 ]]; then elevate=(sudo -n); fi
-          "${elevate[@]}" systemd-run --unit=algo-history-manual-20261220 --wait --collect --pipe \
+          "${elevate[@]}" systemd-run --unit=algo-history-calibrated-20261220 --wait --collect --pipe \
             --property=Type=exec --property=RuntimeMaxSec=50min \
             --property=CPUQuota=35% --property=MemoryMax=768M \
             --property=Nice=19 --property=IOSchedulingClass=idle \
