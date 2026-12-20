@@ -103,3 +103,28 @@ def analyze_previous_swing(ticks, *, kind="HIGH", pivot_radius=3,
             "efficiency_ratio": round(b / a, 6),
             "efficiency_deteriorated": b < a,
             "interpretation": "RESEARCH_ONLY_NO_REVERSAL_INFERENCE"}
+
+
+def analyze_swing_pair(ticks, *, pivot_radius=3, max_observations=1200,
+                       min_coverage=0.6):
+    """One bounded causal snapshot for both swing directions.
+
+    Research-only; never emits trading signals. Both analyses see the same
+    immutable source frontier, avoiding accidental HIGH/LOW time skew.
+    """
+    if not isinstance(max_observations, int) or max_observations < 2*pivot_radius+5:
+        raise ValueError("max_observations too small")
+    snapshot = tuple(deque(ticks, maxlen=max_observations))
+    high = analyze_previous_swing(snapshot, kind="HIGH",
+                                  pivot_radius=pivot_radius,
+                                  max_observations=max_observations,
+                                  min_coverage=min_coverage)
+    low = analyze_previous_swing(snapshot, kind="LOW",
+                                 pivot_radius=pivot_radius,
+                                 max_observations=max_observations,
+                                 min_coverage=min_coverage)
+    return {"status": "OBSERVED" if high["status"] == low["status"] == "OBSERVED"
+            else "PARTIAL_OR_INSUFFICIENT",
+            "observation_count": len(snapshot),
+            "high": high, "low": low,
+            "actionable": False, "source": "CAUSAL_READ_ONLY_RESEARCH"}
