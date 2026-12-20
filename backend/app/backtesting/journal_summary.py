@@ -10,6 +10,10 @@ from .drive_parquet import publication_lock
 def format_summary(report, readiness=None):
     day = report["target"]
     lines = [f"Historical journal • {day} IST", f"Calendar • {report['calendar']}"]
+    if report.get("recovered"):
+        lines.append(f"Missed dates added to queue • {len(report['recovered'])}")
+    if report.get("calendar_days_remaining"):
+        lines.append(f"Calendar days left to scan • {report['calendar_days_remaining']}")
     if report["calendar"] in ("WEEKEND", "HOLIDAY"):
         lines.append("Closed day • no regular session expected")
     if day in report["completed"]:

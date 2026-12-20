@@ -47,6 +47,8 @@ def execute(args, guard):
         gaps = [d for d, r in report["completed"].items()
                 if (r.get("core_minutes") or {}).get("status") in ("GAPS", "ROSTER_REVIEW")]
         return report, dict(pending=len(report["pending"]), coverage_warnings=len(gaps),
+                            recovered=len(report["recovered"]),
+                            calendar_days_remaining=report["calendar_days_remaining"],
                             attempted=len(report["attempted"]), deferred=len(report["deferred"]),
                             review=len(report["review"]),
                             low_disk_sessions=len(report.get("storage", {})),
@@ -140,6 +142,7 @@ def main():
                                              "coverage_warnings","review")):
                 code = 2
             elif (summary.get("PENDING") or summary.get("deferred")
+                  or summary.get("calendar_days_remaining")
                   or summary.get("error") == "DOWNLOAD_LIMIT_EXCEEDED"):
                 code = 75
     except RefreshDeferred:

@@ -19,19 +19,52 @@ from .journal_summary import deliver_summary, format_summary
 from .systemd_backup_guard import SystemdBackupIdleGuard
 
 
-def _checkpoint(folder, days):
+def _atomic_json(folder, name, value):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         path = Path(tmp) / "pending"
         with path.open("x") as out:
-            json.dump(list(days), out)
+            json.dump(value, out)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(path, folder / "pending.json")
+        os.replace(path, folder / name)
         fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def _checkpoint(folder, days):
+    _atomic_json(folder, "pending.json", list(days))
+
+
+def _queue_elapsed(jobs, pending, target):
+    """Advance only after the queue is durable. Repeating a scan is idempotent."""
+    marker = jobs / "queued-through.json"
+    through = target
+    if marker.exists():
+        raw = json.loads(marker.read_bytes())
+        if not isinstance(raw, str):
+            raise ValueError("invalid publication cursor")
+        through = date.fromisoformat(raw)
+        if through.isoformat() != raw or through > target:
+            raise ValueError("invalid or future publication cursor")
+    gap = (target - through).days
+    recovered = []
+    # Bound calendar scanning independently of the publication attempt limit.
+    for offset in range(1, min(gap, 367)):
+        day = through + timedelta(days=offset)
+        key = day.isoformat()
+        if key not in pending and schedule_hint(day) not in ("WEEKEND", "HOLIDAY"):
+            pending[key] = None
+            recovered.append(key)
+    if schedule_hint(target) not in ("WEEKEND", "HOLIDAY"):
+        pending.setdefault(target.isoformat())
+    _checkpoint(jobs, pending)
+    last = through + timedelta(days=min(gap, 366))
+    _atomic_json(jobs, marker.name, last.isoformat())
+    return dict(recovered=recovered, queued_through=last.isoformat(),
+                calendar_days_remaining=(target-last).days)
 
 
 def queue_backfill(state_dir, *, start, end, today=None):
@@ -61,6 +94,8 @@ def queue_backfill(state_dir, *, start, end, today=None):
 
 def _load_pending(jobs, today):
     checkpoint = jobs / "pending.json"
+    if not checkpoint.exists() and (jobs / "queued-through.json").exists():
+        raise ValueError("publication queue missing behind existing cursor")
     saved = json.loads(checkpoint.read_bytes()) if checkpoint.exists() else []
     if not isinstance(saved, list) or any(date.fromisoformat(d).isoformat() != d
                                          or date.fromisoformat(d) >= today for d in saved):
@@ -81,9 +116,7 @@ def run_daily(state_dir, *, guard, today=None, max_sessions=10):
                   review={}, replay_qualified=False)
     with publication_lock(jobs):
         pending = _load_pending(jobs, today)
-        if report["calendar"] not in ("WEEKEND", "HOLIDAY"):
-            pending.setdefault(day.isoformat())
-        _checkpoint(jobs, pending)
+        report.update(_queue_elapsed(jobs, pending, day))
         ready = []
         for session in pending:
             kind = schedule_hint(date.fromisoformat(session))
@@ -189,7 +222,7 @@ def main():
         return 3
     if result["review"]:
         return 2
-    return 75 if result["deferred"] else 0
+    return 75 if result["deferred"] or result["calendar_days_remaining"] else 0
 
 
 if __name__ == "__main__":
