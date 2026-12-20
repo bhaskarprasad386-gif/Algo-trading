@@ -11,12 +11,14 @@ on:
       - 'backend/app/scanner/vptx_historical_field_adapter.py'
       - 'backend/app/scanner/vptx_early_entry.py'
       - 'backend/app/scanner/vptx_rsi_bb_research.py'
+      - 'backend/app/scanner/vptx_rsi_timeframe_comparison.py'
       - 'backend/tests/test_vptx_swing_pressure_research.py'
       - 'backend/tests/test_vptx_futures_context_research.py'
       - 'backend/tests/test_vptx_swing_futures_alignment.py'
       - 'backend/tests/test_vptx_historical_field_adapter.py'
       - 'backend/tests/test_vptx_swing_shadow_integration.py'
       - 'backend/tests/test_vptx_rsi_bb_research.py'
+      - 'backend/tests/test_vptx_rsi_timeframe_comparison.py'
       - '.github/workflows/vptx-swing-pressure-research.yml'
   pull_request:
     paths:
@@ -26,12 +28,14 @@ on:
       - 'backend/app/scanner/vptx_historical_field_adapter.py'
       - 'backend/app/scanner/vptx_early_entry.py'
       - 'backend/app/scanner/vptx_rsi_bb_research.py'
+      - 'backend/app/scanner/vptx_rsi_timeframe_comparison.py'
       - 'backend/tests/test_vptx_swing_pressure_research.py'
       - 'backend/tests/test_vptx_futures_context_research.py'
       - 'backend/tests/test_vptx_swing_futures_alignment.py'
       - 'backend/tests/test_vptx_historical_field_adapter.py'
       - 'backend/tests/test_vptx_swing_shadow_integration.py'
       - 'backend/tests/test_vptx_rsi_bb_research.py'
+      - 'backend/tests/test_vptx_rsi_timeframe_comparison.py'
       - '.github/workflows/vptx-swing-pressure-research.yml'
   workflow_dispatch:
 
@@ -53,4 +57,4 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install 'pytest>=8,<10'
       - name: Execute isolated causal contracts
-        run: python -m pytest --noconftest -q tests/test_vptx_swing_pressure_research.py tests/test_vptx_futures_context_research.py tests/test_vptx_swing_futures_alignment.py tests/test_vptx_historical_field_adapter.py tests/test_vptx_swing_shadow_integration.py tests/test_vptx_rsi_bb_research.py
+        run: python -m pytest --noconftest -q tests/test_vptx_swing_pressure_research.py tests/test_vptx_futures_context_research.py tests/test_vptx_swing_futures_alignment.py tests/test_vptx_historical_field_adapter.py tests/test_vptx_swing_shadow_integration.py tests/test_vptx_rsi_bb_research.py tests/test_vptx_rsi_timeframe_comparison.py
