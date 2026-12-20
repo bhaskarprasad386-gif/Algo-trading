@@ -7,6 +7,7 @@ aggressor-side execution. The last tick is the observation frontier.
 from __future__ import annotations
 
 from math import isfinite
+from collections import deque
 
 
 def _valid(row):
@@ -66,7 +67,8 @@ def analyze_previous_swing(ticks, *, kind="HIGH", pivot_radius=3,
         raise ValueError("max_observations too small")
     if not 0 <= min_coverage <= 1:
         raise ValueError("min_coverage must be within [0, 1]")
-    rows = list(ticks)[-max_observations:]
+    # Bound memory even when the caller supplies a large replay iterator.
+    rows = list(deque(ticks, maxlen=max_observations))
     base = {"status": "INSUFFICIENT_DATA", "kind": kind, "observations": len(rows),
             "flow_provenance": "CLASSIFIED_VOLUME_PROXY_NOT_EXECUTED_AGGRESSOR_FLOW",
             "actionable": False}
@@ -84,6 +86,11 @@ def analyze_previous_swing(ticks, *, kind="HIGH", pivot_radius=3,
     if len(legs) < 2:
         return {**base, "reason": "TWO_CONFIRMED_SWING_LEGS_REQUIRED"}
     previous, current = legs[-2:]
+    # Distinct swing legs must not share volume observations; overlapping
+    # intervals would double-count effort and corrupt the comparison.
+    if current["start_index"] <= previous["end_index"]:
+        return {**base, "reason": "OVERLAPPING_SWING_LEGS",
+                "previous": previous, "current": current}
     if min(previous["classified_coverage"], current["classified_coverage"]) < min_coverage:
         return {**base, "reason": "INSUFFICIENT_CLASSIFIED_FLOW",
                 "previous": previous, "current": current}
