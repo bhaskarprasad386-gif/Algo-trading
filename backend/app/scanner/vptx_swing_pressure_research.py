@@ -112,6 +112,8 @@ def analyze_swing_pair(ticks, *, pivot_radius=3, max_observations=1200,
     Research-only; never emits trading signals. Both analyses see the same
     immutable source frontier, avoiding accidental HIGH/LOW time skew.
     """
+    if not isinstance(pivot_radius, int) or pivot_radius < 2:
+        raise ValueError("pivot_radius must be >= 2")
     if not isinstance(max_observations, int) or max_observations < 2*pivot_radius+5:
         raise ValueError("max_observations too small")
     snapshot = tuple(deque(ticks, maxlen=max_observations))
