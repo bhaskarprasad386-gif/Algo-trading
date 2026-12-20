@@ -31,3 +31,21 @@ def test_future_tail_does_not_rewrite_prior_frontier():
     assert original["current"]["end_index"] < len(prices) - 3
     assert original["actionable"] is False
     assert analyze_previous_swing(_rows(prices[:16]))["status"] == "INSUFFICIENT_DATA"
+
+
+def test_streaming_input_is_supported_and_bounded():
+    prices = [10, 11, 12, 13, 12, 11, 10, 9, 10, 11, 12, 13, 14,
+              13, 12, 11, 10, 9, 10, 11, 12, 13, 14, 15, 14, 13, 12, 11]
+    expected = analyze_previous_swing(_rows(prices))
+    streamed = analyze_previous_swing(iter(_rows(prices)), max_observations=100)
+    assert streamed == expected
+
+
+def test_invalid_volume_and_bad_configuration_fail_closed():
+    assert analyze_previous_swing([{"price": 10, "buy_volume": -1,
+                                    "sell_volume": 3}] * 20)["status"] == "INSUFFICIENT_DATA"
+    import pytest
+    with pytest.raises(ValueError):
+        analyze_previous_swing([], pivot_radius=1)
+    with pytest.raises(ValueError):
+        analyze_previous_swing([], min_coverage=1.2)
