@@ -114,7 +114,7 @@ def test_projection_preserves_raw_units_and_nulls():
 
 
 def test_fetch_mapping_and_source_provenance(tmp_path, monkeypatch):
-    import pyarrow as pa
+    pa = pytest.importorskip("pyarrow", reason="Parquet integration requires requirements-parquet.txt")
     row = {"timestamp_ns": 1,"instrument":"token","payload_json":json.dumps(
         {"underlying":"NIFTY","instrument_type":"option","ltp":10,
          "payload":{"total_buy_quantity":0,"total_sell_quantity":11}})}
