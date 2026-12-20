@@ -10,7 +10,7 @@ import time
 
 from .drive_catalog_refresh import RefreshDeferred, _idle, refresh_drive_catalog
 from .drive_parquet import publication_lock
-from .drive_stream_verify import VerificationError, verify_drive_sessions
+from .drive_stream_verify import SnapshotTie, VerificationError, resolve_journal_tie, verify_drive_sessions
 from .journal_audit import IST
 from .journal_schedule import schedule_hint
 from .durable_archive_catalog import CatalogStoreError
@@ -66,8 +66,13 @@ def run_daily(state_dir, *, guard, today=None):
         for session in ready:
             _idle(guard)
             try:
-                item = verify_drive_sessions(state, sessions=[session], guard=guard,
-                                             publish_parquet=True)[session]
+                try:
+                    item = verify_drive_sessions(state, sessions=[session], guard=guard,
+                                                 publish_parquet=True)[session]
+                except SnapshotTie:
+                    resolve_journal_tie(state, session=session, guard=guard)
+                    item = verify_drive_sessions(state, sessions=[session], guard=guard,
+                                                 publish_parquet=True)[session]
             except (VerificationError, ValueError) as exc:
                 report["review"][session] = str(exc)
                 continue

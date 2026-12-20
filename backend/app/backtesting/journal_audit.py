@@ -11,6 +11,7 @@ import time
 
 from .drive_catalog_refresh import _idle
 from .journal_schedule import schedule_hint
+from .journal_rows import COLUMNS, RowDigest, ordered_rows
 
 IST = timezone(timedelta(hours=5, minutes=30))
 RESERVE = 5 * 1024**3
@@ -44,9 +45,17 @@ def _inspect(path, snapshot, guard, deadline):
             raise ValueError("journal table missing")
         count = prior = same = unknown = later = 0
         unique = set()
-        for instrument, raw in db.execute(
-                "SELECT instrument,payload_json FROM data_catalog "
-                "WHERE source='shared-index-runner' AND timeframe='tick'"):
+        columns = {row[1] for row in db.execute("PRAGMA table_info(data_catalog)")}
+        fingerprint = RowDigest() if set(COLUMNS) <= columns else None
+        cursor = ordered_rows(db) if fingerprint else db.execute(
+            "SELECT instrument,payload_json FROM data_catalog "
+            "WHERE source='shared-index-runner' AND timeframe='tick'")
+        for row in cursor:
+            if fingerprint:
+                fingerprint.add(row)
+                instrument, raw = row[1], row[5]
+            else:
+                instrument, raw = row
             count += 1
             if count % 512 == 1 and progress():
                 raise TimeoutError("journal inspection timeout")
@@ -82,7 +91,8 @@ def _inspect(path, snapshot, guard, deadline):
         status = "NO_SAME_DAY_TRADE_EVIDENCE"
     else:
         status = "COVERAGE_REVIEW"
-    return dict(session=snapshot.session, schedule=schedule, audit_status=status,
+    return dict(journal_rows_sha256=fingerprint.finish(count) if fingerprint else None,
+                session=snapshot.session, schedule=schedule, audit_status=status,
                 repeated_payload_rows=None if unique is None else count - len(unique),
                 payload_set_sha256=(None if unique is None else
                                     hashlib.sha256(b"".join(sorted(unique))).hexdigest()),

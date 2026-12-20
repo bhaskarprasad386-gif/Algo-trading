@@ -12,8 +12,8 @@ from .drive_catalog_refresh import _idle
 from .journal_audit import IST, RESERVE
 from .journal_schedule import schedule_hint
 
-COLUMNS = ("source", "instrument", "timeframe", "timestamp_ns", "sequence",
-           "payload_json", "payload_hash", "ingested_at_ns")
+from .journal_rows import COLUMNS, RowDigest, ordered_rows
+
 BATCH = 1024
 
 
@@ -71,17 +71,12 @@ def export_detached(db_path, snapshot, details, manifest_hash, guard, deadline, 
 
     space()
     rows = 0
-    sql = ("SELECT " + ",".join(COLUMNS) + " FROM data_catalog "
-           "WHERE source='shared-index-runner' AND timeframe='tick' "
-           "ORDER BY timestamp_ns,instrument,sequence")
     with closing(sqlite3.connect(db_path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA cache_size=-8192")
-        if any("TEMP B-TREE" in row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + sql)):
-            raise ValueError("timestamp index required to avoid unbounded SQLite sort")
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4 * 1024**2)
-        cursor = db.execute(sql)
+        cursor = ordered_rows(db)
         with pq.ParquetWriter(temp, schema, compression="zstd", compression_level=3,
                               use_dictionary=["instrument", "source", "timeframe"],
                               write_page_checksum=True) as writer:
@@ -107,18 +102,20 @@ def export_detached(db_path, snapshot, details, manifest_hash, guard, deadline, 
         parquet = pq.ParquetFile(stream, page_checksum_verification=True)
         if rows != snapshot.records or not parquet.schema_arrow.equals(schema, check_metadata=True):
             raise ValueError("Parquet schema or source count mismatch")
-        readback = 0
+        readback = RowDigest()
         for chunk in parquet.iter_batches(batch_size=BATCH, use_threads=False):
             check()
-            readback += chunk.num_rows
-        if readback != rows:
-            raise ValueError("incomplete Parquet readback")
+            for row in zip(*(col.to_pylist() for col in chunk.columns)):
+                readback.add(row)
+        if readback.finish(rows) != details["journal_rows_sha256"]:
+            raise ValueError("Parquet row digest mismatch")
         stream.seek(0)
         digest = _digest(stream, check)
         os.fsync(stream.fileno())
     check()
     os.replace(temp, target)
-    return dict(path=str(target.resolve()), sha256=digest, records=rows,
+    return dict(journal_rows_sha256=details["journal_rows_sha256"],
+                path=str(target.resolve()), sha256=digest, records=rows,
                 session=snapshot.session, manifest_sha256=manifest_hash,
                 bytes=target.stat().st_size, replay_qualified=False)
 

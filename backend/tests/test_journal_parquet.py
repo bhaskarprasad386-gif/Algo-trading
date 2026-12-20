@@ -61,6 +61,9 @@ class ExportTest(unittest.TestCase):
             write(data)
             return len(data)
 
+        from app.backtesting import drive_stream_verify as verifier
+        self.real_plan = verifier.plan_drive_verification
+        self.real_component = verifier._verify_component
         for name, value in (("plan_drive_verification", lambda *a, **kw: {self.day:row}),
                             ("rclone_manifest_reader", lambda **kw: lambda remote:manifest),
                             ("_verify_component", verify)):
@@ -90,7 +93,7 @@ class ExportTest(unittest.TestCase):
         self.assertEqual([x for b in result for x in b.column(0).to_pylist()], [1023, 1025, 1027])
         self.assertEqual(result[0].schema.names, ["sequence"])
         self.assertEqual(self.export()["sha256"], receipt["sha256"])
-        self.assertEqual(len(list(self.state.iterdir())), 1)
+        self.assertEqual(len(list(self.state.glob("*.parquet"))), 1)
         with Path(receipt["path"]).open("ab") as stream:
             stream.write(b"broken")
         with self.assertRaisesRegex(ValueError, "digest"):
@@ -125,7 +128,7 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(len(list(remote.rglob("*.parquet"))), 1)
             self.assertFalse(list(self.state.rglob("*.parquet")))
             self.assertFalse(list(self.state.glob("journal-audit-*")))
-            self.assertEqual(len(list(self.state.rglob("*.json"))), 1)
+            self.assertEqual(len(list(self.state.glob("parquet-receipts-v1/*/*.json"))), 1)
             args = dict(**kwargs, start_ns=self.start+1022, end_ns=self.start+1028,
                         instruments=["B"], columns=["sequence"])
             batches = list(read_drive_batches(self.state, **args))
@@ -141,3 +144,37 @@ class ExportTest(unittest.TestCase):
                 list(read_drive_batches(self.state, **args))
             with self.assertRaises(VerificationError):
                 verify_drive_sessions(self.state, publish_parquet=True, **kwargs)
+
+    @unittest.skipUnless(shutil.which("rclone") and shutil.which("gzip"), "local rclone and gzip")
+    def test_v1_real_gzip_to_parquet(self):
+        import gzip
+        from app.backtesting import drive_stream_verify as verify
+        from app.backtesting.drive_catalog_refresh import refresh_drive_catalog
+        from app.backtesting.physical_manifest_inspector import rclone_manifest_reader
+
+        db = next(self.root.glob("*.sqlite3"))
+        data = db.read_bytes()
+        base = self.root / "v1-alias"
+        root = base / "AlgoTrading-Historical"
+        (root / "physical-snapshots-v2").mkdir(parents=True)
+        folder = root / "physical-snapshots-v1" / db.name / ("d" * 32)
+        folder.mkdir(parents=True)
+        archive = folder / (db.name + ".gz")
+        archive.write_bytes(gzip.compress(data))
+        component = dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                         remote="gdrive:" + archive.relative_to(base).as_posix())
+        manifest = dict(database=db.name, format="sqlite-physical-v1", records=2050,
+                        captured_at=self.day+"T19:00:00+05:30", source_quick_check="ok",
+                        files={db.name: component})
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        config = self.root / "v1.conf"
+        config.write_text(f"[gdrive]\ntype = alias\nremote = {base}\n")
+        with patch.dict(os.environ, {"PATH": os.environ["PATH"], "RCLONE_CONFIG":str(config)}, clear=True):
+            refresh_drive_catalog(self.state, guard=lambda: True)
+            with patch.object(verify, "plan_drive_verification", self.real_plan), \
+                    patch.object(verify, "_verify_component", self.real_component), \
+                    patch.object(verify, "rclone_manifest_reader", rclone_manifest_reader):
+                result = verify.verify_drive_sessions(self.state, sessions=[self.day],
+                                                      guard=lambda:True, export_parquet=True)[self.day]
+        self.assertEqual(result["journal_rows_sha256"], result["parquet"]["journal_rows_sha256"])
+        self.assertEqual(result["parquet"]["records"], 2050)

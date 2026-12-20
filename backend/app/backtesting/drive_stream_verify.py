@@ -11,6 +11,7 @@ import subprocess
 import time
 
 from .drive_catalog_refresh import _idle, _run, lookup_drive_sessions
+from .journal_rows import equivalent_choice, remember_rows, row_evidence
 from .physical_archive_adapter import parse_physical_snapshot
 from .physical_archive_inventory import parse_physical_inventory
 from .physical_manifest_inspector import rclone_manifest_reader
@@ -18,6 +19,10 @@ from .physical_manifest_inspector import rclone_manifest_reader
 
 class VerificationError(RuntimeError):
     pass
+
+
+class SnapshotTie(VerificationError):
+    """Multiple top-ranked sources need independent row verification."""
 
 
 def plan_drive_verification(state_dir, *, sessions, pins=None):
@@ -40,6 +45,12 @@ def plan_drive_verification(state_dir, *, sessions, pins=None):
             if largest <= 1:
                 raise VerificationError(f"{day} single-record snapshot requires pin")
             choices = [r for r in rows if r["declared_records"] == largest]
+            if len(choices) > 1:
+                selected = equivalent_choice(state_dir, day, choices)
+                if selected:
+                    choices = [selected]
+                else:
+                    raise SnapshotTie(f"{day} specify a unique snapshot ID")
         if len(choices) != 1:
             raise VerificationError(f"{day} specify a unique snapshot ID")
         plan[day] = choices[0]
@@ -186,6 +197,8 @@ def _execute(state_dir, plan, guard, timeout_seconds, audit_sqlite, export_parqu
             details = audit_snapshot(state_dir, snapshot, guard, deadline, _verify_component,
                                      export_hash=row["manifest_sha256"] if export_parquet or publish_parquet else None,
                                      publish=publish_parquet)
+            _idle(guard)
+            remember_rows(state_dir, day, row, details)
             if publish_parquet:
                 details["publication"] = "PUBLISHED"
             count = row["declared_bytes"]
@@ -226,6 +239,36 @@ def compare_drive_snapshots(state_dir, *, session, first_id, second_id, guard,
     relation = "UNKNOWN"
     if a and b:
         relation = "SAME_SET" if a == b else "DIFFERENT_SET"
-    return dict(session=session, first=first, second=second,
+    left, right = first.get("journal_rows_sha256"), second.get("journal_rows_sha256")
+    row_relation = "UNKNOWN"
+    if left and right:
+        row_relation = ("IDENTICAL" if left == right and first["journal_rows"] == second["journal_rows"]
+                        else "DIFFERENT")
+    return dict(session=session, first=first, second=second, journal_row_relation=row_relation,
                 observation_delta=second["journal_rows"] - first["journal_rows"],
                 broker_payload_relation=relation, replay_qualified=False)
+
+
+def resolve_journal_tie(state_dir, *, session, guard, timeout_seconds=3600):
+    """Audit tied sources sequentially, preserving completed evidence across retries."""
+    _idle(guard)
+    rows = lookup_drive_sessions(state_dir, sessions=[session])["sessions"][session]
+    if not rows or any(r["metadata_status"] != "METADATA_VALID" for r in rows):
+        raise VerificationError("complete manifest metadata required")
+    top = max(r["declared_records"] for r in rows)
+    choices = [r for r in rows if r["declared_records"] == top]
+    if top <= 1 or len(choices) < 2:
+        raise VerificationError("no eligible tie")
+    for row in choices:
+        _idle(guard)
+        if row_evidence(state_dir, session, row) is None:
+            verify_drive_sessions(state_dir, sessions=[session], pins={session: row["snapshot_id"]},
+                                  guard=guard, audit_sqlite=True, timeout_seconds=timeout_seconds)
+    selected = equivalent_choice(state_dir, session, choices)
+    if selected is None:
+        raise VerificationError("journal rows differ or evidence incomplete")
+    _idle(guard)
+    current = plan_drive_verification(state_dir, sessions=[session])[session]
+    if current != selected:
+        raise VerificationError("catalog changed during tie resolution")
+    return selected

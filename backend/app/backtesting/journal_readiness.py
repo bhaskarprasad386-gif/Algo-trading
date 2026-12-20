@@ -8,6 +8,7 @@ from pathlib import Path
 from .drive_catalog_refresh import lookup_drive_sessions
 from .drive_parquet import _receipt
 from .drive_stream_verify import VerificationError
+from .journal_rows import equivalent_choice
 from .journal_schedule import schedule_hint
 
 
@@ -27,6 +28,10 @@ def _classify(state, day, kind, rows, pin):
     choices = [r for r in rows if r["declared_records"] == highest]
     if pin is not None:
         choices = [r for r in rows if r["snapshot_id"] == pin and r["declared_records"] > 1]
+    elif len(choices) > 1:
+        selected = equivalent_choice(state, day, choices)
+        if selected:
+            choices = [selected]
     if len(choices) != 1:
         return "SNAPSHOT_REVIEW"
     source = choices[0]
