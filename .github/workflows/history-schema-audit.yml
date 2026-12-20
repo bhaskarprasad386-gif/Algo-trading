@@ -1,0 +1,51 @@
+name: One-time historical raw schema audit
+on:
+  push:
+    branches: [codex/history-backfill-20261220]
+    paths: ['.github/workflows/history-schema-audit.yml']
+permissions:
+  contents: read
+concurrency:
+  group: historical-backfill-20261220
+  cancel-in-progress: false
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e21dd81027c7f1ee19300ff524854938acbec388
+          persist-credentials: false
+      - name: Read-only bounded VPS fetch benchmark
+        env:
+          VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          test -n "$VPS_KEY_B64"
+          test -n "$VPS_USER"
+          printf '%s' "$VPS_KEY_B64" | base64 -d > "$work/key"
+          chmod 600 "$work/key"
+          host=82.41.67.22
+          ssh-keyscan -T 8 -t ed25519 "$host" > "$work/candidate" 2>/dev/null
+          record=$(awk -v h="$host" 'NF && $1 !~ /^#/ {n++; if(NF!=3 || $1!=h || $2!="ssh-ed25519") bad=1; else k=$0} END{if(n==1&&!bad) print k; else exit 1}' "$work/candidate")
+          fingerprint=$(printf '%s\n' "$record" | ssh-keygen -lf /dev/stdin -E sha256 | awk '{print $2}')
+          test "$fingerprint" = 'SHA256:a5Q52Tge7+R/ljivVB4GAgkXN+9pJeSXUHUsPhGOvRw'
+          printf '%s\n' "$record" > "$work/known_hosts"
+          export HISTORY_SSH_KEY="$work/key" HISTORY_KNOWN_HOSTS="$work/known_hosts"
+          echo SSH_HOST_PIN_OK
+          unset VPS_KEY_B64
+          python3 -u - <<'RUNNER'
+          import os,shlex,subprocess
+          code="import os,sys,time,json,hashlib,shutil,tempfile,subprocess,resource\nfrom pathlib import Path\nfrom datetime import datetime,date,time as clock\nfrom zoneinfo import ZoneInfo\nfrom collections import Counter\nfrom app.backtesting.drive_parquet import _receipt,_transfer,BLOCK\nfrom app.backtesting.systemd_backup_guard import SystemdBackupIdleGuard\nfrom app.historical_data.data_gateway import fetch,BlockCache,DownloadLimitExceeded\nfrom app.backtesting.journal_rows import COLUMNS\nstate=Path('/var/lib/algo-journal-parquet')\nIST=ZoneInfo('Asia/Kolkata')\ndef emit(tag,**kw): print(tag,json.dumps(kw,sort_keys=True),flush=True)\ndef show(unit,fields):\n    p=subprocess.run(['systemctl','show',unit,'--property='+','.join(fields),'--all'],capture_output=True,text=True,timeout=5,check=True)\n    return dict(x.split('=',1) for x in p.stdout.splitlines() if '=' in x)\nunits=['algo-drive-snapshot.service','algo-drive-retry.service','algo-journal-parquet.service']\nif show('algo-drive-retire.service',['LoadState'])['LoadState']=='loaded':units.append('algo-drive-retire.service')\nidle=SystemdBackupIdleGuard(tuple(units))\nprobe=0; checks=0\ndef guard():\n    global probe,checks\n    now=datetime.now(IST)\n    if now.date()!=date(2026,12,20) or not clock(18,40)<=now.time()<clock(21,15):return False\n    if shutil.disk_usage(state).free<5*1024**3:return False\n    if time.monotonic()>=probe:\n        status=idle.inspect()\n        checks+=1\n        if not status.safe:\n            emit('GUARD_BLOCK',reason=status.reason)\n            return False\n        probe=time.monotonic()+0.5\n    return True\ndef service_snapshot():\n    names=['algo-trading.service','algo-vptx.service','algo-positioning.service','algo-analytics.service','algo-diagnostics.service','algo-drive-snapshot.service','algo-drive-retry.service','algo-drive-retire.service','algo-journal-parquet.service']\n    return {u:show(u,['LoadState','ActiveState','MainPID','NRestarts','ActiveEnterTimestampMonotonic']) for u in names}\ndef health():\n    import urllib.request\n    results={}\n    for p in ['/health','/health/live']:\n        t=time.monotonic()\n        try:\n            with urllib.request.urlopen('http://127.0.0.1:8000'+p,timeout=3) as r:results[p]={'status':r.status,'seconds':round(time.monotonic()-t,3)}\n        except Exception as e:results[p]={'error':type(e).__name__}\n    return results\ndef readint(p):\n    try:return int(p.read_text().strip())\n    except (OSError,ValueError):return None\ncg=Path('/sys/fs/cgroup')/Path([line.split(':',2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::')][0].lstrip('/'))\ndef metrics():\n    cpu={}\n    try:cpu=dict((x.split()[0],int(x.split()[1])) for x in (cg/'cpu.stat').read_text().splitlines())\n    except OSError:pass\n    return {'free_bytes':shutil.disk_usage(state).free,'memory_peak_bytes':readint(cg/'memory.peak'),'memory_current_bytes':readint(cg/'memory.current'),'cpu_usec':cpu.get('usage_usec'),'rss_self_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}\nassert guard()\nfor day in ('2026-12-16','2026-12-17','2026-12-18'):\n    with tempfile.TemporaryDirectory(prefix='algo-schema-audit-',dir='/var/tmp') as tmp:\n        c=BlockCache(Path(tmp),budget=128<<20,max_download_bytes=128<<20)\n        for opening,closing in [('10:00','10:01'),('14:00','14:01')]:\n            groups={}\n            for d,batch in fetch(state,start=day,end=day,guard=guard,opening=opening,closing=closing,columns=('payload_json',),cache=c):\n                for row in batch:\n                    obj=json.loads(row['payload_json'])\n                    group=str((obj.get('underlying'),obj.get('instrument_type')))\n                    g=groups.setdefault(group,{'rows':0,'keys':Counter(),'numeric_keys':Counter()})\n                    g['rows']+=1\n                    def walk(o,p='',level=0):\n                        for k,v in o.items():\n                            key=p+k\n                            if v is not None:\n                                g['keys'][key]+=1\n                                if type(v) in (int,float):g['numeric_keys'][key]+=1\n                            if isinstance(v,dict) and level<2:walk(v,key+'.',level+1)\n                    walk(obj)\n            emit('SCHEMA_AUDIT',day=day,opening=opening,groups=groups)\n"
+          vps='/opt/algo-journal-e21dd81027c7f1ee19300ff524854938acbec388/backend'
+          python=vps+'/../venv/bin/python'
+          ssh=['ssh','-T','-i',os.environ['HISTORY_SSH_KEY'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+os.environ['HISTORY_KNOWN_HOSTS'],'-o','ConnectTimeout=20','-o','ServerAliveInterval=30','-o','ServerAliveCountMax=5','-o','KexAlgorithms=curve25519-sha256',os.environ['VPS_USER']+'@82.41.67.22']
+          cmd=['systemd-run','--unit=algo-history-schema-audit-20261220','--collect','--wait','--pipe','--quiet','--property=CPUQuota=35%','--property=MemoryMax=768M','--property=Nice=19','--property=IOSchedulingClass=idle','--property=RuntimeMaxSec=4500','--property=WorkingDirectory='+vps,'--setenv=RCLONE_CONFIG=/var/lib/algo-journal-parquet/rclone.conf','--setenv=PYTHONDONTWRITEBYTECODE=1',python,'-u','-c',code]
+          subprocess.run(ssh+[shlex.join(cmd)],check=True,timeout=4600)
+          RUNNER
