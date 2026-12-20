@@ -112,3 +112,9 @@ verified cached blocks only. Failed attempts consume their requested block size.
 On DownloadLimitExceeded discard incomplete query results. The default remains
 unlimited. This counts requested Parquet ranges only, excluding transport overhead,
 internal retries, raw snapshot conversion and any ChatGPT usage.
+
+For the certify command, append `--max-download-bytes 67108864` for a
+64 MiB request allowance across all selected days, or `--max-download-bytes 0`
+for cached ranges only. A missing block above the allowance returns exit 75
+with DOWNLOAD_LIMIT_EXCEEDED. Completed day checkpoints remain available.
+Each invocation starts a new allowance. Inventory and publish reject this flag.

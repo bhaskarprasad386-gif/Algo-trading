@@ -18,6 +18,7 @@ from app.backtesting.journal_daily import run_daily
 from app.backtesting.systemd_backup_guard import SystemdBackupIdleGuard
 from .archive_registry import discover, metadata
 from .certification import run
+from .data_gateway import BlockCache, DownloadLimitExceeded
 
 
 def operational_alert(state, message, notifier, recipient):
@@ -54,10 +55,19 @@ def execute(args, guard):
         return report, dict(missing=len(report["missing"]), unassigned=len(report["unassigned"]),
                             drive_free=quota.get("free"))
     options = json.loads(args.spec.read_bytes()) if args.spec else {}
-    report = run(args.state, start=args.start, end=args.end, guard=guard,
-                 scopes=options.get("scopes", {}), pins=options.get("pins"),
-                 max_sessions=args.limit)
-    return report, report["counts"]
+    cache = BlockCache(args.state, max_download_bytes=args.max_download_bytes)
+    try:
+        report = run(args.state, start=args.start, end=args.end, guard=guard,
+                     scopes=options.get("scopes", {}), pins=options.get("pins"),
+                     max_sessions=args.limit, cache=cache)
+        summary = dict(report["counts"])
+    except DownloadLimitExceeded:
+        report = {}
+        summary = dict(error="DOWNLOAD_LIMIT_EXCEEDED")
+    summary.update(max_download_bytes=cache.max_download_bytes,
+                   requested_bytes=cache.requested_bytes,
+                   verified_download_bytes=cache.download_bytes, cache_hits=cache.hits)
+    return report, summary
 
 
 def backup_health(units):
@@ -84,7 +94,12 @@ def main():
     parser.add_argument("--end")
     parser.add_argument("--spec", type=Path)
     parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--max-download-bytes", type=int,
+                        help="certify only, zero allows verified cached ranges only")
     args = parser.parse_args()
+    if args.max_download_bytes is not None and (
+            args.action != "certify" or args.max_download_bytes < 0):
+        parser.error("--max-download-bytes requires certify and a nonnegative limit")
     if args.action != "publish" and not (args.start and args.end):
         parser.error("start and end required")
     if args.action == "publish" and (args.start or args.end or args.spec):
@@ -119,7 +134,7 @@ def main():
             if any(summary.get(k) for k in ("PARTIAL","UNAVAILABLE","REVIEW","missing",
                                              "coverage_warnings","pending")):
                 code = 2
-            elif summary.get("PENDING"):
+            elif summary.get("PENDING") or summary.get("error") == "DOWNLOAD_LIMIT_EXCEEDED":
                 code = 75
     except RefreshDeferred:
         report, summary, code = {}, dict(error="BACKUP_OR_TIME_GUARD"), 75
