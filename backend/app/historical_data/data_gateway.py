@@ -16,6 +16,7 @@ from app.backtesting.journal_coverage import _midnight, _window
 from app.backtesting.journal_parquet import _select, COLUMNS
 from app.backtesting.journal_windows import MINUTE
 from .archive_registry import calendar
+from .field_mapping import FIELD_PROVENANCE_KEY, resolve_field, provenance
 
 
 class DownloadLimitExceeded(RuntimeError):
@@ -192,11 +193,12 @@ class CachedRanges(_Ranges):
 
 def fetch(state, *, start, end, guard, opening="09:15", closing="15:30",
           underlying=None, kind=None, symbol=None, instruments=None, columns=COLUMNS,
-          fields=(), pins=None, cache=None, sessions=None):
-    """Yield (day, list of dicts) in exchange order. Fields select top-level payload keys."""
+          fields=(), pins=None, cache=None, sessions=None, field_provenance=False):
+    """Yield (day, list of dicts) in exchange order. Fields select exact, nested or documented raw payload keys."""
     if underlying not in (None, "NIFTY", "BANKNIFTY") or kind not in (None, "spot", "future", "option"):
         raise ValueError("unsupported market or type")
-    if (isinstance(fields, str) or not all(isinstance(f, str) and f for f in fields)
+    if (type(field_provenance) is not bool or FIELD_PROVENANCE_KEY in fields
+            or isinstance(fields, str) or not all(isinstance(f, str) and f for f in fields)
             or len(set(fields)) != len(fields) or set(fields).intersection(COLUMNS)
             or not columns or isinstance(columns, str) or set(columns)-set(COLUMNS)
             or len(set(columns)) != len(columns)):
@@ -233,7 +235,14 @@ def fetch(state, *, start, end, guard, opening="09:15", closing="15:30",
                         continue
                     if "payload_json" not in columns:
                         row.pop("payload_json", None)
-                    row.update({k: obj.get(k) for k in fields})
+                    sources = {} if field_provenance else None
+                    for k in fields:
+                        value, path = resolve_field(obj, k)
+                        row[k] = value
+                        if sources is not None:
+                            sources[k] = provenance(value, path)
+                    if sources is not None:
+                        row[FIELD_PROVENANCE_KEY] = sources
                     rows.append(row)
                 _idle(guard)
                 if rows:
