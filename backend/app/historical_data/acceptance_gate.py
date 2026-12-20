@@ -4,7 +4,6 @@ Consumes operator-supplied evidence only. Never accesses Drive, VPS, broker,
 backup services or trading strategies. No implicit PASS defaults.
 """
 import argparse
-from datetime import date
 import json
 from pathlib import Path
 
@@ -39,6 +38,8 @@ def evaluate(evidence):
         if status == "PASS":
             if not isinstance(item.get("evidence"), str) or not item["evidence"].strip():
                 raise ValueError("PASS requires an evidence reference: " + name)
+            if not isinstance(item.get("sha256"), str) or len(item["sha256"]) != 64 or any(c not in "0123456789abcdef" for c in item["sha256"]):
+                raise ValueError("PASS requires a lowercase SHA256 digest: " + name)
         results[name] = status
     counts = {status: sum(v == status for v in results.values())
               for status in ("PASS", "FAIL", "PARTIAL", "PENDING")}
