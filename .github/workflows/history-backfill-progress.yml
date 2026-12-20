@@ -1,0 +1,42 @@
+name: One-time historical backfill progress
+on:
+  push:
+    branches: [codex/history-backfill-20261220]
+    paths: ['.github/workflows/history-backfill-progress.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read-only VPS conversion progress
+        env:
+          VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          test -n "$VPS_KEY_B64"
+          test -n "$VPS_USER"
+          printf '%s' "$VPS_KEY_B64" | base64 -d > "$work/key"
+          chmod 600 "$work/key"
+          host=82.41.67.22
+          ssh-keyscan -T 8 -t ed25519 "$host" > "$work/candidate" 2>/dev/null
+          record=$(awk -v h="$host" 'NF && $1 !~ /^#/ {n++; if(NF!=3 || $1!=h || $2!="ssh-ed25519") bad=1; else k=$0} END{if(n==1&&!bad) print k; else exit 1}' "$work/candidate")
+          fingerprint=$(printf '%s\n' "$record" | ssh-keygen -lf /dev/stdin -E sha256 | awk '{print $2}')
+          test "$fingerprint" = 'SHA256:a5Q52Tge7+R/ljivVB4GAgkXN+9pJeSXUHUsPhGOvRw'
+          printf '%s\n' "$record" > "$work/known_hosts"
+          echo SSH_HOST_PIN_OK
+          ssh -T -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o KexAlgorithms=curve25519-sha256 "$VPS_USER@$host" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          elevate=()
+          if [[ $EUID != 0 ]]; then elevate=(sudo -n); fi
+          "${elevate[@]}" systemctl show algo-history-calibrated-20261220.service -p ActiveState -p SubState -p MemoryCurrent -p CPUUsageNSec -p MainPID
+          df -B1 /var/lib/algo-journal-parquet
+          "${elevate[@]}" find /var/lib/algo-journal-parquet -maxdepth 2 -type f \( -name 'shared_index_observations_*.sqlite3*' -o -name 'export.partial' -o -name '*.parquet' \) -printf '%f %s\n'
+          "${elevate[@]}" journalctl -u algo-history-calibrated-20261220.service --no-pager -o cat | grep -E '^(EXISTING_RECEIPT_OK|CALIBRATED_PREFLIGHT|PUBLISHED|LOW_DISK_SPACE|Traceback|[A-Za-z]+Error:)' | tail -12 || true
+          REMOTE
