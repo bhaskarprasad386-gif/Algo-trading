@@ -4,6 +4,7 @@ No implicit downloads, broker calls, live journal reads, or backtests.
 """
 import argparse
 import json
+from datetime import date as calendar_date
 from pathlib import Path
 
 
@@ -27,6 +28,10 @@ def catalog(manifest_dir: Path) -> dict:
                 date[4] != "-" or date[7] != "-" or
                 not (date[:4] + date[5:7] + date[8:]).isdigit()):
             raise ValueError(f"invalid session date: {path.name}")
+        try:
+            calendar_date.fromisoformat(date)
+        except ValueError as exc:
+            raise ValueError(f"invalid calendar date: {path.name}") from exc
         if (not isinstance(sha, str) or len(sha) != 64 or
                 any(c not in "0123456789abcdef" for c in sha)):
             raise ValueError(f"invalid digest: {path.name}")
