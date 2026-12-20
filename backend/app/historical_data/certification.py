@@ -16,7 +16,9 @@ from .quality_report import describe
 from .data_gateway import BlockCache, CachedRanges, DownloadLimitExceeded
 
 
-POLICY = "journal-quality-v2"
+from .field_mapping import resolve_field
+
+POLICY = "journal-quality-v3"
 
 
 def _trade_day(obj, midnight):
@@ -73,7 +75,7 @@ def certify(batches, day, specification, guard):
                                 if category == "same":
                                     same_day[key].add(minute)
                             for field in fields:
-                                if obj.get(field) is None:
+                                if resolve_field(obj, field)[0] is None:
                                     missing[key+"/"+field] += 1
                             ref = (key, a, b)
                             gaps[key] = max(gaps[key], t-last.get(ref, base+a*MINUTE))
