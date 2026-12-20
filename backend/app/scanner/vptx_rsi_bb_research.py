@@ -17,6 +17,8 @@ def _closed_bars(rows, timeframe):
     if len(rows) > 5000:
         raise ValueError("maximum 5000 bars per request")
     result, previous, identity = [], None, None
+    # These diagnostics intentionally accept a single continuous segment only.
+    # Never bridge market close, holidays, outages or session boundaries.
     for row in rows:
         if not isinstance(row, dict) or row.get("closed") is not True:
             raise ValueError("only verified closed bars allowed")
@@ -121,6 +123,12 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
                        "regular_divergence": divergence,
                        "previous_rsi_above_60": rsi[a] > 60,
                        "current_rsi_below_60": rsi[b] < 60,
+                       "previous_above_60_current_below_60": (
+                           rsi[a] > 60 and rsi[b] < 60) if kind == "HIGH" else None,
+                       "both_swing_rsi_above_60": (
+                           rsi[a] > 60 and rsi[b] > 60) if kind == "HIGH" else None,
+                       "previous_below_40_current_above_40": (
+                           rsi[a] < 40 and rsi[b] > 40) if kind == "LOW" else None,
                        "rsi_lower_high": rsi[b] < rsi[a] if kind == "HIGH" else None,
                        "rsi_higher_low": rsi[b] > rsi[a] if kind == "LOW" else None,
                        "price_higher_high": price_b > price_a if kind == "HIGH" else None,
