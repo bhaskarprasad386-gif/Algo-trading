@@ -12,6 +12,7 @@ from app.scanner.vptx_rsi_bb_research import _closed_bars, _confirmed_pivots
 from app.scanner.vptx_rsi_timeframe_comparison import compare_timeframes
 from app.scanner.vptx_closed_bar_retest_research import analyze_closed_bar_retest
 from app.scanner.vptx_pattern_structure_research import describe_pattern_structure
+from app.scanner.vptx_market_context_research import describe_market_regime, describe_pressure_transfer
 
 SECOND = 1_000_000_000
 MINUTE = 60 * SECOND
@@ -258,6 +259,7 @@ def analyze_causal_context(spot_rows, futures_rows, *, session_start_ns, session
                                     one_rsi_seed=one_seed,five_rsi_seed=five_seed)
     structures = {name:describe_pattern_structure(bars,timeframe=name,pivot_radius=pivot_radius)
                   for name,bars in (("1m",one),("5m",five))}
+    regimes = {name:describe_market_regime(bars,timeframe=name) for name,bars in (("1m",one),("5m",five))}
     retest = {name: analyze_closed_bar_retest(bars, timeframe=name, pivot_radius=pivot_radius)
               for name,bars in (("1m",one),("5m",five))}
     st = ordered_as_of(spot_rows, as_of_ns=as_of_ns)
@@ -268,6 +270,8 @@ def analyze_causal_context(spot_rows, futures_rows, *, session_start_ns, session
            or r.get("flow_provenance") != "CUMULATIVE_VOLUME_AND_VISIBLE_BOOK_ONLY"
            or r.get("contract_id") != ft["identity"][2] for r in ft["rows"]):
         raise ValueError("invalid futures contract or session bounds")
+    transfer = describe_pressure_transfer(ft["rows"],as_of_ns=as_of_ns,session_start_ns=session_start_ns,
+                                          session_end_ns=session_end_ns,max_gap_ns=max_gap_ns)
     # No quotes after the leg's final candle seal: late history cannot improve
     # past leg evidence. Basis uses the original per-quote receipt frontier.
     window = one[-swing_window_minutes:]
@@ -297,4 +301,5 @@ def analyze_causal_context(spot_rows, futures_rows, *, session_start_ns, session
             "actual_swing_bars":len(window),"contiguous_1m_bars":len(one),"contiguous_5m_bars":len(five),
             "candles":candles,"indicators":indicators,"retests":retest,"swings":swings,
             "rsi_seed_status":seed_status,"pattern_structure":structures,
+            "market_regime":regimes,"futures_pressure_transfer":transfer,
             "actionable":False,"signal":None,"backtest_executed":False}

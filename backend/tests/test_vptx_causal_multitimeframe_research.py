@@ -189,3 +189,10 @@ def test_seeded_rsi_matches_reference_close_chain_including_overnight_gap():
         expected=_rsi([b["close"] for b in prior[key]+a["candles"][key]])[-1]
         assert a["indicators"][key]["rsi_current"]==round(expected,4)
     assert a["indicators"]["one_minute"]["rsi_seed_policy"].endswith("INCLUDES_OVERNIGHT_GAP")
+
+
+def test_integrated_market_context_is_independent_of_signal_and_futures_absence():
+    a=analyze_causal_context(ticks(),[],session_start_ns=START,session_end_ns=END,as_of_ns=END)
+    assert a["market_regime"]["1m"]["windows"][60]["status"]=="OBSERVED"
+    assert a["futures_pressure_transfer"]["windows"][15]["status"]=="PARTIAL_OR_INSUFFICIENT"
+    assert a["signal"] is None and not a["actionable"]
