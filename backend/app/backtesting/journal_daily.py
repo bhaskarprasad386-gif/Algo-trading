@@ -11,7 +11,7 @@ import time
 from .drive_catalog_refresh import RefreshDeferred, _idle, refresh_drive_catalog
 from .drive_parquet import publication_lock
 from .drive_stream_verify import SnapshotTie, VerificationError, resolve_journal_tie, verify_drive_sessions
-from .journal_audit import IST
+from .journal_audit import IST, ScratchSpaceError
 from .journal_schedule import schedule_hint
 from .durable_archive_catalog import CatalogStoreError
 from .journal_readiness import journal_readiness
@@ -102,6 +102,10 @@ def run_daily(state_dir, *, guard, today=None):
                     resolve_journal_tie(state, session=session, guard=guard)
                     item = verify_drive_sessions(state, sessions=[session], guard=guard,
                                                  publish_parquet=True)[session]
+            except ScratchSpaceError as exc:
+                report.setdefault("storage", {})[session] = exc.plan
+                report["review"][session] = "LOW_DISK_SPACE"
+                continue
             except (VerificationError, ValueError) as exc:
                 report["review"][session] = str(exc)
                 continue

@@ -18,6 +18,29 @@ IST = timezone(timedelta(hours=5, minutes=30))
 RESERVE = 5 * 1024**3
 
 
+class ScratchSpaceError(OSError):
+    """A journal can be retried later without changing its source."""
+
+    def __init__(self, plan):
+        self.plan = plan
+        super().__init__("insufficient scratch space for detached journal: "
+                         f"short by {plan['shortfall_bytes']} bytes")
+
+
+def scratch_plan(total, free, *, export):
+    """Estimate one detached restore, including the WAL. No remote I/O."""
+    if type(total) is not int or total <= 0 or type(free) is not int or free < 0:
+        raise ValueError("invalid storage measurements")
+    # Actual compression varies. Keep the live disk checks during conversion.
+    output = (total + 9) // 10 if export else 0
+    headroom = (64 if export else 8) * 1024**2
+    required = total + RESERVE + output + headroom
+    return dict(restore_bytes=total, output_estimate_bytes=output,
+                reserve_bytes=RESERVE, write_headroom_bytes=headroom,
+                required_bytes=required, free_bytes=free,
+                shortfall_bytes=max(0, required-free))
+
+
 def _inspect(path, snapshot, guard, deadline):
     day = date.fromisoformat(snapshot.session)
     start = int(datetime.combine(day, datetime.min.time(), IST).timestamp())
@@ -111,8 +134,9 @@ def _inspect(path, snapshot, guard, deadline):
 
 def audit_snapshot(state_dir, snapshot, guard, deadline, verify, *, export_hash=None, publish=False):
     total = sum(p.uncompressed_bytes for p in snapshot.components)
-    if shutil.disk_usage(state_dir).free < RESERVE + total:
-        raise OSError("insufficient scratch space for detached journal")
+    plan = scratch_plan(total, shutil.disk_usage(state_dir).free, export=export_hash is not None)
+    if plan["shortfall_bytes"]:
+        raise ScratchSpaceError(plan)
     with tempfile.TemporaryDirectory(dir=state_dir, prefix="journal-audit-") as tmp:
         folder = Path(tmp)
         for part in snapshot.components:

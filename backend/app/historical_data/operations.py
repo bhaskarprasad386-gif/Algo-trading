@@ -47,6 +47,7 @@ def execute(args, guard):
         gaps = [d for d, r in report["completed"].items()
                 if (r.get("core_minutes") or {}).get("status") in ("GAPS", "ROSTER_REVIEW")]
         return report, dict(pending=len(report["pending"]), coverage_warnings=len(gaps),
+                            low_disk_sessions=len(report.get("storage", {})),
                             completed=len(report["completed"]), target=report["target"])
     if args.action == "inventory":
         report = discover(args.start, args.end, guard)

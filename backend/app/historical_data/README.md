@@ -119,3 +119,17 @@ For the certify command, append `--max-download-bytes 67108864` for a
 for cached ranges only. A missing block above the allowance returns exit 75
 with DOWNLOAD_LIMIT_EXCEEDED. Completed day checkpoints remain available.
 Each invocation starts a new allowance. Inventory and publish reject this flag.
+
+## Local disk estimate
+
+After catalog refresh, run the following from backend without a payload download.
+
+```sh
+python3 -m app.historical_data.capacity --state /var/lib/algo-journal-parquet --session 2026-12-17
+```
+
+Use --snapshot with a specific ID for unresolved ties. The estimate covers one
+fresh restore including WAL, 5 GiB reserve, 64 MiB writer headroom and 10% of
+uncompressed input for estimated output. Actual compression varies. Exit 75
+indicates insufficient free space. Live checks remain active during processing.
+A failed initial space check leaves the day queued and allows smaller days to run.

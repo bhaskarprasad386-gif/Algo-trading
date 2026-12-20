@@ -35,6 +35,12 @@ def format_summary(report, readiness=None):
                                  ", ".join(evidence["source_data_missing"][:3]))
                 if evidence["unexplained"]:
                     lines.append(f"{token} • Gap " + ", ".join(evidence["unexplained"][:3]))
+    storage = report.get("storage", {})
+    if storage:
+        day_blocked = max(storage, key=lambda d: storage[d]["shortfall_bytes"])
+        shortfall = storage[day_blocked]["shortfall_bytes"]
+        lines.append(f"Low disk • {len(storage)} deferred • {day_blocked} needs "
+                     f"{(shortfall + 1048575)//1048576} MiB more (estimated)")
     pending = report["pending"]
     if pending:
         lines.append(f"Pending • {len(pending)} • " + ", ".join(pending[:5]))
