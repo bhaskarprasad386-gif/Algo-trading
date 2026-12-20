@@ -34,6 +34,40 @@ def _checkpoint(folder, days):
             os.close(fd)
 
 
+def queue_backfill(state_dir, *, start, end, today=None):
+    """Explicitly enqueue historical dates for the next guarded off-market job."""
+    today = today or datetime.now(IST).date()
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    n = (last - first).days + 1
+    if (first.isoformat() != start or last.isoformat() != end
+            or not 1 <= n <= 366 or last >= today):
+        raise ValueError("expected 1 to 366 completed calendar dates")
+    jobs = Path(state_dir) / "daily-v1"
+    jobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with publication_lock(jobs):
+        pending = _load_pending(jobs, today)
+        queued, skipped = [], {}
+        for offset in range(n):
+            day = first + timedelta(days=offset)
+            kind = schedule_hint(day)
+            if kind in ("REGULAR", "SPECIAL_SESSION"):
+                pending.add(day.isoformat())
+                queued.append(day.isoformat())
+            else:
+                skipped[day.isoformat()] = kind
+        _checkpoint(jobs, pending)
+    return dict(queued=queued, skipped=skipped, published=False)
+
+
+def _load_pending(jobs, today):
+    checkpoint = jobs / "pending.json"
+    saved = json.loads(checkpoint.read_bytes()) if checkpoint.exists() else []
+    if not isinstance(saved, list) or any(date.fromisoformat(d).isoformat() != d
+                                         or date.fromisoformat(d) >= today for d in saved):
+        raise ValueError("invalid publication queue")
+    return set(saved)
+
+
 def run_daily(state_dir, *, guard, today=None):
     """Queue yesterday before checking guard. Resume incomplete sessions first."""
     today = today or datetime.now(IST).date()
@@ -44,12 +78,7 @@ def run_daily(state_dir, *, guard, today=None):
     report = dict(target=day.isoformat(), calendar=schedule_hint(day), completed={},
                   review={}, replay_qualified=False)
     with publication_lock(jobs):
-        checkpoint = jobs / "pending.json"
-        saved = json.loads(checkpoint.read_bytes()) if checkpoint.exists() else []
-        if not isinstance(saved, list) or any(date.fromisoformat(d).isoformat() != d
-                                             or date.fromisoformat(d) >= today for d in saved):
-            raise ValueError("invalid publication queue")
-        pending = set(saved)
+        pending = _load_pending(jobs, today)
         if report["calendar"] not in ("WEEKEND", "HOLIDAY"):
             pending.add(day.isoformat())
         _checkpoint(jobs, pending)
@@ -77,7 +106,8 @@ def run_daily(state_dir, *, guard, today=None):
                 report["review"][session] = str(exc)
                 continue
             report["completed"][session] = dict(publication=item["publication"],
-                                                sha256=item["parquet"]["sha256"])
+                                                sha256=item["parquet"]["sha256"],
+                                                core_minutes=item["parquet"].get("core_minutes"))
             pending.remove(session)
             _checkpoint(jobs, pending)
         report["pending"] = sorted(pending)
@@ -104,8 +134,15 @@ def summarize_daily(state_dir, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True)
-    parser.add_argument("--backup-unit", action="append", required=True)
+    parser.add_argument("--backup-unit", action="append")
+    parser.add_argument("--queue-backfill", nargs=2, metavar=("START", "END"))
     args = parser.parse_args()
+    if args.queue_backfill:
+        start, end = args.queue_backfill
+        print(json.dumps(queue_backfill(args.state_dir, start=start, end=end)))
+        return 0
+    if not args.backup_unit:
+        parser.error("daily publication requires --backup-unit")
     idle = SystemdBackupIdleGuard(tuple(args.backup_unit))
     next_probe = 0.0
 

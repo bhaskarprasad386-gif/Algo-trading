@@ -95,3 +95,41 @@ subscription roster for rotating options. If the roster is unavailable,
 omit expected and interpret the output as observed minutes only. A minute
 with a tick gives no assurance of uninterrupted delivery within that minute.
 No audit automatically qualifies a session for replay.
+
+## Queue older sessions
+
+From the backend directory, use the same private state directory as the timer.
+This command only queues dates for the next guarded publication job.
+
+```sh
+python3 -m app.backtesting.journal_daily --state-dir /var/lib/algo-journal-parquet --queue-backfill 2026-12-16 2026-12-18
+```
+
+The range is inclusive and limited to 366 completed dates per request.
+Calendar exceptions and unsupported dates are returned in the skipped map.
+The daily summary reports common observed minutes for both index spots and
+their current-month futures during 09:15–15:30 IST on regular days. A missing
+or ambiguous token prompts roster review. This is a post-session diagnostic.
+Operator-reported outages in `source_incidents.json` label only observed gaps
+for the specified date and token. They never change or synthesize data.
+
+## Select a partial session
+
+Use a trusted coverage report from the matching partition. For a verified
+local export, pass its receipt. For a Drive partition, pass the state
+directory instead. The report SHA-256 pins the selected file.
+
+```python
+from app.backtesting.journal_windows import common_windows, read_common_batches
+
+windows = common_windows(report, instruments)
+for window, batch in read_common_batches(
+    report, instruments=instruments, guard=guard, receipt=receipt
+):
+    consume(window, batch)
+```
+
+Each window consists of consecutive minutes containing observations from
+every requested token. The initial lower bound also respects the latest
+first observation. Ends are exclusive. Reset any downstream state between
+separate windows. Minute overlap does not guarantee simultaneous ticks.

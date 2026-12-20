@@ -18,6 +18,23 @@ def format_summary(report, readiness=None):
         lines.append("Target publication pending")
     if report["completed"]:
         lines.append(f"Remote Parquet checks passed • {len(report['completed'])}")
+    warnings = [(session, item) for session, item in report["completed"].items()
+                if (item.get("core_minutes") or {}).get("status") in ("GAPS", "ROSTER_REVIEW")]
+    warnings.sort(key=lambda pair: (pair[0] != day, pair[0]))
+    if len(warnings) > 5:
+        lines.append(f"Coverage warnings • {len(warnings)} sessions • showing 5")
+    for session, item in warnings[:5]:
+        core = item.get("core_minutes") or {}
+        if core.get("status") == "ROSTER_REVIEW":
+            lines.append(f"{session} • Check token roster " + ", ".join(core["roster_review"]))
+        if core.get("gaps"):
+            lines.append(f"{session} • Spot + futures {core['common_minutes']}/{core['expected_minutes']} min")
+            for token, evidence in core["gaps"].items():
+                if evidence["source_data_missing"]:
+                    lines.append(f"{token} • SOURCE_DATA_MISSING (operator) " +
+                                 ", ".join(evidence["source_data_missing"][:3]))
+                if evidence["unexplained"]:
+                    lines.append(f"{token} • Gap " + ", ".join(evidence["unexplained"][:3]))
     pending = report["pending"]
     if pending:
         lines.append(f"Pending • {len(pending)} • " + ", ".join(pending[:5]))

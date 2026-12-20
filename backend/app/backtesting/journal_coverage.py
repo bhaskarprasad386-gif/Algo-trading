@@ -7,7 +7,8 @@ from .drive_catalog_refresh import _idle
 from .journal_audit import IST
 from .journal_parquet import read_journal_batches
 
-MINUTE = 60_000_000_000
+from .journal_windows import MINUTE, _ranges, gap_evidence, reported_outages
+
 IDENTITY = ("symbol", "underlying", "instrument_type", "expiry", "strike", "option_type")
 COLUMNS = ("instrument", "timestamp_ns", "payload_json")
 
@@ -25,20 +26,6 @@ def _window(start, end):
     if b <= a:
         raise ValueError("invalid intraday window")
     return a, b
-
-
-def _label(m):
-    return f"{m//60:02}:{m%60:02}"
-
-
-def _ranges(minutes):
-    result = []
-    for m in sorted(minutes):
-        if result and result[-1][1] == m:
-            result[-1][1] += 1
-        else:
-            result.append([m, m+1])
-    return [f"{_label(a)}-{_label(b)}" for a, b in result]
 
 
 def _midnight(session):
@@ -59,6 +46,7 @@ def instrument_coverage(batches, *, session, start, end, guard, expected=None):
     a, b = _window(start, end)
     if expected is not None and not isinstance(expected, Mapping):
         raise ValueError("expected must map instruments to active intervals")
+    outages = reported_outages(session)
     required = {}
     for key, windows in (expected or {}).items():
         minutes = set()
@@ -117,6 +105,7 @@ def instrument_coverage(batches, *, session, start, end, guard, expected=None):
             status = "MISSING" if not minutes else ("GAPS" if missing else "OBSERVED")
         internal = set(range(min(minutes), max(minutes)+1)) - minutes if minutes else set()
         result[key] = dict(zip(IDENTITY, s.get("identity", (None,)*len(IDENTITY))))
+        result[key]["gap_evidence"] = gap_evidence(missing, outages.get(key, set())) if key in required else None
         result[key].update(window_empty_ranges=_ranges(set(range(a, b)) - minutes),
                            day_rows=s.get("total", 0), window_rows=s.get("ticks", 0),
                            first_ns=s.get("first"), last_ns=s.get("last"), max_gap_ns=s.get("gap"),

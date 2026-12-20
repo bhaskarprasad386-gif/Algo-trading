@@ -100,6 +100,8 @@ def publish_partition(state_dir, receipt, guard, deadline):
     if pending:
         blocks.append(hashlib.sha256(pending).hexdigest())
     result = {k: receipt[k] for k in ("session", "records", "sha256", "bytes", "manifest_sha256")}
+    if "core_minutes" in receipt:
+        result["core_minutes"] = receipt["core_minutes"]
     result.update(blocks=blocks, block_size=BLOCK, remote=remote, readback_verified=True,
                   replay_qualified=False)
     folder = Path(state_dir) / "parquet-receipts-v1" / result["session"]

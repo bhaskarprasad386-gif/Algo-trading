@@ -11,6 +11,7 @@ import time
 
 from .drive_catalog_refresh import _idle
 from .journal_schedule import schedule_hint
+from .journal_windows import CoreMinutes
 from .journal_rows import COLUMNS, RowDigest, ordered_rows
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -20,6 +21,7 @@ RESERVE = 5 * 1024**3
 def _inspect(path, snapshot, guard, deadline):
     day = date.fromisoformat(snapshot.session)
     start = int(datetime.combine(day, datetime.min.time(), IST).timestamp())
+    core = CoreMinutes(snapshot.session, start * 10**9)
     next_check = 0.0
 
     def progress():
@@ -59,7 +61,10 @@ def _inspect(path, snapshot, guard, deadline):
             count += 1
             if count % 512 == 1 and progress():
                 raise TimeoutError("journal inspection timeout")
-            payload = json.loads(raw).get("payload")
+            data = json.loads(raw)
+            if fingerprint:
+                core.observe(instrument, row[3], data)
+            payload = data.get("payload")
             if not isinstance(payload, dict) or not payload:
                 unknown += 1
                 unique = None
@@ -91,7 +96,8 @@ def _inspect(path, snapshot, guard, deadline):
         status = "NO_SAME_DAY_TRADE_EVIDENCE"
     else:
         status = "COVERAGE_REVIEW"
-    return dict(journal_rows_sha256=fingerprint.finish(count) if fingerprint else None,
+    return dict(core_minutes=core.finish(),
+                journal_rows_sha256=fingerprint.finish(count) if fingerprint else None,
                 session=snapshot.session, schedule=schedule, audit_status=status,
                 repeated_payload_rows=None if unique is None else count - len(unique),
                 payload_set_sha256=(None if unique is None else
@@ -129,6 +135,7 @@ def audit_snapshot(state_dir, snapshot, guard, deadline, verify, *, export_hash=
             from .journal_parquet import export_detached
             receipt = export_detached(path, snapshot, details, export_hash, guard, deadline,
                                       transient=publish)
+            receipt["core_minutes"] = details["core_minutes"]
             if publish:
                 from .drive_parquet import publish_partition
                 receipt = publish_partition(state_dir, receipt, guard, deadline)
