@@ -1,5 +1,5 @@
 """Causal swing-pressure research contracts."""
-from app.scanner.vptx_swing_pressure_research import analyze_previous_swing
+from app.scanner.vptx_swing_pressure_research import analyze_previous_swing, analyze_swing_pair
 
 
 def _rows(prices, buy=10, sell=10):
@@ -49,3 +49,21 @@ def test_invalid_volume_and_bad_configuration_fail_closed():
         analyze_previous_swing([], pivot_radius=1)
     with pytest.raises(ValueError):
         analyze_previous_swing([], min_coverage=1.2)
+
+
+def test_paired_directions_share_one_frontier():
+    prices = [10, 11, 12, 13, 12, 11, 10, 9, 10, 11, 12, 13, 14,
+              13, 12, 11, 10, 9, 10, 11, 12, 13, 14, 15, 14, 13, 12, 11]
+    ticks = _rows(prices)
+    pair = analyze_swing_pair(iter(ticks))
+    assert pair["observation_count"] == len(ticks)
+    assert pair["high"] == analyze_previous_swing(ticks, kind="HIGH")
+    assert pair["low"] == analyze_previous_swing(ticks, kind="LOW")
+    assert pair["actionable"] is False
+
+
+def test_paired_empty_tape_is_non_actionable():
+    pair = analyze_swing_pair(iter(()))
+    assert pair["status"] == "PARTIAL_OR_INSUFFICIENT"
+    assert pair["high"]["status"] == "INSUFFICIENT_DATA"
+    assert pair["low"]["status"] == "INSUFFICIENT_DATA"
