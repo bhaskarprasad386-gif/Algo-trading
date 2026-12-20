@@ -77,3 +77,69 @@ def map_historical_rows(rows, *, kind, columns, max_observations=1200):
         normalized.append(item)
     return {**result, "status": "OBSERVED", "reason": None,
             "observations": len(normalized), "rows": normalized}
+
+
+
+def map_journal_research_row(row, *, expected_instrument, expected_underlying,
+                             expected_kind, session_date, session_start_ns,
+                             session_end_ns, as_of_ns):
+    """Normalize ONE caller-verified journal-v1 tick (not a replay runner).
+
+    Verified 18-Dec journal-v1 schema stores fields inside payload_json.
+    The caller must verify the archive and supply exact instrument/session
+    bounds. Preserve both event and availability time; never treat cumulative
+    volume as per-tick aggression. Do not collapse repeated source timestamps.
+    """
+    import json
+    if expected_kind not in ("index", "future") or expected_underlying not in ("NIFTY", "BANKNIFTY"):
+        raise ValueError("unsupported VPT-X instrument")
+    if not isinstance(expected_instrument, str) or not expected_instrument or not session_date:
+        raise ValueError("explicit instrument/session required")
+    if any(type(v) is not int or v <= 0 for v in (session_start_ns, session_end_ns, as_of_ns)) or session_start_ns >= session_end_ns:
+        raise ValueError("invalid session or observation frontier")
+    if not isinstance(row, dict) or row.get("source") != "shared-index-runner" or row.get("timeframe") != "tick" or row.get("instrument") != expected_instrument:
+        raise ValueError("journal source/instrument mismatch")
+    try:
+        payload = json.loads(row["payload_json"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ValueError("invalid journal payload") from exc
+    if not isinstance(payload, dict) or payload.get("underlying") != expected_underlying or payload.get("instrument_type") != expected_kind:
+        raise ValueError("journal payload identity mismatch")
+    instrument = ':'.join(str(payload.get(k, '')) for k in ("exchange", "segment", "token"))
+    if instrument != expected_instrument:
+        raise ValueError("journal token identity mismatch")
+    event = row.get("timestamp_ns")
+    exchange_time = payload.get("exchange_timestamp_ns")
+    clocks = (event, exchange_time, payload.get("timestamp_ns"), row.get("ingested_at_ns"),
+              payload.get("journal_received_at_ns"), payload.get("received_at_wall_ns"))
+    if any(type(v) is not int or v <= 0 for v in clocks) or event != payload["timestamp_ns"]:
+        raise ValueError("invalid journal event or receipt timestamps")
+    available = max(clocks[3:])
+    if not session_start_ns <= event < session_end_ns or not session_start_ns <= exchange_time < session_end_ns:
+        raise ValueError("outside explicit market session")
+    if available < max(event, exchange_time) or available > as_of_ns:
+        raise ValueError("tick unavailable at observation frontier")
+    def number(key, *, positive=False):
+        value = payload.get(key)
+        if type(value) not in (int, float) or not isfinite(value) or value < 0 or (positive and value == 0):
+            raise ValueError(f"invalid journal field: {key}")
+        return value
+    result = {"source_timestamp_ns": event, "exchange_timestamp_ns": exchange_time,
+              "available_at_ns": available, "session_date": session_date,
+              "underlying": expected_underlying, "instrument_id": expected_instrument,
+              "price": number("ltp", positive=True), "sequence": row.get("sequence"),
+              "aggressor_side_verified": False, "actionable": False}
+    if expected_kind == "index":
+        # Index volume/OI placeholders are not traded volume or aggressor flow.
+        return {**result, "flow_provenance": "SPOT_PRICE_ONLY"}
+    symbol, expiry = payload.get("symbol"), payload.get("expiry")
+    if not isinstance(symbol, str) or not symbol or expiry is None:
+        raise ValueError("futures contract metadata missing")
+    bid, ask = number("bid", positive=True), number("ask", positive=True)
+    if ask < bid:
+        raise ValueError("crossed futures quote")
+    return {**result, "contract_id": expected_instrument, "contract_symbol": symbol,
+            "contract_expiry": expiry, "futures_price": result["price"],
+            "futures_oi": number("oi"), "cumulative_volume": number("volume"),
+            "bid": bid, "ask": ask, "bid_qty": number("bid_qty"), "ask_qty": number("ask_qty"),
+            "flow_provenance": "CUMULATIVE_VOLUME_AND_VISIBLE_BOOK_ONLY"}

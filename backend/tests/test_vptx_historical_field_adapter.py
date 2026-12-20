@@ -57,3 +57,49 @@ def test_futures_missing_oi_is_not_synthesized():
     result = map_historical_rows(rows, kind="futures",
                                  columns={k: k for k in FUTURES_FIELDS})
     assert result["reason"] == "NULL_REQUIRED_FIELD"
+
+
+
+def _actual_schema_fixture(kind):
+    import json
+    base = 1797565500000000000
+    inst = 'NSE:NSE:99926000' if kind == 'index' else 'NFO:NFO:58875'
+    exchange, segment, token = inst.split(':')
+    payload = dict(exchange=exchange, segment=segment, token=token, instrument_type=kind,
+                   underlying='NIFTY', symbol='NIFTY' if kind == 'index' else 'NIFTY29DEC26FUT',
+                   expiry=None if kind == 'index' else '2026-12-29', timestamp_ns=base,
+                   exchange_timestamp_ns=base, journal_received_at_ns=base+100,
+                   received_at_wall_ns=base+90, ltp=25000, volume=0 if kind=='index' else 2000,
+                   oi=0 if kind=='index' else 1000, bid=24999, ask=25001, bid_qty=50, ask_qty=100)
+    row = dict(source='shared-index-runner', instrument=inst, timeframe='tick', timestamp_ns=base,
+               ingested_at_ns=base+100, payload_json=json.dumps(payload), sequence=1)
+    kwargs = dict(expected_instrument=inst, expected_underlying='NIFTY', expected_kind=kind,
+                  session_date='2026-12-18', session_start_ns=base, session_end_ns=base+375*60*10**9,
+                  as_of_ns=base+100)
+    return row, kwargs
+
+
+def test_journal_v1_spot_never_fabricates_flow_and_futures_is_cumulative():
+    from app.scanner.vptx_historical_field_adapter import map_journal_research_row
+    spot, kw = _actual_schema_fixture('index')
+    a = map_journal_research_row(spot, **kw)
+    assert a['flow_provenance'] == 'SPOT_PRICE_ONLY'
+    assert 'buy_volume' not in a and 'sell_volume' not in a and 'volume_delta' not in a
+    fut, kw = _actual_schema_fixture('future')
+    b = map_journal_research_row(fut, **kw)
+    assert b['cumulative_volume'] == 2000 and b['futures_oi'] == 1000
+    assert 'spot_price' not in b and 'buy_volume' not in b
+    assert b['available_at_ns'] > b['source_timestamp_ns']
+
+
+def test_journal_v1_event_cannot_be_used_before_receipt():
+    import pytest
+    from app.scanner.vptx_historical_field_adapter import map_journal_research_row
+    row, kw = _actual_schema_fixture('future')
+    kw['as_of_ns'] -= 1
+    with pytest.raises(ValueError, match='unavailable'):
+        map_journal_research_row(row, **kw)
+    kw['as_of_ns'] += 1
+    kw['expected_underlying'] = 'BANKNIFTY'
+    with pytest.raises(ValueError, match='identity'):
+        map_journal_research_row(row, **kw)
