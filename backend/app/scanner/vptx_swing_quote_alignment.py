@@ -9,7 +9,12 @@ from app.scanner.vptx_quote_pressure_research import analyze_quote_pressure
 
 
 def align_swing_quotes(spot_ticks, quotes, *, pivot_radius=3,
-                       max_observations=1200, min_coverage=0.6):
+                       max_observations=1200, min_coverage=0.6,
+                       min_quote_span_fraction=0.5):
+    if (isinstance(min_quote_span_fraction, bool) or
+            not isinstance(min_quote_span_fraction, (int, float)) or
+            not 0 <= min_quote_span_fraction <= 1):
+        raise ValueError("invalid quote span threshold")
     if not isinstance(spot_ticks, (list, tuple)) or not isinstance(quotes, (list, tuple)):
         raise ValueError("bounded list/tuple required")
     if len(spot_ticks) > max_observations or len(quotes) > max_observations:
@@ -50,9 +55,19 @@ def align_swing_quotes(spot_ticks, quotes, *, pivot_radius=3,
             start = spot_ticks[leg["start_index"]]["source_timestamp_ns"]
             end = spot_ticks[leg["end_index"]]["source_timestamp_ns"]
             matched = [q for q in quotes if start <= q["source_timestamp_ns"] <= end]
-            legs[label] = analyze_quote_pressure(
-                matched, max_observations=max_observations)
-            legs[label]["matched_quotes"] = len(matched)
+            # Two quotes at one end of a long swing are not representative.
+            # Coverage is observed time-span, not inferred depth/trades.
+            leg_duration = end - start
+            span_fraction = ((matched[-1]["source_timestamp_ns"] -
+                              matched[0]["source_timestamp_ns"]) / leg_duration
+                             if len(matched) >= 2 and leg_duration > 0 else 0.0)
+            audit = analyze_quote_pressure(matched, max_observations=max_observations)
+            if audit["status"] == "OBSERVED" and span_fraction < min_quote_span_fraction:
+                audit = {**audit, "status": "INSUFFICIENT_DATA",
+                         "reason": "QUOTE_TIME_SPAN_COVERAGE_LOW"}
+            legs[label] = {**audit, "matched_quotes": len(matched),
+                           "quote_span_fraction": round(span_fraction, 4),
+                           "quote_span_threshold": min_quote_span_fraction}
         previous, current = legs["previous"], legs["current"]
         complete = previous["status"] == current["status"] == "OBSERVED"
         results[side] = {"status": "OBSERVED" if complete else "PARTIAL_OR_INSUFFICIENT",
