@@ -54,3 +54,27 @@ def test_insufficient_warmup_fails_closed():
     result = analyze_rsi_bb_bars(bars("1m", 12), timeframe="1m")
     assert result["status"] == "INSUFFICIENT_DATA"
     assert result["signal"] is None
+
+
+def test_swing_hypothesis_fields_are_explicit_and_non_actionable():
+    rows = bars("1m", 100)
+    result = analyze_rsi_bb_bars(rows, timeframe="1m")
+    assert result["signal"] is None
+    for kind in ("high_swing", "low_swing"):
+        swing = result[kind]
+        if swing["status"] == "OBSERVED":
+            assert swing["current_confirmed_at_index"] > swing["current_index"]
+            assert swing["previous_confirmed_at_index"] > swing["previous_index"]
+    high = result["high_swing"]
+    if high["status"] == "OBSERVED":
+        assert high["previous_above_60_current_below_60"] == (
+            high["previous_rsi"] > 60 and high["current_rsi"] < 60)
+        assert high["both_swing_rsi_above_60"] == (
+            high["previous_rsi"] > 60 and high["current_rsi"] > 60)
+
+
+def test_session_boundary_rejected_not_silently_joined():
+    rows = bars("1m")
+    rows[50]["session_date"] = "2026-12-19"
+    with pytest.raises(ValueError, match="mixed"):
+        analyze_rsi_bb_bars(rows, timeframe="1m")
