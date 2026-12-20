@@ -113,15 +113,22 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
         divergence = (price_b > price_a and rsi[b] < rsi[a]) if kind == "HIGH" else (
             price_b < price_a and rsi[b] > rsi[a])
         pairs[kind] = {"status": "OBSERVED", "previous_index": a,
+                       "previous_confirmed_at_index": a + pivot_radius,
+                       "current_confirmed_at_index": b + pivot_radius,
                        "current_index": b, "previous_price": price_a,
                        "current_price": price_b, "previous_rsi": round(rsi[a], 4),
                        "current_rsi": round(rsi[b], 4),
                        "regular_divergence": divergence,
                        "previous_rsi_above_60": rsi[a] > 60,
-                       "current_rsi_below_60": rsi[b] < 60}
+                       "current_rsi_below_60": rsi[b] < 60,
+                       "rsi_lower_high": rsi[b] < rsi[a] if kind == "HIGH" else None,
+                       "rsi_higher_low": rsi[b] > rsi[a] if kind == "LOW" else None,
+                       "price_higher_high": price_b > price_a if kind == "HIGH" else None,
+                       "price_lower_low": price_b < price_a if kind == "LOW" else None}
     current_width = bandwidth[-1]
     history = [v for v in bandwidth[-squeeze_lookback-1:-1] if v is not None]
     squeeze = (current_width <= min(history)) if len(history) == squeeze_lookback else None
+    # No signal is inferred from a squeeze alone; it can precede either direction.
     return {**base, "status": "OBSERVED", "reason": None,
             "rsi_current": round(rsi[-1], 4),
             "rsi_overbought_70": rsi[-1] >= 70,
