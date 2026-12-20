@@ -1,7 +1,8 @@
 """Offline-only RSI/BB research; no live imports, signals or backtest runner.
 
 Caller must supply independently verified, closed, timestamped 1m/5m bars.
-No implicit resampling, guessed archive fields, or forward-looking pivots.
+An explicit preceding session can seed RSI only; no implicit resampling,
+guessed archive fields, or forward-looking pivots.
 """
 from __future__ import annotations
 
@@ -84,7 +85,7 @@ def _confirmed_pivots(bars, radius):
 
 
 def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
-                        bb_period=20, squeeze_lookback=20, recent_turn_bars=8):
+                        bb_period=20, squeeze_lookback=20, recent_turn_bars=8, rsi_seed=None):
     """Return observed RSI divergence, RSI extremes and BB compression diagnostics.
 
     Squeeze uses the prior *completed* bandwidth distribution (not future data).
@@ -99,11 +100,38 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
     base = {"status": "INSUFFICIENT_DATA", "timeframe": timeframe,
             "actionable": False, "signal": None, "backtest_executed": False,
             "observations": len(bars)}
-    # RSI availability must not depend on the much longer BB squeeze warmup.
-    if len(bars) <= rsi_period:
+    # A caller may supply a complete verified preceding trading session.
+    # Carry RSI only; swings, BB and retest geometry never bridge sessions.
+    seed = []
+    if rsi_seed is not None:
+        if not isinstance(rsi_seed, dict) or set(rsi_seed) != {"bars", "start_ns", "end_ns"}:
+            raise ValueError("explicit RSI seed session bounds required")
+        prior = rsi_seed["bars"]
+        seed = _closed_bars(prior, timeframe)
+        step = (60 if timeframe == "1m" else 300)*1_000_000_000
+        start, end = rsi_seed["start_ns"], rsi_seed["end_ns"]
+        if (type(start) is not int or type(end) is not int or not seed
+                or seed[0][0] != start or seed[-1][0]+step != end
+                or end-start != len(seed)*step or len(seed) <= rsi_period):
+            raise ValueError("complete preceding RSI seed session required")
+        if rows:
+            first = rows[0]
+            if (end > bars[0][0] or prior[0]["session_date"] >= first["session_date"]
+                    or not first.get("instrument_id") or any(
+                        r.get("instrument_id") != first["instrument_id"] or r["underlying"] != first["underlying"]
+                        or type(r.get("available_at_ns")) is not int
+                        or not r["start_timestamp_ns"]+step <= r["available_at_ns"] <= bars[0][0]
+                        for r in prior)):
+                raise ValueError("RSI seed identity or availability mismatch")
+    base["rsi_seed_bars"] = len(seed)
+    base["rsi_seed_policy"] = "PRECEDING_SESSION_CLOSE_CHAIN_INCLUDES_OVERNIGHT_GAP" if seed else "SESSION_RESET"
+    if not bars:
         return {**base, "reason": "RSI_WARMUP_INSUFFICIENT"}
     closes = [x[3] for x in bars]
-    rsi, bandwidth = _rsi(closes, rsi_period), _bb(closes, bb_period)
+    rsi = _rsi([x[3] for x in seed]+closes, rsi_period)[len(seed):]
+    if rsi[-1] is None:
+        return {**base, "reason": "RSI_WARMUP_INSUFFICIENT"}
+    bandwidth = _bb(closes, bb_period)
     pairs = {}
     pivots = _confirmed_pivots(bars, pivot_radius)
     for kind in ("HIGH", "LOW"):
@@ -143,7 +171,7 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
         return bandwidth[i] <= min(history) if all(v is not None for v in history) else None
     squeeze = squeezed_at(len(bars)-1)
     previous_squeeze = squeezed_at(len(bars)-2)
-    expanding = (current_width > bandwidth[-2] if current_width is not None
+    expanding = (current_width > bandwidth[-2] if len(bandwidth) >= 2 and current_width is not None
                  and bandwidth[-2] is not None else None)
     recent_start = max(0, len(bars)-recent_turn_bars)
     recent_bars = bars[recent_start:]
@@ -160,9 +188,9 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
         return "DIVERGENCE_OBSERVED" if pair["regular_divergence"] else "NO_DIVERGENCE_OBSERVED"
     high_state = divergence_state("HIGH", high_index)
     low_state = divergence_state("LOW", low_index)
-    direct_rebound = (rsi[-2] is not None and rsi[-1] > rsi[-2]
+    direct_rebound = (len(rsi) >= 2 and rsi[-2] is not None and rsi[-1] > rsi[-2]
                       and closes[-1] > closes[-2] and low_index >= len(bars)-4)
-    direct_rejection = (rsi[-2] is not None and rsi[-1] < rsi[-2]
+    direct_rejection = (len(rsi) >= 2 and rsi[-2] is not None and rsi[-1] < rsi[-2]
                         and closes[-1] < closes[-2] and high_index >= len(bars)-4)
     # RSI at/near the actual extreme, not just the last bar after the turn.
     def extreme_rsi(index, oversold):

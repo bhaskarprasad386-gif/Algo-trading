@@ -11,6 +11,7 @@ from math import isfinite
 from app.scanner.vptx_rsi_bb_research import _closed_bars, _confirmed_pivots
 from app.scanner.vptx_rsi_timeframe_comparison import compare_timeframes
 from app.scanner.vptx_closed_bar_retest_research import analyze_closed_bar_retest
+from app.scanner.vptx_pattern_structure_research import describe_pattern_structure
 
 SECOND = 1_000_000_000
 MINUTE = 60 * SECOND
@@ -207,7 +208,7 @@ def _compare_legs(previous, current, kind):
 
 def analyze_causal_context(spot_rows, futures_rows, *, session_start_ns, session_end_ns, as_of_ns,
                            swing_window_minutes=45, seal_grace_ns=0, max_gap_ns=30*SECOND,
-                           basis_max_age_ns=5*SECOND, pivot_radius=3):
+                           basis_max_age_ns=5*SECOND, pivot_radius=3, prior_session=None):
     """One explicitly requested as-of research snapshot; no backtest loop.
 
     Swing boundaries are closed 1m bar geometry, not tick-exact extremes.
@@ -227,7 +228,36 @@ def analyze_causal_context(spot_rows, futures_rows, *, session_start_ns, session
                               session_start_ns+(n//5-1)*5*MINUTE)
     # Require the 5m suffix to be backed by the same contiguous 1m segment.
     five = [b for b in five if one and b["start_timestamp_ns"] >= one[0]["start_timestamp_ns"]]
-    indicators = compare_timeframes(one, five, pivot_radius=pivot_radius)
+    one_seed = five_seed = None
+    seed_status = "NOT_REQUESTED"
+    if prior_session is not None:
+        if not isinstance(prior_session, dict) or set(prior_session) != {"spot_rows","session_start_ns","session_end_ns","session_date"}:
+            raise ValueError("explicit verified preceding session required")
+        a,b = prior_session["session_start_ns"],prior_session["session_end_ns"]
+        if type(a) is not int or type(b) is not int or not 0<a<b<=session_start_ns:
+            raise ValueError("preceding session must end before current session")
+        previous = build_sealed_candles(prior_session["spot_rows"],session_start_ns=a,session_end_ns=b,
+                                        as_of_ns=session_start_ns,seal_grace_ns=seal_grace_ns,
+                                        max_gap_ns=max_gap_ns)
+        p1,p5 = previous["one_minute"],previous["five_minute"]
+        if p1 and (p1[0]["session_date"] != prior_session["session_date"] or
+                   one and (p1[0]["underlying"],p1[0]["instrument_id"]) !=
+                           (one[0]["underlying"],one[0]["instrument_id"])):
+            raise ValueError("preceding session identity mismatch")
+        if (not p1 or previous["missing_minutes"] or len(p1)*MINUTE != b-a
+                or len(p5)*5*MINUTE != b-a or len(p5)<=14):
+            seed_status = "PRECEDING_SESSION_INCOMPLETE"
+        elif not one or one[0]["start_timestamp_ns"] != session_start_ns:
+            seed_status = "CURRENT_SESSION_GAP_OR_NO_CLOSED_BAR"
+        else:
+            one_seed = {"bars":p1,"start_ns":a,"end_ns":b}
+            if five and five[0]["start_timestamp_ns"] == session_start_ns:
+                five_seed = {"bars":p5,"start_ns":a,"end_ns":b}
+            seed_status = "BOTH_TIMEFRAMES_SEEDED" if five_seed else "ONE_MINUTE_ONLY_SEEDED"
+    indicators = compare_timeframes(one, five, pivot_radius=pivot_radius,
+                                    one_rsi_seed=one_seed,five_rsi_seed=five_seed)
+    structures = {name:describe_pattern_structure(bars,timeframe=name,pivot_radius=pivot_radius)
+                  for name,bars in (("1m",one),("5m",five))}
     retest = {name: analyze_closed_bar_retest(bars, timeframe=name, pivot_radius=pivot_radius)
               for name,bars in (("1m",one),("5m",five))}
     st = ordered_as_of(spot_rows, as_of_ns=as_of_ns)
@@ -266,4 +296,5 @@ def analyze_causal_context(spot_rows, futures_rows, *, session_start_ns, session
     return {"as_of_ns":as_of_ns,"swing_window_minutes":swing_window_minutes,
             "actual_swing_bars":len(window),"contiguous_1m_bars":len(one),"contiguous_5m_bars":len(five),
             "candles":candles,"indicators":indicators,"retests":retest,"swings":swings,
+            "rsi_seed_status":seed_status,"pattern_structure":structures,
             "actionable":False,"signal":None,"backtest_executed":False}

@@ -10,13 +10,13 @@ from app.scanner.vptx_rsi_bb_research import analyze_rsi_bb_bars
 
 def compare_timeframes(one_minute_bars, five_minute_bars, *,
                        pivot_radius=3, rsi_period=14, bb_period=20,
-                       squeeze_lookback=20):
+                       squeeze_lookback=20, one_rsi_seed=None, five_rsi_seed=None):
     one = analyze_rsi_bb_bars(one_minute_bars, timeframe="1m",
                              pivot_radius=pivot_radius, rsi_period=rsi_period,
-                             bb_period=bb_period, squeeze_lookback=squeeze_lookback)
+                             bb_period=bb_period, squeeze_lookback=squeeze_lookback, rsi_seed=one_rsi_seed)
     five = analyze_rsi_bb_bars(five_minute_bars, timeframe="5m",
                               pivot_radius=pivot_radius, rsi_period=rsi_period,
-                              bb_period=bb_period, squeeze_lookback=squeeze_lookback)
+                              bb_period=bb_period, squeeze_lookback=squeeze_lookback, rsi_seed=five_rsi_seed)
     # Compare at a shared observation frontier, not a future 5m candle.
     if one_minute_bars and five_minute_bars:
         first, second = one_minute_bars[-1], five_minute_bars[-1]
@@ -38,3 +38,4 @@ def compare_timeframes(one_minute_bars, five_minute_bars, *,
                 "oversold_both": (one["rsi_oversold_30"] and five["rsi_oversold_30"])
                     if one["status"] == five["status"] == "OBSERVED" else None},
             "actionable": False, "signal": None, "backtest_executed": False}
+

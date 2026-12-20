@@ -129,3 +129,63 @@ def test_cross_contract_and_session_rejected():
                   contract_id="OTHER"))
     with pytest.raises(ValueError,match="invalid futures contract"):
         analyze_causal_context(ticks(),f,session_start_ns=START,session_end_ns=END,as_of_ns=END)
+
+
+def _previous_session(n=80):
+    a=START-3*24*60*MINUTE
+    return {"spot_rows":[dict(spot(a+i*MINUTE+j*SECOND,25000+i%7+j/100),
+                              session_date="2026-12-15")
+                         for i in range(n) for j in (0,15,30,45)],
+            "session_start_ns":a,"session_end_ns":a+n*MINUTE,"session_date":"2026-12-15"}
+
+
+def test_prior_session_seed_is_available_on_first_closed_minute_and_five_minutes():
+    p=_previous_session()
+    a=analyze_causal_context(ticks(5),[],session_start_ns=START,session_end_ns=END,
+                             as_of_ns=START+5*MINUTE,prior_session=p)
+    assert a["rsi_seed_status"]=="BOTH_TIMEFRAMES_SEEDED"
+    for name in ("one_minute","five_minute"):
+        r=a["indicators"][name]
+        assert r["status"]=="OBSERVED" and r["rsi_seed_bars"]>14
+        assert r["bb_squeeze_status"]=="WARMUP_INSUFFICIENT"
+        assert r["high_swing"]["status"]=="INSUFFICIENT_PIVOTS"
+    assert a["actual_swing_bars"]==5
+    assert a["retests"]["1m"]["status"]=="INSUFFICIENT_DATA"
+
+
+def test_prior_seed_refuses_missing_current_open_or_incomplete_prior():
+    p=_previous_session()
+    rows=ticks(6)[4:]
+    a=analyze_causal_context(rows,[],session_start_ns=START,session_end_ns=END,
+                             as_of_ns=START+6*MINUTE,prior_session=p)
+    assert a["rsi_seed_status"]=="CURRENT_SESSION_GAP_OR_NO_CLOSED_BAR"
+    p["spot_rows"]=p["spot_rows"][4:]
+    a=analyze_causal_context(ticks(5),[],session_start_ns=START,session_end_ns=END,
+                             as_of_ns=START+5*MINUTE,prior_session=p)
+    assert a["rsi_seed_status"]=="PRECEDING_SESSION_INCOMPLETE"
+    assert a["indicators"]["one_minute"]["status"]=="INSUFFICIENT_DATA"
+
+
+def test_prior_seed_cannot_use_wrong_instrument_or_future_session():
+    p=_previous_session()
+    p["spot_rows"]=[dict(r,underlying="BANKNIFTY") for r in p["spot_rows"]]
+    with pytest.raises(ValueError,match="identity"):
+        analyze_causal_context(ticks(5),[],session_start_ns=START,session_end_ns=END,
+                               as_of_ns=START+5*MINUTE,prior_session=p)
+    p["session_end_ns"]=END
+    with pytest.raises(ValueError,match="preceding session"):
+        analyze_causal_context(ticks(5),[],session_start_ns=START,session_end_ns=END,
+                               as_of_ns=START+5*MINUTE,prior_session=p)
+
+
+def test_seeded_rsi_matches_reference_close_chain_including_overnight_gap():
+    from app.scanner.vptx_rsi_bb_research import _rsi
+    p=_previous_session()
+    a=analyze_causal_context(ticks(5),[],session_start_ns=START,session_end_ns=END,
+                             as_of_ns=START+5*MINUTE,prior_session=p)
+    prior=build_sealed_candles(p["spot_rows"],session_start_ns=p["session_start_ns"],
+                               session_end_ns=p["session_end_ns"],as_of_ns=START)
+    for key in ("one_minute","five_minute"):
+        expected=_rsi([b["close"] for b in prior[key]+a["candles"][key]])[-1]
+        assert a["indicators"][key]["rsi_current"]==round(expected,4)
+    assert a["indicators"]["one_minute"]["rsi_seed_policy"].endswith("INCLUDES_OVERNIGHT_GAP")
