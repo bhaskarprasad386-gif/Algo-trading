@@ -1,0 +1,210 @@
+name: One-time streamed cloud history conversion
+on:
+  push:
+    branches: [codex/history-backfill-20261220]
+    paths: ['.github/workflows/history-backfill-cloud.yml']
+permissions:
+  contents: read
+concurrency:
+  group: historical-backfill-20261220
+  cancel-in-progress: false
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e21dd81027c7f1ee19300ff524854938acbec388
+          persist-credentials: false
+      - name: Stream verified archives through VPS without production scratch files
+        env:
+          VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          test -n "$VPS_KEY_B64"
+          test -n "$VPS_USER"
+          printf '%s' "$VPS_KEY_B64" | base64 -d > "$work/key"
+          chmod 600 "$work/key"
+          host=82.41.67.22
+          ssh-keyscan -T 8 -t ed25519 "$host" > "$work/candidate" 2>/dev/null
+          record=$(awk -v h="$host" 'NF && $1 !~ /^#/ {n++; if(NF!=3 || $1!=h || $2!="ssh-ed25519") bad=1; else k=$0} END{if(n==1&&!bad) print k; else exit 1}' "$work/candidate")
+          fingerprint=$(printf '%s\n' "$record" | ssh-keygen -lf /dev/stdin -E sha256 | awk '{print $2}')
+          test "$fingerprint" = 'SHA256:a5Q52Tge7+R/ljivVB4GAgkXN+9pJeSXUHUsPhGOvRw'
+          printf '%s\n' "$record" > "$work/known_hosts"
+          export HISTORY_SSH_KEY="$work/key" HISTORY_KNOWN_HOSTS="$work/known_hosts"
+          echo SSH_HOST_PIN_OK
+          unset VPS_KEY_B64
+          while [[ $(TZ=Asia/Kolkata date +%F) == 2026-12-20 ]] && (( 10#$(TZ=Asia/Kolkata date +%H%M) < 1840 )); do sleep 30; done
+          command -v zstd
+          python3 -m pip install --no-cache-dir --only-binary=:all: pyarrow==26.0.1
+          df -h "$RUNNER_TEMP"
+          export PYTHONPATH="$GITHUB_WORKSPACE/backend"
+          python3 -u - <<'PY'
+          import os,sys,shlex,subprocess,json,time,hashlib,tempfile
+          from pathlib import Path
+          from datetime import datetime,date,time as clock
+          from zoneinfo import ZoneInfo
+          from types import SimpleNamespace
+          from app.backtesting.physical_archive_adapter import parse_physical_snapshot
+          from app.backtesting import journal_audit as audit, journal_parquet as parquet
+          from app.backtesting.drive_parquet import _remote,BLOCK
+          from app.backtesting.journal_rows import RowDigest
+          
+          IST=ZoneInfo('Asia/Kolkata')
+          state=Path(os.environ['RUNNER_TEMP'])/'isolated-history'
+          state.mkdir(mode=0o700,exist_ok=True)
+          # This is a disposable Actions runner, not production storage.
+          audit.RESERVE=2*1024**3
+          parquet.RESERVE=2*1024**3
+          def guard():
+              n=datetime.now(IST)
+              return n.date()==date(2026,12,20) and clock(18,40)<=n.time()<clock(21,15)
+          
+          ssh=['ssh','-T','-i',os.environ['HISTORY_SSH_KEY'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+os.environ['HISTORY_KNOWN_HOSTS'],'-o','ConnectTimeout=20','-o','ServerAliveInterval=30','-o','ServerAliveCountMax=5','-o','KexAlgorithms=curve25519-sha256',os.environ['VPS_USER']+'@82.41.67.22']
+          gate=r"""
+          set -euo pipefail
+          guard() {
+            [[ $(TZ=Asia/Kolkata date +%F) == 2026-12-20 ]] || return 1
+            now=$(TZ=Asia/Kolkata date +%H%M)
+            (( 10#$now >= 1840 && 10#$now < 2115 )) || return 1
+            for unit in algo-drive-snapshot.service algo-drive-retry.service algo-drive-retire.service; do
+              status=$(systemctl show -p LoadState -p ActiveState -p SubState -p Job "$unit") || return 1
+              if [[ "$unit" == algo-drive-retire.service ]] && grep -Fxq LoadState=not-found <<<"$status"; then continue; fi
+              grep -Fxq LoadState=loaded <<<"$status" && grep -Fxq ActiveState=inactive <<<"$status" && grep -Fxq SubState=dead <<<"$status" || return 1
+              { grep -Fxq Job=0 <<<"$status" || grep -Fxq Job= <<<"$status"; } || return 1
+            done
+            for unit in algo-journal-parquet.service algo-history-calibrated-20261220.service algo-history-manual-20261220.service; do
+              active=$(systemctl show -p ActiveState --value "$unit") || return 1
+              [[ "$active" == inactive ]] || return 1
+            done
+          }
+          guard || { echo 'BACKUP_OR_TIME_GUARD' >&2; exit 75; }
+          exec 3<&0
+          "$@" <&3 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          while kill -0 "$pid" 2>/dev/null; do
+            guard || { kill "$pid" 2>/dev/null || true; wait "$pid" || true; echo 'BACKUP_OR_TIME_GUARD' >&2; exit 75; }
+            sleep 2
+          done
+          wait "$pid"
+          trap - EXIT
+          """
+          def command(args):return ssh+[shlex.join(['bash','-c',gate,'history',*args])]
+          def drive_args(*args):
+              return ['nice','-n','19','ionice','-c','3','rclone','--config','/var/lib/algo-journal-parquet/rclone.conf',*args]
+          def read_small(remote,cap=1048576):
+              r=subprocess.run(command(drive_args('cat',remote,'--count',str(cap+1),'--retries','1')),capture_output=True,timeout=180,check=True)
+              assert len(r.stdout)<=cap
+              return r.stdout
+          def check_guard():
+              subprocess.run(command(['true']),check=True,timeout=60)
+          def stream(part, _guard, deadline, write):
+              assert guard()
+              h=hashlib.sha256(); n=0
+              with subprocess.Popen(command(drive_args('cat',part.remote,'--retries','1')),stdout=subprocess.PIPE) as src:
+                decoder=['zstd','-dc','--memory=64MB'] if part.remote.endswith('.zst') else ['gzip','-dc']
+                with subprocess.Popen(decoder,stdin=src.stdout,stdout=subprocess.PIPE) as dec:
+                  src.stdout.close()
+                  try:
+                    while b:=dec.stdout.read(256*1024):
+                      if not guard() or time.monotonic()>=deadline:raise RuntimeError('time guard')
+                      n+=len(b);assert n<=part.uncompressed_bytes
+                      h.update(b);write(b)
+                    assert dec.wait()==0 and src.wait()==0
+                    assert n==part.uncompressed_bytes and h.hexdigest()==part.sha256
+                  finally:
+                    if dec.poll() is None:dec.kill();dec.wait()
+                    if src.poll() is None:src.kill();src.wait()
+              print('RAW_VERIFIED',part.filename,n,flush=True)
+              return n
+          
+          def remote_exists(remote):
+              q=subprocess.run(command(drive_args('lsjson','--stat',remote,'--retries','1')),capture_output=True,timeout=180)
+              if q.returncode in (3,4):return False
+              if q.returncode!=0:raise RuntimeError(f'Drive stat failed {q.returncode}')
+              assert json.loads(q.stdout).get('IsDir') is False
+              return True
+          def upload(p,remote):
+              if remote_exists(remote):
+                  print('REMOTE_OBJECT_EXISTS',remote.rsplit('/',1)[-1],flush=True);return
+              with p.open('rb') as f:
+                  subprocess.run(command(drive_args('rcat',remote,'--size',str(p.stat().st_size),'--retries','1','--drive-chunk-size','8MiB','--streaming-upload-cutoff','16MiB')),stdin=f,check=True,timeout=1800)
+          def readback(remote,size,sha):
+              h=hashlib.sha256();n=0;blocks=[];buf=bytearray()
+              with subprocess.Popen(command(drive_args('cat',remote,'--retries','1')),stdout=subprocess.PIPE) as proc:
+                try:
+                  while b:=proc.stdout.read(256*1024):
+                      if not guard():raise RuntimeError('time guard')
+                      n+=len(b);assert n<=size
+                      h.update(b);buf.extend(b)
+                      while len(buf)>=BLOCK:
+                          blocks.append(hashlib.sha256(buf[:BLOCK]).hexdigest());del buf[:BLOCK]
+                  if buf:blocks.append(hashlib.sha256(buf).hexdigest())
+                  assert proc.wait()==0 and n==size and h.hexdigest()==sha
+                finally:
+                  if proc.poll() is None:proc.kill();proc.wait()
+              return blocks
+          vps='/opt/algo-journal-e21dd81027c7f1ee19300ff524854938acbec388/backend'
+          vpy=str(Path(vps).parent/'venv/bin/python')
+          probe="""import sys
+          from pathlib import Path
+          sys.path.insert(0,sys.argv[1])
+          from app.backtesting.drive_parquet import _receipt
+          state=Path('/var/lib/algo-journal-parquet')
+          day,expected,mh=sys.argv[2:]
+          paths=list((state/'parquet-receipts-v1'/day).glob('*.json'))
+          if not paths: print('MISSING')
+          else:
+           r=_receipt(state,day,None)
+           assert r['records']==int(expected) and r['manifest_sha256']==mh
+           print('RECEIPT_OK',day,r['records'],r['sha256'])
+          """
+          commit="""import sys,json,hashlib
+          from pathlib import Path
+          sys.path.insert(0,sys.argv[1])
+          from app.backtesting.drive_parquet import _commit_receipt,publication_lock,_receipt
+          state=Path('/var/lib/algo-journal-parquet')
+          raw=sys.stdin.buffer.read(1048577)
+          assert len(raw)<=1048576 and hashlib.sha256(raw).hexdigest()==sys.argv[2]
+          r=json.loads(raw)
+          with publication_lock(state):
+           _commit_receipt(state,r,lambda:True)
+           _receipt(state,r['session'],r['sha256'])
+          print('VPS_RECEIPT_OK',r['session'],r['records'],r['sha256'])
+          """
+          targets=[["2026-12-16","gdrive:AlgoTrading-Historical/physical-snapshots-v1/shared_index_observations_2026_12_16.sqlite3/75f6eff8fdf2be7c704f726c25e7c782/manifest.json","6d14e627516d4b217a019d6bd9139bf3b78ccfc8b473a96aff031bad3f776c84",1852312],["2026-12-17","gdrive:AlgoTrading-Historical/physical-snapshots-v2/shared_index_observations_2026_12_17.sqlite3/5ccad0e008653a74ff192a11ff7ae0d5/manifest.json","7b675318566f318e5ec86ee638baa2670a79fd6cccb9c03234a028ce3c4b1fc5",1880471]]
+          for day,remote,manifest_sha,expected in targets:
+              assert guard()
+              q=subprocess.run(command([vpy,'-E','-s','-c',probe,vps,day,str(expected),manifest_sha]),capture_output=True,text=True,check=True,timeout=120)
+              print(q.stdout.strip(),flush=True)
+              if q.stdout.startswith('RECEIPT_OK'):continue
+              assert q.stdout.strip()=='MISSING'
+              raw=read_small(remote)
+              assert hashlib.sha256(raw).hexdigest()==manifest_sha
+              snap=parse_physical_snapshot(raw,manifest_remote=remote)
+              assert snap.records==expected and snap.session==day
+              result=audit.audit_snapshot(state,snap,guard,time.monotonic()+3600,stream,export_hash=manifest_sha)
+              r=result['parquet'];p=Path(r['path']);r={k:r[k] for k in ('session','records','sha256','bytes','manifest_sha256','core_minutes')}
+              r['remote']=_remote(r)
+              print('CONVERSION_VERIFIED',day,r['records'],r['bytes'],flush=True)
+              check_guard()
+              upload(p,r['remote'])
+              r.update(blocks=readback(r['remote'],r['bytes'],r['sha256']),block_size=BLOCK,readback_verified=True,replay_qualified=False)
+              encoded=json.dumps(r,sort_keys=True,separators=(',',':')).encode()
+              marker=r['remote'].removesuffix('.parquet')+'.manifest.json'
+              m=state/'marker.json';m.write_bytes(encoded)
+              upload(m,marker)
+              assert read_small(marker)==encoded
+              subprocess.run(command([vpy,'-E','-s','-c',commit,vps,hashlib.sha256(encoded).hexdigest()]),input=encoded,check=True,timeout=120)
+              print('PUBLISHED',day,r['records'],r['bytes'],r['sha256'],flush=True)
+              p.unlink();m.unlink()
+          
+          PY
+          
