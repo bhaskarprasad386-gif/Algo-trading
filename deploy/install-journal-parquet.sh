@@ -2,7 +2,7 @@
 # First installation only. Run as root with all backup service names.
 set -euo pipefail
 umask 077
-pin=821004d39c4acdd20c6fd255a4a166e95e6f72c9
+pin=46e152d9648b4063b7603f896f07f85302c6a4cc
 repo=/opt/Algo-Trading
 release=/opt/algo-journal-$pin
 state=/var/lib/algo-journal-parquet
