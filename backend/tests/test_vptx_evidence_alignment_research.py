@@ -190,3 +190,113 @@ def test_swing_rsi_values_do_not_leak_from_other_anchor():
     a=evidence(indicators=indicator)
     assert a["V_REVERSAL"]["rsi"]["matched_swing_rsi"]=={}
     assert a["SWING_EXHAUSTION"]["rsi"]["matched_swing_rsi"]["previous_below_40_current_above_40"]
+
+
+def test_structural_reclaim_retest_and_loss_are_causal_and_symmetric():
+    from app.scanner.vptx_pattern_structure_research import _structure_sequence
+    # The high at index 1 is confirmed by index 3, before the anchor at 4.
+    values=[(101,98,100),(110,100,106),(105,99,101),(102,95,97),
+            (98,90,94),(112,96,111),(114,109,113),(112,105,108),
+            (120,107,118)]
+    bars=[(START+i*MINUTE,h,l,c) for i,(h,l,c) in enumerate(values)]
+    pivots=[(1,"HIGH",110)]
+    states=[]
+    for n in range(5,len(bars)+1):
+        a=_structure_sequence(bars[:n],4,1,pivots,2)
+        states.append(a["sequence_state"])
+        mirror=[(t,200-l,200-h,200-c) for t,h,l,c in bars[:n]]
+        b=_structure_sequence(mirror,4,-1,[(1,"LOW",90)],2)
+        assert a["sequence_state"]==b["sequence_state"]
+        assert a["first_reclaim_bar_start_ns"]==b["first_reclaim_bar_start_ns"]
+        assert a["first_held_retest_bar_start_ns"]==b["first_held_retest_bar_start_ns"]
+        assert not a["future_outcome_verified"] and not a["intrabar_order_verified"]
+    assert states==["NO_POST_ANCHOR_CLOSE","RECLAIM_NO_CONFIRMED_RETEST",
+                    "RECLAIM_RETEST_HELD","RECLAIM_LOST","RECLAIM_LOST"]
+    assert a["first_reclaim_bar_start_ns"]==START+5*MINUTE
+    assert a["first_loss_bar_start_ns"]==START+7*MINUTE
+    assert a["current_close_beyond_reference"] is True
+
+
+def test_structure_does_not_borrow_pivot_confirmed_on_or_after_anchor():
+    from app.scanner.vptx_pattern_structure_research import _structure_sequence
+    bars=[(START+i*MINUTE,110,90,100) for i in range(8)]
+    a=_structure_sequence(bars,4,1,[(2,"HIGH",110)],2)
+    assert a["status"]=="UNKNOWN"
+    # A candle that both reaches the extreme and closes through the prior
+    # level does not establish the intrabar order.
+    bars[4]=(START+4*MINUTE,115,90,112)
+    a=_structure_sequence(bars,4,1,[(1,"HIGH",110)],2)
+    assert a["sequence_state"]=="REFERENCE_ALREADY_CROSSED_AT_ANCHOR"
+
+
+def test_compression_breakout_never_certifies_same_bar_retest():
+    from app.scanner.vptx_pattern_structure_research import _structure_sequence
+    bars=[(START+i*MINUTE,105,95,100) for i in range(5)]
+    bars.append((START+5*MINUTE,110,100,109))
+    a=_structure_sequence(bars,5,1,[],2,compression_bars=5)
+    assert a["sequence_state"]=="RECLAIM_NO_CONFIRMED_RETEST"
+    assert a["first_held_retest_bar_start_ns"] is None
+    bars[-1]=(START+5*MINUTE,110,100,103)
+    assert _structure_sequence(bars,5,1,[],2,compression_bars=5)["sequence_state"]=="BREAKOUT_WICK_ONLY"
+
+
+def test_adverse_boundary_wick_and_close_are_separate():
+    from app.scanner.vptx_pattern_structure_research import _structure_sequence
+    bars=[(START+i*MINUTE,110,90,100) for i in range(5)]
+    bars.append((START+5*MINUTE,106,89,96))
+    a=_structure_sequence(bars,4,1,[(1,"HIGH",110)],2)
+    assert a["sequence_state"]=="REFERENCE_NOT_RECLAIMED"
+    assert a["first_adverse_wick_bar_start_ns"]==START+5*MINUTE
+    assert a["first_adverse_close_bar_start_ns"] is None
+    bars.append((START+6*MINUTE,96,87,88))
+    assert _structure_sequence(bars,4,1,[(1,"HIGH",110)],2)["sequence_state"]=="ADVERSE_BOUNDARY_CLOSED_THROUGH"
+
+
+def test_pressure_transfer_requires_two_jointly_measured_windows():
+    t=_current_pressure(transfer(seconds=90),90)
+    w=t["windows"][90]
+    w["previous"].update(price_change=-4,observed_receipt_span_fraction=.95,
+                         depth_valid_duration_fraction=.95,visible_bid_dominance_duration_share=.1,
+                         visible_ask_dominance_duration_share=.8,visible_imbalance_time_weighted=-.4)
+    p=evidence(transfer=t)["V_REVERSAL"]["confirmation_profile"]
+    assert p["pressure_transition_by_horizon"]=={90:"ADVERSE_TO_ALIGNED"}
+    w["previous"].pop("price_change")
+    p=evidence(transfer=t)["V_REVERSAL"]["confirmation_profile"]
+    assert p["pressure_transition_by_horizon"]=={90:"INCOMPLETE"}
+
+
+def test_retest_with_pressure_does_not_claim_future_outcome():
+    from app.scanner.vptx_evidence_alignment_research import _confirmation_profile
+    item={"rsi":{"divergence":"NOT_OBSERVED","rsi_30_or_70_extreme":"OBSERVED"},
+          "futures_pressure":{90:{"joint_current_pressure":"ALIGNED","joint_previous_pressure":"CONTINUATION_PRESSURE"}}}
+    geometry={"structure_sequence":{"sequence_state":"RECLAIM_RETEST_HELD"}}
+    p=_confirmation_profile("V_REVERSAL",geometry,item)
+    assert p["structure_pressure_relation_by_horizon"]=={90:"HELD_RETEST_WITH_ALIGNED_PRESSURE"}
+    assert not p["future_reversal_outcome_verified"] and not p["actionable"]
+    item["futures_pressure"][90]["joint_current_pressure"]="CONTINUATION_PRESSURE"
+    assert _confirmation_profile("V_REVERSAL",geometry,item)["structure_pressure_relation_by_horizon"]=={90:"STRUCTURE_PRESSURE_CONFLICT"}
+    geometry["structure_sequence"]["sequence_state"]="RECLAIM_LOST"
+    assert _confirmation_profile("V_REVERSAL",geometry,item)["structure_pressure_relation_by_horizon"]=={90:"STRUCTURAL_SETBACK_OBSERVED"}
+
+
+def test_structure_sequence_is_exposed_from_verified_1m_and_5m_geometry():
+    from app.scanner.vptx_pattern_structure_research import describe_pattern_structure
+    # Compression example needs at least eight bars; verify horizon is
+    # expressed in minutes and no intrabar retest is manufactured.
+    for timeframe,step in (("1m",MINUTE),("5m",5*MINUTE)):
+        start=START-START%step
+        prices=[100,108,100,108,100,108,100,108,100,101,101,101,101,101,105]
+        rows=[{"start_timestamp_ns":start+i*step,"available_at_ns":start+(i+1)*step,
+               "closed":True,"underlying":"NIFTY","session_date":"2026-12-18",
+               "open":p,"high":p+1,"low":p-1,"close":p} for i,p in enumerate(prices)]
+        h=15*(step//MINUTE)
+        geometry=describe_pattern_structure(rows,timeframe=timeframe,horizons=(h,))
+        result=describe_aligned_evidence(rows,timeframe=timeframe,indicators={},structure=geometry,
+                                        regime={},retests={},swings={},transfer={})
+        p=result["windows"][h]["bullish"]["COMPRESSION_REVERSAL"]["confirmation_profile"]
+        seq=p["structure_sequence"]
+        assert seq["sequence_state"]=="RECLAIM_NO_CONFIRMED_RETEST"
+        assert seq["first_reclaim_bar_start_ns"]==rows[-1]["start_timestamp_ns"]
+        assert seq["post_anchor_closed_bars"]==0
+        assert seq["first_held_retest_bar_start_ns"] is None
+        assert p["structure_pressure_relation_by_horizon"]=={}
