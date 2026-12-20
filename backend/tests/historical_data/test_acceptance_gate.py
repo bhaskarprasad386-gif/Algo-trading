@@ -61,3 +61,11 @@ def test_pass_rejects_missing_or_malformed_digest():
         gates["restore_sha256"]["sha256"] = bad
         with pytest.raises(ValueError, match="SHA256"):
             evaluate({"gates": gates})
+
+
+def test_future_capacity_is_fixture_based_not_real_history():
+    assert "month_30_fixture" in GATES
+    assert "year_365_fixture" in GATES
+    assert "one_month_benchmark" not in GATES
+    assert "year_365_benchmark" not in GATES
+    assert evaluate({"gates": {}})["status"] == "NOT_READY"
