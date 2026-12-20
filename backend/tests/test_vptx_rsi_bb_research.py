@@ -1,0 +1,56 @@
+import pytest
+from app.scanner.vptx_rsi_bb_research import analyze_rsi_bb_bars, _rsi
+
+
+def bars(timeframe, count=90):
+    step = (60 if timeframe == "1m" else 300) * 1_000_000_000
+    base = 1797555600000000000
+    base -= base % step
+    return [
+        {"start_timestamp_ns": base + i*step, "session_date": "2026-12-18",
+         "underlying": "NIFTY", "closed": True, "open": 25000 + i % 9,
+         "high": 25002 + i % 9, "low": 24998 + i % 9,
+         "close": 25000 + i % 9}
+        for i in range(count)]
+
+
+@pytest.mark.parametrize("timeframe", ["1m", "5m"])
+def test_two_timeframes_are_read_only(timeframe):
+    result = analyze_rsi_bb_bars(bars(timeframe), timeframe=timeframe)
+    assert result["status"] == "OBSERVED"
+    assert result["actionable"] is False
+    assert result["signal"] is None
+    assert result["backtest_executed"] is False
+    assert 0 <= result["rsi_current"] <= 100
+
+
+def test_wilder_rsi_uptrend_and_downtrend():
+    assert _rsi(list(range(20)))[-1] == 100.0
+    assert _rsi(list(range(20, 0, -1)))[-1] == 0.0
+
+
+def test_missing_bar_rejected_no_fill():
+    rows = bars("1m")
+    del rows[30]
+    with pytest.raises(ValueError, match="missing or duplicate"):
+        analyze_rsi_bb_bars(rows, timeframe="1m")
+
+
+def test_incomplete_bar_rejected():
+    rows = bars("5m")
+    rows[-1]["closed"] = False
+    with pytest.raises(ValueError, match="closed"):
+        analyze_rsi_bb_bars(rows, timeframe="5m")
+
+
+def test_cross_underlying_rejected():
+    rows = bars("1m")
+    rows[-1]["underlying"] = "BANKNIFTY"
+    with pytest.raises(ValueError, match="mixed"):
+        analyze_rsi_bb_bars(rows, timeframe="1m")
+
+
+def test_insufficient_warmup_fails_closed():
+    result = analyze_rsi_bb_bars(bars("1m", 12), timeframe="1m")
+    assert result["status"] == "INSUFFICIENT_DATA"
+    assert result["signal"] is None
