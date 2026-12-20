@@ -39,8 +39,10 @@ def compare_futures_context(observations, *, max_observations=1200):
     identity = (rows[0]["contract_id"], rows[0]["session_date"])
     if any((r["contract_id"], r["session_date"]) != identity for r in rows):
         return {**base, "reason": "MIXED_CONTRACT_OR_SESSION"}
-    timestamps = [_number(r["source_timestamp_ns"]) for r in rows]
-    if (any(t is None or t <= 0 or not t.is_integer() for t in timestamps)
+    # Never convert epoch nanoseconds to float: distinct ticks can collapse
+    # above 2**53 and corrupt causality/coverage checks.
+    timestamps = [r["source_timestamp_ns"] for r in rows]
+    if (any(type(t) is not int or t <= 0 for t in timestamps)
             or any(b <= a for a, b in zip(timestamps, timestamps[1:]))):
         return {**base, "reason": "NON_MONOTONIC_SOURCE_TIMESTAMPS"}
     for row in rows:
