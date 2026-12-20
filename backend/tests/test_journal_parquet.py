@@ -114,10 +114,14 @@ class ExportTest(unittest.TestCase):
         env = {"PATH": os.environ["PATH"], "RCLONE_CONFIG": str(config)}
         with patch.dict(os.environ, env, clear=True):
             kwargs = dict(sessions=[self.day], guard=lambda: True)
-            for _ in range(2):
-                receipt = verify_drive_sessions(self.state, publish_parquet=True,
-                                                **kwargs)[self.day]["parquet"]
-                self.assertTrue(receipt["readback_verified"])
+            published = verify_drive_sessions(self.state, publish_parquet=True, **kwargs)[self.day]
+            self.assertEqual(published["publication"], "PUBLISHED")
+            with patch("app.backtesting.journal_audit.audit_snapshot") as restore:
+                reused = verify_drive_sessions(self.state, publish_parquet=True, **kwargs)[self.day]
+                self.assertEqual(reused["publication"], "REUSED")
+                self.assertFalse(reused["payload_sha256_verified"])
+                self.assertTrue(reused["parquet"]["readback_verified"])
+                restore.assert_not_called()
             self.assertEqual(len(list(remote.rglob("*.parquet"))), 1)
             self.assertFalse(list(self.state.rglob("*.parquet")))
             self.assertFalse(list(self.state.glob("journal-audit-*")))
@@ -127,7 +131,13 @@ class ExportTest(unittest.TestCase):
             batches = list(read_drive_batches(self.state, **args))
             self.assertEqual([v for b in batches for v in b.column(0).to_pylist()], [1023,1025,1027])
             target = next(remote.rglob("*.parquet"))
+            target.unlink()
+            repaired = verify_drive_sessions(self.state, publish_parquet=True, **kwargs)[self.day]
+            self.assertEqual(repaired["publication"], "PUBLISHED")
+            self.assertTrue(target.is_file())
             with target.open("r+b") as f:
                 f.write(b"oops")
             with self.assertRaises(VerificationError):
                 list(read_drive_batches(self.state, **args))
+            with self.assertRaises(VerificationError):
+                verify_drive_sessions(self.state, publish_parquet=True, **kwargs)

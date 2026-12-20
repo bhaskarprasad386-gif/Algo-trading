@@ -1,5 +1,6 @@
 """Explicit Drive publication and verified range reads. Local receipts are trusted state."""
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import date
 import hashlib
 import io
@@ -32,7 +33,7 @@ def _remote(r):
     return f"{ROOT}/{day}/{r['manifest_sha256']}/{r['sha256']}.parquet"
 
 
-def _transfer(cmd, guard, deadline, consume=None):
+def _transfer(cmd, guard, deadline, consume=None, *, allow_missing=False):
     """Drain stdout without buffering the entire remote object."""
     def check():
         _idle(guard)
@@ -60,9 +61,13 @@ def _transfer(cmd, guard, deadline, consume=None):
                 child.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
                 continue
+        if allow_missing and child.returncode in (3, 4):
+            check()
+            return False
         if child.returncode:
             raise VerificationError(f"rclone {cmd[1]} failed ({child.returncode})")
     check()
+    return True
 
 
 def publish_partition(state_dir, receipt, guard, deadline):
@@ -108,6 +113,11 @@ def publish_partition(state_dir, receipt, guard, deadline):
             os.fsync(out.fileno())
         _idle(guard)
         os.replace(temp, target)
+        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
     return result
 
 
@@ -126,7 +136,9 @@ def _receipt(state_dir, day, pin):
     r = json.loads(path.read_bytes())
     if (_remote(r) != r["remote"] or r["session"] != day or r["sha256"] != path.stem
             or r["readback_verified"] is not True or r["block_size"] != BLOCK
-            or len(r["blocks"]) != (r["bytes"] + BLOCK - 1) // BLOCK):
+            or not isinstance(r["blocks"], list)
+            or len(r["blocks"]) != (r["bytes"] + BLOCK - 1) // BLOCK
+            or not all(re.fullmatch("[a-f0-9]{64}", h) for h in r["blocks"])):
         raise VerificationError("inconsistent receipt")
     return r
 
@@ -213,3 +225,73 @@ def read_drive_batches(state_dir, *, sessions, guard, start_ns, end_ns,
         receipt = _receipt(state_dir, day, digest)
         with _Ranges(receipt, guard) as stream:
             yield from _select(stream, receipt, guard, start_ns, end_ns, instruments, columns)
+
+
+@contextmanager
+def publication_lock(state_dir):
+    """Serialize publishers sharing this private research directory on Linux."""
+    import fcntl
+    path = Path(state_dir) / ".parquet-publisher.lock"
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise VerificationError("another Parquet publisher is running") from exc
+        yield
+
+
+def resume_partition(state_dir, snapshot, manifest_hash, guard, deadline):
+    """Reuse only the exact immutable input after checking the remote derivative."""
+    day = snapshot.session
+    folder = Path(state_dir) / "parquet-receipts-v1" / day
+    matched = []
+    for path in folder.glob("*.json"):
+        r = _receipt(state_dir, day, path.stem)
+        if r["manifest_sha256"] == manifest_hash:
+            if r["records"] != snapshot.records:
+                raise VerificationError("receipt count mismatch")
+            matched.append(r)
+    if not matched:
+        return None
+    if len(matched) != 1:
+        raise VerificationError("ambiguous published derivatives")
+    receipt = matched[0]
+    data = bytearray()
+
+    def collect(chunk):
+        if len(data) + len(chunk) > 65536:
+            raise VerificationError("oversized partition metadata")
+        data.extend(chunk)
+
+    exists = _transfer(["rclone", "lsjson", "--stat", "--hash", "--retries", "1",
+                        receipt["remote"]], guard, deadline, collect, allow_missing=True)
+    if not exists:
+        return None
+    info = json.loads(data)
+    if info.get("IsDir") is not False or info.get("Size") != receipt["bytes"]:
+        raise VerificationError("published object size mismatch")
+    remote_hash = (info.get("Hashes") or {}).get("sha256")
+    if remote_hash:
+        if remote_hash != receipt["sha256"]:
+            raise VerificationError("published object checksum mismatch")
+        method = "REMOTE_SHA256"
+    else:
+        # Some Drive/rclone versions expose no SHA-256. Never trust size alone.
+        digest = hashlib.sha256()
+        seen = 0
+
+        def update(chunk):
+            nonlocal seen
+            seen += len(chunk)
+            if seen > receipt["bytes"]:
+                raise VerificationError("oversized published object")
+            digest.update(chunk)
+
+        _transfer(["rclone", "cat", receipt["remote"], "--retries", "1"],
+                  guard, deadline, update)
+        if seen != receipt["bytes"] or digest.hexdigest() != receipt["sha256"]:
+            raise VerificationError("published object readback mismatch")
+        method = "STREAM_SHA256"
+    receipt.pop("blocks")
+    receipt["resume_check"] = method
+    return receipt

@@ -1,7 +1,7 @@
 """Read-only by default. Publishing a derived partition requires explicit opt-in."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 import hashlib
 import json
@@ -140,6 +140,16 @@ def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
             preflight(day)
     if any(not 0 < row["declared_bytes"] <= max_session_bytes for row in plan.values()):
         raise VerificationError("session exceeds byte budget")
+    lock = nullcontext()
+    if publish_parquet:
+        from .drive_parquet import publication_lock
+        lock = publication_lock(state_dir)
+    with lock:
+        return _execute(state_dir, plan, guard, timeout_seconds, audit_sqlite,
+                        export_parquet, publish_parquet)
+
+
+def _execute(state_dir, plan, guard, timeout_seconds, audit_sqlite, export_parquet, publish_parquet):
     reader = rclone_manifest_reader(runner=partial(_run, guard=guard),
                                     timeout_seconds=min(timeout_seconds, 60))
     receipts = {}
@@ -159,12 +169,25 @@ def verify_drive_sessions(state_dir, *, sessions, guard, pins=None,
         if (snapshot.records != row["declared_records"] or
                 sum(p.uncompressed_bytes for p in snapshot.components) != row["declared_bytes"]):
             raise VerificationError("catalog metadata mismatch")
+        if publish_parquet:
+            from .drive_parquet import resume_partition
+            existing = resume_partition(state_dir, snapshot, row["manifest_sha256"], guard, deadline)
+            if existing is not None:
+                _idle(guard)
+                receipts[day] = dict(publication="REUSED", snapshot_id=row["snapshot_id"],
+                                     manifest_remote=remote, manifest_sha256=row["manifest_sha256"],
+                                     verified_bytes=0, payload_sha256_verified=False,
+                                     sqlite_consistent=None, coverage_status="UNKNOWN",
+                                     replay_qualified=False, parquet=existing)
+                continue
         details = dict(sqlite_consistent=None, coverage_status="UNKNOWN")
         if audit_sqlite or export_parquet or publish_parquet:
             from .journal_audit import audit_snapshot
             details = audit_snapshot(state_dir, snapshot, guard, deadline, _verify_component,
                                      export_hash=row["manifest_sha256"] if export_parquet or publish_parquet else None,
                                      publish=publish_parquet)
+            if publish_parquet:
+                details["publication"] = "PUBLISHED"
             count = row["declared_bytes"]
         else:
             count = sum(_verify_component(p, guard, deadline) for p in snapshot.components)

@@ -1,0 +1,25 @@
+[Unit]
+Description=Publish detached historical index journals to Drive
+After=network-online.target
+ConditionPathExists=/etc/algo-journal-parquet.env
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/Algo-Trading/backend
+EnvironmentFile=/etc/algo-journal-parquet.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=RCLONE_CONFIG=/var/lib/algo-journal-parquet/rclone.conf
+ExecStart=/usr/bin/env python3 -m app.backtesting.journal_daily --state-dir /var/lib/algo-journal-parquet $BACKUP_UNIT_ARGS
+StateDirectory=algo-journal-parquet
+StateDirectoryMode=0700
+UMask=0077
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=35%
+MemoryMax=768M
+TimeoutStartSec=2h
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+SuccessExitStatus=75

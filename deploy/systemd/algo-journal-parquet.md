@@ -1,0 +1,44 @@
+# Daily historical Parquet publication
+
+These units are opt-in. They publish derived Parquet files under
+`gdrive:AlgoTrading-Historical/journal-parquet-v1`. They never retire raw journals.
+The timer runs at 05:30 and 06:45 IST. Both runs check the previous IST date and
+pending work. A missed timer does not trigger a daytime catch-up. Dates missed
+during a full outage before being queued require explicit backfill.
+
+## Configuration
+
+Use a dedicated Python 3.11+ environment with
+`backend/requirements-parquet.txt`, rclone, gzip and zstd.
+Use a private writable rclone configuration in
+`/var/lib/algo-journal-parquet/rclone.conf` with a remote named gdrive.
+Keep local receipts and the queue on persistent storage. Use a single state
+directory for publishers on the host.
+
+The systemd unit reads `/etc/algo-journal-parquet.env`. Example settings follow.
+Replace the example service list with every actual backup service on the host.
+Use service names, not timers. The guard refuses unknown or busy units.
+
+```ini
+PATH=/opt/algo-journal-venv/bin:/usr/local/bin:/usr/bin:/bin
+BACKUP_UNIT_ARGS="--backup-unit algo-drive-snapshot.service --backup-unit algo-drive-retry.service"
+```
+
+Check unit configuration with `systemd-analyze verify` before scheduling.
+The job requires enough space for one restored DB, WAL, derived file and
+a 5 GiB reserve. It stops processing when the guard fails or at 08:00 IST.
+The tracker retains pending dates after failure. Restarting retries a session
+from the beginning. It does not checkpoint individual bytes.
+
+## Reading results
+
+Exit 0 means no remaining dates, 75 means deferred, and 2 indicates pending
+review or invalid arguments. Review other failures in the service journal.
+Ambiguous snapshot IDs, incomplete metadata and unsupported calendar years
+require review. A reused publication rechecks the derived file against its
+local receipt. It does not repeat the original database audit or prove session
+coverage. Missing remote files can be recreated. Mismatching objects block
+publication and are never overwritten by the resume check.
+
+Uninstalling the timer or disabling the job leaves receipts and remote data
+intact. Do not remove the private receipt directory while readers are active.
