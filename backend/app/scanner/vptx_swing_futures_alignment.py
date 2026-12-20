@@ -13,8 +13,8 @@ from app.scanner.vptx_futures_context_research import compare_futures_context
 
 def _timestamp(row):
     try:
-        value = int(row["source_timestamp_ns"])
-        if value <= 0 or float(row["source_timestamp_ns"]) != value:
+        value = row["source_timestamp_ns"]
+        if type(value) is not int or value <= 0:
             return None
         return value
     except (KeyError, TypeError, ValueError, OverflowError):
