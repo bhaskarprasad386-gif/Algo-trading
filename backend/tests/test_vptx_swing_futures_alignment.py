@@ -6,14 +6,14 @@ SESSION = "2026-12-18"
 
 def _spot(prices):
     return [{"source_timestamp_ns": (i + 1) * 1000000000,
-             "session_date": SESSION, "price": p,
+             "session_date": SESSION, "underlying": "NIFTY", "price": p,
              "buy_volume": 10, "sell_volume": 10, "volume_delta": 20}
             for i, p in enumerate(prices)]
 
 
 def _futures(n):
     return [{"source_timestamp_ns": (i + 1) * 1000000000,
-             "session_date": SESSION, "contract_id": "NIFTY_CURRENT",
+             "session_date": SESSION, "underlying": "NIFTY", "contract_id": "NIFTY_CURRENT",
              "futures_price": 25000 + i, "spot_price": 24990 + i,
              "futures_oi": 1000 + i}
             for i in range(n)]
@@ -46,3 +46,24 @@ def test_nonmonotonic_timestamps_fail_closed():
     spot = _spot([10, 11, 12, 13, 12, 11, 10, 9, 10, 11, 12, 13])
     spot[5]["source_timestamp_ns"] = spot[4]["source_timestamp_ns"]
     assert align_swing_futures(spot, _futures(12), session_date=SESSION)["reason"] == "INVALID_OR_NONMONOTONIC_TIMESTAMPS"
+
+
+def test_cross_underlying_is_rejected():
+    spot = _spot([10, 11, 12, 13, 12, 11, 10, 9, 10, 11, 12, 13])
+    future = _futures(len(spot))
+    future[2]["underlying"] = "BANKNIFTY"
+    result = align_swing_futures(spot, future, session_date=SESSION)
+    assert result["reason"] == "CROSS_UNDERLYING_DATA"
+
+
+def test_missing_underlying_identity_is_rejected():
+    spot = _spot([10, 11, 12, 13, 12, 11, 10, 9, 10, 11, 12, 13])
+    future = _futures(len(spot))
+    del future[0]["underlying"]
+    assert align_swing_futures(spot, future, session_date=SESSION)["reason"] == "UNDERLYING_IDENTITY_MISSING"
+
+
+def test_bad_pivot_configuration_raises_value_error():
+    import pytest
+    with pytest.raises(ValueError):
+        align_swing_futures([], [], session_date=SESSION, pivot_radius=1)
