@@ -68,7 +68,7 @@ def execute(args, guard):
                      max_sessions=args.limit, cache=cache)
         summary = dict(report["counts"])
         if report.get("download_blocked_day"):
-            summary.update(error="DOWNLOAD_LIMIT_EXCEEDED",
+            summary.update(error=report["download_blocked_reason"],
                            download_blocked_day=report["download_blocked_day"],
                            completed_this_run=report["processed"])
         # Only aggregate reason codes go to optional operational notifications.
@@ -151,7 +151,10 @@ def main():
             report, summary, code = {}, dict(error="LOW_DISK_SPACE"), 75
         else:
             report, summary = execute(args, guard)
-            if summary.get("error") == "DOWNLOAD_LIMIT_EXCEEDED":
+            if summary.get("error") in ("RANGE_INTEGRITY_FAILURE", "DRIVE_TRANSFER_FAILED"):
+                code = 1
+            elif summary.get("error") in ("DOWNLOAD_LIMIT_EXCEEDED", "DRIVE_TIMEOUT",
+                                          "DRIVE_TEMPORARY_ERROR"):
                 code = 75
             elif any(summary.get(k) for k in ("PARTIAL","UNAVAILABLE","REVIEW","missing",
                                              "coverage_warnings","review")):

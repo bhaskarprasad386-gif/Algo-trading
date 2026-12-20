@@ -142,3 +142,47 @@ def test_cache_only_keeps_later_checkpoint(tmp_path, monkeypatch):
     assert summary["download_blocked_day"] == days[0]
     assert summary["READY"] == summary["PENDING"] == 1
     assert summary["verified_download_bytes"] == 0
+
+
+@pytest.mark.parametrize("fault,status,reason", [
+    ("timeout", "PENDING", "DRIVE_TIMEOUT"),
+    ("transient", "PENDING", "DRIVE_TEMPORARY_ERROR"),
+    ("missing", "UNAVAILABLE", "DRIVE_TRANSFER_FAILED"),
+    ("corrupt", "UNAVAILABLE", "RANGE_INTEGRITY_FAILURE"),
+])
+def test_transfer_fault_keeps_verified_progress(tmp_path, monkeypatch, fault, status, reason):
+    from app.historical_data.operations import execute
+    from types import SimpleNamespace
+
+    days = ["2026-12-16", "2026-12-17", "2026-12-18"]
+    files, calls = fake_partitions(tmp_path, monkeypatch, days)
+    transfer = drive._transfer
+    remotes = list(files)
+    attempted = []
+
+    def fail_second(cmd, guard, deadline, consume):
+        remote = cmd[2]
+        attempted.append(remote)
+        if remote != remotes[1]:
+            return transfer(cmd, guard, deadline, consume)
+        if fault == "corrupt":
+            return consume(b"x"*len(files[remote]))
+        consume(files[remote][:7])
+        if fault == "timeout":
+            raise drive.DriveTimeout()
+        raise drive.TransferFailed("cat", 5 if fault == "transient" else 4)
+
+    spec = tmp_path / "scope.json"
+    spec.write_text(json.dumps(dict(scopes=dict.fromkeys(days, SCOPE))))
+    args = SimpleNamespace(action="certify", state=tmp_path, start=days[0], end=days[2],
+                           spec=spec, limit=10, max_download_bytes=None)
+    monkeypatch.setattr(drive, "_transfer", fail_second)
+    report, summary = execute(args, lambda: True)
+    assert attempted == remotes[:2]
+    assert summary["error"] == reason and summary["completed_this_run"] == 1
+    assert report["days"][days[1]] == dict(status=status, reason=reason)
+    assert report["days"][days[2]]["status"] == "PENDING"
+    monkeypatch.setattr(drive, "_transfer", transfer)
+    resumed, summary = execute(args, lambda: True)
+    assert resumed["processed"] == 2 and summary["READY"] == 3
+    assert calls == remotes

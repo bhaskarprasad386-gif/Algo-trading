@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 
 from app.backtesting.drive_catalog_refresh import _idle
-from app.backtesting.drive_parquet import _receipt, VerificationError
+from app.backtesting.drive_parquet import _receipt, VerificationError, RangeIntegrityError, TransferFailed, DriveTimeout
 from app.backtesting.journal_coverage import instrument_coverage, _midnight, _window
 from app.backtesting.journal_parquet import _select
 from app.backtesting.journal_windows import MINUTE, _ranges
@@ -111,7 +111,7 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
     _idle(guard)
     disk = cache if cache is not None else BlockCache(state)
     report, processed = {}, 0
-    blocked_day = None
+    blocked_day = blocked_reason = None
     with closing(sqlite3.connect(Path(state)/"quality-v1.sqlite3")) as db:
         db.execute("CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY, report TEXT NOT NULL)")
         for day, kind in schedule.items():
@@ -135,7 +135,9 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
                 report[day] = describe(json.loads(row[0]), key, reused=True)
                 continue
             if blocked_day is not None:
-                report[day] = dict(status="PENDING", reason="WAITING_FOR_DOWNLOAD_BUDGET")
+                reason = ("WAITING_FOR_DOWNLOAD_BUDGET" if blocked_reason == "DOWNLOAD_LIMIT_EXCEEDED"
+                          else "WAITING_FOR_DRIVE_RECHECK")
+                report[day] = dict(status="PENDING", reason=reason)
                 continue
             if processed >= max_sessions:
                 report[day] = dict(status="PENDING")
@@ -146,10 +148,21 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
                     batches = _select(reader, r, guard, base, base+1440*MINUTE, None,
                                       ["instrument", "timestamp_ns", "sequence", "payload_json"])
                     evidence = certify(batches, day, spec, guard)
-            except DownloadLimitExceeded:
+            except (DownloadLimitExceeded, TransferFailed, DriveTimeout, RangeIntegrityError) as exc:
                 # Keep committed days visible. Never store a partial day's evidence.
                 blocked_day = day
-                report[day] = dict(status="PENDING", reason="DOWNLOAD_LIMIT_EXCEEDED")
+                status = "PENDING"
+                if isinstance(exc, DownloadLimitExceeded):
+                    blocked_reason = "DOWNLOAD_LIMIT_EXCEEDED"
+                elif isinstance(exc, RangeIntegrityError):
+                    status, blocked_reason = "UNAVAILABLE", "RANGE_INTEGRITY_FAILURE"
+                elif isinstance(exc, DriveTimeout):
+                    blocked_reason = "DRIVE_TIMEOUT"
+                elif exc.code == 5:
+                    blocked_reason = "DRIVE_TEMPORARY_ERROR"
+                else:
+                    status, blocked_reason = "UNAVAILABLE", "DRIVE_TRANSFER_FAILED"
+                report[day] = dict(status=status, reason=blocked_reason)
                 continue
             if evidence["rows"] != r["records"]:
                 raise VerificationError("incomplete session")
@@ -161,4 +174,5 @@ def run(state, *, start, end, scopes, guard, pins=None, max_sessions=10, cache=N
             processed += 1
             report[day] = describe(evidence, key, reused=False)
     return dict(days=report, counts=dict(Counter(i["status"] for i in report.values())),
-                processed=processed, download_blocked_day=blocked_day, replay_qualified=False)
+                processed=processed, download_blocked_day=blocked_day,
+                download_blocked_reason=blocked_reason, replay_qualified=False)

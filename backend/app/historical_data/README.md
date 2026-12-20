@@ -182,3 +182,15 @@ are issued. Days waiting for a new allowance are PENDING. The command returns
 75 even if earlier days require review. Rerun the same scope with enough budget
 for the missing blocks. Incomplete days are never certified. Direct fetch still
 raises DownloadLimitExceeded and its incomplete results should be discarded.
+
+## Interrupted certification reads
+
+On the first range transfer fault, certification stops issuing new range
+requests. The day and reason appear in download_blocked_day and
+download_blocked_reason. Existing checkpoints remain visible. Unchecked dates
+wait for a later invocation. A Drive deadline or temporary rclone failure
+returns exit 75 with PENDING. Other transfer failures or an incorrect range
+size or SHA-256 return exit 1 with UNAVAILABLE. Inspect remote objects and
+trusted receipts before retrying integrity failures. The next invocation
+reuses completed evidence and verifies cached blocks. It restarts the failed
+day without certifying any partial rows. Direct fetch still raises on errors.

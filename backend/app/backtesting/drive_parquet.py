@@ -33,12 +33,28 @@ def _remote(r):
     return f"{ROOT}/{day}/{r['manifest_sha256']}/{r['sha256']}.parquet"
 
 
+class DriveTimeout(TimeoutError):
+    """The remote transport deadline expired."""
+
+
+class TransferFailed(VerificationError):
+    """Transport failure, distinct from evidence of corrupted bytes."""
+
+    def __init__(self, operation, code):
+        self.code = code
+        super().__init__(f"rclone {operation} failed ({code})")
+
+
+class RangeIntegrityError(VerificationError):
+    """Returned range failed its pinned size or digest check."""
+
+
 def _transfer(cmd, guard, deadline, consume=None, *, allow_missing=False):
     """Drain stdout without buffering the entire remote object."""
     def check():
         _idle(guard)
         if time.monotonic() >= deadline:
-            raise TimeoutError("Drive transfer deadline exceeded")
+            raise DriveTimeout("Drive transfer deadline exceeded")
 
     check()
     with _child(cmd) as child, selectors.DefaultSelector() as selector:
@@ -65,7 +81,7 @@ def _transfer(cmd, guard, deadline, consume=None, *, allow_missing=False):
             check()
             return False
         if child.returncode:
-            raise VerificationError(f"rclone {cmd[1]} failed ({child.returncode})")
+            raise TransferFailed(cmd[1], child.returncode)
     check()
     return True
 
@@ -199,14 +215,14 @@ class _Ranges(io.RawIOBase):
 
         def append(chunk):
             if len(buf) + len(chunk) > length:
-                raise VerificationError("range overflow")
+                raise RangeIntegrityError("range overflow")
             buf.extend(chunk)
 
         _transfer(["rclone", "cat", self.r["remote"], "--offset", str(offset),
                    "--count", str(length), "--retries", "1"], self.guard,
                   time.monotonic() + 180, append)
         if len(buf) != length or hashlib.sha256(buf).hexdigest() != self.r["blocks"][i]:
-            raise VerificationError("range integrity failure")
+            raise RangeIntegrityError("range integrity failure")
         if len(self.cache) >= CACHE_BLOCKS:
             self.cache.popitem(last=False)
         self.cache[i] = buf
