@@ -76,3 +76,15 @@ def test_exact_ns_timestamp_parser_rejects_float_and_accepts_adjacent_ticks():
     assert _timestamp({"source_timestamp_ns": base + 1}) == base + 1
     assert _timestamp({"source_timestamp_ns": float(base)}) is None
     assert _timestamp({"source_timestamp_ns": True}) is None
+
+
+
+def test_price_geometry_without_spot_volume_and_mixed_contracts():
+    prices = [10,11,12,13,12,11,10,9,10,11,12,13,14,13,12,11,10,9,10,11,12,13,14,15,14,13,12,11]
+    spot, futures = _spot(prices), _futures(len(prices))
+    for row in spot:
+        for field in ("buy_volume", "sell_volume", "volume_delta"):
+            row.pop(field)
+    assert align_swing_futures(spot, futures, session_date=SESSION)["high"]["status"] == "OBSERVED"
+    futures[-1]["contract_id"] = "NIFTY_NEXT"
+    assert align_swing_futures(spot, futures, session_date=SESSION)["reason"] == "MIXED_FUTURES_CONTRACTS"

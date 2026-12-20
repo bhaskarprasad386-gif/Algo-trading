@@ -67,3 +67,21 @@ def test_paired_empty_tape_is_non_actionable():
     assert pair["status"] == "PARTIAL_OR_INSUFFICIENT"
     assert pair["high"]["status"] == "INSUFFICIENT_DATA"
     assert pair["low"]["status"] == "INSUFFICIENT_DATA"
+
+
+
+def test_starting_pivot_edge_not_counted_and_invalid_flow_fails():
+    from app.scanner.vptx_swing_pressure_research import _leg
+    rows = _rows([10, 11, 12])
+    rows[0].update(buy_volume=1000, volume_delta=1010)
+    leg = _leg(rows, 0, 2, "HIGH")
+    assert leg["buy_volume_proxy"] == 20
+    rows[1]["volume_delta"] = 1
+    assert _leg(rows, 0, 2, "HIGH")["classified_volume_inconsistent"]
+
+
+def test_missing_total_never_becomes_full_classified_coverage():
+    from app.scanner.vptx_swing_pressure_research import _leg
+    rows = _rows([10, 11, 12])
+    del rows[1]["volume_delta"]
+    assert _leg(rows, 0, 2, "HIGH")["classified_coverage"] == 0

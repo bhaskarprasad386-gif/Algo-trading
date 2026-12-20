@@ -14,7 +14,7 @@ def spot():
 def quotes():
     return [{"source_timestamp_ns": (i+1)*1_000_000_000,
              "underlying": "NIFTY", "session_date": "2026-12-18",
-             "bid": 100, "ask": 101, "bid_qty": 100+i,
+             "contract_id": "NIFTY_DEC", "bid": 100, "ask": 101, "bid_qty": 100+i,
              "ask_qty": 100} for i in range(len(PRICES))]
 
 
@@ -56,7 +56,7 @@ def test_two_clustered_quotes_do_not_qualify_long_swing(monkeypatch):
     # Inject already-confirmed synthetic swing geometry to isolate coverage rule.
     leg = {"previous": {"start_index": 0, "end_index": 10},
            "current": {"start_index": 12, "end_index": 24}}
-    monkeypatch.setattr(module, "analyze_swing_pair", lambda *a, **k: {
+    monkeypatch.setattr(module, "analyze_swing_geometry", lambda *a, **k: {
         "high": {"status": "OBSERVED", **leg},
         "low": {"status": "OBSERVED", **leg}})
     q = [quotes()[i] for i in (0, 1, 12, 13)]
@@ -70,3 +70,31 @@ def test_quote_coverage_threshold_validation():
     import pytest
     with pytest.raises(ValueError):
         align_swing_quotes(spot(), quotes(), min_quote_span_fraction=float("nan"))
+
+
+
+def test_spot_price_geometry_needs_no_fabricated_volume():
+    s = spot()
+    for row in s:
+        for key in ("buy_volume", "sell_volume", "volume_delta"):
+            row.pop(key)
+    result = align_swing_quotes(s, quotes())
+    assert result["high"]["status"] == "OBSERVED"
+    assert result["aggressor_side_verified"] is False
+
+
+def test_full_span_but_internal_quote_hole_is_not_coverage(monkeypatch):
+    import app.scanner.vptx_swing_quote_alignment as module
+    legs = {"previous": {"start_index": 0, "end_index": 10}, "current": {"start_index": 12, "end_index": 24}}
+    monkeypatch.setattr(module, "analyze_swing_geometry", lambda *a, **k: {side: {"status": "OBSERVED", **legs} for side in ("high", "low")})
+    q = [quotes()[i] for i in (0, 10, 12, 24)]
+    result = module.align_swing_quotes(spot(), q)
+    leg = result["high"]["legs"]["previous"]
+    assert leg["quote_span_fraction"] == 1
+    assert leg["reason"] == "QUOTE_INTERNAL_OR_EDGE_GAP_TOO_LARGE"
+
+
+def test_cross_contract_across_legs_is_rejected():
+    q = quotes()
+    q[-1]["contract_id"] = "NIFTY_JAN"
+    assert align_swing_quotes(spot(), q)["reason"] == "MIXED_QUOTE_CONTRACTS"

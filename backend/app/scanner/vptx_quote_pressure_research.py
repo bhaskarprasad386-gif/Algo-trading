@@ -32,6 +32,11 @@ def analyze_quote_pressure(rows, *, max_observations=1200):
     identity = (rows[0]["underlying"], rows[0]["session_date"])
     if not all(identity) or any((r["underlying"], r["session_date"]) != identity for r in rows):
         return {**base, "status": "INSUFFICIENT_DATA", "reason": "MIXED_INSTRUMENT_OR_SESSION"}
+    contract = rows[0].get("contract_id")
+    if not isinstance(contract, str) or not contract.strip():
+        return {**base, "status": "INSUFFICIENT_DATA", "reason": "QUOTE_CONTRACT_ID_MISSING"}
+    if any(r.get("contract_id") != contract for r in rows):
+        return {**base, "status": "INSUFFICIENT_DATA", "reason": "MIXED_QUOTE_CONTRACTS"}
     times = [r["source_timestamp_ns"] for r in rows]
     if any(type(t) is not int or t <= 0 for t in times) or any(b <= a for a, b in zip(times, times[1:])):
         return {**base, "status": "INSUFFICIENT_DATA", "reason": "INVALID_SOURCE_TIMESTAMPS"}
@@ -47,7 +52,7 @@ def analyze_quote_pressure(rows, *, max_observations=1200):
     if not observed_imbalance:
         return {**base, "status": "INSUFFICIENT_DATA", "reason": "ZERO_VISIBLE_DEPTH"}
     return {**base, "status": "OBSERVED", "underlying": identity[0],
-            "session_date": identity[1], "observations": len(rows),
+            "session_date": identity[1], "contract_id": contract, "observations": len(rows),
             "start_timestamp_ns": times[0], "end_timestamp_ns": times[-1],
             "spread_first": metrics[0][0], "spread_last": metrics[-1][0],
             "spread_change": metrics[-1][0]-metrics[0][0],
@@ -56,3 +61,4 @@ def analyze_quote_pressure(rows, *, max_observations=1200):
             "visible_imbalance_mean": sum(observed_imbalance)/len(observed_imbalance),
             "zero_depth_observations": sum(x[2] == 0 for x in metrics),
             "interpretation": "VISIBLE_QUOTES_ONLY_NOT_TRADE_AGGRESSION"}
+

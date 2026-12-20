@@ -4,7 +4,7 @@ from app.scanner.vptx_quote_pressure_research import analyze_quote_pressure
 def rows():
     return [{"source_timestamp_ns": 1797555600000000000+i,
              "underlying": "NIFTY", "session_date": "2026-12-18",
-             "bid": 25000, "ask": 25001, "bid_qty": 100+i*10,
+             "contract_id": "NIFTY_DEC", "bid": 25000, "ask": 25001, "bid_qty": 100+i*10,
              "ask_qty": 100-i*10} for i in range(3)]
 
 
@@ -37,3 +37,13 @@ def test_no_inferred_depth_on_empty_book():
     for row in data:
         row["bid_qty"] = row["ask_qty"] = 0
     assert analyze_quote_pressure(data)["reason"] == "ZERO_VISIBLE_DEPTH"
+
+
+
+def test_missing_and_mixed_contracts_are_not_observed():
+    data = rows()
+    data[0].pop("contract_id")
+    assert analyze_quote_pressure(data)["reason"] == "QUOTE_CONTRACT_ID_MISSING"
+    data = rows()
+    data[-1]["contract_id"] = "NIFTY_JAN"
+    assert analyze_quote_pressure(data)["reason"] == "MIXED_QUOTE_CONTRACTS"

@@ -90,3 +90,36 @@ def test_non_divergence_observations_are_not_blocked(timeframe):
     assert result["actionable"] is False
     assert result["signal"] is None
     assert research["futures_flow_confirmation"] == "NOT_EVALUATED_NO_FUTURES_INPUT"
+
+
+
+def test_rsi_available_before_bb_squeeze_warmup():
+    result = analyze_rsi_bb_bars(bars("5m", 15), timeframe="5m")
+    assert result["status"] == "OBSERVED"
+    assert result["rsi_current"] is not None
+    assert result["bb_squeeze_status"] == "WARMUP_INSUFFICIENT"
+    assert result["bb_squeeze_then_expansion"] is None
+
+
+def test_unknown_divergence_not_non_divergent():
+    rows = bars("1m", 41)
+    for i, row in enumerate(rows):
+        price = 25000-i if i < 40 else 24963
+        row.update(open=price, high=price+1, low=price-1, close=price)
+    result = analyze_rsi_bb_bars(rows, timeframe="1m")["non_divergence_research"]
+    assert result["direct_rebound_observed"]
+    assert result["rebound_divergence_unknown"]
+    assert result["low_divergence_state"] == "UNKNOWN_NO_MATCHING_CONFIRMED_PAIR"
+    assert not result["non_divergent_rebound_observed"]
+    assert result["rebound_from_rsi30_extreme"]
+
+
+def test_bb_expansion_requires_previous_squeeze():
+    rows = bars("1m", 45)
+    for i, row in enumerate(rows):
+        price = 25000 if i < 44 else 25050
+        row.update(open=price, high=price+1, low=price-1, close=price)
+    result = analyze_rsi_bb_bars(rows, timeframe="1m")
+    assert result["bb_previous_bar_squeeze"] is True
+    assert result["bb_squeeze_then_expansion"] is True
+    assert result["bb_new_lookback_low"] is False

@@ -84,7 +84,7 @@ def _confirmed_pivots(bars, radius):
 
 
 def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
-                        bb_period=20, squeeze_lookback=20):
+                        bb_period=20, squeeze_lookback=20, recent_turn_bars=8):
     """Return observed RSI divergence, RSI extremes and BB compression diagnostics.
 
     Squeeze uses the prior *completed* bandwidth distribution (not future data).
@@ -93,14 +93,15 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
     """
     if any(isinstance(x, bool) or not isinstance(x, int) or x < minimum
            for x, minimum in ((pivot_radius, 2), (rsi_period, 2),
-                              (bb_period, 2), (squeeze_lookback, 3))):
+                              (bb_period, 2), (squeeze_lookback, 3), (recent_turn_bars, 4))):
         raise ValueError("invalid window")
     bars = _closed_bars(rows, timeframe)
     base = {"status": "INSUFFICIENT_DATA", "timeframe": timeframe,
             "actionable": False, "signal": None, "backtest_executed": False,
             "observations": len(bars)}
-    if len(bars) < max(rsi_period + 2*pivot_radius + 2, bb_period + squeeze_lookback):
-        return {**base, "reason": "WARMUP_OR_COVERAGE_INSUFFICIENT"}
+    # RSI availability must not depend on the much longer BB squeeze warmup.
+    if len(bars) <= rsi_period:
+        return {**base, "reason": "RSI_WARMUP_INSUFFICIENT"}
     closes = [x[3] for x in bars]
     rsi, bandwidth = _rsi(closes, rsi_period), _bb(closes, bb_period)
     pairs = {}
@@ -117,7 +118,8 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
         pairs[kind] = {"status": "OBSERVED", "previous_index": a,
                        "previous_confirmed_at_index": a + pivot_radius,
                        "current_confirmed_at_index": b + pivot_radius,
-                       "current_index": b, "previous_price": price_a,
+                       "current_index": b, "bars_since_current_pivot": len(bars)-1-b,
+                       "previous_price": price_a,
                        "current_price": price_b, "previous_rsi": round(rsi[a], 4),
                        "current_rsi": round(rsi[b], 4),
                        "regular_divergence": divergence,
@@ -134,28 +136,57 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
                        "price_higher_high": price_b > price_a if kind == "HIGH" else None,
                        "price_lower_low": price_b < price_a if kind == "LOW" else None}
     current_width = bandwidth[-1]
-    history = [v for v in bandwidth[-squeeze_lookback-1:-1] if v is not None]
-    squeeze = (current_width <= min(history)) if len(history) == squeeze_lookback else None
-    # No signal is inferred from a squeeze alone; it can precede either direction.
-    # Divergence is NOT a gate. Preserve non-divergent observations as
-    # independent research categories without producing an entry decision.
-    recent = closes[-min(len(closes), 8):]
-    low = min(x[2] for x in bars[-min(len(bars), 8):])
-    high = max(x[1] for x in bars[-min(len(bars), 8):])
-    direct_rebound = (rsi[-1] > rsi[-2] and closes[-1] > closes[-2]
-                      and min(x[2] for x in bars[-4:]) == low)
-    direct_rejection = (rsi[-1] < rsi[-2] and closes[-1] < closes[-2]
-                        and max(x[1] for x in bars[-4:]) == high)
-    high_divergence = pairs["HIGH"].get("regular_divergence") is True
-    low_divergence = pairs["LOW"].get("regular_divergence") is True
+    def squeezed_at(i):
+        if i < squeeze_lookback or bandwidth[i] is None:
+            return None
+        history = bandwidth[i-squeeze_lookback:i]
+        return bandwidth[i] <= min(history) if all(v is not None for v in history) else None
+    squeeze = squeezed_at(len(bars)-1)
+    previous_squeeze = squeezed_at(len(bars)-2)
+    expanding = (current_width > bandwidth[-2] if current_width is not None
+                 and bandwidth[-2] is not None else None)
+    recent_start = max(0, len(bars)-recent_turn_bars)
+    recent_bars = bars[recent_start:]
+    low = min(x[2] for x in recent_bars)
+    high = max(x[1] for x in recent_bars)
+    low_index = max(i for i in range(recent_start, len(bars)) if bars[i][2] == low)
+    high_index = max(i for i in range(recent_start, len(bars)) if bars[i][1] == high)
+    # Missing/stale pivots mean UNKNOWN, not proof of no divergence. Require
+    # the confirmed pair to correspond to the actual recent turn being studied.
+    def divergence_state(kind, extreme_index):
+        pair = pairs[kind]
+        if pair.get("status") != "OBSERVED" or pair["current_index"] != extreme_index:
+            return "UNKNOWN_NO_MATCHING_CONFIRMED_PAIR"
+        return "DIVERGENCE_OBSERVED" if pair["regular_divergence"] else "NO_DIVERGENCE_OBSERVED"
+    high_state = divergence_state("HIGH", high_index)
+    low_state = divergence_state("LOW", low_index)
+    direct_rebound = (rsi[-2] is not None and rsi[-1] > rsi[-2]
+                      and closes[-1] > closes[-2] and low_index >= len(bars)-4)
+    direct_rejection = (rsi[-2] is not None and rsi[-1] < rsi[-2]
+                        and closes[-1] < closes[-2] and high_index >= len(bars)-4)
+    # RSI at/near the actual extreme, not just the last bar after the turn.
+    def extreme_rsi(index, oversold):
+        values = [v for v in rsi[max(0, index-1):index+1] if v is not None]
+        if not values:
+            return None
+        return min(values) if oversold else max(values)
+    low_rsi = extreme_rsi(low_index, True)
+    high_rsi = extreme_rsi(high_index, False)
     independent = {
         "divergence_required": False,
+        "high_divergence_state": high_state, "low_divergence_state": low_state,
         "direct_rebound_observed": direct_rebound,
         "direct_rejection_observed": direct_rejection,
-        "non_divergent_rebound_observed": direct_rebound and not low_divergence,
-        "non_divergent_rejection_observed": direct_rejection and not high_divergence,
-        "squeeze_without_divergence": squeeze is True and not (
-            high_divergence or low_divergence),
+        "non_divergent_rebound_observed": direct_rebound and low_state == "NO_DIVERGENCE_OBSERVED",
+        "non_divergent_rejection_observed": direct_rejection and high_state == "NO_DIVERGENCE_OBSERVED",
+        "rebound_divergence_unknown": direct_rebound and low_state.startswith("UNKNOWN"),
+        "rejection_divergence_unknown": direct_rejection and high_state.startswith("UNKNOWN"),
+        "squeeze_without_divergence": (squeeze is True and high_state == low_state == "NO_DIVERGENCE_OBSERVED"),
+        "recent_low_index": low_index, "recent_high_index": high_index,
+        "rsi_near_recent_low": round(low_rsi, 4) if low_rsi is not None else None,
+        "rsi_near_recent_high": round(high_rsi, 4) if high_rsi is not None else None,
+        "rebound_from_rsi30_extreme": (direct_rebound and low_rsi <= 30) if low_rsi is not None else None,
+        "rejection_from_rsi70_extreme": (direct_rejection and high_rsi >= 70) if high_rsi is not None else None,
         "retest_confirmation": "NOT_EVALUATED_REQUIRES_EXPLICIT_RETEST_GEOMETRY",
         "futures_flow_confirmation": "NOT_EVALUATED_NO_FUTURES_INPUT",
         "interpretation": "DESCRIPTIVE_NOT_ENTRY_CONFIRMATION",
@@ -166,8 +197,12 @@ def analyze_rsi_bb_bars(rows, *, timeframe, pivot_radius=3, rsi_period=14,
             "rsi_oversold_30": rsi[-1] <= 30,
             "high_swing": pairs["HIGH"], "low_swing": pairs["LOW"],
             "non_divergence_research": independent,
-            "bb_relative_bandwidth": round(current_width, 8),
+            "bb_relative_bandwidth": round(current_width, 8) if current_width is not None else None,
+            "bb_squeeze_status": "OBSERVED" if squeeze is not None else "WARMUP_INSUFFICIENT",
             "bb_new_lookback_low": squeeze,
-            "bb_expanding_from_previous": (current_width > bandwidth[-2]
-                if bandwidth[-2] is not None else None),
+            "bb_expanding_from_previous": expanding,
+            "bb_previous_bar_squeeze": previous_squeeze,
+            "bb_squeeze_then_expansion": (previous_squeeze and expanding)
+                if previous_squeeze is not None and expanding is not None else None,
             "interpretation": "DESCRIPTIVE_RESEARCH_ONLY"}
+

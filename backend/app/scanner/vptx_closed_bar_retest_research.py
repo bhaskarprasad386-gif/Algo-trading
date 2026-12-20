@@ -30,7 +30,7 @@ def analyze_closed_bar_retest(rows, *, timeframe, pivot_radius=3,
             tolerance = price * tolerance_bps / 10000
             for j in range(start, stop):
                 ts, high, low, close = bars[j]
-                touched = high >= price - tolerance if kind == "HIGH" else low <= price + tolerance
+                touched = high >= price - tolerance and low <= price + tolerance
                 if not touched:
                     continue
                 breached = high > price + tolerance if kind == "HIGH" else low < price - tolerance
@@ -38,6 +38,8 @@ def analyze_closed_bar_retest(rows, *, timeframe, pivot_radius=3,
                 match = {"status": "OBSERVED", "reference_pivot_index": i,
                          "reference_confirmed_index": confirm,
                          "retest_index": j, "retest_timestamp_ns": ts,
+                         "bars_since_retest": len(bars)-1-j,
+                         "retest_on_latest_closed_bar": j == len(bars)-1,
                          "reference_price": price, "retest_close": close,
                          "breached_beyond_tolerance": breached,
                          "closed_back_inside": back_inside,
@@ -50,3 +52,4 @@ def analyze_closed_bar_retest(rows, *, timeframe, pivot_radius=3,
         result[kind.lower()] = match or {"status": "NO_RETEST_IN_WINDOW"}
     return {**base, "status": "OBSERVED", "high_retest": result["high"],
             "low_retest": result["low"]}
+

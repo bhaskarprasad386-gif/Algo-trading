@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import deque
 
-from app.scanner.vptx_swing_pressure_research import analyze_swing_pair
+from app.scanner.vptx_swing_pressure_research import analyze_swing_geometry, leg_time_coverage
 from app.scanner.vptx_futures_context_research import compare_futures_context
 
 
@@ -23,7 +23,7 @@ def _timestamp(row):
 
 def align_swing_futures(spot_ticks, futures_ticks, *, session_date,
                         max_observations=1200, pivot_radius=3,
-                        min_coverage=0.6):
+                        min_span_fraction=0.5, max_gap_fraction=0.5):
     """Align futures observations inside each confirmed swing leg.
 
     No nearest-neighbor forward-fill. A leg needs >=2 distinct broker
@@ -34,6 +34,8 @@ def align_swing_futures(spot_ticks, futures_ticks, *, session_date,
         raise ValueError("pivot_radius must be >= 2")
     if not isinstance(max_observations, int) or max_observations < 2*pivot_radius+5:
         raise ValueError("max_observations too small")
+    if not (type(min_span_fraction) in (int, float) and 0 <= min_span_fraction <= 1 and type(max_gap_fraction) in (int, float) and 0 < max_gap_fraction <= 1):
+        raise ValueError("invalid coverage thresholds")
     spot = tuple(deque(spot_ticks, maxlen=max_observations))
     futures = tuple(deque(futures_ticks, maxlen=max_observations))
     base = {"status": "INSUFFICIENT_DATA", "actionable": False,
@@ -56,9 +58,13 @@ def align_swing_futures(spot_ticks, futures_ticks, *, session_date,
     underlyings = {row["underlying"] for row in (*spot, *futures)}
     if len(underlyings) != 1:
         return {**base, "reason": "CROSS_UNDERLYING_DATA"}
-    pair = analyze_swing_pair(spot, pivot_radius=pivot_radius,
-                              max_observations=max_observations,
-                              min_coverage=min_coverage)
+    contract = futures[0].get("contract_id")
+    if not isinstance(contract, str) or not contract.strip():
+        return {**base, "reason": "FUTURES_CONTRACT_ID_MISSING"}
+    if any(row.get("contract_id") != contract for row in futures):
+        return {**base, "reason": "MIXED_FUTURES_CONTRACTS"}
+    pair = analyze_swing_geometry(spot, pivot_radius=pivot_radius,
+                                 max_observations=max_observations)
     result = {}
     for kind in ("high", "low"):
         swing = pair[kind]
@@ -72,16 +78,18 @@ def align_swing_futures(spot_ticks, futures_ticks, *, session_date,
             start = _timestamp(spot[leg["start_index"]])
             end = _timestamp(spot[leg["end_index"]])
             matching = [row for row in futures if start <= _timestamp(row) <= end]
-            if len(matching) < 2:
+            coverage = leg_time_coverage([_timestamp(row) for row in matching], start, end)
+            if len(matching) < 2 or coverage["span_fraction"] < min_span_fraction or coverage["max_gap_fraction"] > max_gap_fraction:
                 legs[label] = {"status": "INSUFFICIENT_DATA",
                                "reason": "FUTURES_LEG_COVERAGE_MISSING"}
             else:
                 legs[label] = compare_futures_context(
                     matching, max_observations=max_observations)
+            legs[label]["time_coverage"] = coverage
         result[kind] = {"status": "OBSERVED" if all(
             leg["status"] == "OBSERVED" for leg in legs.values())
             else "PARTIAL_OR_INSUFFICIENT", "legs": legs,
-            "swing_efficiency_ratio": swing["efficiency_ratio"]}
+            "swing_efficiency_ratio": None, "geometry_source": "SPOT_PRICE_ONLY"}
     return {**base, "status": "OBSERVED" if all(
         r["status"] == "OBSERVED" for r in result.values())
         else "PARTIAL_OR_INSUFFICIENT",
@@ -89,3 +97,4 @@ def align_swing_futures(spot_ticks, futures_ticks, *, session_date,
         "underlying": next(iter(underlyings)),
         "spot_frontier_ns": _timestamp(spot[-1]),
         "high": result["high"], "low": result["low"]}
+

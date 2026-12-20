@@ -6,9 +6,12 @@ Never converts divergence or OI movement into entry/positioning certainty.
 from __future__ import annotations
 from app.scanner.vptx_rsi_bb_research import analyze_rsi_bb_bars
 from app.scanner.vptx_futures_context_research import compare_futures_context
+from app.scanner.vptx_swing_pressure_research import leg_time_coverage
 
 
-def compare_rsi_futures(bars, futures, *, timeframe):
+def compare_rsi_futures(bars, futures, *, timeframe, min_span_fraction=0.5, max_gap_fraction=0.5):
+    if not (type(min_span_fraction) in (int, float) and 0 <= min_span_fraction <= 1 and type(max_gap_fraction) in (int, float) and 0 < max_gap_fraction <= 1):
+        raise ValueError("invalid coverage thresholds")
     rsi = analyze_rsi_bb_bars(bars, timeframe=timeframe)
     base = {"timeframe": timeframe, "rsi": rsi, "actionable": False,
             "signal": None, "backtest_executed": False,
@@ -33,10 +36,23 @@ def compare_rsi_futures(bars, futures, *, timeframe):
     if any(not start_ns <= row["source_timestamp_ns"] <= close_ns for row in futures):
         return {**base, "status": "INSUFFICIENT_DATA",
                 "reason": "FUTURES_OUTSIDE_BAR_FRONTIER"}
-    context = compare_futures_context(futures, max_observations=len(futures))
+    # Entire warmup history is not confirmation of the latest turn. Compare
+    # only broker observations inside the latest completed candle interval.
+    context_start = bars[-1]["start_timestamp_ns"]
+    latest = [row for row in futures if context_start <= row["source_timestamp_ns"] < close_ns]
+    times = [row["source_timestamp_ns"] for row in latest]
+    all_times = [row["source_timestamp_ns"] for row in futures]
+    if any(b <= a for a, b in zip(all_times, all_times[1:])):
+        return {**base, "status": "INSUFFICIENT_DATA", "reason": "NONMONOTONIC_FUTURES_TIMESTAMPS"}
+    coverage = leg_time_coverage(times, context_start, close_ns)
+    base["latest_bar_futures_coverage"] = coverage
+    if len(latest) < 2 or coverage["span_fraction"] < min_span_fraction or coverage["max_gap_fraction"] > max_gap_fraction:
+        return {**base, "status": "INSUFFICIENT_DATA", "reason": "LATEST_BAR_FUTURES_COVERAGE_INSUFFICIENT"}
+    context = compare_futures_context(latest, max_observations=len(latest))
     if context["status"] != "OBSERVED":
         return {**base, "status": "INSUFFICIENT_DATA",
                 "reason": context.get("reason"), "futures": context}
     return {**base, "status": "OBSERVED", "reason": None,
             "futures": context,
             "interpretation": "RSI_AND_FUTURES_OBSERVED_NO_ENTRY_INFERENCE"}
+
