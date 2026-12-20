@@ -11,9 +11,11 @@ GATES = (
     "deployment_sha", "backup_isolation", "live_feed_isolation",
     "drive_readback_sha256", "source_row_reconciliation",
     "coverage_16_17_18", "disk_reserve", "cache_eviction",
-    "one_day_benchmark", "one_month_benchmark", "year_365_benchmark",
+    "one_day_benchmark", "month_30_fixture", "year_365_fixture",
     "interrupted_transfer_recovery", "restore_sha256",
 )
+# Future capacity is tested with synthetic fixtures, never invented historical sessions.
+# Real multi-day performance evidence becomes relevant only after data accumulates.
 STATUSES = frozenset(("PASS", "FAIL", "PENDING", "PARTIAL"))
 
 
