@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import time
 
 from app.backtesting.drive_catalog_refresh import RefreshDeferred
@@ -57,6 +58,21 @@ def execute(args, guard):
                  scopes=options.get("scopes", {}), pins=options.get("pins"),
                  max_sessions=args.limit)
     return report, report["counts"]
+
+
+def backup_health(units):
+    """Read only coarse state. Never reset a failure or interact with a running job."""
+    states = {}
+    for unit in units:
+        try:
+            proc = subprocess.run(["systemctl","show",unit,"-p","ActiveState","--value"],
+                                  timeout=5, capture_output=True, text=True, check=True)
+            status = proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            status = "unknown"
+        states[unit] = status if status in ("active","inactive","failed","activating",
+                                          "deactivating") else "unknown"
+    return states
 
 
 def main():
@@ -111,6 +127,14 @@ def main():
             TypeError, KeyError) as exc:
         # Do not forward paths, payloads or remote credentials.
         report, summary, code = {}, dict(error=type(exc).__name__), 1
+    if summary.get("error") == "BACKUP_OR_TIME_GUARD":
+        statuses = backup_health(args.backup_unit)
+        summary["failed_backup_units"] = [k for k, v in statuses.items() if v == "failed"]
+        summary["unknown_units"] = [k for k, v in statuses.items() if v == "unknown"]
+        if summary["failed_backup_units"]:
+            code = 2
+    if args.start or args.end:
+        summary["range"] = [args.start, args.end]
     message = f"Historical archive • {day} • {args.action}\n"+json.dumps(summary, sort_keys=True)
     delivery = "DISABLED"
     if os.getenv("HISTORY_OPS_ENABLED") == "1":

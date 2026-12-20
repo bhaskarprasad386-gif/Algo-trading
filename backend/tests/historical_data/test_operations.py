@@ -23,6 +23,7 @@ def test_no_transfer(tmp_path, monkeypatch, hour, idle, free):
     monkeypatch.setattr(sys, "argv", ["ops","publish","--state",str(tmp_path),
                                      "--backup-unit","archive.service"])
     monkeypatch.setattr(ops,"SystemdBackupIdleGuard",lambda units:lambda: idle)
+    monkeypatch.setattr(ops,"backup_health",lambda units: {"archive.service":"active"})
     monkeypatch.setattr(ops,"datetime",SimpleNamespace(now=lambda tz:SimpleNamespace(
         hour=hour,date=lambda:ops_date)))
     from datetime import date
@@ -68,3 +69,16 @@ def test_interrupted_range_restarts_only_missing_block(tmp_path, monkeypatch):
     with gw.CachedRanges(r, lambda: True, gw.BlockCache(tmp_path)) as stream:
         assert stream.read() == b"".join(blocks)
     assert calls == [0,1,1]
+
+
+def test_backup_health_read_only(monkeypatch):
+    calls = []
+    def show(cmd, **kwargs):
+        calls.append(cmd[:2])
+        if cmd[2] == "missing.service":
+            raise OSError()
+        return SimpleNamespace(stdout="failed\n")
+    monkeypatch.setattr(ops.subprocess, "run", show)
+    assert ops.backup_health(["snapshot.service", "missing.service"]) == {
+        "snapshot.service":"failed", "missing.service":"unknown"}
+    assert calls == [["systemctl","show"]]*2
