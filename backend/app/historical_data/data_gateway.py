@@ -115,6 +115,8 @@ class BlockCache:
             if len(blocks) != count or any(
                     len(data) != size or hashlib.sha256(data).hexdigest() != digest
                     for (digest, size), data in zip(specs[:count], blocks)):
+                if len(specs) == 1:
+                    raise ValueError("unverified block")
                 raise RangeIntegrityError("unverified block span")
             _idle(guard)
             self.downloads += count
