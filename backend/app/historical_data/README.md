@@ -150,7 +150,7 @@ take precedence with exit 2 unless delivery fails.
 
 ## Trade-date evidence
 
-Quality policy journal-quality-v2 applies to scoped NFO tokens and recorded
+Quality policy journal-quality-v3 applies to scoped NFO tokens and recorded
 futures and options. Each observed required minute needs at least one quote
 whose broker last_traded_timestamp (Unix seconds) falls on the session date
 in IST. A later-date trade blocks READY even alongside valid rows. Prior-only
@@ -246,3 +246,29 @@ The gate validates digest syntax but does not read or authenticate evidence file
 SHA256 manifests and benchmark output separately for human review.
 A partial 18 Dec session must remain PARTIAL until independently requalified.
 No scheduled invocation or production service restart is added.
+
+
+### Bounded range planning and field mapping
+
+The fetch path uses Parquet row-group time statistics and selected column chunk
+offsets to coalesce adjacent required 4 MiB blocks into a single request of
+at most 16 MiB. It stops at cached blocks or the explicit transfer budget,
+verifies every block before publishing any of the response to the private
+cache, and retains the existing backup guard and 5 GiB disk reserve. The
+cache counters distinguish downloaded blocks (`downloads`) from transport
+requests (`range_requests`). A coalesced request that fails must be retried
+from its missing block span; already committed blocks remain usable.
+
+`fetch(..., fields=("ltp", "oi", "raw_total_buy_quantity",
+"payload.last_traded_timestamp", "iv"), field_provenance=True)` returns
+the exact archived values, with a `_field_provenance` dictionary indicating
+PRESENT, NULL or MISSING and the source path. Explicit dotted paths traverse
+nested dictionaries. The documented `raw_*` aliases preserve broker units
+and never convert price or time units. Supported aliases: raw_total_buy_quantity,
+raw_total_sell_quantity, raw_best_5_buy_data, raw_best_5_sell_data,
+raw_last_traded_quantity, raw_last_traded_timestamp, raw_average_traded_price,
+raw_open_interest_change_percentage. Existing top-level projections keep their
+original units. No IV is synthesized or substituted from model IV or premium;
+an absent native IV remains missing. Certification uses the same resolver
+and a new policy identity so older evidence cannot silently qualify new mappings.
+No archive rewrite, strategy, or automatic backtest is involved.
