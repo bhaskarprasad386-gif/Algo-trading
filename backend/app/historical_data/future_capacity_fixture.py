@@ -40,6 +40,8 @@ def exercise(days: int, cache_limit: int = 16) -> dict:
                     cache.popitem(last=False)
             else:
                 cache.move_to_end(i)
+            if hashlib.sha256(cache[i]).hexdigest() != expected[i]:
+                raise RuntimeError("cached fixture checksum mismatch")
             max_cached = max(max_cached, len(cache))
         assert max_cached <= cache_limit
         return {"source": "SYNTHETIC_FIXTURE", "sessions": days,
