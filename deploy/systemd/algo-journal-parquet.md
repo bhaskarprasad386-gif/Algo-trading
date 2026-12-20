@@ -3,8 +3,13 @@
 These units are opt-in. They publish derived Parquet files under
 `gdrive:AlgoTrading-Historical/journal-parquet-v1`. They never retire raw journals.
 The timer runs at 05:30 and 06:45 IST. Both runs check the previous IST date and
-pending work. A missed timer does not trigger a daytime catch-up. Dates missed
-during a full outage before being queued require explicit backfill.
+pending work. A missed timer does not trigger a daytime catch-up. After the first run,
+the next scheduled job adds missed dates from the durable calendar cursor.
+The first run only schedules yesterday and existing pending dates. Use explicit
+backfill for earlier history. Keep pending.json and queued-through.json together
+under daily-v1. The cursor tracks scheduling, not verified publication.
+Each invocation advances up to 366 calendar days. Unknown dates remain for review.
+The timer attempts at most two sessions per invocation by default.
 
 ## Configuration
 

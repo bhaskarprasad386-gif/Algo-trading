@@ -10,6 +10,10 @@ from .drive_parquet import publication_lock
 def format_summary(report, readiness=None):
     day = report["target"]
     lines = [f"Historical journal • {day} IST", f"Calendar • {report['calendar']}"]
+    if report.get("recovered"):
+        lines.append(f"Missed dates added to queue • {len(report['recovered'])}")
+    if report.get("calendar_days_remaining"):
+        lines.append(f"Calendar days left to scan • {report['calendar_days_remaining']}")
     if report["calendar"] in ("WEEKEND", "HOLIDAY"):
         lines.append("Closed day • no regular session expected")
     if day in report["completed"]:
@@ -35,6 +39,14 @@ def format_summary(report, readiness=None):
                                  ", ".join(evidence["source_data_missing"][:3]))
                 if evidence["unexplained"]:
                     lines.append(f"{token} • Gap " + ", ".join(evidence["unexplained"][:3]))
+    if report.get("deferred"):
+        lines.append(f"Batch limit • {len(report['deferred'])} queued for later")
+    storage = report.get("storage", {})
+    if storage:
+        day_blocked = max(storage, key=lambda d: storage[d]["shortfall_bytes"])
+        shortfall = storage[day_blocked]["shortfall_bytes"]
+        lines.append(f"Low disk • {len(storage)} deferred • {day_blocked} needs "
+                     f"{(shortfall + 1048575)//1048576} MiB more (estimated)")
     pending = report["pending"]
     if pending:
         lines.append(f"Pending • {len(pending)} • " + ", ".join(pending[:5]))
