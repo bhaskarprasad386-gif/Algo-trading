@@ -2,6 +2,7 @@
 Description=Daily closed native IV archive before existing morning backup
 
 [Timer]
+OnCalendar=*-*-* 03:10:00 Asia/Kolkata
 OnCalendar=*-*-* 03:30:00 Asia/Kolkata
 Persistent=false
 
