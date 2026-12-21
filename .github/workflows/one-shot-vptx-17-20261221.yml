@@ -25,7 +25,6 @@ jobs:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           umask 077
@@ -34,13 +33,9 @@ jobs:
           : "${VPS_HOST:?missing host}" "${VPS_USER:?missing user}" "${VPS_SSH_KEY:?missing key}"
           printf '%s' "$VPS_SSH_KEY" | base64 -d > "$work/key"
           chmod 600 "$work/key"
-          if [[ -n "$VPS_KNOWN_HOSTS" ]]; then
-            printf '%s\n' "$VPS_KNOWN_HOSTS" > "$work/known_hosts"
-            alias_host=$(bash deploy/prepare-renewal-ssh-known-hosts.sh "$VPS_HOST" "$work/known_hosts")
-          else
-            bash deploy/verify-renewal-historical-host-key.sh --scan "$VPS_HOST" "$work/known_hosts" >/dev/null
-            alias_host="$VPS_HOST"
-          fi
+          # Use only the previously authenticated production fingerprint, never TOFU.
+          bash deploy/verify-renewal-historical-host-key.sh --scan "$VPS_HOST" "$work/known_hosts" >/dev/null
+          alias_host="$VPS_HOST"
           ssh -i "$work/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlias="$alias_host" -o UpdateHostKeys=no -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 "$VPS_USER@$VPS_HOST" 'bash -s' > "$RUNNER_TEMP/17.parquet" <<'REMOTE'
           set -euo pipefail
           export LC_ALL=C
