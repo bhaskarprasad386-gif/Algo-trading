@@ -192,3 +192,51 @@ def verify_native_sample_receipt(sample, store):
     return {"digest": digest, "session": capture["session"], "sequence": capture["sequence"],
             "roster_generation": capture["roster_generation"], "captured_at_ns": sample.iv_timestamp_ns,
             "scope": "EXACT_REST_RECEIPT_NOT_JOURNAL_SEQUENCE", "authorizes_signals": False}
+
+
+
+class DailyNativeIVHistory:
+    """Private date partitions; disk failure is reported by the existing REST cache.
+
+    No new thread, REST request, scanner lock, source deletion or broker socket.
+    The root must already exist and be accessible to the application account.
+    """
+    def __init__(self, directory):
+        self.root = Path(directory)
+        if not self.root.is_absolute():
+            raise NativeIVCaptureError("absolute history directory required")
+
+    def __call__(self, *capture):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        import shutil
+
+        if (self.root.is_symlink() or not self.root.is_dir()
+                or self.root.stat().st_mode & 0o077):
+            raise NativeIVCaptureError("private history root required")
+        if shutil.disk_usage(self.root).free < 2 * 1024**3:
+            raise NativeIVCaptureError("native IV disk reserve reached")
+        day = datetime.fromtimestamp(capture[6] // 1_000_000_000,
+                                     ZoneInfo("Asia/Kolkata")).date()
+        folder = self.root / day.isoformat()
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink() or folder.stat().st_mode & 0o077:
+            raise NativeIVCaptureError("private history partition required")
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return NativeIVCaptureStore(folder)(*capture)
+
+
+def configured_history_sink(directory: str):
+    # Defer validation/I/O to the existing capture failure boundary. A bad
+    # configured path must never prevent the live IV runtime from starting.
+    if not directory:
+        return None
+
+    def persist(*capture):
+        return DailyNativeIVHistory(directory)(*capture)
+
+    return persist
