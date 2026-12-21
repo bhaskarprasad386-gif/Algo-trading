@@ -20,7 +20,7 @@ def _source(root):
                "source": "ANGEL_ONE_OPTION_GREEKS", "clock": "LOCAL_RESPONSE_CAPTURE",
                "iv_unit": "DECIMAL", "stream": "NIFTY_WEEKLY",
                "captured_at_ns": stamp, "values": []}
-    raw = json.dumps(receipt).encode()
+    raw = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
     (source / (sha256(raw).hexdigest() + ".json")).write_bytes(raw)
     return source
 
@@ -52,3 +52,17 @@ def test_wrong_day_refused():
         export_receipts(_source(root), output, date(2026, 12, 18))
         with pytest.raises(ValueError, match="partition"):
             verify_archive(output, date(2026, 12, 17))
+
+
+
+def test_rehashed_archive_with_changed_receipt_rejected(tmp_path):
+    import gzip
+    output = tmp_path / "out.gz"
+    export_receipts(_source(tmp_path), output, date(2026, 12, 18))
+    row = json.loads(gzip.decompress(output.read_bytes()))
+    row["capture"]["stream"] = "BANKNIFTY_MONTHLY"
+    output.write_bytes(gzip.compress(json.dumps(row).encode() + b"\n"))
+    output.with_name(output.name + ".sha256").write_text(
+        sha256(output.read_bytes()).hexdigest() + "  " + output.name + "\n")
+    with pytest.raises(ValueError, match="receipt SHA256"):
+        verify_archive(output, date(2026, 12, 18))
