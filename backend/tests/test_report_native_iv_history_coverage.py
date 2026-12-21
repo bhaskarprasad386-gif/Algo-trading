@@ -30,7 +30,7 @@ def test_native_iv_coverage_counts_and_nonqualification():
                  "value": .16, "source": "ANGEL_ONE", "captured_at_ns": stamp},
             ],
         }
-        raw = json.dumps(receipt).encode()
+        raw = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
         (receipts / (sha256(raw).hexdigest() + ".json")).write_bytes(raw)
         archive = root / "out.gz"
         export_receipts(receipts, archive, date(2026, 12, 18))
@@ -39,3 +39,4 @@ def test_native_iv_coverage_counts_and_nonqualification():
         assert report["streams"]["NIFTY_WEEKLY"]["ce_contracts"] == 1
         assert report["streams"]["NIFTY_WEEKLY"]["pe_contracts"] == 1
         assert report["research_qualified"] is False
+
