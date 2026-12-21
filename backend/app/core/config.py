@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     # Live Model IV is an independent, read-only signal lane. Request it by
     # default, but no IPC is opened until a dedicated non-root service UID is
     # explicitly configured after target-host isolation certification.
+    # Absolute private directory, provisioned before enabling; empty disables capture.
+    IV_NATIVE_HISTORY_DIR: str = ""
     IV_MODEL_IV_ENABLED: bool = True
     IV_MODEL_IV_SERVER_UID: int | None = None
     IV_MODEL_IV_SOCKET_PATH: str = "/run/algo-analytics/ingress.sock"
@@ -188,3 +190,4 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
