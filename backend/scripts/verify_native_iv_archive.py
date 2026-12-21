@@ -43,18 +43,17 @@ def verify_archive(archive: Path, day: date):
     seen = set()
     by_stream = {}
     with gzip.open(archive, "rb") as stream:
-        for line in stream:
+        while line := stream.readline(MAX_LINE_BYTES + 1):
             count += 1
             if count > MAX_RECEIPTS or len(line) > MAX_LINE_BYTES:
                 raise ValueError("archive row bound exceeded")
             row = json.loads(line)
             capture = row["capture"]
             receipt_digest = row["receipt_sha256"]
-            # Source receipts are canonical JSON, not the exported re-encoding.
-            # Exporter preserves the exact receipt digest as an independently
-            # verified reference; don't misrepresent re-encoding as original bytes.
-            if not isinstance(receipt_digest, str) or len(receipt_digest) != 64:
-                raise ValueError("invalid receipt identity")
+            canonical = json.dumps(capture, sort_keys=True, separators=(",", ":"),
+                                   ensure_ascii=True, allow_nan=False).encode("ascii")
+            if receipt_digest != sha256(canonical).hexdigest():
+                raise ValueError("receipt SHA256 mismatch")
             if receipt_digest in seen:
                 raise ValueError("duplicate receipt")
             seen.add(receipt_digest)
@@ -65,10 +64,11 @@ def verify_archive(archive: Path, day: date):
                 capture.get("iv_unit") != "DECIMAL" or
                 capture.get("stream") not in ("NIFTY_WEEKLY", "BANKNIFTY_MONTHLY") or
                 type(capture.get("captured_at_ns")) is not int or
-                not isinstance(capture.get("values"), list)):
+                not isinstance(capture.get("values"), list) or
+                len(capture["values"]) > (26 if capture["stream"] == "NIFTY_WEEKLY" else 22)):
                 raise ValueError("invalid capture provenance")
             actual_day = datetime.fromtimestamp(
-                capture["captured_at_ns"] / 1e9, IST).date()
+                capture["captured_at_ns"] // 1_000_000_000, IST).date()
             if actual_day != day:
                 raise ValueError("capture date partition mismatch")
             name = capture["stream"]
@@ -88,3 +88,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
