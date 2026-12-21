@@ -30,60 +30,67 @@ def export_receipts(source: Path, destination: Path, day: date):
     if not source.is_dir() or source.is_symlink():
         raise ValueError("private capture directory required")
     destination = destination.absolute()
-    if destination.exists() or destination.is_symlink():
+    sidecar = destination.with_name(destination.name + ".sha256")
+    if destination.exists() or destination.is_symlink() or sidecar.exists() or sidecar.is_symlink():
         raise FileExistsError("refuse overwrite of historical evidence")
     if destination.parent.resolve() == source:
         raise ValueError("output must not be inside receipt directory")
-    count = 0
-    rows = []
+    names = []
     for path in source.iterdir():
-        if not HEX.fullmatch(path.name):
-            continue
-        count += 1
-        if count > MAX_RECEIPTS:
-            raise ValueError("receipt directory exceeds bounded export limit")
-        if path.is_symlink():
-            raise ValueError("symlink receipt refused")
-        with path.open("rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_RECEIPT_BYTES:
-                raise ValueError("invalid receipt size/type")
-            raw = f.read(MAX_RECEIPT_BYTES + 1)
-        if sha256(raw).hexdigest() != path.stem:
-            raise ValueError("receipt SHA256 mismatch")
-        obj = json.loads(raw)
-        stamp = obj.get("captured_at_ns")
-        if (obj.get("version") != 1 or
-            obj.get("scope") != "ACCEPTED_REST_RESPONSE_NOT_WS_PAIRING" or
-            obj.get("source") != "ANGEL_ONE_OPTION_GREEKS" or
-            obj.get("clock") != "LOCAL_RESPONSE_CAPTURE" or
-            obj.get("iv_unit") != "DECIMAL" or
-            obj.get("stream") not in SCOPES or
-            type(stamp) is not int or stamp <= 0 or
-            not isinstance(obj.get("values"), list) or
-            len(obj["values"]) > 26):
-            raise ValueError("invalid native IV provenance")
-        captured_day = datetime.fromtimestamp(stamp / 1_000_000_000, IST).date()
-        if captured_day != day:
-            continue
-        rows.append((stamp, path.stem, obj))
-    rows.sort(key=lambda x: (x[0], x[1]))
+        if HEX.fullmatch(path.name):
+            names.append(path.name)
+            if len(names) > MAX_RECEIPTS:
+                raise ValueError("receipt directory exceeds bounded export limit")
+    names.sort()
+    count = 0
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".native-iv-", delete=False) as f:
             tmp = Path(f.name)
-            with gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as z:
-                for stamp, digest, obj in rows:
+            with gzip.GzipFile(filename="", fileobj=f, mode="wb", mtime=0) as z:
+                for name in names:
+                    path = source / name
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, "rb") as handle:
+                        info = os.fstat(handle.fileno())
+                        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_RECEIPT_BYTES:
+                            raise ValueError("invalid receipt size/type")
+                        raw = handle.read(MAX_RECEIPT_BYTES + 1)
+                    digest = path.stem
+                    if sha256(raw).hexdigest() != digest:
+                        raise ValueError("receipt SHA256 mismatch")
+                    obj = json.loads(raw)
+                    canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=True, allow_nan=False).encode("ascii")
+                    if raw != canonical:
+                        raise ValueError("noncanonical native IV receipt")
+                    stamp = obj.get("captured_at_ns")
+                    if (obj.get("version") != 1 or
+                        obj.get("scope") != "ACCEPTED_REST_RESPONSE_NOT_WS_PAIRING" or
+                        obj.get("source") != "ANGEL_ONE_OPTION_GREEKS" or
+                        obj.get("clock") != "LOCAL_RESPONSE_CAPTURE" or
+                        obj.get("iv_unit") != "DECIMAL" or
+                        obj.get("stream") not in SCOPES or
+                        type(stamp) is not int or stamp <= 0 or
+                        not isinstance(obj.get("values"), list) or
+                        len(obj["values"]) > 26):
+                        raise ValueError("invalid native IV provenance")
+                    if datetime.fromtimestamp(stamp // 1_000_000_000, IST).date() != day:
+                        continue
+                    count += 1
                     z.write(json.dumps({"receipt_sha256": digest, "capture": obj},
                                        sort_keys=True, separators=(",", ":"),
                                        allow_nan=False).encode("ascii") + b"\n")
             f.flush()
             os.fsync(f.fileno())
-        compressed = tmp.read_bytes()
-        digest = sha256(compressed).hexdigest()
+        compressed_size = tmp.stat().st_size
+        with tmp.open("rb") as compressed:
+            digest = sha256()
+            while chunk := compressed.read(1024 * 1024):
+                digest.update(chunk)
+            digest = digest.hexdigest()
         os.link(tmp, destination)  # never overwrite a previous export
-        sidecar = destination.with_name(destination.name + ".sha256")
         with sidecar.open("x", encoding="ascii") as f:
             f.write(digest + "  " + destination.name + "\n")
             f.flush()
@@ -93,8 +100,8 @@ def export_receipts(source: Path, destination: Path, day: date):
             os.fsync(dirfd)
         finally:
             os.close(dirfd)
-        return {"date": day.isoformat(), "receipts": len(rows),
-                "sha256": digest, "bytes": len(compressed),
+        return {"date": day.isoformat(), "receipts": count,
+                "sha256": digest, "bytes": compressed_size,
                 "status": "EXPORTED_REST_CAPTURES_NOT_WS_PAIRING"}
     finally:
         if tmp is not None:
@@ -113,3 +120,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
