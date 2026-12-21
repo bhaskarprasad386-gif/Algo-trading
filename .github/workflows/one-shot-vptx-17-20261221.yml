@@ -1,0 +1,128 @@
+name: One-shot historical research (17 Dec)
+on:
+  push:
+    branches: [research/one-shot-vptx-17-20261221]
+    paths: ['.github/workflows/one-shot-vptx-17-20261221.yml']
+permissions:
+  contents: read
+concurrency:
+  group: isolated-vptx-research-20261217
+  cancel-in-progress: false
+jobs:
+  historical-research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pyarrow cryptography
+      - name: Read archive with backup guard
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          : "${VPS_HOST:?missing host}" "${VPS_USER:?missing user}" "${VPS_SSH_KEY:?missing key}"
+          printf '%s' "$VPS_SSH_KEY" | base64 -d > "$work/key"
+          chmod 600 "$work/key"
+          if [[ -n "$VPS_KNOWN_HOSTS" ]]; then
+            printf '%s\n' "$VPS_KNOWN_HOSTS" > "$work/known_hosts"
+            alias_host=$(bash deploy/prepare-renewal-ssh-known-hosts.sh "$VPS_HOST" "$work/known_hosts")
+          else
+            bash deploy/verify-renewal-historical-host-key.sh --scan "$VPS_HOST" "$work/known_hosts" >/dev/null
+            alias_host="$VPS_HOST"
+          fi
+          ssh -i "$work/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlias="$alias_host" -o UpdateHostKeys=no -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 "$VPS_USER@$VPS_HOST" 'bash -s' > "$RUNNER_TEMP/17.parquet" <<'REMOTE'
+          set -euo pipefail
+          export LC_ALL=C
+          fail() { echo "READ_ONLY_GUARD=$1" >&2; exit 1; }
+          guard() {
+            local hh day unit props
+            hh=$(TZ=Asia/Kolkata date +%H%M)
+            day=$(TZ=Asia/Kolkata date +%u)
+            if ((day<=5 && 10#$hh>=800 && 10#$hh<=1630)); then fail MARKET_WINDOW; fi
+            for unit in "${units[@]}"; do
+              props=$(systemctl show --all "$unit" -p LoadState -p ActiveState -p SubState -p Job) || fail STATE_UNAVAILABLE
+              grep -qx 'LoadState=loaded' <<<"$props" || fail UNKNOWN_BACKUP_UNIT
+              grep -qx 'ActiveState=inactive' <<<"$props" || fail BACKUP_BUSY
+              grep -qx 'SubState=dead' <<<"$props" || fail BACKUP_NOT_DEAD
+              if ! grep -Eq '^Job=(0|)$' <<<"$props"; then fail BACKUP_JOB_PENDING; fi
+            done
+          }
+          all=$(systemctl list-unit-files --type=service --no-legend --no-pager) || fail UNIT_DISCOVERY
+          mapfile -t units < <(printf '%s\n' "$all" | awk '$1 ~ /^algo-.*(backup|snapshot|parquet|retry|archive).*\.service$/ && $1 !~ /@/ {print $1}' | sort -u)
+          for expected in algo-drive-snapshot.service algo-drive-retry.service algo-journal-parquet.service; do
+            printf '%s\n' "${units[@]}" | grep -qx "$expected" || fail REQUIRED_GUARD_MISSING
+          done
+          guard
+          cfg=/var/lib/algo-journal-parquet/rclone.conf
+          remote='gdrive:AlgoTrading-Historical/journal-parquet-v1/2026-12-17/7b675318566f318e5ec86ee638baa2670a79fd6cccb9c03234a028ce3c4b1fc5/379723cbc98bfd7890a90ef516179406c316dee765cbf817011c844e5dbe399a.parquet'
+          if [[ -r "$cfg" ]]; then cmd=(nice -n 19 rclone); else sudo -n test -r "$cfg" || fail CONFIG_UNREADABLE; cmd=(sudo -n nice -n 19 rclone); fi
+          size=303025569
+          block=8388608
+          for ((off=0;off<size;off+=block)); do
+            guard
+            count=$((size-off)); if ((count>block)); then count=$block; fi
+            "${cmd[@]}" --config "$cfg" --bwlimit 4M --retries 1 --low-level-retries 1 --contimeout 10s --timeout 30s cat "$remote" --offset "$off" --count "$count" 2>/dev/null || fail RANGE_READ_FAILED
+            guard
+          done
+          REMOTE
+          [[ $(stat -c %s "$RUNNER_TEMP/17.parquet") == 303025569 ]]
+          echo '379723cbc98bfd7890a90ef516179406c316dee765cbf817011c844e5dbe399a  '"$RUNNER_TEMP/17.parquet" | sha256sum -c --status
+          echo ARCHIVE_VERIFIED
+      - name: Run requested historical comparison
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/17.parquet" /tmp/vptx_17_backtest_result.json "$RUNNER_TEMP/research.log"' EXIT
+          status=0
+          PYTHONPATH=backend python -u research/one_shot_vptx_17.py "$RUNNER_TEMP/17.parquet" >"$RUNNER_TEMP/research.log" 2>&1 || status=$?
+          export RESEARCH_EXIT="$status"
+          python - <<'PY'
+          import os, json, pathlib, base64, collections, statistics
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          pub=serialization.load_pem_public_key(b"""-----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA2cyQPSPG3Krc+snRrkqJ
+          v56zBLs/hLpB0wTI+KDl09X+1W++BNNSS7UCJBZL0h8JzcrPlYXVE5za8LudoUBk
+          Q20C0pHlZNWY1IA7uMutLbAOlJ0EEW5mot16XyIf1Tp9c9wffOzc7kHdwJk5Ms0n
+          YfdBqpdOCcnBeOmN9BMmpzGWvrpys3n1oRLrtwE0PYLgKLQqiMnSDERNZutrYGhq
+          VyKdxVMudrvpWvwnnn8+iPt/mzfSU2Jc4mmj3+wA8tTTiDhl275PUUsvq2E7qoP9
+          nbAJSJW6zy68Vg4QrvVqOFgkwqUv2hm0C/DF8ffGBkfGR3jAQH0co9CVKoDnzFMX
+          Nr9nxfBCYRBQcCNg8usJgY3EIwuaIe5OwRWZiTrhIvrP3kIDwGiyJhNoi4JQLlTo
+          ZffllbnBRyqZUXtk3ABIGuyxDiD8q0fjxm/u5a0e+zIU/eDdC6xQEaIMbk31wQz3
+          l5GWuMMSR6nC2c7YhVA9xfTpxKhFnrLx7yVWVaKJVI7DAgMBAAE=
+          -----END PUBLIC KEY-----""")
+          status=int(os.environ['RESEARCH_EXIT'])
+          if status:
+              result={'exit':status,'diagnostic':(pathlib.Path(os.environ['RUNNER_TEMP'])/'research.log').read_text()[-2800:]}
+          else:
+              d=json.loads(pathlib.Path('/tmp/vptx_17_backtest_result.json').read_text())
+              rows=d.pop('records')
+              def group(rs):
+                  return {'n':len(rs),'positive':{h:sum(r['outcome'][h]>0 for r in rs) for h in ('5','10','15')},'median_10m':round(statistics.median(r['outcome']['10'] for r in rs),3) if rs else None,'median_mfe10':round(statistics.median(r['mfe10'] for r in rs),3) if rs else None,'median_mae10':round(statistics.median(r['mae10'] for r in rs),3) if rs else None}
+              d['overall']=group(rows)
+              d['groups']={}
+              for field in ('symbol','tf','pattern','pressure','divergence','extreme','bb','swing_deterioration','structure'):
+                  groups=collections.defaultdict(list)
+                  for r in rows: groups[str(r[field])].append(r)
+                  d['groups'][field]={k:group(v) for k,v in groups.items()}
+              d['by_symbol_pressure']={s:{p:group([r for r in rows if r['symbol']==s and r['pressure']==p]) for p in sorted({r['pressure'] for r in rows})} for s in ('NIFTY','BANKNIFTY')}
+              result={'exit':0,'summary':d}
+          key=AESGCM.generate_key(bit_length=256)
+          nonce=os.urandom(12)
+          sealed=AESGCM(key).encrypt(nonce,json.dumps(result,separators=(',',':')).encode(),None)
+          wrapped=pub.encrypt(key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          print('ENCRYPTED_RESEARCH='+base64.b64encode(wrapped+nonce+sealed).decode())
+          PY
+          exit "$status"
