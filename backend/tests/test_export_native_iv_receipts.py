@@ -23,7 +23,7 @@ def _receipt(directory, day="2026-12-18"):
         "stream": "NIFTY_WEEKLY", "captured_at_ns": ns,
         "values": [{"token": "123", "value": 0.15}],
     }
-    raw = json.dumps(obj).encode()
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
     path = directory / (sha256(raw).hexdigest() + ".json")
     path.write_bytes(raw)
     return path
@@ -65,3 +65,4 @@ def test_day_partition():
         output = root / "out.gz"
         result = export_receipts(source, output, date(2026, 12, 18))
         assert result["receipts"] == 0
+
