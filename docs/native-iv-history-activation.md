@@ -20,7 +20,7 @@ measure capture latency/cadence on the VPS before accepting production deploymen
 - Provision a separate private 0600 rclone config for the gdrive remote under
   /var/lib/algo-native-iv-history (0700). Do not copy credentials into the repo.
 - Validate the provided service and timer against actual VPS paths and units.
-  The 03:30 IST timer is deliberately separate from the known 05:00 backup.
+  The 03:10 and 03:30 IST timer windows are deliberately separate from the known 05:00 backup.
   Its service shares the existing snapshot lock and rejects active backup units.
   Do not enable it where the existing jobs have conflicting schedules.
 - Install and enable the timer only after the above checks and user approval.
@@ -36,8 +36,12 @@ gdrive:AlgoTrading-Historical/native-iv-rest-v1/YYYY-MM-DD/SHA256/.
 The uploader downloads both objects again and verifies the compressed file
 and each canonical receipt. It never deletes or rewrites source receipts.
 NO_CAPTURE_DIRECTORY and NO_RECEIPTS are explicit non-success coverage states.
-Failed prior dates can be retried explicitly with --date during the approved
-03:00–04:00 IST window. Configure monitoring for timer failure before production.
+At each timer run, the newest closed date without a durable successful readback
+marker is selected. The second run can retry failures or process earlier dates.
+Markers are local evidence of past readback (not a fresh verification); a changed
+directory timestamp requeues a partition. Failed prior dates can also be retried
+explicitly with --date during the approved 03:00–04:00 IST window. No automatic
+source cleanup is performed. Configure monitoring for timer failure before production.
 Automatic retention is deliberately not enabled; assess capacity and receipt-backed
 retirement separately. A 2 GiB free-space reserve stops new capture writes.
 
