@@ -1,0 +1,83 @@
+"""Opt-in durable IV spool drain: destination commit must precede spool ACK.
+
+The destination writer is injected so this module cannot silently change live
+sampler behaviour or Telegram delivery. Start it only after a reviewed rollout.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from threading import Event, Thread
+from typing import Any, Callable
+
+from .durable_spool import DurableIVSpool
+
+
+@dataclass(frozen=True)
+class DrainResult:
+    attempted: int
+    acknowledged: int
+
+
+class IVSpoolDrain:
+    def __init__(
+        self,
+        spool: DurableIVSpool,
+        commit_batch: Callable[[list[dict[str, Any]]], None],
+        *,
+        batch_size: int = 512,
+    ) -> None:
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        self.spool = spool
+        self.commit_batch = commit_batch
+        self.batch_size = batch_size
+
+    def drain_once(self) -> DrainResult:
+        rows = self.spool.peek(self.batch_size)
+        if not rows:
+            return DrainResult(0, 0)
+        # The callback MUST be idempotent by source identity and MUST return
+        # only after the destination transaction has committed successfully.
+        # On any exception, leave the entire batch available for replay.
+        self.commit_batch([{"identity": identity, "payload": payload}
+                           for _, identity, payload in rows])
+        acknowledged = self.spool.acknowledge([row_id for row_id, _, _ in rows])
+        if acknowledged != len(rows):
+            raise RuntimeError("IV_SPOOL_ACK_MISMATCH")
+        return DrainResult(len(rows), acknowledged)
+
+
+class IVSpoolWorker:
+    def __init__(self, drain: IVSpoolDrain, *, idle_seconds: float = 0.2) -> None:
+        if idle_seconds <= 0:
+            raise ValueError("idle_seconds must be positive")
+        self.drain = drain
+        self.idle_seconds = idle_seconds
+        self.stop_event = Event()
+        self.thread: Thread | None = None
+        self.last_error: str | None = None
+
+    def start(self) -> None:
+        if self.thread is not None and self.thread.is_alive():
+            return
+        self.stop_event.clear()
+        self.thread = Thread(target=self._run, name="iv-spool-drain", daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                result = self.drain.drain_once()
+                self.last_error = None
+                if result.attempted:
+                    continue
+            except Exception as exc:
+                self.last_error = type(exc).__name__
+            self.stop_event.wait(self.idle_seconds)
+
+    def stop(self, timeout: float = 5.0) -> bool:
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout)
+            return not self.thread.is_alive()
+        return True
