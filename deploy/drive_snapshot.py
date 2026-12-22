@@ -214,6 +214,27 @@ def compression_pipe(pipe, key, *, decode=False):
             raise
 
 
+def guard_snapshot_anonymous_memory(cgroup_root=Path('/sys/fs/cgroup')):
+    """Fail closed on high anonymous memory, not reclaimable file cache.
+
+    A memory.current-only check would falsely reject large streaming backups
+    because the kernel charges reclaimable filesystem page cache to the unit.
+    """
+    stat_path = cgroup_root / 'memory.stat'
+    max_path = cgroup_root / 'memory.max'
+    if not stat_path.exists() or not max_path.exists():
+        return
+    limit = max_path.read_text().strip()
+    if limit == 'max':
+        return
+    maximum = int(limit)
+    stats = dict(line.split() for line in stat_path.read_text().splitlines()
+                 if len(line.split()) == 2)
+    anonymous = int(stats.get('anon', '0'))
+    if maximum > 0 and anonymous >= maximum * 3 // 4:
+        raise MemoryError('snapshot anonymous memory exceeds 75 percent of cgroup limit')
+
+
 def upload_rate_limit_bytes_per_second():
     """Optional per-component source-read cap; disabled by default.
 
@@ -367,6 +388,7 @@ def qualify_remote_physical_restore(manifest_key, *, scratch_dir=None):
     with tempfile.TemporaryDirectory(prefix='algo-restore-', dir=scratch_dir) as temp:
         directory = Path(temp)
         for name, entry in files.items():
+            guard_snapshot_anonymous_memory()
             if not isinstance(entry, dict):
                 raise ValueError('invalid physical restore entry')
             remote, length, digest_value = (entry.get('remote'), entry.get('bytes'), entry.get('sha256'))
@@ -462,6 +484,7 @@ def physical_snapshot(p,db):
     if db.execute('SELECT 1 FROM copies WHERE name=? AND stamp=?',(p.name,signature(p))).fetchone():
         print('PREVIOUSLY_VERIFIED',p.name,flush=True)
         return
+    guard_snapshot_anonymous_memory()
     expected = physical_identity(p)
     qualify_physical_sqlite_components(p, expected)
     ensure_identity(p, expected)
@@ -495,6 +518,7 @@ def physical_snapshot(p,db):
     root=f'{remote}/{p.name}/{os.urandom(16).hex()}'
     files={}
     for suffix, identity in expected.items():
+        guard_snapshot_anonymous_memory()
         ensure_identity(p,expected)
         if suffix == '-wal' and identity[2] == 0:
             # A zero-length WAL conveys no recovery state.
