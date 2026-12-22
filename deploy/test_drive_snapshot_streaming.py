@@ -126,5 +126,29 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(self.evidence.execute('SELECT count(*) FROM physical_copies').fetchone(),(0,))
 
 
+    def test_optional_source_read_rate_limit(self):
+        with patch.dict(os.environ, {'ALGO_SNAPSHOT_MAX_READ_MIB_S': '2'}):
+            self.assertEqual(s.upload_rate_limit_bytes_per_second(), 2 * 1024 * 1024)
+        with patch.dict(os.environ, {'ALGO_SNAPSHOT_MAX_READ_MIB_S': '0'}):
+            self.assertEqual(s.upload_rate_limit_bytes_per_second(), 0)
+        with patch.dict(os.environ, {'ALGO_SNAPSHOT_MAX_READ_MIB_S': '-1'}):
+            with self.assertRaisesRegex(ValueError, 'invalid ALGO_SNAPSHOT_MAX_READ_MIB_S'):
+                s.upload_rate_limit_bytes_per_second()
+
+    def test_source_read_throttle_never_sleeps_when_disabled_or_caught_up(self):
+        with patch.object(s.time, 'monotonic', return_value=3.0), \
+             patch.object(s.time, 'sleep') as sleeper:
+            s.throttle_source_read(8 * 1024 * 1024, 0.0, 0)
+            s.throttle_source_read(2 * 1024 * 1024, 0.0, 1024 * 1024)
+            sleeper.assert_not_called()
+
+    def test_source_read_throttle_waits_only_for_missing_budget(self):
+        with patch.object(s.time, 'monotonic', return_value=0.5), \
+             patch.object(s.time, 'sleep') as sleeper:
+            s.throttle_source_read(2 * 1024 * 1024, 0.0, 1024 * 1024)
+            sleeper.assert_called_once_with(1.5)
+
+
+
 if __name__=='__main__':
     unittest.main()
