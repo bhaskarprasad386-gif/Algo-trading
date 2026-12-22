@@ -33,7 +33,7 @@ def stage_iv_projection(
     safe because the spool deduplicates by (token, source_timestamp_ns).
     Source ACK failures also leave durable rows in the spool.
     """
-    staged = already = 0
+    entries = []
     for row in observations:
         if not isinstance(row, dict):
             raise ValueError("IV_PROJECTION_INVALID_ROW")
@@ -41,9 +41,7 @@ def stage_iv_projection(
         source_ns = row.get("source_timestamp_ns")
         if not isinstance(token, str) or not token or type(source_ns) is not int or source_ns <= 0:
             raise ValueError("IV_PROJECTION_INVALID_SOURCE_IDENTITY")
-        if spool.append(f"{token}:{source_ns}", row):
-            staged += 1
-        else:
-            already += 1
+        entries.append((f"{token}:{source_ns}", row))
+    staged, already = spool.append_batch(entries)
     acknowledge_source()
     return StageResult(staged, already, True)
