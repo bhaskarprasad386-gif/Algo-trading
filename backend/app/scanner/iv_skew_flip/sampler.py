@@ -384,16 +384,29 @@ class IVOneSecondSampler:
                 IVSpotObservation.underlying == self.config.symbol,
                 IVSpotObservation.source_timestamp_ns < cutoff_ns,
             ).order_by(IVSpotObservation.source_timestamp_ns).limit(limit)
-            option_result = session.execute(delete(IVOptionObservation).where(
-                IVOptionObservation.id.in_(option_ids),
-            ).execution_options(synchronize_session=False))
-            spot_result = session.execute(delete(IVSpotObservation).where(
-                IVSpotObservation.underlying == self.config.symbol,
-                IVSpotObservation.source_timestamp_ns.in_(spot_times),
-            ).execution_options(synchronize_session=False))
-            session.commit()
-            options = max(0, int(option_result.rowcount or 0))
-            spots = max(0, int(spot_result.rowcount or 0))
+            # An empty DELETE still acquires SQLite's single-writer lock.
+            # Probe only for the presence of eligible rows, close the read
+            # transaction before any write, then re-evaluate the original
+            # bounded predicate inside the delete transaction. A concurrent
+            # delayed insert after an empty probe is eligible next cycle.
+            # Never promote a read snapshot to a writer (SQLITE_BUSY_SNAPSHOT).
+            has_options = session.execute(option_ids.limit(1)).first() is not None
+            has_spots = session.execute(spot_times.limit(1)).first() is not None
+            session.rollback()
+            options = spots = 0
+            if has_options:
+                option_result = session.execute(delete(IVOptionObservation).where(
+                    IVOptionObservation.id.in_(option_ids),
+                ).execution_options(synchronize_session=False))
+                options = max(0, int(option_result.rowcount or 0))
+            if has_spots:
+                spot_result = session.execute(delete(IVSpotObservation).where(
+                    IVSpotObservation.underlying == self.config.symbol,
+                    IVSpotObservation.source_timestamp_ns.in_(spot_times),
+                ).execution_options(synchronize_session=False))
+                spots = max(0, int(spot_result.rowcount or 0))
+            if has_options or has_spots:
+                session.commit()
             self._history_pruned_option_rows += options
             self._history_pruned_spot_rows += spots
             self._history_prune_backlog = options >= limit or spots >= limit
@@ -833,27 +846,48 @@ class IVOneSecondSampler:
             for token, sample in updates.items():
                 if sample.iv is not None:
                     self._last_valid_iv[token] = sample
-            cutoff_ns = sampled_at - self.history_limit * 1_000_000_000
-            for token, sample in pending_history:
-                history = self._history[token]
-                identities = self._history_source_ids[token]
-                if sample.source_timestamp_ns not in identities:
-                    if not history or sample.source_timestamp_ns > history[-1].source_timestamp_ns:
-                        history.append(sample)
-                    else:
-                        ordered = list(history)
-                        from bisect import bisect_left
-                        index = bisect_left([item.source_timestamp_ns for item in ordered], sample.source_timestamp_ns)
-                        ordered.insert(index, sample)
-                        history.clear()
-                        history.extend(ordered)
-                    identities.add(sample.source_timestamp_ns)
-                while history and (len(history) > self.history_limit or history[0].source_timestamp_ns < cutoff_ns):
-                    identities.discard(history.popleft().source_timestamp_ns)
+            self._merge_pending_history_locked(pending_history, sampled_at)
 
             self._last_sampled_at_ns = sampled_at
             self._last_error = None if updates else "no valid option observations available"
         return self.snapshot() if build_snapshot else None
+
+    def _merge_pending_history_locked(
+        self, pending_history: list[tuple[str, OptionMetricSample]], sampled_at: int,
+    ) -> None:
+        """Merge one chronological batch per token, not one full copy per delayed tick.
+
+        Caller owns the state lock and passes source-time-sorted unique rows.
+        Durable persistence and projection acknowledgements are independent of
+        this bounded in-memory history; never discard SQL retry work here.
+        """
+        cutoff_ns = sampled_at - self.history_limit * 1_000_000_000
+        by_token: dict[str, list[OptionMetricSample]] = defaultdict(list)
+        for token, sample in pending_history:
+            by_token[token].append(sample)
+        for token, incoming in by_token.items():
+            history = self._history[token]
+            identities = self._history_source_ids[token]
+            fresh = []
+            for sample in incoming:
+                stamp = sample.source_timestamp_ns
+                if stamp not in identities:
+                    identities.add(stamp)
+                    fresh.append(sample)
+            if fresh:
+                if not history or fresh[0].source_timestamp_ns > history[-1].source_timestamp_ns:
+                    history.extend(fresh)
+                else:
+                    # Both input runs are already ordered. Python's stable
+                    # adaptive sort merges them in one pass rather than
+                    # rebuilding a timestamp list for every late observation.
+                    merged = list(history)
+                    merged.extend(fresh)
+                    merged.sort(key=lambda item: item.source_timestamp_ns)
+                    history.clear()
+                    history.extend(merged)
+            while history and (len(history) > self.history_limit or history[0].source_timestamp_ns < cutoff_ns):
+                identities.discard(history.popleft().source_timestamp_ns)
 
     def positioning_sample_refs(self, universe):
         """Copy immutable current sample references only; never scan history or DB.
@@ -1275,3 +1309,4 @@ class IVOneSecondSampler:
 
 
 __all__ = ["SpotSnapshot", "OptionMetricSample", "IVOneSecondSampler"]
+
