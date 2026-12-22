@@ -569,6 +569,26 @@ def run(bootstrap=False):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         batch(bootstrap)
 
+def physical_snapshot_with_retry(p, db, *, attempts=2, delay_seconds=2):
+    """Retry only transport failures, always using a fresh physical archive root.
+
+    Failed attempts cannot create evidence receipts. Never resume partial
+    compressed streams: a fresh upload plus SHA256 readback is safer.
+    """
+    if attempts < 1:
+        raise ValueError('attempts must be positive')
+    for attempt in range(1, attempts + 1):
+        try:
+            return physical_snapshot(p, db)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                BrokenPipeError, ConnectionError) as exc:
+            if attempt == attempts:
+                raise
+            print('PHYSICAL_TRANSFER_RETRY', p.name, 'attempt', attempt,
+                  'error', type(exc).__name__, flush=True)
+            time.sleep(delay_seconds)
+
+
 def batch(bootstrap):
     now = dt.datetime.now(IST)
     if not bootstrap and not 16 <= now.hour <= 21:
@@ -589,7 +609,7 @@ def batch(bootstrap):
                 if bootstrap:
                     snapshot(p,db,limited=True,online=p.name==today)
                 else:
-                    physical_snapshot(p,db)
+                    physical_snapshot_with_retry(p,db)
             except Exception as exc:
                 print('UNVERIFIED',p.name,str(exc),flush=True)
                 failed = True
