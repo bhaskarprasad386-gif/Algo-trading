@@ -85,3 +85,25 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"incomplete"):
                 api.audit_drive_coverage(".",session=self.day,start="09:15",end="09:20",guard=lambda:True)
             self.assertEqual(read.call_args.kwargs["pins"], {self.day:"a"*64})
+
+
+    def test_scanner_fields_reuse_same_verified_batches(self):
+        batch = self.batch([("NSE:NSE:1",555),("NFO:NFO:2",555)])
+        for i,kind in enumerate(("index","future")):
+            row=json.loads(batch["payload_json"][i])
+            row.update(token=str(i+1), underlying="NIFTY", instrument_type=kind,
+                       ltp=100, received_at_wall_ns=batch["timestamp_ns"][i]+1)
+            if kind=="future":
+                row.update(expiry="2026-12-29",bid=99,ask=101,bid_qty=0,ask_qty=0,oi=0,volume=0)
+            batch["payload_json"][i]=json.dumps(row)
+        receipt=dict(sha256="a"*64,records=2)
+        with patch("app.backtesting.drive_parquet._receipt",return_value=receipt), \
+             patch("app.backtesting.drive_parquet.read_drive_batches",return_value=[batch]) as read:
+            report=api.audit_drive_coverage(".",session=self.day,start="09:15",end="09:16",
+                                            guard=lambda:True,include_fields=True)
+            read.assert_called_once()
+        fields=report["scanner_fields"]
+        self.assertEqual(fields["indices"]["NIFTY"]["raw_core_status"],
+                         "CORE_FIELDS_OBSERVED_EACH_MINUTE")
+        self.assertFalse(fields["native_iv_receipts_verified"])
+        self.assertFalse(fields["replay_qualified"])

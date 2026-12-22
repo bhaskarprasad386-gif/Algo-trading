@@ -1,0 +1,21 @@
+[Unit]
+Description=Archive closed native IV receipts with Drive readback
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/Algo-Trading/backend
+StateDirectory=algo-native-iv-history
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -m scripts.archive_native_iv_daily --capture-root /var/lib/algo-native-iv-captures --state /var/lib/algo-native-iv-history --rclone-config /var/lib/algo-native-iv-history/rclone.conf
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=20%
+MemoryMax=256M
+TimeoutStartSec=8min

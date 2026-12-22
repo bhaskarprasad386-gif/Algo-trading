@@ -35,7 +35,7 @@ def _midnight(session):
     return int(datetime.combine(day, datetime.min.time(), IST).timestamp()) * 10**9
 
 
-def instrument_coverage(batches, *, session, start, end, guard, expected=None):
+def instrument_coverage(batches, *, session, start, end, guard, expected=None, include_fields=False):
     """Half-open IST windows. Optional expected maps exact keys to active intervals.
 
     Example: {"NFO:NFO:123": [("09:15", "10:20"), ("11:00", "12:00")]}.
@@ -58,6 +58,10 @@ def instrument_coverage(batches, *, session, start, end, guard, expected=None):
         if not isinstance(key, str) or not key or not minutes:
             raise ValueError("invalid expected instrument")
         required[key] = minutes
+    fields = None
+    if include_fields:
+        from .journal_field_coverage import FieldCoverage
+        fields = FieldCoverage()
     seen, rows = {}, 0
     previous = None
     for batch in batches:
@@ -83,6 +87,8 @@ def instrument_coverage(batches, *, session, start, end, guard, expected=None):
             s["total"] += 1
             if not a <= minute < b:
                 continue
+            if fields is not None:
+                fields.observe(key, minute, payload)
             s["minutes"].add(minute)
             if s["last"] is None:
                 s["first"] = stamp
@@ -113,29 +119,32 @@ def instrument_coverage(batches, *, session, start, end, guard, expected=None):
                            internal_empty_ranges=_ranges(internal), expectation=status,
                            expected_minutes=len(required[key]) if key in required else None,
                            missing_expected_ranges=_ranges(missing) if key in required else None)
-    return dict(session=session, start_ist=start, end_ist_exclusive=end, window_minutes=b-a,
+    report = dict(session=session, start_ist=start, end_ist_exclusive=end, window_minutes=b-a,
                 rows=rows, instruments=result, replay_qualified=False,
                 required_minutes=len(scheduled), all_required_observed_minutes=len(scheduled-missing_any),
                 missing_any_required_ranges=_ranges(missing_any),
                 coverage_status=("UNSPECIFIED" if not required else
                                  "GAPS" if missing_any else "MINUTES_OBSERVED"))
+    if fields is not None:
+        report["scanner_fields"] = fields.finish(a, b, session)
+    return report
 
 
-def audit_journal_coverage(receipt, *, start, end, guard, expected=None):
+def audit_journal_coverage(receipt, *, start, end, guard, expected=None, include_fields=False):
     """Verify local file and read the full day to distinguish out-of-window tokens."""
     session = receipt["session"]
     base = _midnight(session)
     batches = read_journal_batches(receipt, guard=guard, start_ns=base,
                                    end_ns=base+1440*MINUTE, columns=COLUMNS)
     result = instrument_coverage(batches, session=session, start=start, end=end,
-                                 guard=guard, expected=expected)
+                                 guard=guard, expected=expected, include_fields=include_fields)
     if result["rows"] != receipt["records"]:
         raise ValueError("incomplete partition or cross-session rows")
     result["sha256"] = receipt["sha256"]
     return result
 
 
-def audit_drive_coverage(state_dir, *, session, start, end, guard, expected=None, pin=None):
+def audit_drive_coverage(state_dir, *, session, start, end, guard, expected=None, pin=None, include_fields=False):
     """Read one receipt-pinned Drive partition without downloading to local disk."""
     from .drive_parquet import _receipt, read_drive_batches
     _idle(guard)
@@ -145,8 +154,9 @@ def audit_drive_coverage(state_dir, *, session, start, end, guard, expected=None
                                  end_ns=base+1440*MINUTE, columns=COLUMNS,
                                  pins={session:receipt["sha256"]})
     result = instrument_coverage(batches, session=session, start=start, end=end,
-                                 guard=guard, expected=expected)
+                                 guard=guard, expected=expected, include_fields=include_fields)
     if result["rows"] != receipt["records"]:
         raise ValueError("incomplete Drive partition or cross-session rows")
     result["sha256"] = receipt["sha256"]
     return result
+
