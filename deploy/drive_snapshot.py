@@ -454,7 +454,7 @@ def qualify_physical_sqlite_components(p, expected):
         raise ValueError('invalid physical SQLite database size')
     with p.open('rb') as source:
         header = source.read(100)
-    if header[:16] != b'SQLite format 3\\x00':
+    if header[:16] != b'SQLite format 3\x00':
         raise ValueError('invalid physical SQLite database header')
     page_size = int.from_bytes(header[16:18], 'big') or 65536
     if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
@@ -513,7 +513,30 @@ def physical_snapshot(p,db):
         if not rows:
             raise ValueError('empty index journal')
         src.rollback()
-    ensure_identity(p,expected)
+    # SQLite read-only WAL access may update WAL ctime without changing
+    # its content. Never accept inode, size, or mtime changes here.
+    verified_identity = physical_identity(p)
+    if set(verified_identity) != set(expected):
+        raise ValueError('physical source changed')
+    for suffix in expected:
+        before = expected[suffix]
+        after = verified_identity[suffix]
+        if before[:4] != after[:4]:
+            raise ValueError('physical source changed')
+        if suffix != '-wal' and before[4] != after[4]:
+            raise ValueError('physical source changed')
+    expected = verified_identity
+    stamp = json.dumps(expected, sort_keys=True)
+
+    # SQLite read-only validation may update WAL ctime.
+    # Recheck the final identity before creating another receipt.
+    if db.execute(
+        'SELECT 1 FROM physical_copies WHERE name=? AND stamp=?',
+        (p.name, stamp)
+    ).fetchone():
+        print('PHYSICAL_PREVIOUSLY_VERIFIED', p.name, flush=True)
+        return
+
     use_zstd = os.access(ZSTD,os.X_OK)
     suffix_ext = 'zst' if use_zstd else 'gz'
     remote = PHYSICAL_REMOTE.removesuffix('-v1')+'-v2' if use_zstd else PHYSICAL_REMOTE
