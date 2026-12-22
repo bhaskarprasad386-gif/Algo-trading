@@ -1918,6 +1918,16 @@ class IVSkewFlipRuntime:
                 }
             elif self._telegram_delivery.get("status") in {"STARTING", "DISABLED", "WAITING_CONFIG"}:
                 self._telegram_delivery = {"status": "READY", "last_attempt_ns": None, "last_error": None}
+            elif (result.get("reason") == "NO_DUE_NOTIFICATION"
+                    and self._telegram_delivery.get("status") == "ERROR"
+                    and self._telegram_delivery.get("last_error") == "OperationalError"):
+                # A successful database poll proves worker recovery, not a
+                # Telegram send. Keep the previous failure visible separately.
+                self._telegram_delivery = {
+                    "status": "READY", "last_attempt_ns": self._telegram_delivery.get("last_attempt_ns"),
+                    "last_error": None, "last_recovered_error": "OperationalError",
+                    "recovered_at_ns": now_ns,
+                }
             return bool(result.get("processed"))
         except Exception as exc:
             # Delivery failures are isolated from the market-data and signal loop.
