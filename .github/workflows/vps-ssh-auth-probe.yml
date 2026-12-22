@@ -13,7 +13,8 @@ jobs:
         env:
           VPS_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_HOST: 82.41.67.22
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_HOST: 109.122.43.73
         run: |
           set -u
 
@@ -29,7 +30,14 @@ jobs:
           fi
 
           mkdir -p ~/.ssh
-          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          : "${VPS_KNOWN_HOSTS:?Verified host key required}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh-keygen -F "$VPS_HOST" -f ~/.ssh/known_hosts >/dev/null || exit 1
+          printf '%s\n' "Host *" "  StrictHostKeyChecking yes" "  GlobalKnownHostsFile /dev/null" "  UpdateHostKeys no" > ~/.ssh/config
+          chmod 600 ~/.ssh/config
 
           echo "=== SSH AUTH ==="
           if ssh -i /tmp/vps_key             -o IdentitiesOnly=yes             -o BatchMode=yes             -o ConnectTimeout=10             "$VPS_USER@$VPS_HOST" 'echo SSH_OK; echo HOST=$(hostname); echo USER=$(id -un)'; then

@@ -2,7 +2,7 @@
 # Explicitly authorized, certificate-only operation. Never edit Nginx routing.
 set -Eeuo pipefail
 
-IP=82.41.67.22
+IP=109.122.43.73
 SERVICE=algo-ip-cert-renew.service
 TIMER=algo-ip-cert-renew.timer
 EXISTING_TIMER=certbot-renew.timer

@@ -18,7 +18,7 @@ class ACMEStagingVerificationTests(unittest.TestCase):
         args = verify.certbot_command("/usr/local/bin/certbot")
         self.assertEqual(args[1], "renew")
         self.assertIn("--dry-run", args)
-        self.assertEqual(args[args.index("--cert-name") + 1], "82.41.67.22")
+        self.assertEqual(args[args.index("--cert-name") + 1], "109.122.43.73")
         self.assertEqual(args[args.index("--server") + 1], verify.STAGING)
         self.assertIn("--no-directory-hooks", args)
         for hook in ("--pre-hook", "--post-hook", "--deploy-hook"):

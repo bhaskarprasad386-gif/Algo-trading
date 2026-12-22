@@ -50,7 +50,7 @@ class CertRenewalRepairTests(unittest.TestCase):
         self.assertIn("Persistent=false", timer)
         self.assertIn("RandomizedDelaySec=20min", timer)
         self.assertIn("Unit=algo-ip-cert-renew.service", timer)
-        self.assertIn("renew --config /dev/null --cert-name 82.41.67.22", service)
+        self.assertIn("renew --config /dev/null --cert-name 109.122.43.73", service)
         self.assertIn("--server https://acme-v02.api.letsencrypt.org/directory", service)
         self.assertIn("--no-directory-hooks", service)
         self.assertIn('--deploy-hook "/usr/sbin/nginx -t && /usr/bin/systemctl reload nginx"', service)
@@ -118,25 +118,25 @@ class CertRenewalSSHIdentityTests(unittest.TestCase):
                               capture_output=True, text=True)
 
     def test_destination_pin_is_preferred(self):
-        result = self.resolve(f"vps-alias.example {self.key}\n82.41.67.22 {self.key}\n")
+        result = self.resolve(f"vps-alias.example {self.key}\n109.122.43.73 {self.key}\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "vps-alias.example")
 
     def test_canonical_ip_pin_with_different_ssh_destination(self):
-        result = self.resolve(f"82.41.67.22 {self.key}\n")
+        result = self.resolve(f"109.122.43.73 {self.key}\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "82.41.67.22")
-        self.assertEqual(self.file.read_text(), f"82.41.67.22 {self.key}\n")
+        self.assertEqual(result.stdout.strip(), "109.122.43.73")
+        self.assertEqual(self.file.read_text(), f"109.122.43.73 {self.key}\n")
 
     def test_raw_verified_public_key_is_bound_to_production_ip(self):
         result = self.resolve(f"{self.key} trusted-vps-console\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "82.41.67.22")
-        self.assertEqual(self.file.read_text(), f"82.41.67.22 {self.key}\n")
+        self.assertEqual(result.stdout.strip(), "109.122.43.73")
+        self.assertEqual(self.file.read_text(), f"109.122.43.73 {self.key}\n")
 
     def test_fail_closed_for_wrong_host_invalid_key_or_command(self):
         for secret in [f"unrelated.example {self.key}\n",
-                       "82.41.67.22 ssh-ed25519 invalid\n",
+                       "109.122.43.73 ssh-ed25519 invalid\n",
                        "sudo cat /etc/ssh/ssh_host_ed25519_key.pub\n",
                        f"{self.key}\n{self.key}\n", "\n"]:
             with self.subTest(secret_type=secret.split()[0] if secret.strip() else "empty"):
@@ -178,7 +178,7 @@ class HistoricalHostPinTests(unittest.TestCase):
         self.candidate = self.root / "candidate"
         self.output = self.root / "known_hosts"
 
-    def verify(self, candidate, expected=None, host="82.41.67.22"):
+    def verify(self, candidate, expected=None, host="109.122.43.73"):
         self.candidate.write_text(candidate)
         return subprocess.run(["bash", str(HISTORICAL_PIN_SCRIPT), "--verify-fixture",
                                host, expected or self.keys[0][1], str(self.candidate),
@@ -186,14 +186,14 @@ class HistoricalHostPinTests(unittest.TestCase):
 
     def test_matching_fingerprint_is_only_accepted_key(self):
         key = self.keys[0][0]
-        result = self.verify(f"# scan comment\n82.41.67.22 {key}\n")
+        result = self.verify(f"# scan comment\n109.122.43.73 {key}\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_text(), f"82.41.67.22 {key}\n")
+        self.assertEqual(self.output.read_text(), f"109.122.43.73 {key}\n")
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
         self.assertIn("SSH_HISTORICAL_FINGERPRINT=PASS", result.stdout)
 
     def test_valid_but_different_key_rejected_without_writing(self):
-        result = self.verify(f"82.41.67.22 {self.keys[1][0]}\n")
+        result = self.verify(f"109.122.43.73 {self.keys[1][0]}\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FINGERPRINT_MISMATCH", result.stderr)
         self.assertFalse(self.output.exists())
@@ -201,8 +201,8 @@ class HistoricalHostPinTests(unittest.TestCase):
     def test_malformed_duplicate_or_wrong_host_rejected(self):
         key = self.keys[0][0]
         for candidate in ("", f"other.example {key}\n",
-                          f"82.41.67.22 {key}\n82.41.67.22 {key}\n",
-                          "82.41.67.22 ssh-ed25519 invalid\n"):
+                          f"109.122.43.73 {key}\n109.122.43.73 {key}\n",
+                          "109.122.43.73 ssh-ed25519 invalid\n"):
             with self.subTest(candidate_type=candidate.split()[0] if candidate else "empty"):
                 result = self.verify(candidate)
                 self.assertNotEqual(result.returncode, 0)
@@ -220,27 +220,26 @@ class HistoricalHostPinTests(unittest.TestCase):
         # Replace only the network acquisition with a controlled fixture.
         # Production scan mode still uses its recorded fixed fingerprint.
         scanner = self.root / "ssh-keyscan"
-        scanner.write_text("#!/bin/sh\nprintf '%s\\n' '82.41.67.22 " + self.keys[1][0] + "'\n")
+        scanner.write_text("#!/bin/sh\nprintf '%s\\n' '109.122.43.73 " + self.keys[1][0] + "'\n")
         scanner.chmod(0o700)
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         result = subprocess.run(["bash", str(HISTORICAL_PIN_SCRIPT), "--scan",
-                                 "82.41.67.22", str(self.output)], env=env,
+                                 "109.122.43.73", str(self.output)], env=env,
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FINGERPRINT_MISMATCH", result.stderr)
         self.assertFalse(self.output.exists())
 
     def test_wrong_expected_format_rejected(self):
-        result = self.verify(f"82.41.67.22 {self.keys[0][0]}\n", "not-a-fingerprint")
+        result = self.verify(f"109.122.43.73 {self.keys[0][0]}\n", "not-a-fingerprint")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("INVALID_EXPECTED_FINGERPRINT", result.stderr)
         self.assertFalse(self.output.exists())
 
     def test_production_pin_provenance_and_explicit_mode(self):
         source = HISTORICAL_PIN_SCRIPT.read_text()
-        self.assertIn("SHA256:a5Q52Tge7+R/ljivVB4GAgkXN+9pJeSXUHUsPhGOvRw", source)
-        self.assertIn("146176384715", source)
-        self.assertIn("146140678151", source)
+        self.assertIn("SHA256:lznXsWf0bRvD/KLmwHiQYx7q0w5YPy8wXa8ZjYQwkIs", source)
+        self.assertIn("new VPS trusted console during migration", source)
         self.assertLess(source.index('[[ "$measured" == "$expected" ]]'), source.index('> "$output"'))
         workflow = WORKFLOW.read_text()
         self.assertIn('YES_ENABLE_IP_RENEWAL_WITH_HISTORICAL_PIN)', workflow)

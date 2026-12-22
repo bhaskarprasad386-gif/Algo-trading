@@ -78,7 +78,7 @@ jobs:
             exit 1
           fi
 
-          IP="82.41.67.22"
+          IP="109.122.43.73"
           APP_ROOT="/opt/Algo-trading/backend"
           ACME_ROOT="/var/www/acme"
           NGINX_SITE="/etc/nginx/sites-available/algo-trading"
@@ -180,7 +180,7 @@ jobs:
           server {
               listen 80;
               listen [::]:80;
-              server_name 82.41.67.22;
+              server_name 109.122.43.73;
 
               location ^~ /.well-known/acme-challenge/ {
                   root /var/www/acme;
@@ -207,16 +207,16 @@ jobs:
           systemctl reload nginx
 
           echo "NGINX_HTTP_PROXY_OK"
-          HTTP_STATUS="$(curl -sS -H 'Host: 82.41.67.22' -o /tmp/nginx-openapi-body -w '%{http_code}' http://127.0.0.1/openapi.json || true)"
+          HTTP_STATUS="$(curl -sS -H 'Host: 109.122.43.73' -o /tmp/nginx-openapi-body -w '%{http_code}' http://127.0.0.1/openapi.json || true)"
           echo "NGINX_OPENAPI_STATUS=$HTTP_STATUS"
           echo "NGINX_OPENAPI_HEADERS="
-          curl -sSI -H 'Host: 82.41.67.22' http://127.0.0.1/openapi.json || true
+          curl -sSI -H 'Host: 109.122.43.73' http://127.0.0.1/openapi.json || true
           echo "NGINX_OPENAPI_BODY_HEAD="
           head -c 500 /tmp/nginx-openapi-body 2>/dev/null || true
           echo
           if [ "$HTTP_STATUS" != "200" ] && [ "$HTTP_STATUS" != "301" ]; then
             echo "== NGINX_ACTIVE_CONFIG_MATCHES =="
-            nginx -T 2>&1 | grep -n -B 8 -A 30 'server_name 82.41.67.22' | head -n 240 || true
+            nginx -T 2>&1 | grep -n -B 8 -A 30 'server_name 109.122.43.73' | head -n 240 || true
             echo "== LISTENERS =="
             ss -lntp | grep -E ':(80|443) ' || true
             exit 1
@@ -225,7 +225,7 @@ jobs:
           ACME_TOKEN="algo-trading-acme-$(date +%s)"
           echo "$ACME_TOKEN" > "$ACME_ROOT/.well-known/acme-challenge/$ACME_TOKEN"
           chmod 644 "$ACME_ROOT/.well-known/acme-challenge/$ACME_TOKEN"
-          echo "ACME_LOCAL=$(curl -sS -o - -w ' HTTP_STATUS=%{http_code}' -H 'Host: 82.41.67.22' http://127.0.0.1/.well-known/acme-challenge/$ACME_TOKEN || true)"
+          echo "ACME_LOCAL=$(curl -sS -o - -w ' HTTP_STATUS=%{http_code}' -H 'Host: 109.122.43.73' http://127.0.0.1/.well-known/acme-challenge/$ACME_TOKEN || true)"
           if ! curl -fsS --max-time 15 "http://$IP/.well-known/acme-challenge/$ACME_TOKEN" | grep -Fxq "$ACME_TOKEN"; then
             echo "ACME_PUBLIC_HTTP_FAILED"
             rm -f "$ACME_ROOT/.well-known/acme-challenge/$ACME_TOKEN"
@@ -255,7 +255,7 @@ jobs:
           server {
               listen 80;
               listen [::]:80;
-              server_name 82.41.67.22;
+              server_name 109.122.43.73;
 
               location ^~ /.well-known/acme-challenge/ {
                   root /var/www/acme;
@@ -270,10 +270,10 @@ jobs:
           server {
               listen 443 ssl;
               listen [::]:443 ssl;
-              server_name 82.41.67.22;
+              server_name 109.122.43.73;
 
-              ssl_certificate /etc/letsencrypt/live/82.41.67.22/fullchain.pem;
-              ssl_certificate_key /etc/letsencrypt/live/82.41.67.22/privkey.pem;
+              ssl_certificate /etc/letsencrypt/live/109.122.43.73/fullchain.pem;
+              ssl_certificate_key /etc/letsencrypt/live/109.122.43.73/privkey.pem;
 
               location / {
                   proxy_pass http://127.0.0.1:8000;
@@ -342,7 +342,7 @@ jobs:
           import base64
           import os
 
-          host = "82.41.67.22"
+          host = "109.122.43.73"
           key = base64.b64encode(os.urandom(16)).decode()
           request = (
               "GET /ws/dashboard HTTP/1.1\r\n"

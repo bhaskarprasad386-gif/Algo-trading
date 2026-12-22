@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Explicit operator-selected continuity pin. The fingerprint was observed in
-# two successful authenticated VPS Deploy jobs (146176384715, 146140678151).
+# the new VPS trusted console during migration.
 # A scanned key is only a candidate, never a trust anchor in its own right.
 set -euo pipefail
 umask 077
-CANONICAL_IP=82.41.67.22
-HISTORICAL_FINGERPRINT='SHA256:a5Q52Tge7+R/ljivVB4GAgkXN+9pJeSXUHUsPhGOvRw'
+CANONICAL_IP=109.122.43.73
+HISTORICAL_FINGERPRINT='SHA256:lznXsWf0bRvD/KLmwHiQYx7q0w5YPy8wXa8ZjYQwkIs'
 
 fail() { echo "SSH_HISTORICAL_PIN_FAILED=$1" >&2; exit 1; }
 
