@@ -325,6 +325,71 @@ def verify_restored_physical_pair(db_path, wal_path, expected_records):
     return rows
 
 
+def qualify_remote_physical_restore(manifest_key, *, scratch_dir=None):
+    """Download, verify and open a physical backup without touching live shards.
+
+    Uses temporary disk rather than holding the restored database in RAM.
+    Only a successfully restored DB/WAL pair qualifies as recoverable.
+    """
+    cmd = stream_command()
+    with subprocess.Popen(cmd + ['cat', manifest_key], stdout=subprocess.PIPE) as proc:
+        try:
+            raw = proc.stdout.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024 or proc.wait():
+                raise ValueError('manifest readback failed or oversized')
+        except BaseException:
+            proc.kill()
+            raise
+    manifest = json.loads(raw)
+    if manifest.get('format') not in ('sqlite-physical-v1', 'sqlite-physical-v2'):
+        raise ValueError('unsupported physical restore format')
+    database = manifest.get('database')
+    if not isinstance(database, str) or not re.fullmatch(
+            r'shared_index_observations_\\d{4}_\\d{2}_\\d{2}\\.sqlite3', database):
+        raise ValueError('unsafe physical restore database name')
+    records = manifest.get('records')
+    if type(records) is not int or records < 1:
+        raise ValueError('invalid physical restore record count')
+    files = manifest.get('files')
+    if not isinstance(files, dict) or database not in files or set(files) - {database, database + '-wal'}:
+        raise ValueError('invalid physical restore component set')
+    with tempfile.TemporaryDirectory(prefix='algo-restore-', dir=scratch_dir) as temp:
+        directory = Path(temp)
+        for name, entry in files.items():
+            if not isinstance(entry, dict):
+                raise ValueError('invalid physical restore entry')
+            remote, length, digest_value = (entry.get('remote'), entry.get('bytes'), entry.get('sha256'))
+            if not isinstance(remote, str) or not remote.startswith(manifest_key.rsplit('/', 1)[0] + '/'):
+                raise ValueError('physical restore component outside manifest directory')
+            if not remote.endswith(('.gz', '.zst')) or type(length) is not int or length < 0:
+                raise ValueError('invalid physical restore component size')
+            if not isinstance(digest_value, str) or not re.fullmatch(r'[0-9a-f]{64}', digest_value):
+                raise ValueError('invalid physical restore checksum')
+            total, checksum = 0, hashlib.sha256()
+            with (directory / name).open('xb') as output:
+                with subprocess.Popen(cmd + ['cat', remote], stdout=subprocess.PIPE) as proc:
+                    try:
+                        with proc.stdout as pipe, compression_pipe(pipe, remote, decode=True) as data:
+                            while chunk := data.read(1024 * 1024):
+                                total += len(chunk)
+                                if total > length:
+                                    raise ValueError('oversized physical restore component')
+                                checksum.update(chunk)
+                                output.write(chunk)
+                        if proc.wait():
+                            raise ValueError('physical restore download failed')
+                    except BaseException:
+                        proc.kill()
+                        raise
+            if total != length or checksum.hexdigest() != digest_value:
+                raise ValueError('physical restore checksum mismatch')
+        db_path = directory / database
+        wal_path = directory / (database + '-wal')
+        result = verify_restored_physical_pair(db_path, wal_path, records)
+    return {'status': 'RESTORE_VERIFIED', 'database': database, 'records': result,
+            'manifest': manifest_key}
+
+
 def readback_manifest(key, payload):
     cmd = stream_command()
     subprocess.run(cmd+['rcat',key,'--size',str(len(payload))],input=payload,check=True)
