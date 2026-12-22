@@ -156,6 +156,10 @@ class SharedIndexInstrumentRecoverySupervisor:
                     self._metrics["snapshot_failures"] += 1
             else:
                 self._wait_for_snapshot_slot()
+                # Shutdown may be requested while the rate limiter waits.
+                # Do not start a new provider request after cancellation.
+                if self._stop.is_set():
+                    return
                 candidate = self._snapshot_provider(descriptor)
                 if not isinstance(candidate, dict) or candidate.get("status") != "SNAPSHOT_RECEIVED":
                     raise RuntimeError("snapshot provider returned no confirmed FULL quote")
@@ -186,6 +190,10 @@ class SharedIndexInstrumentRecoverySupervisor:
 
         resubscribe_result: dict[str, Any] | None = None
         resubscribe_error: str | None = None
+        # A slow provider snapshot can finish after stop was requested.
+        # Never issue a late resubscribe during broker teardown.
+        if self._stop.is_set():
+            return
         try:
             resubscribe_result = self._resubscribe(key)
             if not isinstance(resubscribe_result, dict) or resubscribe_result.get("subscription_request_sent") is not True:
