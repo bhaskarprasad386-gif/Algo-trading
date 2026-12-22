@@ -74,6 +74,28 @@ def prepare_attachment(
             raise RuntimeError('IV_SPOOL_DESTINATION_MISMATCH')
     finally:
         session.close()
+    # Conflict-ignore destination writes require an actual SQLite UNIQUE
+    # constraint/index on the exact source identity pair.
+    with session_factory() as verify_session:
+        from sqlalchemy import text as sql_text
+        indexes = verify_session.execute(
+            sql_text('PRAGMA index_list("iv_option_observations")')
+        ).all()
+        identity_index_found = False
+        for index in indexes:
+            if not index[2] or index[4]:
+                continue
+            index_name = str(index[1]).replace('"', '""')
+            columns = verify_session.execute(
+                sql_text(f'PRAGMA index_info("{index_name}")')
+            ).all()
+            if [column[2] for column in columns] == [
+                "token", "source_timestamp_ns"
+            ]:
+                identity_index_found = True
+                break
+        if not identity_index_found:
+            raise RuntimeError('IV_SPOOL_SOURCE_UNIQUE_INDEX_MISSING')
     spool_file = Path(spool_path).resolve()
     if spool_file == destination:
         raise ValueError("IV_SPOOL_MUST_USE_SEPARATE_DATABASE")
