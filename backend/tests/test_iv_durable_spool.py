@@ -50,3 +50,16 @@ def test_rejects_invalid_payload_and_batch_limit(tmp_path):
     with pytest.raises(ValueError):
         spool.peek(0)
     assert spool.pending_count() == 0
+
+
+def test_capacity_snapshot_is_read_only_and_reports_pressure(tmp_path):
+    spool = DurableIVSpool(tmp_path / "capacity.db", max_pending=2)
+    assert spool.capacity_snapshot() == {
+        "pending": 0, "max_pending": 2, "remaining": 2, "at_capacity": False,
+    }
+    spool.append("a:1", {"iv": 1.0})
+    spool.append("b:2", {"iv": 2.0})
+    assert spool.capacity_snapshot() == {
+        "pending": 2, "max_pending": 2, "remaining": 0, "at_capacity": True,
+    }
+    assert DurableIVSpool(tmp_path / "capacity.db", max_pending=2).pending_count() == 2
