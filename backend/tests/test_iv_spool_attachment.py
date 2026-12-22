@@ -1,5 +1,6 @@
 """Opt-in IV spool attachment safety tests."""
 import sqlite3
+from threading import Event, Thread
 from unittest.mock import Mock
 
 import pytest
@@ -68,13 +69,20 @@ def test_start_is_idempotent():
 
 def test_cannot_stop_spool_while_sampler_is_running():
     sampler = Mock()
-    sampler._thread.is_alive.return_value = True
+    release = Event()
+    thread = Thread(target=release.wait, daemon=True)
+    thread.start()
+    sampler._thread = thread
     pipeline = Mock()
     attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
     attachment.started = True
-    with pytest.raises(RuntimeError, match="IV_SPOOL_SAMPLER_STILL_RUNNING"):
-        attachment.stop()
-    pipeline.stop.assert_not_called()
+    try:
+        with pytest.raises(RuntimeError, match="IV_SPOOL_SAMPLER_STILL_RUNNING"):
+            attachment.stop()
+        pipeline.stop.assert_not_called()
+    finally:
+        release.set()
+        thread.join(timeout=2)
 
 
 def test_stopped_sampler_allows_spool_shutdown():
@@ -86,3 +94,21 @@ def test_stopped_sampler_allows_spool_shutdown():
     attachment.started = True
     assert attachment.stop()
     assert not attachment.started
+
+
+def test_attach_requires_quiesced_sampler():
+    release = Event()
+    thread = Thread(target=release.wait, daemon=True)
+    thread.start()
+    sampler = Mock()
+    sampler._thread = thread
+    pipeline = Mock()
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    try:
+        with pytest.raises(RuntimeError, match="IV_SPOOL_ATTACH_REQUIRES_STOPPED_SAMPLER"):
+            attachment.start()
+        pipeline.start.assert_not_called()
+        sampler.configure_durable_history.assert_not_called()
+    finally:
+        release.set()
+        thread.join(timeout=2)
