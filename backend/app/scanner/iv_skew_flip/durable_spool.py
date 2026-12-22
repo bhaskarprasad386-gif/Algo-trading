@@ -16,6 +16,10 @@ class SpoolCapacityError(RuntimeError):
     """No record was accepted because the durable spool is at capacity."""
 
 
+class SpoolIdentityConflictError(RuntimeError):
+    """A source identity was reused with different observation data."""
+
+
 class DurableIVSpool:
     def __init__(self, path: str | Path, *, max_pending: int = 100_000) -> None:
         if max_pending < 1:
@@ -44,7 +48,10 @@ class DurableIVSpool:
         encoded = json.dumps(payload, allow_nan=False, separators=(",", ":"), sort_keys=True)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM pending WHERE identity=?", (identity,)).fetchone():
+            existing = db.execute("SELECT payload FROM pending WHERE identity=?", (identity,)).fetchone()
+            if existing is not None:
+                if existing[0] != encoded:
+                    raise SpoolIdentityConflictError("IV_SPOOL_SOURCE_IDENTITY_CONFLICT")
                 return False
             count = db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
             if count >= self.max_pending:
