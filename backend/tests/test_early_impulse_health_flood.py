@@ -17,11 +17,11 @@ def test_transient_disconnect_is_not_sent():
     messages = []
     monitor = EarlyImpulseHealth(lambda msg: messages.append(msg) or True,
                                  clock=lambda: now[0], startup_grace=0)
-    monitor.observe({"NIFTY": row(False)}, market_open=True)
+    monitor.observe({"NIFTY": row(False), "BANKNIFTY": row(True, 1)}, market_open=True)
     now[0] = 30
-    monitor.observe({"NIFTY": row(True)}, market_open=True)
+    monitor.observe({"NIFTY": row(True), "BANKNIFTY": row(True, 2)}, market_open=True)
     now[0] = 200
-    monitor.observe({"NIFTY": row(True, 2)}, market_open=True)
+    monitor.observe({"NIFTY": row(True, 2), "BANKNIFTY": row(True, 3)}, market_open=True)
     assert messages == []
 
 
@@ -30,26 +30,26 @@ def test_sustained_warning_and_recovery_are_rate_limited():
     messages = []
     monitor = EarlyImpulseHealth(lambda msg: messages.append(msg) or True,
                                  clock=lambda: now[0], startup_grace=0)
-    monitor.observe({"NIFTY": row(False)}, market_open=True)
+    monitor.observe({"NIFTY": row(False), "BANKNIFTY": row(True, 1)}, market_open=True)
     now[0] = 91
-    monitor.observe({"NIFTY": row(False)}, market_open=True)
+    monitor.observe({"NIFTY": row(False), "BANKNIFTY": row(True, 1)}, market_open=True)
     assert len(messages) == 1 and "HEALTH WARNING" in messages[0]
     now[0] = 100
-    monitor.observe({"NIFTY": row(True, 2)}, market_open=True)
+    monitor.observe({"NIFTY": row(True, 2), "BANKNIFTY": row(True, 3)}, market_open=True)
     now[0] = 150
-    monitor.observe({"NIFTY": row(False, 3)}, market_open=True)
+    monitor.observe({"NIFTY": row(False, 3), "BANKNIFTY": row(True, 4)}, market_open=True)
     now[0] = 250
-    monitor.observe({"NIFTY": row(False, 3)}, market_open=True)
+    monitor.observe({"NIFTY": row(False, 3), "BANKNIFTY": row(True, 4)}, market_open=True)
     assert len(messages) == 1
     now[0] = 260
-    monitor.observe({"NIFTY": row(True, 4)}, market_open=True)
+    monitor.observe({"NIFTY": row(True, 4), "BANKNIFTY": row(True, 5)}, market_open=True)
     now[0] = 381
-    monitor.observe({"NIFTY": row(True, 5)}, market_open=True)
+    monitor.observe({"NIFTY": row(True, 5), "BANKNIFTY": row(True, 6)}, market_open=True)
     assert len(messages) == 2 and "RECOVERED" in messages[-1]
     now[0] = 400
-    monitor.observe({"NIFTY": row(False, 6)}, market_open=True)
+    monitor.observe({"NIFTY": row(False, 6), "BANKNIFTY": row(True, 7)}, market_open=True)
     now[0] = 500
-    monitor.observe({"NIFTY": row(False, 6)}, market_open=True)
+    monitor.observe({"NIFTY": row(False, 6), "BANKNIFTY": row(True, 7)}, market_open=True)
     assert len(messages) == 2
     assert monitor.snapshot()["indices"]["NIFTY"]["status"] == "CORE_DATA_MISSING"
 
@@ -58,7 +58,7 @@ def test_failed_queue_offer_does_not_claim_notification():
     now = [0.0]
     monitor = EarlyImpulseHealth(lambda msg: False, clock=lambda: now[0],
                                  startup_grace=0)
-    monitor.observe({"NIFTY": row(False)}, market_open=True)
+    monitor.observe({"NIFTY": row(False), "BANKNIFTY": row(True, 1)}, market_open=True)
     now[0] = 91
-    monitor.observe({"NIFTY": row(False)}, market_open=True)
+    monitor.observe({"NIFTY": row(False), "BANKNIFTY": row(True, 1)}, market_open=True)
     assert monitor.snapshot()["indices"]["NIFTY"]["last_queued"] is None
