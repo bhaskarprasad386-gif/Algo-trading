@@ -145,6 +145,7 @@ class IVSkewFlipRuntime:
         model_iv_lane: LiveModelIVLane | None = None,
         ai_shadow_lane: Any | None = None,
         research_capture: Any | None = None,
+        durable_iv_attachment_factory: Callable[[str, IVOneSecondSampler], Any] | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -260,6 +261,9 @@ class IVSkewFlipRuntime:
         self._rows_by_stream: dict[str, tuple[dict[str, Any], ...]] = {}
         self._option_feeds: dict[str, IVSkewFlipFeedAdapter] = {}
         self._samplers: dict[str, IVOneSecondSampler] = {}
+        # Explicit opt-in only. The default production runtime stays unchanged.
+        self._durable_iv_attachment_factory = durable_iv_attachment_factory
+        self._durable_iv_attachments: dict[str, Any] = {}
         # Quiesced, non-live samplers waiting to transfer history to their
         # replacement. Keep ownership across intermediate attach/cache errors.
         self._retired_sampler_handover: dict[str, IVOneSecondSampler] = {}
@@ -640,6 +644,13 @@ class IVSkewFlipRuntime:
                     old_thread = getattr(sampler, "_thread", None)
                     if old_thread is not None and old_thread.is_alive():
                         raise RuntimeError("SHARED_RUNNER_SAMPLER_STOP_TIMEOUT")
+                    # Stop the old drain only after its producer has quiesced.
+                    # Retain ownership on failure so cleanup can retry safely.
+                    attachment = self._durable_iv_attachments.get(symbol)
+                    if attachment is not None:
+                        if not attachment.stop():
+                            raise RuntimeError("IV_SPOOL_WORKER_STOP_TIMEOUT")
+                        self._durable_iv_attachments.pop(symbol, None)
                     # A stopped sampler belongs to the OLD attachment. Remove
                     # it from active readers before changing the adapter. If
                     # later attach/cache/start work fails, never restart it on
@@ -714,6 +725,13 @@ class IVSkewFlipRuntime:
                 with self._lock:
                     self._samplers[symbol] = sampler
                     self._retired_sampler_handover.pop(symbol, None)
+                if self._durable_iv_attachment_factory is not None:
+                    attachment = self._durable_iv_attachment_factory(symbol, sampler)
+                    if attachment is None:
+                        raise RuntimeError("IV_SPOOL_ATTACHMENT_FACTORY_RETURNED_NONE")
+                    # Retain the owner before startup so stop() can retry.
+                    self._durable_iv_attachments[symbol] = attachment
+                    attachment.start()
                 sampler.start()
             else:
                 # start() is idempotent and recovers a sampler whose worker
@@ -2680,6 +2698,19 @@ class IVSkewFlipRuntime:
                 self._stopping = True
                 self._last_error["CLEANUP"] = json.dumps(cleanup_errors, sort_keys=True)
             return self.snapshot()
+        # Producer shutdown precedes drain shutdown; never discard an owner
+        # when its worker fails to stop.
+        for name, attachment in tuple(self._durable_iv_attachments.items()):
+            try:
+                if not attachment.stop():
+                    cleanup_errors[f"iv_spool:{name}"] = "IV_SPOOL_WORKER_STOP_TIMEOUT"
+            except Exception as exc:
+                cleanup_errors[f"iv_spool:{name}"] = f"{type(exc).__name__}: {exc}"
+        if cleanup_errors:
+            with self._lock:
+                self._stopping = True
+                self._last_error["CLEANUP"] = json.dumps(cleanup_errors, sort_keys=True)
+            return self.snapshot()
         for name, feed in feeds:
             stop_resource(f"option_feed:{name}", feed)
         stop_resource("spot_feed", self.spot_feed)
@@ -2722,6 +2753,7 @@ class IVSkewFlipRuntime:
             self._telegram_thread = None
             self._last_error.pop("CLEANUP", None)
             self._samplers.clear()
+            self._durable_iv_attachments.clear()
             self._retired_sampler_handover.clear()
             self._option_feeds.clear()
             self._equity_feed = None
