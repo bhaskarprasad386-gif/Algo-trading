@@ -815,6 +815,9 @@ def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path,
         # Use an actual frame boundary and force compaction with a small test
         # threshold rather than mocking a re-encoded frame's physical size.
         monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+        # Exclusive IPC has no view of the parent's pending queue. Exercise
+        # the mandatory pressure path, not speculative idle compaction.
+        monkeypatch.setattr(recorder, "COMPACTION_PRESSURE_BYTES", 1)
 
         def fail_compaction(_offset):
             raise OSError("injected compaction failure after checkpoint reset")
@@ -2188,3 +2191,57 @@ def test_explicit_nondefault_append_window_is_not_adapted(wait):
     recorder._append_pressure_fast_groups = 0
     recorder._observe_append_pressure_locked(400_000_000)
     assert recorder._effective_append_wait_locked() == wait
+
+
+def test_exclusive_legacy_compaction_defers_until_pressure_or_shutdown(tmp_path, monkeypatch):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "exclusive-legacy-pressure.spool"),
+        lambda rows: tuple(True for _ in rows),
+        max_spool_bytes=1000, exclusive_append=True,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 100)
+    extent = [400]
+    monkeypatch.setattr(recorder.spool, "published_durable_bytes", lambda: extent[0])
+    try:
+        # Local child looks idle, but the parent may have queued commands.
+        assert not recorder._legacy_compaction_due(250)
+        assert recorder._metrics["spool_compaction_pressure_deferrals"] == 1
+        extent[0] = 500
+        assert recorder._legacy_compaction_due(250)
+        assert not recorder._legacy_compaction_due(200)  # insufficient committed prefix
+        extent[0] = 400
+        recorder._stop.set()
+        assert recorder._legacy_compaction_due(250)
+    finally:
+        recorder.close()
+
+
+def test_exclusive_legacy_deferral_preserves_checkpoint_across_restart(tmp_path, monkeypatch):
+    path = str(tmp_path / "exclusive-legacy-restart.spool")
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        path, lambda rows: (committed.extend(rows) or tuple(True for _ in rows)),
+        batch_wait_seconds=0, exclusive_append=True,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+    try:
+        recorder.append(_record(token="EXCLUSIVE-KEEP"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        assert recorder.snapshot()["spool_compactions"] == 0
+        assert recorder.snapshot()["spool_compaction_pressure_deferrals"] >= 1
+        assert recorder._load_checkpoint() > 0
+    finally:
+        recorder.close()
+    replayed = []
+    reopened = SharedIndexSpoolRecorder(
+        path, lambda rows: (replayed.extend(rows) or tuple(True for _ in rows)),
+        batch_wait_seconds=0, exclusive_append=True,
+    )
+    try:
+        reopened.start()
+        reopened.close()
+        assert len(committed) == 1
+        assert replayed == []
+    finally:
+        reopened.close()
