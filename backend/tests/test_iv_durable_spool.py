@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from app.scanner.iv_skew_flip.durable_spool import DurableIVSpool, SpoolCapacityError
+from app.scanner.iv_skew_flip.durable_spool import DurableIVSpool, SpoolCapacityError, SpoolIdentityConflictError
 
 
 def test_spool_survives_reopen_and_preserves_fifo(tmp_path):
@@ -11,7 +11,9 @@ def test_spool_survives_reopen_and_preserves_fifo(tmp_path):
     spool = DurableIVSpool(path)
     assert spool.append("CE:100", {"iv": 0.12})
     assert spool.append("PE:101", {"iv": 0.13})
-    assert not spool.append("CE:100", {"iv": 0.99})
+    assert not spool.append("CE:100", {"iv": 0.12})
+    with pytest.raises(SpoolIdentityConflictError):
+        spool.append("CE:100", {"iv": 0.99})
     reopened = DurableIVSpool(path)
     rows = reopened.peek()
     assert [row[1] for row in rows] == ["CE:100", "PE:101"]
@@ -25,7 +27,9 @@ def test_capacity_rejection_is_explicit_and_does_not_evict(tmp_path):
     assert spool.append("a", {"value": 1})
     with pytest.raises(SpoolCapacityError):
         spool.append("b", {"value": 2})
-    assert not spool.append("a", {"value": 3})
+    assert not spool.append("a", {"value": 1})
+    with pytest.raises(SpoolIdentityConflictError):
+        spool.append("a", {"value": 3})
     assert spool.pending_count() == 1
     assert spool.peek()[0][2] == {"value": 1}
 
