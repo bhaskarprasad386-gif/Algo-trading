@@ -51,3 +51,41 @@ def test_commit_success_ack_failure_remains_replay_safe(tmp_path, monkeypatch):
     monkeypatch.setattr(spool, "acknowledge", original_ack)
     assert drain.drain_once().acknowledged == 1
     assert len(destination) == 1
+
+
+def test_concurrent_drain_rejected_without_double_commit(tmp_path):
+    from threading import Event, Thread
+
+    spool = DurableIVSpool(tmp_path / "spool.sqlite")
+    spool.append("CE:100", {"iv": 12.0})
+    entered, release = Event(), Event()
+    committed = []
+
+    def slow_commit(batch):
+        entered.set()
+        assert release.wait(3), "destination commit timed out"
+        committed.extend(batch)
+
+    drain = IVSpoolDrain(spool, slow_commit)
+    failures = []
+
+    def first_call():
+        try:
+            drain.drain_once()
+        except Exception as exc:
+            failures.append(exc)
+
+    thread = Thread(target=first_call)
+    thread.start()
+    try:
+        assert entered.wait(3), "first drain never entered destination"
+        with pytest.raises(RuntimeError, match="IV_SPOOL_DRAIN_ALREADY_RUNNING"):
+            drain.drain_once()
+        assert spool.pending_count() == 1
+    finally:
+        release.set()
+        thread.join(3)
+    assert not thread.is_alive()
+    assert not failures
+    assert len(committed) == 1
+    assert spool.pending_count() == 0
