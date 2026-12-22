@@ -89,3 +89,43 @@ def test_concurrent_drain_rejected_without_double_commit(tmp_path):
     assert not failures
     assert len(committed) == 1
     assert spool.pending_count() == 0
+
+
+def test_distinct_drain_instances_cannot_overlap_on_same_spool(tmp_path):
+    from threading import Event, Thread
+
+    path = tmp_path / "shared.sqlite"
+    first_spool = DurableIVSpool(path)
+    first_spool.append("CE:100", {"iv": 12.0})
+    entered, release = Event(), Event()
+    commits = []
+
+    def blocking_commit(batch):
+        entered.set()
+        assert release.wait(3)
+        commits.extend(batch)
+
+    first = IVSpoolDrain(first_spool, blocking_commit)
+    second = IVSpoolDrain(DurableIVSpool(path), lambda batch: commits.extend(batch))
+    errors = []
+
+    def run_first():
+        try:
+            first.drain_once()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = Thread(target=run_first)
+    thread.start()
+    try:
+        assert entered.wait(3)
+        with pytest.raises(RuntimeError, match="IV_SPOOL_DRAIN_OWNER_BUSY"):
+            second.drain_once()
+        assert first_spool.pending_count() == 1
+    finally:
+        release.set()
+        thread.join(3)
+    assert not thread.is_alive()
+    assert not errors
+    assert len(commits) == 1
+    assert second.drain_once().attempted == 0
