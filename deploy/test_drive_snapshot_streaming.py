@@ -150,5 +150,25 @@ class StreamingTests(unittest.TestCase):
 
 
 
+    def test_physical_component_qualification_accepts_valid_wal_pair(self):
+        expected = s.physical_identity(self.p)
+        self.assertGreater(expected['-wal'][2], 32)
+        s.qualify_physical_sqlite_components(self.p, expected)
+
+    def test_physical_component_qualification_rejects_partial_wal_frame(self):
+        expected = s.physical_identity(self.p)
+        expected['-wal'] = [*expected['-wal'][:2], expected['-wal'][2] - 1,
+                            *expected['-wal'][3:]]
+        with self.assertRaisesRegex(ValueError, 'incomplete SQLite WAL frame'):
+            s.qualify_physical_sqlite_components(self.p, expected)
+
+    def test_physical_component_qualification_rejects_invalid_db_header(self):
+        bad = self.base / 'bad.sqlite3'
+        bad.write_bytes(b'X' * 4096)
+        with self.assertRaisesRegex(ValueError, 'invalid physical SQLite database header'):
+            s.qualify_physical_sqlite_components(bad, {'': [0, 0, 4096, 0, 0]})
+
+
+
 if __name__=='__main__':
     unittest.main()
