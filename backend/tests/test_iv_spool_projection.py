@@ -1,0 +1,61 @@
+"""Regression tests for the opt-in IV projection durability fence."""
+import pytest
+
+from app.scanner.iv_skew_flip.durable_spool import DurableIVSpool, SpoolCapacityError
+from app.scanner.iv_skew_flip.spool_projection import stage_iv_projection
+
+
+def row(token, timestamp):
+    return {
+        "token": token, "underlying": "NIFTY", "expiry": "2026-12-24",
+        "strike": 26000.0, "option_type": "CE",
+        "source_timestamp_ns": timestamp, "spot_timestamp_ns": timestamp,
+        "sampled_at_ns": timestamp,
+    }
+
+
+def test_ack_only_after_every_record_is_durable(tmp_path):
+    spool = DurableIVSpool(tmp_path / "spool.db")
+    observed = []
+    result = stage_iv_projection(
+        spool, [row("a", 1), row("b", 2)],
+        acknowledge_source=lambda: observed.append(spool.pending_count()),
+    )
+    assert result.staged == 2
+    assert observed == [2]
+    assert DurableIVSpool(tmp_path / "spool.db").pending_count() == 2
+
+
+def test_capacity_failure_does_not_ack_and_retry_is_idempotent(tmp_path):
+    spool = DurableIVSpool(tmp_path / "spool.db", max_pending=1)
+    acknowledgements = []
+    with pytest.raises(SpoolCapacityError):
+        stage_iv_projection(
+            spool, [row("a", 1), row("b", 2)],
+            acknowledge_source=lambda: acknowledgements.append(True),
+        )
+    assert acknowledgements == []
+    assert spool.pending_count() == 1
+    assert spool.peek()[0][1] == "a"
+    assert stage_iv_projection(
+        spool, [row("a", 1)],
+        acknowledge_source=lambda: acknowledgements.append(True),
+    ).already_staged == 1
+    assert acknowledgements == [True]
+
+
+def test_ack_failure_keeps_staged_rows_for_retry(tmp_path):
+    spool = DurableIVSpool(tmp_path / "spool.db")
+    def fail_ack():
+        raise RuntimeError("source unavailable")
+    with pytest.raises(RuntimeError, match="source unavailable"):
+        stage_iv_projection(spool, [row("a", 1)], acknowledge_source=fail_ack)
+    assert spool.pending_count() == 1
+    result = stage_iv_projection(spool, [row("a", 1)], acknowledge_source=lambda: None)
+    assert result.staged == 0 and result.already_staged == 1
+
+
+def test_invalid_row_never_acknowledged(tmp_path):
+    spool = DurableIVSpool(tmp_path / "spool.db")
+    with pytest.raises(ValueError, match="INVALID_SOURCE_IDENTITY"):
+        stage_iv_projection(spool, [row("a", True)], acknowledge_source=lambda: pytest.fail("ack"))
