@@ -322,6 +322,39 @@ def create_physical_table(db):
     db.execute('CREATE TABLE IF NOT EXISTS physical_copies(name,stamp,records,manifest,verified_at,PRIMARY KEY(name,stamp))')
 
 
+def qualify_physical_sqlite_components(p, expected):
+    """Reject structurally incomplete DB/WAL pairs before publishing receipts.
+
+    Read only fixed-size headers; never checkpoint or mutate live recorder files.
+    This is a structural gate, not a replacement for restore-time quick_check.
+    """
+    db_identity = expected.get('')
+    if db_identity is None or db_identity[2] < 100:
+        raise ValueError('invalid physical SQLite database size')
+    with p.open('rb') as source:
+        header = source.read(100)
+    if header[:16] != b'SQLite format 3\\x00':
+        raise ValueError('invalid physical SQLite database header')
+    page_size = int.from_bytes(header[16:18], 'big') or 65536
+    if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
+        raise ValueError('invalid physical SQLite page size')
+    if db_identity[2] % page_size:
+        raise ValueError('incomplete physical SQLite database page')
+    wal_identity = expected.get('-wal')
+    if wal_identity is not None and wal_identity[2]:
+        if wal_identity[2] < 32:
+            raise ValueError('incomplete SQLite WAL header')
+        with Path(str(p) + '-wal').open('rb') as source:
+            wal_header = source.read(32)
+        if wal_header[:4] not in (bytes.fromhex('377f0682'), bytes.fromhex('377f0683')):
+            raise ValueError('invalid SQLite WAL magic')
+        wal_page_size = int.from_bytes(wal_header[8:12], 'big') or 65536
+        if wal_page_size != page_size:
+            raise ValueError('SQLite DB/WAL page size mismatch')
+        if (wal_identity[2] - 32) % (24 + page_size):
+            raise ValueError('incomplete SQLite WAL frame')
+
+
 def physical_snapshot(p,db):
     """Evening-only physical snapshot. No local full-size copy and no deletion.
     
@@ -333,6 +366,8 @@ def physical_snapshot(p,db):
         print('PREVIOUSLY_VERIFIED',p.name,flush=True)
         return
     expected = physical_identity(p)
+    qualify_physical_sqlite_components(p, expected)
+    ensure_identity(p, expected)
     stamp = json.dumps(expected,sort_keys=True)
     if db.execute('SELECT 1 FROM physical_copies WHERE name=? AND stamp=?',(p.name,stamp)).fetchone():
         print('PHYSICAL_PREVIOUSLY_VERIFIED',p.name,flush=True)
@@ -377,6 +412,8 @@ def physical_snapshot(p,db):
     key=f'{root}/manifest.json'
     payload=json.dumps(manifest,sort_keys=True).encode()
     readback_manifest(key,payload)
+    ensure_identity(p,expected)
+    qualify_physical_sqlite_components(p, expected)
     ensure_identity(p,expected)
     with db:
         db.execute('INSERT INTO physical_copies VALUES(?,?,?,?,?)',
