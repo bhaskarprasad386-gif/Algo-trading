@@ -304,6 +304,27 @@ def stream_component(path,key,expected):
     return dict(bytes=total,sha256=sha.hexdigest(),remote=key)
 
 
+def verify_restored_physical_pair(db_path, wal_path, expected_records):
+    """Qualify a reconstructed SQLite pair in an isolated temporary directory.
+
+    This function must only receive local downloaded copies, never live shards.
+    SQLite is permitted to create sidecars in the temporary restore directory.
+    """
+    if db_path.parent != wal_path.parent:
+        raise ValueError('restore components must share a directory')
+    if wal_path.name != db_path.name + '-wal':
+        raise ValueError('restore WAL name mismatch')
+    with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
+        conn.execute('PRAGMA query_only=ON')
+        conn.execute('PRAGMA trusted_schema=OFF')
+        if conn.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
+            raise ValueError('restored SQLite quick_check failed')
+        rows = conn.execute("SELECT count(*) FROM data_catalog WHERE source='shared-index-runner' AND timeframe='tick'").fetchone()[0]
+        if rows != expected_records:
+            raise ValueError('restored SQLite row count mismatch')
+    return rows
+
+
 def readback_manifest(key, payload):
     cmd = stream_command()
     subprocess.run(cmd+['rcat',key,'--size',str(len(payload))],input=payload,check=True)
