@@ -130,6 +130,7 @@ def test_stopped_sampler_allows_spool_shutdown():
     attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
     attachment.started = True
     assert attachment.stop()
+    sampler.detach_durable_history.assert_called_once_with(pipeline)
     assert not attachment.started
 
 
@@ -319,3 +320,29 @@ def test_spool_connection_is_closed_after_success_and_failure(tmp_path, monkeypa
     with pytest.raises(durable_spool.SpoolIdentityConflictError):
         spool.append("T:1", {"token": "T", "source_timestamp_ns": 2})
     assert connections and all(connection.closed for connection in connections)
+
+
+def test_worker_stop_timeout_does_not_detach_sampler():
+    sampler = Mock()
+    pipeline = Mock()
+    pipeline.stop.return_value = False
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    attachment.started = True
+    assert attachment.stop(timeout=0.01) is False
+    sampler.detach_durable_history.assert_not_called()
+    assert attachment.started
+
+
+def test_sampler_detach_checks_owner():
+    from app.scanner.iv_skew_flip.sampler import IVOneSecondSampler
+
+    sampler = object.__new__(IVOneSecondSampler)
+    sampler._sample_lock = Lock()
+    sampler._thread = None
+    owner = object()
+    sampler._durable_history_pipeline = owner
+    with pytest.raises(RuntimeError, match="IV_DURABLE_HISTORY_OWNER_MISMATCH"):
+        sampler.detach_durable_history(object())
+    assert sampler._durable_history_pipeline is owner
+    sampler.detach_durable_history(owner)
+    assert sampler._durable_history_pipeline is None
