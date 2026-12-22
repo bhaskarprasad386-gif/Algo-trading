@@ -59,6 +59,43 @@ class DurableIVSpool:
             db.execute("INSERT INTO pending(identity,payload) VALUES (?,?)", (identity, encoded))
         return True
 
+    def append_batch(self, entries: list[tuple[str, dict[str, Any]]]) -> tuple[int, int]:
+        """Atomically stage a projection, or stage none on any failure.
+
+        Validate and serialize before taking the SQLite writer lock. A
+        duplicate identity with different content is an integrity error.
+        """
+        encoded: dict[str, str] = {}
+        for identity, payload in entries:
+            if not isinstance(identity, str) or not identity:
+                raise ValueError("identity is required")
+            value = json.dumps(payload, allow_nan=False, separators=(",", ":"), sort_keys=True)
+            previous = encoded.setdefault(identity, value)
+            if previous != value:
+                raise SpoolIdentityConflictError("IV_SPOOL_SOURCE_IDENTITY_CONFLICT")
+        if not encoded:
+            return (0, 0)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = {}
+            identities = list(encoded)
+            for offset in range(0, len(identities), 400):
+                page = identities[offset:offset + 400]
+                placeholders = ",".join("?" for _ in page)
+                existing.update(db.execute(
+                    f"SELECT identity,payload FROM pending WHERE identity IN ({placeholders})", page
+                ).fetchall())
+            for identity, payload in existing.items():
+                if payload != encoded[identity]:
+                    raise SpoolIdentityConflictError("IV_SPOOL_SOURCE_IDENTITY_CONFLICT")
+            missing = [(identity, value) for identity, value in encoded.items()
+                       if identity not in existing]
+            count = db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+            if count + len(missing) > self.max_pending:
+                raise SpoolCapacityError("durable IV spool capacity reached")
+            db.executemany("INSERT INTO pending(identity,payload) VALUES (?,?)", missing)
+        return (len(missing), len(existing))
+
     def peek(self, limit: int = 2048) -> list[tuple[int, str, dict[str, Any]]]:
         if limit < 1:
             raise ValueError("limit must be positive")
