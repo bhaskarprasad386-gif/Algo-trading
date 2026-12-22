@@ -116,6 +116,20 @@ class DurableIVSpool:
                 for row_id in dict.fromkeys(row_ids)
             )
 
+    def capacity_snapshot(self) -> dict[str, int | bool]:
+        """Read-only backlog pressure snapshot for rollout health checks.
+
+        No write transaction, pruning, or automatic data eviction is allowed.
+        This count-based limit is not a disk-free-space guarantee.
+        """
+        pending = self.pending_count()
+        return {
+            "pending": pending,
+            "max_pending": self.max_pending,
+            "remaining": max(0, self.max_pending - pending),
+            "at_capacity": pending >= self.max_pending,
+        }
+
     def pending_count(self) -> int:
         with self._connect() as db:
             return int(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0])
