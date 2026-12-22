@@ -33,8 +33,11 @@ class IVSpoolAttachment:
         self.started = True
 
     def stop(self, timeout: float = 5.0) -> bool:
-        # Never clear the sampler's pipeline before all staged rows have
-        # been acknowledged or the sampler has been stopped by its owner.
+        # The sampler must stop producing before the spool drain stops.
+        # Otherwise queued samples can grow with no active destination worker.
+        thread = getattr(self.sampler, "_thread", None)
+        if thread is not None and thread.is_alive():
+            raise RuntimeError("IV_SPOOL_SAMPLER_STILL_RUNNING")
         stopped = self.pipeline.stop(timeout)
         if stopped:
             self.started = False
