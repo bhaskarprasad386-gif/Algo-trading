@@ -245,3 +245,36 @@ def test_spool_refuses_missing_unique_identity_index(tmp_path):
         assert not (spool_dir / "pending.db").exists()
     finally:
         engine.dispose()
+
+
+def test_low_disk_space_blocks_spool_initialization(tmp_path, monkeypatch):
+    from collections import namedtuple
+    from app.scanner.iv_skew_flip import spool_attachment
+
+    database = tmp_path / "app.db"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE iv_option_observations "
+            "(token TEXT NOT NULL, source_timestamp_ns INTEGER NOT NULL, "
+            "native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "iv_interval_seconds FLOAT)"
+        )
+        db.execute(
+            "CREATE UNIQUE INDEX uq_iv_option_observation_source "
+            "ON iv_option_observations(token, source_timestamp_ns)"
+        )
+    spool_dir = tmp_path / "isolated"
+    spool_dir.mkdir()
+    engine = create_engine(f"sqlite:///{database}")
+    Usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr(spool_attachment.shutil, "disk_usage",
+                        lambda _: Usage(1024, 1024, 0))
+    try:
+        with pytest.raises(RuntimeError, match="IV_SPOOL_INSUFFICIENT_FREE_SPACE"):
+            prepare_attachment(
+                sampler=Mock(), session_factory=sessionmaker(bind=engine),
+                database=database, spool_path=spool_dir / "pending.db",
+            )
+        assert not (spool_dir / "pending.db").exists()
+    finally:
+        engine.dispose()
