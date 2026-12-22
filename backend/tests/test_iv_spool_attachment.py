@@ -28,8 +28,13 @@ def test_refuses_mismatched_destination_before_spool_creation(tmp_path):
     with sqlite3.connect(database) as db:
         db.execute(
             "CREATE TABLE iv_option_observations "
-            "(native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "(token TEXT NOT NULL, source_timestamp_ns INTEGER NOT NULL, "
+            "native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
             "iv_interval_seconds FLOAT)"
+        )
+        db.execute(
+            "CREATE UNIQUE INDEX uq_iv_option_observation_source "
+            "ON iv_option_observations(token, source_timestamp_ns)"
         )
     engine = create_engine(f"sqlite:///{other}")
     try:
@@ -48,8 +53,13 @@ def test_refuses_same_spool_and_destination(tmp_path):
     with sqlite3.connect(database) as db:
         db.execute(
             "CREATE TABLE iv_option_observations "
-            "(native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "(token TEXT NOT NULL, source_timestamp_ns INTEGER NOT NULL, "
+            "native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
             "iv_interval_seconds FLOAT)"
+        )
+        db.execute(
+            "CREATE UNIQUE INDEX uq_iv_option_observation_source "
+            "ON iv_option_observations(token, source_timestamp_ns)"
         )
     engine = create_engine(f"sqlite:///{database}")
     try:
@@ -146,8 +156,13 @@ def test_spool_requires_separate_directory(tmp_path):
     with sqlite3.connect(database) as db:
         db.execute(
             "CREATE TABLE iv_option_observations "
-            "(native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "(token TEXT NOT NULL, source_timestamp_ns INTEGER NOT NULL, "
+            "native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
             "iv_interval_seconds FLOAT)"
+        )
+        db.execute(
+            "CREATE UNIQUE INDEX uq_iv_option_observation_source "
+            "ON iv_option_observations(token, source_timestamp_ns)"
         )
     engine = create_engine(f"sqlite:///{database}")
     try:
@@ -188,8 +203,13 @@ def test_spool_directory_must_be_preprovisioned(tmp_path):
     with sqlite3.connect(database) as db:
         db.execute(
             "CREATE TABLE iv_option_observations "
-            "(native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "(token TEXT NOT NULL, source_timestamp_ns INTEGER NOT NULL, "
+            "native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
             "iv_interval_seconds FLOAT)"
+        )
+        db.execute(
+            "CREATE UNIQUE INDEX uq_iv_option_observation_source "
+            "ON iv_option_observations(token, source_timestamp_ns)"
         )
     engine = create_engine(f"sqlite:///{database}")
     missing = tmp_path / "isolated" / "iv-spool.db"
@@ -200,5 +220,28 @@ def test_spool_directory_must_be_preprovisioned(tmp_path):
                 database=database, spool_path=missing,
             )
         assert not missing.parent.exists()
+    finally:
+        engine.dispose()
+
+
+def test_spool_refuses_missing_unique_identity_index(tmp_path):
+    database = tmp_path / "app.db"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE iv_option_observations "
+            "(token TEXT, source_timestamp_ns INTEGER, "
+            "native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "iv_interval_seconds FLOAT)"
+        )
+    engine = create_engine(f"sqlite:///{database}")
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir()
+    try:
+        with pytest.raises(RuntimeError, match="IV_SPOOL_SOURCE_UNIQUE_INDEX_MISSING"):
+            prepare_attachment(
+                sampler=Mock(), session_factory=sessionmaker(bind=engine),
+                database=database, spool_path=spool_dir / "pending.db",
+            )
+        assert not (spool_dir / "pending.db").exists()
     finally:
         engine.dispose()
