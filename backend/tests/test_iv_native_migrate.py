@@ -63,3 +63,43 @@ def test_insufficient_disk_blocks_before_backup(tmp_path, monkeypatch):
     assert not list(backup_dir.iterdir())
     with sqlite3.connect(path) as db:
         assert len(db.execute("PRAGMA table_info(iv_option_observations)").fetchall()) == 2
+
+
+def test_failed_backup_removes_partial_snapshot(tmp_path, monkeypatch):
+    from app.scanner.iv_skew_flip import native_iv_migrate
+
+    path = tmp_path / "db.sqlite3"
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    make_db(path)
+    original = native_iv_migrate.sqlite3.connect
+    calls = {"count": 0}
+
+    class BrokenReader:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.connection.close()
+
+        def backup(self, destination, **kwargs):
+            destination.execute("CREATE TABLE partial (id INTEGER)")
+            raise sqlite3.OperationalError("simulated interrupted backup")
+
+    def broken_connect(*args, **kwargs):
+        connection = original(*args, **kwargs)
+        calls["count"] += 1
+        # First connection is preflight; second is the backup reader.
+        if calls["count"] == 2:
+            return BrokenReader(connection)
+        return connection
+
+    monkeypatch.setattr(native_iv_migrate.sqlite3, "connect", broken_connect)
+    with pytest.raises(sqlite3.OperationalError, match="simulated interrupted"):
+        migrate(path, backup_dir, apply=True)
+    assert not list(backup_dir.iterdir())
+    with original(path) as db:
+        assert len(db.execute("PRAGMA table_info(iv_option_observations)").fetchall()) == 2
