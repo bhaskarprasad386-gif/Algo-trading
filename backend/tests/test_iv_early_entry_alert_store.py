@@ -720,18 +720,23 @@ def test_notification_revalidates_lifecycle_after_claim_before_dispatch():
     result = store.record(candidate())
     base_factory = store.session_factory
     factory_calls = 0
+    invalidated_after_claim = False
 
     def racing_factory():
-        nonlocal factory_calls
+        nonlocal factory_calls, invalidated_after_claim
         factory_calls += 1
-        # The worker's second DB session is its final pre-dispatch check.
-        # Simulate a spot invalidation winning after lease claim but before
-        # that authorization check.
-        if factory_calls == 2:
+        # Session 1 is a read-only eligibility probe, session 2 claims
+        # the lease, and session 3 revalidates immediately before dispatch.
+        if factory_calls == 3:
+            with base_factory() as check:
+                row = check.query(IVEarlyEntryNotificationOutbox).one()
+                assert row.status == "IN_FLIGHT"
+                assert row.lease_token is not None
             assert store.transition(
                 result["event_id"], AlertState.INVALIDATED,
                 reason="SPOT_WALL_BREACHED_DURING_QUEUE_HANDOFF",
             )
+            invalidated_after_claim = True
         return base_factory()
 
     worker = TelegramOutboxWorker(racing_factory)
@@ -741,11 +746,47 @@ def test_notification_revalidates_lifecycle_after_claim_before_dispatch():
         sender=lambda payload: delivered.append(payload),
         configured=True,
     )
+    assert invalidated_after_claim
     assert outcome["status"] == "SKIPPED"
     assert delivered == []
     assert store.latest()[0]["state"] == "INVALIDATED"
     assert store.latest()[0]["delivery_status"] == "SKIPPED"
 
+
+def test_notification_probe_does_not_authorize_claim_after_invalidation():
+    store = make_store()
+    result = store.record(candidate())
+    base_factory = store.session_factory
+    factory_calls = 0
+
+    def racing_factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        if factory_calls == 2:
+            # The probe saw pending work, but invalidation wins before
+            # the conditional claim. The probe cannot authorize delivery.
+            assert store.transition(
+                result["event_id"], AlertState.INVALIDATED,
+                reason="SPOT_WALL_BREACHED_BEFORE_CLAIM",
+            )
+        return base_factory()
+
+    delivered = []
+    outcome = TelegramOutboxWorker(racing_factory).process_one(
+        now_ns=candidate().observed_at_ns,
+        sender=delivered.append,
+        configured=True,
+    )
+    assert factory_calls == 2
+    assert outcome == {"processed": False, "reason": "NO_DUE_NOTIFICATION"}
+    assert delivered == []
+    assert store.latest()[0]["state"] == "INVALIDATED"
+    assert store.latest()[0]["delivery_status"] == "SKIPPED"
+    with base_factory() as check:
+        row = check.query(IVEarlyEntryNotificationOutbox).one()
+        assert row.status == "SKIPPED"
+        assert row.lease_token is None
+        assert row.attempts == 0
 
 
 def test_lifecycle_transition_cancels_unclaimed_outbox_but_preserves_in_flight_lease():
