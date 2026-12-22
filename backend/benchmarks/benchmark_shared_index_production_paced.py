@@ -564,6 +564,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             # this unique-event benchmark. Do not spend the full catch-up
             # deadline waiting for an impossible expected count. Preserve
             # the failure gate and report counters observed at this instant.
+            # Freeze API throughput at the end of paced ingress, before any
+            # durable/replay catch-up. Drain time must never inflate the rate.
+            api_ingress_counts = None
+            api_ingress_elapsed = None
+            if api_pressure:
+                with api_counters.get_lock():
+                    api_ingress_counts = tuple(api_counters)
+                api_ingress_elapsed = max(0.001, monotonic() - start)
             pressure_after = host_pressure_evidence()
             pacing = {lane: producer_pacing_evidence(producer_pacing[lane], seconds / count)
                       for lane, count in targets.items() if count}
@@ -751,16 +759,33 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 assert api_worker.is_alive()
                 with api_counters.get_lock():
                     served, full_roster, unavailable, live, pause_requests, budget_timeouts, effective, samples, failures, changes, refresh_deferrals, shared_samples, shared_failures, max_fraction = list(api_counters)
-                if served < max(20, int(seconds*50)):
+                # Admission is qualified only during paced ingress, never
+                # during post-ingress recorder and external-consumer drain.
+                ingress_served = api_ingress_counts[0]
+                ingress_elapsed = api_ingress_elapsed
+                required = max(20, int(seconds * 50))
+                ingress_rate = ingress_served / ingress_elapsed
+                if ingress_served < required or ingress_rate < 50:
                     print("API_PRESSURE_FAILURE_EVIDENCE=" + json.dumps({
-                        "served": served, "required": max(20, int(seconds*50)),
-                        "complete_roster": full_roster, "unavailable": unavailable,
-                        "liveness": live, "pause_requests": pause_requests,
-                        "budget_timeouts": budget_timeouts, "producer_pacing": pacing,
+                        "served_during_ingress": ingress_served,
+                        "served_at_drain": served,
+                        "required": required,
+                        "ingress_elapsed_seconds": round(ingress_elapsed, 3),
+                        "ingress_success_per_second": round(ingress_rate, 3),
+                        "complete_roster_during_ingress": api_ingress_counts[1],
+                        "unavailable_during_ingress": api_ingress_counts[2],
+                        "liveness_during_ingress": api_ingress_counts[3],
+                        "pause_requests_during_ingress": api_ingress_counts[4],
+                        "budget_timeouts_during_ingress": api_ingress_counts[5],
+                        "producer_pacing": pacing,
                         "host_pressure": host_pressure, "lanes": report["lanes"],
                     }, sort_keys=True), flush=True)
                     raise AssertionError("insufficient API pressure")
-                report["api_pressure"] = {"processes": 1, "successful_requests": served,
+                report["api_pressure"] = {"processes": 1,
+                                          "ingress_successful_requests": ingress_served,
+                                          "ingress_elapsed_seconds": round(ingress_elapsed, 3),
+                                          "ingress_success_per_second": round(ingress_rate, 3),
+                                          "successful_requests": served,
                                           "complete_roster_responses": full_roster,
                                           "unavailable_responses": unavailable, "liveness_success": live,
                                           "cpu_budget_fraction": api_cpu_fraction,
