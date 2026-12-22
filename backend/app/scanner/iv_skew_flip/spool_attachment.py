@@ -7,6 +7,7 @@ the rollout. The spool is isolated from the destination database.
 from __future__ import annotations
 
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 from .durable_spool import DurableIVSpool
@@ -23,6 +24,11 @@ class IVSpoolAttachment:
     def start(self) -> None:
         if self.started:
             return
+        # Switching a running sampler from direct SQL to spool is unsafe:
+        # it can race with a sampling cycle and its source cursor ACK.
+        thread = getattr(self.sampler, '_thread', None)
+        if isinstance(thread, Thread) and thread.is_alive():
+            raise RuntimeError('IV_SPOOL_ATTACH_REQUIRES_STOPPED_SAMPLER')
         self.pipeline.start()
         try:
             self.sampler.configure_durable_history(self.pipeline)
@@ -36,7 +42,7 @@ class IVSpoolAttachment:
         # The sampler must stop producing before the spool drain stops.
         # Otherwise queued samples can grow with no active destination worker.
         thread = getattr(self.sampler, "_thread", None)
-        if thread is not None and thread.is_alive():
+        if isinstance(thread, Thread) and thread.is_alive():
             raise RuntimeError("IV_SPOOL_SAMPLER_STILL_RUNNING")
         stopped = self.pipeline.stop(timeout)
         if stopped:
