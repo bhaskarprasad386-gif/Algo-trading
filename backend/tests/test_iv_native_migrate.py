@@ -45,3 +45,21 @@ def test_missing_table_rejected(tmp_path):
     sqlite3.connect(path).close()
     with pytest.raises(RuntimeError, match="IV_SCHEMA_TABLE_MISSING"):
         migrate(path, tmp_path, apply=True)
+
+
+def test_insufficient_disk_blocks_before_backup(tmp_path, monkeypatch):
+    from collections import namedtuple
+    from app.scanner.iv_skew_flip import native_iv_migrate
+
+    path = tmp_path / "db.sqlite3"
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    make_db(path)
+    Usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr(native_iv_migrate.shutil, "disk_usage",
+                        lambda _: Usage(1024, 1024, 0))
+    with pytest.raises(RuntimeError, match="IV_BACKUP_INSUFFICIENT_FREE_SPACE"):
+        migrate(path, backup_dir, apply=True)
+    assert not list(backup_dir.iterdir())
+    with sqlite3.connect(path) as db:
+        assert len(db.execute("PRAGMA table_info(iv_option_observations)").fetchall()) == 2
