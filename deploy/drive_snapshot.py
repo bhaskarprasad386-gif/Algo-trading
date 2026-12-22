@@ -225,6 +225,9 @@ def stream_component(path,key,expected):
         check_fd()
         sha = hashlib.sha256()
         total = 0
+        started = time.monotonic()
+        last_progress = started
+        print('PHYSICAL_UPLOAD_STARTED',path.name,'bytes',expected[2],flush=True)
         with subprocess.Popen(stream_command()+['rcat',key],stdin=subprocess.PIPE) as proc:
             try:
                 with proc.stdin as pipe, compression_pipe(pipe,key) as out:
@@ -234,6 +237,11 @@ def stream_component(path,key,expected):
                             raise ValueError('component grew')
                         sha.update(chunk)
                         out.write(chunk)
+                        now = time.monotonic()
+                        if now - last_progress >= 30:
+                            print('PHYSICAL_UPLOAD_PROGRESS',path.name,'bytes',total,
+                                  'of',expected[2],'elapsed_seconds',round(now-started,1),flush=True)
+                            last_progress = now
                 if proc.wait():
                     raise RuntimeError('upload failed')
             except BaseException:
@@ -242,8 +250,12 @@ def stream_component(path,key,expected):
         check_fd()
     if total != expected[2]:
         raise ValueError('short source')
+    print('PHYSICAL_UPLOAD_COMPLETE',path.name,'bytes',total,
+          'elapsed_seconds',round(time.monotonic()-started,1),flush=True)
     check = hashlib.sha256()
     size = 0
+    readback_started = time.monotonic()
+    last_readback_progress = readback_started
     with subprocess.Popen(stream_command()+['cat',key],stdout=subprocess.PIPE) as proc:
         try:
             with proc.stdout as pipe,compression_pipe(pipe,key,decode=True) as data:
@@ -252,11 +264,18 @@ def stream_component(path,key,expected):
                     if size > total:
                         raise ValueError('oversized readback')
                     check.update(chunk)
+                    now = time.monotonic()
+                    if now - last_readback_progress >= 30:
+                        print('PHYSICAL_READBACK_PROGRESS',path.name,'bytes',size,
+                              'of',total,'elapsed_seconds',round(now-readback_started,1),flush=True)
+                        last_readback_progress = now
             if proc.wait() or (size,check.hexdigest()) != (total,sha.hexdigest()):
                 raise ValueError('physical readback mismatch')
         except BaseException:
             proc.kill()
             raise
+    print('PHYSICAL_READBACK_COMPLETE',path.name,'bytes',size,
+          'elapsed_seconds',round(time.monotonic()-readback_started,1),flush=True)
     return dict(bytes=total,sha256=sha.hexdigest(),remote=key)
 
 
