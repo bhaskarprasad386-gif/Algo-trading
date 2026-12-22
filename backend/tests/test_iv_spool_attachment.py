@@ -2,6 +2,8 @@
 import sqlite3
 from threading import Event, Thread
 from unittest.mock import Mock
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 import pytest
 
@@ -20,6 +22,27 @@ def test_refuses_unmigrated_destination(tmp_path):
     assert not (tmp_path / "spool.db").exists()
 
 
+def test_refuses_mismatched_destination_before_spool_creation(tmp_path):
+    database = tmp_path / "intended.db"
+    other = tmp_path / "actual.db"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE iv_option_observations "
+            "(native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "iv_interval_seconds FLOAT)"
+        )
+    engine = create_engine(f"sqlite:///{other}")
+    try:
+        with pytest.raises(RuntimeError, match="IV_SPOOL_DESTINATION_MISMATCH"):
+            prepare_attachment(
+                sampler=Mock(), session_factory=sessionmaker(bind=engine),
+                database=database, spool_path=tmp_path / "spool.db",
+            )
+        assert not (tmp_path / "spool.db").exists()
+    finally:
+        engine.dispose()
+
+
 def test_refuses_same_spool_and_destination(tmp_path):
     database = tmp_path / "app.db"
     with sqlite3.connect(database) as db:
@@ -28,11 +51,15 @@ def test_refuses_same_spool_and_destination(tmp_path):
             "(native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
             "iv_interval_seconds FLOAT)"
         )
-    with pytest.raises(ValueError, match="IV_SPOOL_MUST_USE_SEPARATE_DATABASE"):
-        prepare_attachment(
-            sampler=Mock(), session_factory=Mock(), database=database,
-            spool_path=database,
-        )
+    engine = create_engine(f"sqlite:///{database}")
+    try:
+        with pytest.raises(ValueError, match="IV_SPOOL_MUST_USE_SEPARATE_DATABASE"):
+            prepare_attachment(
+                sampler=Mock(), session_factory=sessionmaker(bind=engine),
+                database=database, spool_path=database,
+            )
+    finally:
+        engine.dispose()
 
 
 def test_worker_failure_does_not_attach_sampler():
