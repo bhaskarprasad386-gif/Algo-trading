@@ -61,6 +61,19 @@ def prepare_attachment(
     if not schema["ready"]:
         raise RuntimeError("IV_NATIVE_SCHEMA_NOT_READY")
     destination = Path(database).resolve()
+    # A schema-ready but unrelated SQLite file is not a safe destination.
+    # Validate that the SQLAlchemy session actually targets this database.
+    session = session_factory()
+    try:
+        bind = session.get_bind()
+        if bind.dialect.name != 'sqlite':
+            raise RuntimeError('IV_SPOOL_DESTINATION_NOT_SQLITE')
+        url = bind.url
+        bound_database = url.database
+        if not bound_database or Path(bound_database).resolve() != destination:
+            raise RuntimeError('IV_SPOOL_DESTINATION_MISMATCH')
+    finally:
+        session.close()
     spool_file = Path(spool_path).resolve()
     if spool_file == destination:
         raise ValueError("IV_SPOOL_MUST_USE_SEPARATE_DATABASE")
