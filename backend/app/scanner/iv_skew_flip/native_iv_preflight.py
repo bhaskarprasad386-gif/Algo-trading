@@ -1,0 +1,60 @@
+"""Read-only IV native metadata migration preflight.
+
+Run from backend/: python -m app.scanner.iv_skew_flip.native_iv_preflight
+This tool never changes the production database or starts a scanner.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+from pathlib import Path
+
+REQUIRED_COLUMNS = {
+    "native_iv_capture_digest": "VARCHAR(128)",
+    "iv_change_since_prev": "FLOAT",
+    "iv_interval_seconds": "FLOAT",
+}
+TABLE = "iv_option_observations"
+
+
+def inspect_database(path: str | Path) -> dict:
+    target = Path(path).resolve(strict=True)
+    if not target.is_file():
+        raise ValueError("IV_DATABASE_NOT_A_FILE")
+    # SQLite mode=ro prevents writes and will not create a missing DB.
+    connection = sqlite3.connect(target.as_uri() + "?mode=ro", uri=True, timeout=3)
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        tables = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)
+        ).fetchall()
+        if not tables:
+            return {"database": str(target), "table_exists": False,
+                    "missing_columns": list(REQUIRED_COLUMNS), "ready": False}
+        columns = {row[1] for row in connection.execute(
+            'PRAGMA table_info("iv_option_observations")'
+        )}
+        missing = [name for name in REQUIRED_COLUMNS if name not in columns]
+        return {"database": str(target), "table_exists": True,
+                "column_count": len(columns), "missing_columns": missing,
+                "ready": not missing}
+    finally:
+        connection.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", default="./algo_trading.db")
+    args = parser.parse_args()
+    try:
+        result = inspect_database(args.database)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(json.dumps({"ready": False, "error": type(exc).__name__}))
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["ready"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
