@@ -46,6 +46,7 @@ def migrate(path: str | Path, backup_dir: str | Path, *, apply: bool = False) ->
                                 dir=backup_directory)
     os.close(fd)
     backup = Path(name)
+    backup_verified = False
     try:
         with sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=5) as reader:
             with sqlite3.connect(backup, timeout=5) as writer:
@@ -59,6 +60,7 @@ def migrate(path: str | Path, backup_dir: str | Path, *, apply: bool = False) ->
                 ).fetchone()
                 if not snapshot:
                     raise RuntimeError("IV_BACKUP_TABLE_MISSING")
+        backup_verified = True
         with sqlite3.connect(source, timeout=5) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -81,8 +83,13 @@ def migrate(path: str | Path, backup_dir: str | Path, *, apply: bool = False) ->
             raise RuntimeError("IV_MIGRATION_POSTCHECK_FAILED")
         return {"status": "MIGRATED", "added": added, "backup": str(backup)}
     except BaseException:
-        # Preserve the backup if migration failed after it was verified.
-        # Never attempt an automatic restore over a running database.
+        # Preserve verified snapshots on migration failure; remove partial
+        # copies so they cannot be mistaken for usable restore points.
+        if not backup_verified:
+            backup.unlink(missing_ok=True)
+            for suffix in ('-wal', '-shm'):
+                Path(str(backup) + suffix).unlink(missing_ok=True)
+        # Never restore over a running database automatically.
         raise
 
 
