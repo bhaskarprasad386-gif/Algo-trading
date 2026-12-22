@@ -734,8 +734,17 @@ class IVSkewFlipRuntime:
                     attachment.start()
                 sampler.start()
             else:
-                # start() is idempotent and recovers a sampler whose worker
-                # failed to start without touching the already-live option feed.
+                # A previous attachment/start failure can leave an owned but
+                # stopped sampler. Retry its spool before restarting producer.
+                # Never allow a sampler to write to an undrained spool.
+                if self._durable_iv_attachment_factory is not None:
+                    attachment = self._durable_iv_attachments.get(symbol)
+                    if attachment is None:
+                        attachment = self._durable_iv_attachment_factory(symbol, sampler)
+                        if attachment is None:
+                            raise RuntimeError("IV_SPOOL_ATTACHMENT_FACTORY_RETURNED_NONE")
+                        self._durable_iv_attachments[symbol] = attachment
+                    attachment.start()
                 sampler.start()
 
             with self._lock:
