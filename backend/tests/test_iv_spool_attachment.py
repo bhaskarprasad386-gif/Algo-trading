@@ -1,6 +1,6 @@
 """Opt-in IV spool attachment safety tests."""
 import sqlite3
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from unittest.mock import Mock
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -159,3 +159,25 @@ def test_spool_requires_separate_directory(tmp_path):
         assert not (tmp_path / "iv-spool.db").exists()
     finally:
         engine.dispose()
+
+
+def test_sampler_setter_rejects_running_thread_and_reconfiguration():
+    from app.scanner.iv_skew_flip.sampler import IVOneSecondSampler
+
+    sampler = object.__new__(IVOneSecondSampler)
+    sampler._sample_lock = Lock()
+    release = Event()
+    thread = Thread(target=release.wait, daemon=True)
+    thread.start()
+    sampler._thread = thread
+    first, second = object(), object()
+    try:
+        with pytest.raises(RuntimeError, match="IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER"):
+            sampler.configure_durable_history(first)
+    finally:
+        release.set()
+        thread.join(timeout=2)
+    sampler.configure_durable_history(first)
+    sampler.configure_durable_history(first)
+    with pytest.raises(RuntimeError, match="IV_DURABLE_HISTORY_ALREADY_CONFIGURED"):
+        sampler.configure_durable_history(second)
