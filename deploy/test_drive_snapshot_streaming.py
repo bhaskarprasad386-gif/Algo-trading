@@ -191,5 +191,46 @@ class StreamingTests(unittest.TestCase):
 
 
 
+    def test_remote_restore_qualification_local_rclone(self):
+        s.physical_snapshot(self.p, self.evidence)
+        manifest_key = self.evidence.execute(
+            'SELECT manifest FROM physical_copies').fetchone()[0]
+        result = s.qualify_remote_physical_restore(manifest_key, scratch_dir=self.base)
+        self.assertEqual(result['status'], 'RESTORE_VERIFIED')
+        self.assertEqual(result['records'], 100)
+        self.assertEqual(result['database'], self.p.name)
+        self.assertFalse(list(self.base.glob('algo-restore-*')))
+
+    def test_remote_restore_rejects_corrupt_manifest_checksum(self):
+        s.physical_snapshot(self.p, self.evidence)
+        manifest_key = Path(self.evidence.execute(
+            'SELECT manifest FROM physical_copies').fetchone()[0])
+        manifest = json.loads(manifest_key.read_text())
+        manifest['files'][self.p.name]['sha256'] = '0' * 64
+        manifest_key.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            s.qualify_remote_physical_restore(str(manifest_key), scratch_dir=self.base)
+        self.assertFalse(list(self.base.glob('algo-restore-*')))
+
+    def test_remote_restore_rejects_insufficient_scratch_disk(self):
+        s.physical_snapshot(self.p, self.evidence)
+        manifest_key = self.evidence.execute(
+            'SELECT manifest FROM physical_copies').fetchone()[0]
+        with patch.object(s.shutil, 'disk_usage', return_value=SimpleNamespace(free=1)):
+            with self.assertRaisesRegex(OSError, 'restore disk reserve'):
+                s.qualify_remote_physical_restore(manifest_key, scratch_dir=self.base)
+
+    def test_anonymous_memory_guard_ignores_reclaimable_page_cache(self):
+        cg = self.base / 'cgroup'
+        cg.mkdir()
+        (cg / 'memory.max').write_text('1000')
+        (cg / 'memory.stat').write_text('anon 100\\nfile 890\\n')
+        s.guard_snapshot_anonymous_memory(cg)
+        (cg / 'memory.stat').write_text('anon 800\\nfile 100\\n')
+        with self.assertRaisesRegex(MemoryError, 'anonymous memory'):
+            s.guard_snapshot_anonymous_memory(cg)
+
+
+
 if __name__=='__main__':
     unittest.main()
