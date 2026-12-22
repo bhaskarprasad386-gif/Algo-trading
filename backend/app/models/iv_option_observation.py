@@ -58,6 +58,17 @@ class IVOptionObservation(Base):
     mark: Mapped[float | None] = mapped_column(Float, nullable=True)
     volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
+    native_iv_capture_digest: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
+    iv_change_since_prev: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    iv_interval_seconds: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+
+
 
 def is_exchange_observation(row) -> bool:
     kind = row.observation_kind

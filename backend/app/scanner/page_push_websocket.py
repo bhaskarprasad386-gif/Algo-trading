@@ -11,15 +11,16 @@ import json
 import logging
 import os
 import queue as thread_queue
+import sqlite3
 import threading
 from datetime import datetime, timezone
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import Column, Float, Index, Integer, JSON, MetaData, String, Table, delete, func, insert, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.core.database import engine
 from app.core.bounded_read_executor import BoundedReadExecutor, ReadExecutorBusy, ReadExecutorTimeout
@@ -307,40 +308,63 @@ def _json_safe(value: Any) -> Any:
 
 
 def _persist_page_update(page: str, event: str, data: dict[str, Any]) -> bool:
-    """Commit one page event and its sequence atomically in the shared journal."""
-    try:
-        with engine.begin() as connection:
-            row = connection.execute(
-                update(sequences)
-                .where(sequences.c.page == page)
-                .values(sequence=sequences.c.sequence + 1)
-                .returning(sequences.c.sequence)
-            ).first()
-            if row is None:
-                connection.execute(insert(sequences).values(page=page, sequence=0))
+    """Commit one page event and its sequence atomically in the shared journal.
+
+    Retry once only for a fast SQLite lock failure on the initial UPDATE,
+    before any sequence has been allocated. Never retry an insert, prune,
+    commit, or ambiguous failure; the caller's durable resync fence covers
+    those cases. A full busy-timeout already consumed its waiting budget.
+    """
+    for attempt in range(2):
+        started = monotonic()
+        initial_update = False
+        try:
+            with engine.begin() as connection:
+                initial_update = True
                 row = connection.execute(
                     update(sequences)
                     .where(sequences.c.page == page)
                     .values(sequence=sequences.c.sequence + 1)
                     .returning(sequences.c.sequence)
                 ).first()
-            next_sequence = int(row[0])
-            connection.execute(insert(events).values(
-                page=page, page_sequence=next_sequence, event=event,
-                data=data, created_at=datetime.now(timezone.utc).timestamp(),
-            ))
-            cutoff_sequence = _journal_prune_cutoff(next_sequence)
-            if cutoff_sequence is not None:
-                connection.execute(
-                    delete(events).where(
-                        events.c.page == page,
-                        events.c.page_sequence <= cutoff_sequence,
+                initial_update = False
+                if row is None:
+                    connection.execute(insert(sequences).values(page=page, sequence=0))
+                    row = connection.execute(
+                        update(sequences)
+                        .where(sequences.c.page == page)
+                        .values(sequence=sequences.c.sequence + 1)
+                        .returning(sequences.c.sequence)
+                    ).first()
+                next_sequence = int(row[0])
+                connection.execute(insert(events).values(
+                    page=page, page_sequence=next_sequence, event=event,
+                    data=data, created_at=datetime.now(timezone.utc).timestamp(),
+                ))
+                cutoff_sequence = _journal_prune_cutoff(next_sequence)
+                if cutoff_sequence is not None:
+                    connection.execute(
+                        delete(events).where(
+                            events.c.page == page,
+                            events.c.page_sequence <= cutoff_sequence,
+                        )
                     )
-                )
-        return True
-    except Exception:
-        _log.exception("Could not persist scanner page update for %s", page)
-        return False
+            return True
+        except OperationalError as exc:
+            original = exc.orig
+            code = getattr(original, "sqlite_errorcode", None)
+            if (attempt == 0 and initial_update
+                    and isinstance(original, sqlite3.OperationalError)
+                    and type(code) is int and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    and monotonic() - started < 0.25):
+                sleep(0.025)  # transaction context already rolled back
+                continue
+            _log.exception("Could not persist scanner page update for %s", page)
+            return False
+        except Exception:
+            _log.exception("Could not persist scanner page update for %s", page)
+            return False
+    return False
 
 
 class _PagePushPublisher:

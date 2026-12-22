@@ -720,18 +720,23 @@ def test_notification_revalidates_lifecycle_after_claim_before_dispatch():
     result = store.record(candidate())
     base_factory = store.session_factory
     factory_calls = 0
+    invalidated_after_claim = False
 
     def racing_factory():
-        nonlocal factory_calls
+        nonlocal factory_calls, invalidated_after_claim
         factory_calls += 1
-        # The worker's second DB session is its final pre-dispatch check.
-        # Simulate a spot invalidation winning after lease claim but before
-        # that authorization check.
-        if factory_calls == 2:
+        # Session 1 is a read-only eligibility probe, session 2 claims
+        # the lease, and session 3 revalidates immediately before dispatch.
+        if factory_calls == 3:
+            with base_factory() as check:
+                row = check.query(IVEarlyEntryNotificationOutbox).one()
+                assert row.status == "IN_FLIGHT"
+                assert row.lease_token is not None
             assert store.transition(
                 result["event_id"], AlertState.INVALIDATED,
                 reason="SPOT_WALL_BREACHED_DURING_QUEUE_HANDOFF",
             )
+            invalidated_after_claim = True
         return base_factory()
 
     worker = TelegramOutboxWorker(racing_factory)
@@ -741,11 +746,47 @@ def test_notification_revalidates_lifecycle_after_claim_before_dispatch():
         sender=lambda payload: delivered.append(payload),
         configured=True,
     )
+    assert invalidated_after_claim
     assert outcome["status"] == "SKIPPED"
     assert delivered == []
     assert store.latest()[0]["state"] == "INVALIDATED"
     assert store.latest()[0]["delivery_status"] == "SKIPPED"
 
+
+def test_notification_probe_does_not_authorize_claim_after_invalidation():
+    store = make_store()
+    result = store.record(candidate())
+    base_factory = store.session_factory
+    factory_calls = 0
+
+    def racing_factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        if factory_calls == 2:
+            # The probe saw pending work, but invalidation wins before
+            # the conditional claim. The probe cannot authorize delivery.
+            assert store.transition(
+                result["event_id"], AlertState.INVALIDATED,
+                reason="SPOT_WALL_BREACHED_BEFORE_CLAIM",
+            )
+        return base_factory()
+
+    delivered = []
+    outcome = TelegramOutboxWorker(racing_factory).process_one(
+        now_ns=candidate().observed_at_ns,
+        sender=delivered.append,
+        configured=True,
+    )
+    assert factory_calls == 2
+    assert outcome == {"processed": False, "reason": "NO_DUE_NOTIFICATION"}
+    assert delivered == []
+    assert store.latest()[0]["state"] == "INVALIDATED"
+    assert store.latest()[0]["delivery_status"] == "SKIPPED"
+    with base_factory() as check:
+        row = check.query(IVEarlyEntryNotificationOutbox).one()
+        assert row.status == "SKIPPED"
+        assert row.lease_token is None
+        assert row.attempts == 0
 
 
 def test_lifecycle_transition_cancels_unclaimed_outbox_but_preserves_in_flight_lease():
@@ -1418,3 +1459,48 @@ def test_reversal_uses_exchange_source_order_not_previous_evaluation_clock():
     assert store.record(setup(2,"BEARISH",24989,stamp-6*10**9))["reason"]=="REVERSAL_EVIDENCE_UNAVAILABLE"
     # New source tick is still older than prior local alert processing time.
     assert store.record(setup(3,"BEARISH",24989,stamp-2*10**9))["accepted"]
+
+
+def test_idle_outbox_poll_does_not_require_sqlite_writer_lock(tmp_path):
+    from sqlalchemy import event
+
+    engine = create_engine("sqlite:///" + str(tmp_path / "outbox.sqlite"),
+                           connect_args={"timeout": 0.05})
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        Base.metadata.create_all(engine, tables=[
+            IVEarlyEntryAlertEvent.__table__, IVEarlyEntryCooldown.__table__,
+            IVEarlyEntryNotificationOutbox.__table__,
+        ])
+        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+        worker = TelegramOutboxWorker(session_factory)
+        statements = []
+
+        def record_sql(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement.lstrip().split()[0].upper())
+
+        with engine.connect() as blocker:
+            blocker.exec_driver_sql("BEGIN IMMEDIATE")
+            event.listen(engine, "before_cursor_execute", record_sql)
+            try:
+                result = worker.process_one(now_ns=candidate().observed_at_ns,
+                    sender=lambda payload: (_ for _ in ()).throw(AssertionError("unexpected send")),
+                    configured=True)
+                assert result == {"processed": False, "reason": "NO_DUE_NOTIFICATION"}
+                assert statements == ["SELECT"]
+            finally:
+                event.remove(engine, "before_cursor_execute", record_sql)
+                blocker.rollback()
+        store = AlertCooldownStore(session_factory)
+        assert store.record(candidate())["accepted"]
+        sent = []
+        result = worker.process_one(now_ns=candidate().observed_at_ns,
+                                    sender=sent.append, configured=True)
+        assert result["status"] == "SENT"
+        assert len(sent) == 1
+        assert not worker.process_one(now_ns=candidate().observed_at_ns,
+                                      sender=sent.append, configured=True)["processed"]
+        assert len(sent) == 1
+    finally:
+        engine.dispose()

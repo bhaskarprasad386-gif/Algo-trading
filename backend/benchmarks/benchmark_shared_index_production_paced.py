@@ -675,6 +675,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "segment_reclaims": recorder.get("spool_segment_reclaims", 0),
                     "spool_bytes_reclaimed": recorder.get("spool_bytes_reclaimed", 0),
                     "compaction_pressure_deferrals": recorder.get("spool_compaction_pressure_deferrals", 0),
+                    "legacy_compaction_count": recorder.get("legacy_compaction_count", 0),
+                    "legacy_compaction_deferred_count": recorder.get("legacy_compaction_deferred_count", 0),
+                    "legacy_compaction_error_count": recorder.get("legacy_compaction_error_count", 0),
                     "status_sample_max_ms": round(recorder.get("status_sample_max_ns", 0) / 1e6, 3),
                     "append_queue_wait_max_ms": round(recorder["append_queue_wait_max_ns"] / 1e6, 3),
                     # Same-thread CPU clocks distinguish executed work from
@@ -682,7 +685,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "background_phase_timing": {
                         phase: {key: recorder.get(f"{phase}_{key}")
                                 for key in ("total_ns", "max_ns", "cpu_total_ns", "cpu_max_ns")}
-                        for phase in ("replay_read", "sqlite_commit", "checkpoint_sync")
+                        for phase in ("replay_read", "sqlite_commit", "checkpoint_sync", "legacy_compaction")
                     },
                     "spool_phases": {key: value for key, value in recorder["spool"].items()
                                      if key.endswith(("_ns", "_count")) or key.startswith(("segment", "logical_", "stored_", "pinned_"))},

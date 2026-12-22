@@ -9,7 +9,7 @@ from time import monotonic_ns
 from zoneinfo import ZoneInfo
 from typing import Any, Callable
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 
 from app.models.iv_early_entry_alert import IVEarlyEntryAlertEvent
 from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbox
@@ -121,25 +121,43 @@ class TelegramOutboxWorker:
     ) -> dict[str, Any]:
         """Claim one due message. If config is absent, never attempt network delivery."""
         claim_started_ns = monotonic_ns()
+        outbox = IVEarlyEntryNotificationOutbox
+        stale_due = and_(
+            outbox.status == "IN_FLIGHT",
+            outbox.next_attempt_ns <= now_ns,
+            outbox.lease_until_ns.is_not(None),
+            outbox.lease_until_ns <= now_ns,
+        )
+        pending_due = and_(
+            outbox.status.in_(("PENDING", "RETRY", "WAITING_CONFIG")),
+            outbox.next_attempt_ns <= now_ns,
+            or_(outbox.lease_until_ns.is_(None), outbox.lease_until_ns <= now_ns),
+        )
+        # Empty polls previously issued two UPDATEs, acquiring SQLite's writer
+        # lock even with no work. Probe in a separate read transaction: never
+        # upgrade a read snapshot to a writer (SQLITE_BUSY_SNAPSHOT).
+        # The conditional writes below remain the sole claim authority. A row
+        # committed after an empty probe is picked up by the wakeup/fallback.
+        probe = self.session_factory()
+        try:
+            if probe.execute(select(outbox.id).where(
+                    or_(stale_due, pending_due)).limit(1)).first() is None:
+                return {"processed": False, "reason": "NO_DUE_NOTIFICATION"}
+        finally:
+            probe.close()
+
         session = self.session_factory()
         claimed_id = None
         claim_token = None
         try:
             with session.begin():
-                outbox = IVEarlyEntryNotificationOutbox
-
                 # Recover expired IN_FLIGHT sends first. This is a single
                 # conditional UPDATE with a scalar subquery, so the state
                 # transition is atomic even on SQLite (where FOR UPDATE is
                 # ignored). A send whose outcome is unknown is never replayed.
                 stale_id = (
                     select(outbox.id)
-                    .where(
-                        outbox.status == "IN_FLIGHT",
-                        outbox.next_attempt_ns <= now_ns,
-                        outbox.lease_until_ns.is_not(None),
-                        outbox.lease_until_ns <= now_ns,
-                    )
+                    .where(stale_due)
                     .order_by(outbox.next_attempt_ns.asc(), outbox.id.asc())
                     .limit(1)
                     .scalar_subquery()
@@ -177,14 +195,7 @@ class TelegramOutboxWorker:
                 claim_token = uuid.uuid4().hex
                 candidate_id = (
                     select(outbox.id)
-                    .where(
-                        outbox.status.in_(("PENDING", "RETRY", "WAITING_CONFIG")),
-                        outbox.next_attempt_ns <= now_ns,
-                        or_(
-                            outbox.lease_until_ns.is_(None),
-                            outbox.lease_until_ns <= now_ns,
-                        ),
-                    )
+                    .where(pending_due)
                     .order_by(outbox.next_attempt_ns.asc(), outbox.id.asc())
                     .limit(1)
                     .scalar_subquery()

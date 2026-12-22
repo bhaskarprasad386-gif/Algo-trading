@@ -378,3 +378,20 @@ def test_native_alert_stage_timing_is_paired_and_preserves_unknown_clocks():
     assert timing["native_iv_capture_to_sample"]=={"known":1,"unknown":2,"min_ms":89000,"max_ms":89000}
     assert timing["option_source_to_sample"]=={"known":1,"unknown":2,"min_ms":1000,"max_ms":1000}
     assert timing["sample_to_evaluation"]=={"known":2,"unknown":1,"min_ms":300,"max_ms":1000}
+
+
+def test_trade_outbox_worker_recovers_health_after_successful_empty_poll(monkeypatch):
+    from app.core.config import settings
+    rt = IVSkewFlipRuntime(instrument_master=None, clock_ns=lambda: NS, clock_datetime=lambda: NOW)
+    monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setattr(rt, "_telegram_chat_id", lambda: "test-chat")
+    rt._telegram_delivery = {"status": "ERROR", "last_attempt_ns": NS-1,
+                            "last_error": "OperationalError"}
+    rt._telegram_outbox = SimpleNamespace(process_one=lambda **kw:
+        {"processed": False, "reason": "NO_DUE_NOTIFICATION"})
+    assert rt._process_telegram_outbox(NS) is False
+    assert rt._telegram_delivery["status"] == "READY"
+    assert rt._telegram_delivery["last_error"] is None
+    assert rt._telegram_delivery["last_recovered_error"] == "OperationalError"
+    assert rt._telegram_delivery["last_attempt_ns"] == NS-1
+    assert not rt._telegram_delivery_by_underlying
