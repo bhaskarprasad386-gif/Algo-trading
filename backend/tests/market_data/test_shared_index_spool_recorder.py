@@ -830,6 +830,11 @@ def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path,
             and not recorder._thread.is_alive()
         )
         assert recorder._cursor == 0
+        timing = recorder.snapshot()
+        assert timing["legacy_compaction_count"] == 1
+        assert timing["legacy_compaction_error_count"] == 1
+        assert timing["legacy_compaction_deferred_count"] == 0
+        assert timing["legacy_compaction_total_ns"] >= timing["legacy_compaction_max_ns"] > 0
         assert recorder.checkpoint_path.read_text(encoding="utf-8") == '{"offset": 0, "version": 1}'
         monkeypatch.setattr(recorder.spool, "compact_prefix", original_compact)
         assert recorder.retry_after_failure() is True
@@ -1622,8 +1627,36 @@ def test_compaction_resets_persisted_cursor_even_with_coalesced_checkpoint(tmp_p
         recorder.start()
         _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
         assert seen and recorder.snapshot()["spool_compactions"] == 1
+        timing = recorder.snapshot()
+        assert timing["legacy_compaction_count"] == 1
+        assert timing["legacy_compaction_deferred_count"] == 0
+        assert timing["legacy_compaction_error_count"] == 0
+        assert timing["legacy_compaction_total_ns"] == timing["legacy_compaction_max_ns"] > 0
+        assert timing["legacy_compaction_cpu_total_ns"] == timing["legacy_compaction_cpu_max_ns"] > 0
         assert recorder.snapshot()["pending_bytes"] == 0
         assert recorder.snapshot()["checkpoint_lag_bytes"] == 0
+    finally:
+        recorder.close()
+
+
+def test_legacy_compaction_deferral_restores_checkpoint_and_reports_timing(tmp_path, monkeypatch):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "deferred-compaction.spool"), lambda rows: tuple(True for _ in rows),
+        batch_wait_seconds=0,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+    monkeypatch.setattr(recorder.spool, "compact_prefix", lambda offset: 0)
+    try:
+        recorder.append(_record(token="DEFERRED-COMPACTION"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        timing = recorder.snapshot()
+        assert timing["legacy_compaction_count"] == 1
+        assert timing["legacy_compaction_deferred_count"] == 1
+        assert timing["legacy_compaction_error_count"] == 0
+        assert timing["spool_compactions"] == 0
+        assert timing["pending_bytes"] == 0
+        assert recorder._load_checkpoint() == timing["committed_offset"] > 0
     finally:
         recorder.close()
 
