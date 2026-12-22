@@ -224,9 +224,9 @@ class StreamingTests(unittest.TestCase):
         cg = self.base / 'cgroup'
         cg.mkdir()
         (cg / 'memory.max').write_text('1000')
-        (cg / 'memory.stat').write_text('anon 100\\nfile 890\\n')
+        (cg / 'memory.stat').write_text('anon 100\nfile 890\n')
         s.guard_snapshot_anonymous_memory(cg)
-        (cg / 'memory.stat').write_text('anon 800\\nfile 100\\n')
+        (cg / 'memory.stat').write_text('anon 800\nfile 100\n')
         with self.assertRaisesRegex(MemoryError, 'anonymous memory'):
             s.guard_snapshot_anonymous_memory(cg)
 
