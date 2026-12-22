@@ -181,3 +181,24 @@ def test_sampler_setter_rejects_running_thread_and_reconfiguration():
     sampler.configure_durable_history(first)
     with pytest.raises(RuntimeError, match="IV_DURABLE_HISTORY_ALREADY_CONFIGURED"):
         sampler.configure_durable_history(second)
+
+
+def test_spool_directory_must_be_preprovisioned(tmp_path):
+    database = tmp_path / "app.db"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE iv_option_observations "
+            "(native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "iv_interval_seconds FLOAT)"
+        )
+    engine = create_engine(f"sqlite:///{database}")
+    missing = tmp_path / "isolated" / "iv-spool.db"
+    try:
+        with pytest.raises(RuntimeError, match="IV_SPOOL_DIRECTORY_MISSING"):
+            prepare_attachment(
+                sampler=Mock(), session_factory=sessionmaker(bind=engine),
+                database=database, spool_path=missing,
+            )
+        assert not missing.parent.exists()
+    finally:
+        engine.dispose()
