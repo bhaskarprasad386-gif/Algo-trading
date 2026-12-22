@@ -346,3 +346,51 @@ def test_sampler_detach_checks_owner():
     assert sampler._durable_history_pipeline is owner
     sampler.detach_durable_history(owner)
     assert sampler._durable_history_pipeline is None
+
+
+def test_runtime_opt_in_factory_defaults_off():
+    from inspect import signature
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+    parameter = signature(IVSkewFlipRuntime).parameters["durable_iv_attachment_factory"]
+    assert parameter.default is None
+
+
+def test_runtime_shutdown_stops_spool_after_sampler(tmp_path):
+    # Runtime's production shutdown ordering must never stop a spool before
+    # the sampler has quiesced. Test with lightweight fake owners.
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+    runtime = object.__new__(IVSkewFlipRuntime)
+    calls = []
+    sampler = Mock()
+    sampler._thread = None
+    sampler.stop.side_effect = lambda: calls.append("sampler")
+    attachment = Mock()
+    attachment.stop.side_effect = lambda: calls.append("spool") or True
+    runtime._samplers = {"NIFTY_WEEKLY": sampler}
+    runtime._retired_sampler_handover = {}
+    runtime._durable_iv_attachments = {"NIFTY_WEEKLY": attachment}
+    runtime._option_feeds = {}
+    runtime._equity_feed = None
+    runtime._lock = __import__("threading").RLock()
+    runtime._active_refresh_cycles = {}
+    runtime._stopping = False
+    runtime._last_error = {}
+    runtime.spot_feed = Mock()
+    runtime.future_feed = Mock()
+    runtime.broker_iv_cache = None
+    runtime.model_iv_lane = Mock()
+    runtime.ai_shadow_lane = None
+    runtime.research_capture = None
+    runtime.feed_manager = None
+    runtime.close_feed_manager = False
+    runtime._stop = Event()
+    runtime._telegram_wakeup = Event()
+    runtime._alert_wakeup = Event()
+    runtime._thread = None
+    runtime._telegram_thread = None
+    # Test only ordering, not the unrelated runtime state reset.
+    try:
+        runtime._stop_resources_locked()
+    except AttributeError:
+        pass
+    assert calls[:2] == ["sampler", "spool"]
