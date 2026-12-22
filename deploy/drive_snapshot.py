@@ -345,7 +345,7 @@ def qualify_remote_physical_restore(manifest_key, *, scratch_dir=None):
         raise ValueError('unsupported physical restore format')
     database = manifest.get('database')
     if not isinstance(database, str) or not re.fullmatch(
-            r'shared_index_observations_\\d{4}_\\d{2}_\\d{2}\\.sqlite3', database):
+            r'shared_index_observations_\d{4}_\d{2}_\d{2}\.sqlite3', database):
         raise ValueError('unsafe physical restore database name')
     records = manifest.get('records')
     if type(records) is not int or records < 1:
