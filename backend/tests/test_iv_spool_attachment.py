@@ -104,6 +104,18 @@ def test_start_is_idempotent():
     assert attachment.stop()
 
 
+def test_repeated_stop_does_not_detach_pipeline_twice():
+    sampler = Mock()
+    pipeline = Mock()
+    pipeline.stop.return_value = True
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    attachment.start()
+    assert attachment.stop() is True
+    assert attachment.stop() is True
+    pipeline.stop.assert_called_once()
+    sampler.detach_durable_history.assert_called_once_with(pipeline)
+
+
 def test_cannot_stop_spool_while_sampler_is_running():
     sampler = Mock()
     release = Event()
