@@ -7,6 +7,7 @@ the rollout. The spool is isolated from the destination database.
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 from threading import Thread
 from typing import Any
 
@@ -109,6 +110,11 @@ def prepare_attachment(
         raise RuntimeError('IV_SPOOL_PATH_NOT_FILE')
     if spool_file.parent.resolve() == destination.parent.resolve():
         raise RuntimeError('IV_SPOOL_REQUIRES_ISOLATED_DIRECTORY')
+    # A bounded row count is not a bounded disk footprint. Reject initial
+    # attachment on nearly full filesystems before SQLite creates WAL files.
+    # Runtime capacity monitoring remains a separate rollout requirement.
+    if shutil.disk_usage(spool_file.parent).free < 512 * 1024 * 1024:
+        raise RuntimeError('IV_SPOOL_INSUFFICIENT_FREE_SPACE')
     spool = DurableIVSpool(spool_file, max_pending=max_pending)
     pipeline = DurableIVHistoryPipeline(
         spool=spool, session_factory=session_factory, batch_size=batch_size
