@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -31,6 +32,14 @@ def migrate(path: str | Path, backup_dir: str | Path, *, apply: bool = False) ->
         raise RuntimeError("IV_BACKUP_DIRECTORY_MISSING")
     if source.parent == backup_directory:
         raise RuntimeError("IV_BACKUP_MUST_BE_SEPARATE_DIRECTORY")
+    # The backup API writes a complete SQLite snapshot, not a tiny WAL diff.
+    # Refuse to start if the target filesystem cannot hold the database plus
+    # a conservative 10% headroom. This prevents filling the live VPS disk.
+    source_bytes = source.stat().st_size
+    free_bytes = shutil.disk_usage(backup_directory).free
+    required_bytes = source_bytes + max(256 * 1024 * 1024, source_bytes // 10)
+    if free_bytes < required_bytes:
+        raise RuntimeError("IV_BACKUP_INSUFFICIENT_FREE_SPACE")
     # Do not overwrite an earlier backup. The SQLite backup API captures a
     # transactionally consistent snapshot even if the source uses WAL.
     fd, name = tempfile.mkstemp(prefix="iv-before-migration-", suffix=".sqlite3",
