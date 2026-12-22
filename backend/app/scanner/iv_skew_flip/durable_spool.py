@@ -7,6 +7,7 @@ scanner's shared application database.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -34,12 +35,22 @@ class DurableIVSpool:
                 payload TEXT NOT NULL
             )""")
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
+        """Commit/rollback AND close every SQLite connection deterministically.
+
+        sqlite3.Connection.__exit__ alone does not close the descriptor.
+        Under a one-second sampler that can leak file descriptors indefinitely.
+        """
         db = sqlite3.connect(self.path, timeout=0.5)
-        db.execute("PRAGMA busy_timeout=500")
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("PRAGMA journal_mode=WAL")
-        return db
+        try:
+            db.execute("PRAGMA busy_timeout=500")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA journal_mode=WAL")
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def append(self, identity: str, payload: dict[str, Any]) -> bool:
         """Return True only after durable commit; False for existing identity."""
