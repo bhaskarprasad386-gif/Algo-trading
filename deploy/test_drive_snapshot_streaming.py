@@ -232,5 +232,30 @@ class StreamingTests(unittest.TestCase):
 
 
 
+    def test_transfer_retry_once_after_connection_failure(self):
+        with patch.object(s, 'physical_snapshot',
+                          side_effect=[ConnectionError('offline'), None]) as snapshot, \
+             patch.object(s.time, 'sleep') as sleep:
+            s.physical_snapshot_with_retry(self.p, self.evidence)
+        self.assertEqual(snapshot.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    def test_transfer_retry_does_not_retry_corrupt_readback(self):
+        with patch.object(s, 'physical_snapshot',
+                          side_effect=ValueError('physical readback mismatch')) as snapshot:
+            with self.assertRaisesRegex(ValueError, 'readback mismatch'):
+                s.physical_snapshot_with_retry(self.p, self.evidence)
+        snapshot.assert_called_once()
+
+    def test_transfer_retry_is_bounded(self):
+        with patch.object(s, 'physical_snapshot',
+                          side_effect=ConnectionError('offline')) as snapshot, \
+             patch.object(s.time, 'sleep'):
+            with self.assertRaises(ConnectionError):
+                s.physical_snapshot_with_retry(self.p, self.evidence)
+        self.assertEqual(snapshot.call_count, 2)
+
+
+
 if __name__=='__main__':
     unittest.main()
