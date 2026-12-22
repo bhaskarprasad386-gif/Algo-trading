@@ -19,6 +19,8 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, monotonic_ns, sleep, time_ns
 
+from benchmarks.shared_index_queue_delay_evidence import queue_delay_evidence
+
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
 from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
@@ -441,7 +443,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             ended_ns = monotonic_ns()
             paired_latencies[event.lane].append(((ended_ns - event.enqueued_at_ns) / 1e6,
                                                  (started_ns - event.enqueued_at_ns) / 1e6,
-                                                 (ended_ns - started_ns) / 1e6))
+                                                 (ended_ns - started_ns) / 1e6,
+                                                 event.instrument_key, event.enqueued_at_ns))
             return True
 
         transport = SharedIndexEventTransport(
@@ -708,7 +711,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "dispatch_p99_ms": percentile([row[1] for row in paired_latencies[lane]], .99),
                     "handler_p99_ms": percentile([row[2] for row in paired_latencies[lane]], .99),
                     "max_ms": percentile([row[0] for row in paired_latencies[lane]], 1),
-                    "paired_tail_evidence": paired_tail_evidence(paired_latencies[lane], p99_budget_ms),
+                    "paired_tail_evidence": paired_tail_evidence([row[:3] for row in paired_latencies[lane]], p99_budget_ms),
+                    "queue_delay_evidence": queue_delay_evidence(paired_latencies[lane], p99_budget_ms),
                 } for lane, info in lanes.items()},
             }
             # Sample only after paced ingress/drain, not on the live path.
@@ -1008,3 +1012,4 @@ if __name__ == "__main__":
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
               else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, external_min_cpu_fraction=args.external_min_cpu_fraction, api_min_cpu_fraction=args.api_min_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool, aggregate_cpu_bps=args.aggregate_cpu_bps, synthetic_shared_pressure=args.synthetic_shared_pressure))
     print(json.dumps(result, sort_keys=True))
+
