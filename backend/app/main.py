@@ -507,7 +507,9 @@ async def lifespan(app: FastAPI):
         # the durable journal before closing its SQLite shard handles.
         if shared_index_observation_journal is not None:
             try:
-                shared_index_observation_journal.close()
+                # Allow the durable spool and SQLite writer to drain within
+                # systemd's 120-second stop budget.
+                shared_index_observation_journal.close(timeout=90.0)
             except Exception:
                 app_logger.exception("Shared index observation journal shutdown failed")
             shared_index_observation_journal = None
