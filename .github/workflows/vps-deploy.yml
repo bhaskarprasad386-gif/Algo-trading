@@ -56,7 +56,6 @@ jobs:
             printf 'SSH_CONFIG_ERROR: VPS_HOST or VPS_USER secret is empty\n' >&2
             exit 1
           fi
-          SSH_PORT=22
           SSH_KNOWN_HOSTS=/tmp/vps_known_hosts
           : "${VPS_KNOWN_HOSTS:?Verified host key required}"
           printf '%s\n' "$VPS_KNOWN_HOSTS" > "$SSH_KNOWN_HOSTS"
