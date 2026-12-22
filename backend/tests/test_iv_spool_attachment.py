@@ -1,0 +1,66 @@
+"""Opt-in IV spool attachment safety tests."""
+import sqlite3
+from unittest.mock import Mock
+
+import pytest
+
+from app.scanner.iv_skew_flip.spool_attachment import prepare_attachment, IVSpoolAttachment
+
+
+def test_refuses_unmigrated_destination(tmp_path):
+    database = tmp_path / "app.db"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE iv_option_observations (id INTEGER)")
+    with pytest.raises(RuntimeError, match="IV_NATIVE_SCHEMA_NOT_READY"):
+        prepare_attachment(
+            sampler=Mock(), session_factory=Mock(), database=database,
+            spool_path=tmp_path / "spool.db",
+        )
+    assert not (tmp_path / "spool.db").exists()
+
+
+def test_refuses_same_spool_and_destination(tmp_path):
+    database = tmp_path / "app.db"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE iv_option_observations "
+            "(native_iv_capture_digest TEXT, iv_change_since_prev FLOAT, "
+            "iv_interval_seconds FLOAT)"
+        )
+    with pytest.raises(ValueError, match="IV_SPOOL_MUST_USE_SEPARATE_DATABASE"):
+        prepare_attachment(
+            sampler=Mock(), session_factory=Mock(), database=database,
+            spool_path=database,
+        )
+
+
+def test_worker_failure_does_not_attach_sampler():
+    sampler = Mock()
+    pipeline = Mock()
+    pipeline.start.side_effect = RuntimeError("failed")
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    with pytest.raises(RuntimeError, match="failed"):
+        attachment.start()
+    sampler.configure_durable_history.assert_not_called()
+
+
+def test_attachment_failure_stops_worker():
+    sampler = Mock()
+    sampler.configure_durable_history.side_effect = RuntimeError("attach")
+    pipeline = Mock()
+    pipeline.stop.return_value = True
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    with pytest.raises(RuntimeError, match="attach"):
+        attachment.start()
+    pipeline.stop.assert_called_once()
+
+
+def test_start_is_idempotent():
+    sampler = Mock()
+    pipeline = Mock()
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    attachment.start()
+    attachment.start()
+    pipeline.start.assert_called_once()
+    sampler.configure_durable_history.assert_called_once()
+    assert attachment.stop()
