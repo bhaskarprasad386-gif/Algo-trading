@@ -35,12 +35,11 @@ def test_capacity_failure_does_not_ack_and_retry_is_idempotent(tmp_path):
             acknowledge_source=lambda: acknowledgements.append(True),
         )
     assert acknowledgements == []
-    assert spool.pending_count() == 1
-    assert spool.peek()[0][1] == "a"
+    assert spool.pending_count() == 0
     assert stage_iv_projection(
         spool, [row("a", 1)],
         acknowledge_source=lambda: acknowledgements.append(True),
-    ).already_staged == 1
+    ).staged == 1
     assert acknowledgements == [True]
 
 
@@ -59,3 +58,16 @@ def test_invalid_row_never_acknowledged(tmp_path):
     spool = DurableIVSpool(tmp_path / "spool.db")
     with pytest.raises(ValueError, match="INVALID_SOURCE_IDENTITY"):
         stage_iv_projection(spool, [row("a", True)], acknowledge_source=lambda: pytest.fail("ack"))
+
+
+def test_conflicting_identity_aborts_entire_projection(tmp_path):
+    from app.scanner.iv_skew_flip.durable_spool import SpoolIdentityConflictError
+    spool = DurableIVSpool(tmp_path / "spool.db")
+    first = row("a", 1)
+    conflicting = dict(first, iv=99.0)
+    with pytest.raises(SpoolIdentityConflictError):
+        stage_iv_projection(
+            spool, [first, conflicting],
+            acknowledge_source=lambda: pytest.fail("source ACK before atomic commit"),
+        )
+    assert spool.pending_count() == 0
