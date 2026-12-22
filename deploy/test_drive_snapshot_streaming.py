@@ -170,5 +170,26 @@ class StreamingTests(unittest.TestCase):
 
 
 
+    def test_restored_pair_qualification_accepts_matching_rows(self):
+        restored = self.base / 'restored'
+        restored.mkdir()
+        db_path = restored / self.p.name
+        wal_path = Path(str(db_path) + '-wal')
+        db_path.write_bytes(self.p.read_bytes())
+        wal_path.write_bytes(Path(str(self.p) + '-wal').read_bytes())
+        self.assertEqual(s.verify_restored_physical_pair(db_path, wal_path, 100), 100)
+
+    def test_restored_pair_qualification_rejects_wrong_row_count(self):
+        restored = self.base / 'wrong-count'
+        restored.mkdir()
+        db_path = restored / self.p.name
+        wal_path = Path(str(db_path) + '-wal')
+        db_path.write_bytes(self.p.read_bytes())
+        wal_path.write_bytes(Path(str(self.p) + '-wal').read_bytes())
+        with self.assertRaisesRegex(ValueError, 'row count mismatch'):
+            s.verify_restored_physical_pair(db_path, wal_path, 101)
+
+
+
 if __name__=='__main__':
     unittest.main()
