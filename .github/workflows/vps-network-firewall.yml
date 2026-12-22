@@ -2,12 +2,19 @@ name: VPS Network Firewall Diagnose
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - .github/workflows/vps-network-firewall.yml
+    inputs:
+      confirm:
+        description: 'Authorize HTTP/HTTPS firewall changes on production VPS'
+        required: true
+        type: choice
+        default: 'NO'
+        options:
+          - 'NO'
+          - 'YES_CONFIGURE_VPS_FIREWALL'
 
 jobs:
   diagnose:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm == 'YES_CONFIGURE_VPS_FIREWALL'
     runs-on: ubuntu-latest
     steps:
       - name: Diagnose and open HTTP/HTTPS on VPS
@@ -58,8 +65,10 @@ jobs:
           rm -f /tmp/vps_key
 
       - name: Test VPS public ports from GitHub runner
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
         run: |
           set +e
-          echo "HTTP_PUBLIC=$(curl --connect-timeout 8 -sS -o /dev/null -w '%{http_code}' http://82.41.67.1/.well-known/acme-challenge/probe 2>/dev/null)"
-          echo "HTTPS_PUBLIC=$(curl --connect-timeout 8 -k -sS -o /dev/null -w '%{http_code}' https://82.41.67.1/ 2>/dev/null)"
+          echo "HTTP_PUBLIC=$(curl --connect-timeout 8 -sS -o /dev/null -w '%{http_code}' http://$VPS_HOST/.well-known/acme-challenge/probe 2>/dev/null)"
+          echo "HTTPS_PUBLIC=$(curl --connect-timeout 8 -sS -o /dev/null -w '%{http_code}' https://$VPS_HOST/ 2>/dev/null)"
           exit 0
