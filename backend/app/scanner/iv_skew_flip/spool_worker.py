@@ -6,6 +6,8 @@ sampler behaviour or Telegram delivery. Start it only after a reviewed rollout.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import fcntl
+import os
 from threading import Event, Lock, Thread
 from typing import Any, Callable
 
@@ -40,6 +42,22 @@ class IVSpoolDrain:
         if not self._drain_lock.acquire(blocking=False):
             raise RuntimeError("IV_SPOOL_DRAIN_ALREADY_RUNNING")
         try:
+            # flock is advisory; all drain owners must use this implementation.
+            # Use a stable sidecar path, never the SQLite database inode.
+            lock_path = self.spool.path + ".drain.lock"
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError("IV_SPOOL_DRAIN_OWNER_BUSY") from exc
+                return self._drain_owned()
+            finally:
+                os.close(fd)
+        finally:
+            self._drain_lock.release()
+
+    def _drain_owned(self) -> DrainResult:
             rows = self.spool.peek(self.batch_size)
             if not rows:
                 return DrainResult(0, 0)
@@ -50,8 +68,6 @@ class IVSpoolDrain:
             if acknowledged != len(rows):
                 raise RuntimeError("IV_SPOOL_ACK_MISMATCH")
             return DrainResult(len(rows), acknowledged)
-        finally:
-            self._drain_lock.release()
 
 
 class IVSpoolWorker:
