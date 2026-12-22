@@ -214,6 +214,50 @@ def compression_pipe(pipe, key, *, decode=False):
             raise
 
 
+def guard_snapshot_anonymous_memory(cgroup_root=Path('/sys/fs/cgroup')):
+    """Fail closed on high anonymous memory, not reclaimable file cache.
+
+    A memory.current-only check would falsely reject large streaming backups
+    because the kernel charges reclaimable filesystem page cache to the unit.
+    """
+    stat_path = cgroup_root / 'memory.stat'
+    max_path = cgroup_root / 'memory.max'
+    if not stat_path.exists() or not max_path.exists():
+        return
+    limit = max_path.read_text().strip()
+    if limit == 'max':
+        return
+    maximum = int(limit)
+    stats = dict(line.split() for line in stat_path.read_text().splitlines()
+                 if len(line.split()) == 2)
+    anonymous = int(stats.get('anon', '0'))
+    if maximum > 0 and anonymous >= maximum * 3 // 4:
+        raise MemoryError('snapshot anonymous memory exceeds 75 percent of cgroup limit')
+
+
+def upload_rate_limit_bytes_per_second():
+    """Optional per-component source-read cap; disabled by default.
+
+    Set ALGO_SNAPSHOT_MAX_READ_MIB_S to a positive integer for live-safe
+    bandwidth sharing. Invalid values fail closed rather than silently
+    removing an operator-requested limit.
+    """
+    raw = os.environ.get('ALGO_SNAPSHOT_MAX_READ_MIB_S', '0')
+    if not re.fullmatch(r'[0-9]{1,4}', raw):
+        raise ValueError('invalid ALGO_SNAPSHOT_MAX_READ_MIB_S')
+    mib = int(raw)
+    return mib * 1024 * 1024
+
+
+def throttle_source_read(total, started, bytes_per_second):
+    """Bound average source-read throughput without retaining extra data."""
+    if bytes_per_second:
+        target_elapsed = total / bytes_per_second
+        remaining = target_elapsed - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
+
+
 def stream_component(path,key,expected):
     """Compress to the pipe, hash exact source bytes, and hash decompressed cloud bytes."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -225,6 +269,10 @@ def stream_component(path,key,expected):
         check_fd()
         sha = hashlib.sha256()
         total = 0
+        started = time.monotonic()
+        max_read_bytes_per_second = upload_rate_limit_bytes_per_second()
+        last_progress = started
+        print('PHYSICAL_UPLOAD_STARTED',path.name,'bytes',expected[2],flush=True)
         with subprocess.Popen(stream_command()+['rcat',key],stdin=subprocess.PIPE) as proc:
             try:
                 with proc.stdin as pipe, compression_pipe(pipe,key) as out:
@@ -234,16 +282,26 @@ def stream_component(path,key,expected):
                             raise ValueError('component grew')
                         sha.update(chunk)
                         out.write(chunk)
+                        throttle_source_read(total, started, max_read_bytes_per_second)
+                        now = time.monotonic()
+                        if now - last_progress >= 30:
+                            print('PHYSICAL_UPLOAD_PROGRESS',path.name,'bytes',total,
+                                  'of',expected[2],'elapsed_seconds',round(now-started,1),flush=True)
+                            last_progress = now
                 if proc.wait():
-                    raise RuntimeError('upload failed')
+                    raise ConnectionError('physical upload transport failed')
             except BaseException:
                 proc.kill()
                 raise
         check_fd()
     if total != expected[2]:
         raise ValueError('short source')
+    print('PHYSICAL_UPLOAD_COMPLETE',path.name,'bytes',total,
+          'elapsed_seconds',round(time.monotonic()-started,1),flush=True)
     check = hashlib.sha256()
     size = 0
+    readback_started = time.monotonic()
+    last_readback_progress = readback_started
     with subprocess.Popen(stream_command()+['cat',key],stdout=subprocess.PIPE) as proc:
         try:
             with proc.stdout as pipe,compression_pipe(pipe,key,decode=True) as data:
@@ -252,12 +310,119 @@ def stream_component(path,key,expected):
                     if size > total:
                         raise ValueError('oversized readback')
                     check.update(chunk)
-            if proc.wait() or (size,check.hexdigest()) != (total,sha.hexdigest()):
+                    now = time.monotonic()
+                    if now - last_readback_progress >= 30:
+                        print('PHYSICAL_READBACK_PROGRESS',path.name,'bytes',size,
+                              'of',total,'elapsed_seconds',round(now-readback_started,1),flush=True)
+                        last_readback_progress = now
+            if proc.wait():
+                raise ConnectionError('physical readback transport failed')
+            if (size,check.hexdigest()) != (total,sha.hexdigest()):
                 raise ValueError('physical readback mismatch')
         except BaseException:
             proc.kill()
             raise
+    print('PHYSICAL_READBACK_COMPLETE',path.name,'bytes',size,
+          'elapsed_seconds',round(time.monotonic()-readback_started,1),flush=True)
     return dict(bytes=total,sha256=sha.hexdigest(),remote=key)
+
+
+def verify_restored_physical_pair(db_path, wal_path, expected_records):
+    """Qualify a reconstructed SQLite pair in an isolated temporary directory.
+
+    This function must only receive local downloaded copies, never live shards.
+    SQLite is permitted to create sidecars in the temporary restore directory.
+    """
+    if db_path.parent != wal_path.parent:
+        raise ValueError('restore components must share a directory')
+    if wal_path.name != db_path.name + '-wal':
+        raise ValueError('restore WAL name mismatch')
+    with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
+        conn.execute('PRAGMA query_only=ON')
+        conn.execute('PRAGMA trusted_schema=OFF')
+        if conn.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
+            raise ValueError('restored SQLite quick_check failed')
+        rows = conn.execute("SELECT count(*) FROM data_catalog WHERE source='shared-index-runner' AND timeframe='tick'").fetchone()[0]
+        if rows != expected_records:
+            raise ValueError('restored SQLite row count mismatch')
+    return rows
+
+
+def qualify_remote_physical_restore(manifest_key, *, scratch_dir=None):
+    """Download, verify and open a physical backup without touching live shards.
+
+    Uses temporary disk rather than holding the restored database in RAM.
+    Only a successfully restored DB/WAL pair qualifies as recoverable.
+    """
+    # Reserve enough free scratch disk before downloading any large DB. The
+    # readback itself is streamed and never buffered in Python memory.
+    cmd = stream_command()
+    with subprocess.Popen(cmd + ['cat', manifest_key], stdout=subprocess.PIPE) as proc:
+        try:
+            raw = proc.stdout.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024 or proc.wait():
+                raise ValueError('manifest readback failed or oversized')
+        except BaseException:
+            proc.kill()
+            raise
+    manifest = json.loads(raw)
+    if manifest.get('format') not in ('sqlite-physical-v1', 'sqlite-physical-v2'):
+        raise ValueError('unsupported physical restore format')
+    database = manifest.get('database')
+    if not isinstance(database, str) or not re.fullmatch(
+            r'shared_index_observations_\d{4}_\d{2}_\d{2}\.sqlite3', database):
+        raise ValueError('unsafe physical restore database name')
+    records = manifest.get('records')
+    if type(records) is not int or records < 1:
+        raise ValueError('invalid physical restore record count')
+    files = manifest.get('files')
+    if not isinstance(files, dict) or database not in files or set(files) - {database, database + '-wal'}:
+        raise ValueError('invalid physical restore component set')
+    # Require enough disk for all uncompressed components plus a fixed margin.
+    # No live journal is touched and no partial restore survives failure.
+    required = sum(entry.get('bytes', 0) for entry in files.values()
+                   if isinstance(entry, dict) and type(entry.get('bytes')) is int)
+    if required <= 0 or required > 2**63 - 1:
+        raise ValueError('invalid restore size')
+    scratch_root = Path(scratch_dir) if scratch_dir is not None else Path(tempfile.gettempdir())
+    if shutil.disk_usage(scratch_root).free < required + 512 * 1024**2:
+        raise OSError('insufficient isolated restore disk reserve')
+    with tempfile.TemporaryDirectory(prefix='algo-restore-', dir=scratch_dir) as temp:
+        directory = Path(temp)
+        for name, entry in files.items():
+            guard_snapshot_anonymous_memory()
+            if not isinstance(entry, dict):
+                raise ValueError('invalid physical restore entry')
+            remote, length, digest_value = (entry.get('remote'), entry.get('bytes'), entry.get('sha256'))
+            if not isinstance(remote, str) or not remote.startswith(manifest_key.rsplit('/', 1)[0] + '/'):
+                raise ValueError('physical restore component outside manifest directory')
+            if not remote.endswith(('.gz', '.zst')) or type(length) is not int or length < 0:
+                raise ValueError('invalid physical restore component size')
+            if not isinstance(digest_value, str) or not re.fullmatch(r'[0-9a-f]{64}', digest_value):
+                raise ValueError('invalid physical restore checksum')
+            total, checksum = 0, hashlib.sha256()
+            with (directory / name).open('xb') as output:
+                with subprocess.Popen(cmd + ['cat', remote], stdout=subprocess.PIPE) as proc:
+                    try:
+                        with proc.stdout as pipe, compression_pipe(pipe, remote, decode=True) as data:
+                            while chunk := data.read(1024 * 1024):
+                                total += len(chunk)
+                                if total > length:
+                                    raise ValueError('oversized physical restore component')
+                                checksum.update(chunk)
+                                output.write(chunk)
+                        if proc.wait():
+                            raise ValueError('physical restore download failed')
+                    except BaseException:
+                        proc.kill()
+                        raise
+            if total != length or checksum.hexdigest() != digest_value:
+                raise ValueError('physical restore checksum mismatch')
+        db_path = directory / database
+        wal_path = directory / (database + '-wal')
+        result = verify_restored_physical_pair(db_path, wal_path, records)
+    return {'status': 'RESTORE_VERIFIED', 'database': database, 'records': result,
+            'manifest': manifest_key}
 
 
 def readback_manifest(key, payload):
@@ -278,6 +443,39 @@ def create_physical_table(db):
     db.execute('CREATE TABLE IF NOT EXISTS physical_copies(name,stamp,records,manifest,verified_at,PRIMARY KEY(name,stamp))')
 
 
+def qualify_physical_sqlite_components(p, expected):
+    """Reject structurally incomplete DB/WAL pairs before publishing receipts.
+
+    Read only fixed-size headers; never checkpoint or mutate live recorder files.
+    This is a structural gate, not a replacement for restore-time quick_check.
+    """
+    db_identity = expected.get('')
+    if db_identity is None or db_identity[2] < 100:
+        raise ValueError('invalid physical SQLite database size')
+    with p.open('rb') as source:
+        header = source.read(100)
+    if header[:16] != b'SQLite format 3\x00':
+        raise ValueError('invalid physical SQLite database header')
+    page_size = int.from_bytes(header[16:18], 'big') or 65536
+    if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
+        raise ValueError('invalid physical SQLite page size')
+    if db_identity[2] % page_size:
+        raise ValueError('incomplete physical SQLite database page')
+    wal_identity = expected.get('-wal')
+    if wal_identity is not None and wal_identity[2]:
+        if wal_identity[2] < 32:
+            raise ValueError('incomplete SQLite WAL header')
+        with Path(str(p) + '-wal').open('rb') as source:
+            wal_header = source.read(32)
+        if wal_header[:4] not in (bytes.fromhex('377f0682'), bytes.fromhex('377f0683')):
+            raise ValueError('invalid SQLite WAL magic')
+        wal_page_size = int.from_bytes(wal_header[8:12], 'big') or 65536
+        if wal_page_size != page_size:
+            raise ValueError('SQLite DB/WAL page size mismatch')
+        if (wal_identity[2] - 32) % (24 + page_size):
+            raise ValueError('incomplete SQLite WAL frame')
+
+
 def physical_snapshot(p,db):
     """Evening-only physical snapshot. No local full-size copy and no deletion.
     
@@ -288,7 +486,10 @@ def physical_snapshot(p,db):
     if db.execute('SELECT 1 FROM copies WHERE name=? AND stamp=?',(p.name,signature(p))).fetchone():
         print('PREVIOUSLY_VERIFIED',p.name,flush=True)
         return
+    guard_snapshot_anonymous_memory()
     expected = physical_identity(p)
+    qualify_physical_sqlite_components(p, expected)
+    ensure_identity(p, expected)
     stamp = json.dumps(expected,sort_keys=True)
     if db.execute('SELECT 1 FROM physical_copies WHERE name=? AND stamp=?',(p.name,stamp)).fetchone():
         print('PHYSICAL_PREVIOUSLY_VERIFIED',p.name,flush=True)
@@ -312,13 +513,37 @@ def physical_snapshot(p,db):
         if not rows:
             raise ValueError('empty index journal')
         src.rollback()
-    ensure_identity(p,expected)
+    # SQLite read-only WAL access may update WAL ctime without changing
+    # its content. Never accept inode, size, or mtime changes here.
+    verified_identity = physical_identity(p)
+    if set(verified_identity) != set(expected):
+        raise ValueError('physical source changed')
+    for suffix in expected:
+        before = expected[suffix]
+        after = verified_identity[suffix]
+        if before[:4] != after[:4]:
+            raise ValueError('physical source changed')
+        if suffix != '-wal' and before[4] != after[4]:
+            raise ValueError('physical source changed')
+    expected = verified_identity
+    stamp = json.dumps(expected, sort_keys=True)
+
+    # SQLite read-only validation may update WAL ctime.
+    # Recheck the final identity before creating another receipt.
+    if db.execute(
+        'SELECT 1 FROM physical_copies WHERE name=? AND stamp=?',
+        (p.name, stamp)
+    ).fetchone():
+        print('PHYSICAL_PREVIOUSLY_VERIFIED', p.name, flush=True)
+        return
+
     use_zstd = os.access(ZSTD,os.X_OK)
     suffix_ext = 'zst' if use_zstd else 'gz'
     remote = PHYSICAL_REMOTE.removesuffix('-v1')+'-v2' if use_zstd else PHYSICAL_REMOTE
     root=f'{remote}/{p.name}/{os.urandom(16).hex()}'
     files={}
     for suffix, identity in expected.items():
+        guard_snapshot_anonymous_memory()
         ensure_identity(p,expected)
         if suffix == '-wal' and identity[2] == 0:
             # A zero-length WAL conveys no recovery state.
@@ -333,6 +558,8 @@ def physical_snapshot(p,db):
     key=f'{root}/manifest.json'
     payload=json.dumps(manifest,sort_keys=True).encode()
     readback_manifest(key,payload)
+    ensure_identity(p,expected)
+    qualify_physical_sqlite_components(p, expected)
     ensure_identity(p,expected)
     with db:
         db.execute('INSERT INTO physical_copies VALUES(?,?,?,?,?)',
@@ -367,6 +594,26 @@ def run(bootstrap=False):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         batch(bootstrap)
 
+def physical_snapshot_with_retry(p, db, *, attempts=2, delay_seconds=2):
+    """Retry only transport failures, always using a fresh physical archive root.
+
+    Failed attempts cannot create evidence receipts. Never resume partial
+    compressed streams: a fresh upload plus SHA256 readback is safer.
+    """
+    if attempts < 1:
+        raise ValueError('attempts must be positive')
+    for attempt in range(1, attempts + 1):
+        try:
+            return physical_snapshot(p, db)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                BrokenPipeError, ConnectionError) as exc:
+            if attempt == attempts:
+                raise
+            print('PHYSICAL_TRANSFER_RETRY', p.name, 'attempt', attempt,
+                  'error', type(exc).__name__, flush=True)
+            time.sleep(delay_seconds)
+
+
 def batch(bootstrap):
     now = dt.datetime.now(IST)
     if not bootstrap and not 16 <= now.hour <= 21:
@@ -387,7 +634,7 @@ def batch(bootstrap):
                 if bootstrap:
                     snapshot(p,db,limited=True,online=p.name==today)
                 else:
-                    physical_snapshot(p,db)
+                    physical_snapshot_with_retry(p,db)
             except Exception as exc:
                 print('UNVERIFIED',p.name,str(exc),flush=True)
                 failed = True
@@ -475,6 +722,12 @@ if __name__=='__main__':
         upgrade_streaming()
     elif sys.argv[1:]==['first']:
         run(True)
+    elif len(sys.argv) == 3 and sys.argv[1] == 'verify-restore':
+        # Explicit opt-in only. No scheduler, live shard, or backup receipt mutation.
+        manifest_key = sys.argv[2]
+        if not manifest_key.startswith(PHYSICAL_REMOTE.rsplit('-v1', 1)[0]):
+            raise SystemExit('Restore manifest must be inside the configured physical archive')
+        print(json.dumps(qualify_remote_physical_restore(manifest_key), sort_keys=True), flush=True)
     elif sys.argv[1:]==['run']:
         run()
     else:

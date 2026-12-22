@@ -420,10 +420,30 @@ class IVOneSecondSampler:
             session.close()
 
     def configure_durable_history(self, pipeline):
-        """Opt-in durable persistence; never enabled implicitly."""
+        """Opt-in durable persistence; never switch an active sampler."""
         if pipeline is None:
             raise ValueError("IV_DURABLE_PIPELINE_REQUIRED")
-        self._durable_history_pipeline = pipeline
+        # Guard the setter itself: callers other than IVSpoolAttachment must
+        # not switch persistence while a sampling cycle is running.
+        with self._sample_lock:
+            thread = getattr(self, "_thread", None)
+            if thread is not None and thread.is_alive():
+                raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
+            if getattr(self, "_durable_history_pipeline", None) is not None:
+                if self._durable_history_pipeline is pipeline:
+                    return
+                raise RuntimeError("IV_DURABLE_HISTORY_ALREADY_CONFIGURED")
+            self._durable_history_pipeline = pipeline
+
+    def detach_durable_history(self, pipeline):
+        """Only detach the owned pipeline while the sampler is quiescent."""
+        with self._sample_lock:
+            thread = getattr(self, "_thread", None)
+            if thread is not None and thread.is_alive():
+                raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
+            if getattr(self, "_durable_history_pipeline", None) is not pipeline:
+                raise RuntimeError("IV_DURABLE_HISTORY_OWNER_MISMATCH")
+            self._durable_history_pipeline = None
 
     def _stage_durable_history(self, samples, acknowledge_source):
         """Stage observations before acknowledging their source."""

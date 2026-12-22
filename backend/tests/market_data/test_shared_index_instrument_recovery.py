@@ -127,6 +127,10 @@ def test_duplicate_gap_requests_for_same_instrument_are_coalesced():
         assert entered.wait(1.0)
         assert supervisor.request(key, session_id="s", previous_sequence=3, current_sequence=5)
         assert supervisor.snapshot()["metrics"]["coalesced_requests"] == 1
+        # Release the blocked snapshot while the worker is still running.
+        # stop() intentionally cancels late resubscribe after shutdown starts.
+        release.set()
+        assert _wait(lambda: calls == [key])
     finally:
         release.set()
         assert supervisor.stop(timeout=2.0, drain=True)
@@ -194,3 +198,55 @@ def test_recovery_ignores_queued_observations_and_unconfirmed_snapshot():
     finally:
         release.set()
         assert supervisor.stop()
+
+
+
+def test_shutdown_during_snapshot_prevents_late_resubscribe():
+    entered, release = Event(), Event()
+    resubscribed = []
+
+    def blocked_snapshot(_descriptor):
+        entered.set()
+        assert release.wait(2.0)
+        return {"status": "SNAPSHOT_RECEIVED"}
+
+    key, supervisor = _supervisor(
+        blocked_snapshot,
+        lambda instrument: resubscribed.append(instrument) or {
+            "subscription_request_sent": True,
+        },
+    )
+    supervisor.start()
+    assert supervisor.request(key, session_id="s", previous_sequence=1, current_sequence=3)
+    assert entered.wait(1.0)
+    try:
+        # A timed-out stop must not allow a late subscription after release.
+        assert supervisor.stop(timeout=0.01, drain=False) is False
+    finally:
+        release.set()
+    assert supervisor.stop(timeout=2.0, drain=False) is True
+    assert resubscribed == []
+
+
+def test_shutdown_during_snapshot_rate_limit_prevents_provider_call():
+    entered, release = Event(), Event()
+    calls = []
+    key, supervisor = _supervisor(
+        lambda _descriptor: calls.append("snapshot") or {"status": "SNAPSHOT_RECEIVED"},
+        lambda _key: calls.append("resubscribe") or {"subscription_request_sent": True},
+    )
+
+    def wait_for_slot():
+        entered.set()
+        assert release.wait(2.0)
+
+    supervisor._wait_for_snapshot_slot = wait_for_slot
+    supervisor.start()
+    assert supervisor.request(key, session_id="s", previous_sequence=1, current_sequence=3)
+    assert entered.wait(1.0)
+    try:
+        assert supervisor.stop(timeout=0.01, drain=False) is False
+    finally:
+        release.set()
+    assert supervisor.stop(timeout=2.0, drain=False) is True
+    assert calls == []

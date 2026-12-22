@@ -1,3 +1,5 @@
+from threading import RLock
+
 from app.scanner.iv_skew_flip.sampler import IVOneSecondSampler
 
 
@@ -24,6 +26,9 @@ def test_sampler_durable_hook_requires_pipeline():
 
 def test_sampler_durable_hook_stages_before_ack():
     sampler = object.__new__(IVOneSecondSampler)
+    # __new__ bypasses the sampler constructor; initialize the real guard.
+    sampler._sample_lock = RLock()
+    sampler._thread = None
     pipeline = FakePipeline()
     sampler.configure_durable_history(pipeline)
 

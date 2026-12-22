@@ -507,7 +507,9 @@ async def lifespan(app: FastAPI):
         # the durable journal before closing its SQLite shard handles.
         if shared_index_observation_journal is not None:
             try:
-                shared_index_observation_journal.close()
+                # Allow the durable spool and SQLite writer to drain within
+                # systemd's 120-second stop budget.
+                shared_index_observation_journal.close(timeout=90.0)
             except Exception:
                 app_logger.exception("Shared index observation journal shutdown failed")
             shared_index_observation_journal = None
@@ -1027,6 +1029,40 @@ def _get_iv_scanner_enabled() -> bool:
             return True
 
 
+def _configured_durable_iv_attachment_factory():
+    """Explicitly opt in to isolated, schema-verified native IV spool writes.
+
+    Disabled by default. The operator must provision the isolated spool
+    directory and migrate the destination schema before setting the flag.
+    Never auto-migrate or create an alternate destination during startup.
+    """
+    if environ.get("IV_DURABLE_SPOOL_ENABLED", "").strip() != "1":
+        return None
+    from app.scanner.iv_skew_flip.spool_attachment import prepare_attachment
+
+    database = engine.url.database
+    if engine.url.get_backend_name() != "sqlite" or not database:
+        raise RuntimeError("IV_SPOOL_REQUIRES_SQLITE_DESTINATION")
+    database_path = Path(database).resolve(strict=True)
+    spool_directory = Path(
+        environ.get("IV_DURABLE_SPOOL_DIR", "/var/lib/algo-native-iv-spool")
+    ).resolve(strict=True)
+    if not spool_directory.is_dir():
+        raise RuntimeError("IV_SPOOL_DIRECTORY_MISSING")
+
+    def factory(symbol, sampler):
+        if symbol not in {"NIFTY", "BANKNIFTY"}:
+            raise RuntimeError("IV_SPOOL_UNSUPPORTED_SYMBOL")
+        return prepare_attachment(
+            sampler=sampler,
+            session_factory=SessionLocal,
+            database=database_path,
+            spool_path=spool_directory / f"{symbol.lower()}-native-iv.sqlite3",
+        )
+
+    return factory
+
+
 def _start_iv_skew_flip_runtime():
     global iv_skew_flip_runtime
     runner_health = shared_index_market_data_runner.health_snapshot()
@@ -1078,6 +1114,7 @@ def _start_iv_skew_flip_runtime():
             ),
             model_iv_lane=configured_model_iv_lane(settings),
             observation_journal=shared_index_observation_journal,
+            durable_iv_attachment_factory=_configured_durable_iv_attachment_factory(),
         )
         runtime.set_page_update_callback(
             lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {
