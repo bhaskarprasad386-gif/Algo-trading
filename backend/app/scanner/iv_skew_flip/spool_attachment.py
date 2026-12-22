@@ -47,6 +47,10 @@ class IVSpoolAttachment:
             raise RuntimeError("IV_SPOOL_SAMPLER_STILL_RUNNING")
         stopped = self.pipeline.stop(timeout)
         if stopped:
+            # Do not leave a stopped worker configured as the sampler's
+            # persistence destination; a later sampler restart would enqueue
+            # data with no drain owner.
+            self.sampler.detach_durable_history(self.pipeline)
             self.started = False
         return stopped
 
@@ -100,7 +104,9 @@ def prepare_attachment(
     spool_file = Path(spool_path).resolve()
     if spool_file == destination:
         raise ValueError("IV_SPOOL_MUST_USE_SEPARATE_DATABASE")
-    if not callable(getattr(sampler, "configure_durable_history", None)):
+    if not callable(getattr(sampler, "configure_durable_history", None)) or not callable(
+        getattr(sampler, "detach_durable_history", None)
+    ):
         raise TypeError("IV_SAMPLER_ATTACHMENT_UNSUPPORTED")
     # Never let SQLite create a spool in an unintended/missing directory.
     # Deployment must provision and permission the isolated location first.
