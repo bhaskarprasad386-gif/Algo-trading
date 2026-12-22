@@ -1690,3 +1690,81 @@ def test_signal_change_notification_ignores_resample_clock_and_detects_native_up
     sampler._latest={"ce":replace(row,iv_timestamp_ns=99)}
     sampler._notify_signal_change()
     assert calls==[sampler,sampler]
+
+
+def test_history_prune_batches_are_paced_and_scoped(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+    from app.models.iv_spot_observation import IVSpotObservation
+
+    engine = create_engine("sqlite:///" + str(tmp_path / "history.sqlite"))
+    Base.metadata.create_all(bind=engine, tables=[
+        IVOptionObservation.__table__, IVSpotObservation.__table__])
+    Session = sessionmaker(bind=engine)
+    now_ns = 1_800_000_000_000_000_000
+    cutoff = now_ns - 600_000_000_000
+    try:
+        with Session.begin() as db:
+            for index, (symbol, stamp) in enumerate([
+                ("NIFTY", cutoff-3), ("NIFTY", cutoff-2), ("NIFTY", cutoff-1),
+                ("NIFTY", cutoff), ("BANKNIFTY", cutoff-3),
+            ]):
+                db.add(IVOptionObservation(token=f"ce-{index}", underlying=symbol,
+                    expiry="2026-11-12", strike=22000, option_type="CE",
+                    source_timestamp_ns=stamp, spot_timestamp_ns=stamp, sampled_at_ns=stamp,
+                    iv_source="DISABLED"))
+                db.add(IVSpotObservation(underlying=symbol, source_timestamp_ns=stamp,
+                    price=22000, received_at_ns=stamp))
+        sampler = IVOneSecondSampler(quote_source=QuoteSource(), spot_provider=lambda: None,
+                                     history_session_factory=Session)
+        monkeypatch.setattr(sampler, "HISTORY_PRUNE_BATCH_SIZE", 2)
+        sampler._prune_durable_history(now_ns)
+        assert sampler._history_pruned_option_rows == 2
+        assert sampler._history_pruned_spot_rows == 2
+        assert sampler._history_prune_backlog
+        sampler._prune_durable_history(now_ns + 1_000_000_000)
+        assert sampler._history_pruned_option_rows == 2
+        # Refill at the moving cutoff: a recent row stays outside retention.
+        with Session.begin() as db:
+            db.add(IVSpotObservation(underlying="NIFTY", source_timestamp_ns=now_ns,
+                                     price=22000, received_at_ns=now_ns))
+        sampler._prune_durable_history(now_ns + 5_000_000_000)
+        assert sampler._history_pruned_option_rows == 4
+        assert sampler._history_pruned_spot_rows == 4
+        sampler._prune_durable_history(now_ns + 10_000_000_000)
+        assert not sampler._history_prune_backlog
+        with Session() as db:
+            assert [row.underlying for row in db.query(IVOptionObservation).all()] == ["BANKNIFTY"]
+            assert {(row.underlying, row.source_timestamp_ns) for row in db.query(IVSpotObservation)} == {
+                ("NIFTY", now_ns), ("BANKNIFTY", cutoff-3)}
+    finally:
+        engine.dispose()
+
+
+def test_non_projection_history_retry_backlog_is_bounded(monkeypatch):
+    now_ns = 1_800_000_000_000_000_000
+    source = QuoteSource()
+    sampler = _sampler(source, lambda: now_ns)
+    sampler.history_session_factory = lambda: None
+    sampler._history_loaded = True
+    monkeypatch.setattr(sampler, "HISTORY_WRITE_BATCH_SIZE", 2)
+    source.quotes = (OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        100.0, 99.5, 100.5, 12000, 100, "current-ce"),)
+    for index in range(5):
+        stamp = now_ns - 10 + index
+        sample = OptionMetricSample(token="old-ce", underlying="NIFTY",
+            expiry="2026-11-12", strike=21950, option_type="CE",
+            sampled_at_ns=now_ns, source_timestamp_ns=stamp, spot_timestamp_ns=now_ns,
+            spot_price=21950, oi=1, mark=100, ltp=100, iv=None, iv_input=None)
+        sampler._pending_history[(sample.token, stamp)] = sample
+    writes = []
+    monkeypatch.setattr(sampler, "_persist_history", lambda rows: writes.append(tuple(rows)))
+    monkeypatch.setattr(sampler, "_prune_durable_history", lambda now: None)
+    result = sampler.sample_once(now_ns=now_ns, now=datetime(2026, 11, 6, 10, tzinfo=ZoneInfo('Asia/Kolkata')),
+                                 spot=SpotSnapshot(21950, now_ns))
+    assert len(writes[0]) == 2
+    assert result["history_persistence_pending_count"] >= 3
+    assert result["history_persistence_dropped_count"] == 0
+    assert "write" in result["sample_timing"]["history_stage_max_ms"]
