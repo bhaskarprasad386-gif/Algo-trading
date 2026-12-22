@@ -183,6 +183,10 @@ class SharedIndexSpoolRecorder:
             "checkpoint_writes": 0, "checkpoint_append_pressure_deferrals": 0, "recorder_errors": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
             "spool_compaction_pressure_deferrals": 0,
+            "legacy_compaction_count": 0, "legacy_compaction_deferred_count": 0,
+            "legacy_compaction_error_count": 0,
+            "legacy_compaction_total_ns": 0, "legacy_compaction_max_ns": 0,
+            "legacy_compaction_cpu_total_ns": 0, "legacy_compaction_cpu_max_ns": 0,
             "spool_segment_reclaims": 0, "spool_maintenance_total_ns": 0, "spool_maintenance_max_ns": 0,
             "record_serialize_count": 0, "record_serialize_total_ns": 0, "record_serialize_max_ns": 0,
             "append_ack_count": 0, "append_ack_total_ns": 0, "append_ack_max_ns": 0,
@@ -1134,19 +1138,7 @@ class SharedIndexSpoolRecorder:
                     self._flush_checkpoint_if_due()
                     self._retire_committed_segments()
                 elif self._legacy_compaction_due(next_offset):
-                    # Confirm checkpoint zero BEFORE changing the physical
-                    # file. No optimistic cursor can cross this boundary.
-                    self._persist_checkpoint(0)
-                    with self._lock:
-                        self._cursor = 0
-                    reclaimed = self.spool.compact_prefix(next_offset)
-                    if not reclaimed:
-                        # Copy deferred: original file remains unchanged.
-                        with self._lock:
-                            self._cursor = next_offset
-                            self._checkpoint_dirty_frames = len(frames)
-                            self._checkpoint_dirty_since = monotonic()
-                        self._flush_checkpoint_if_due(force=True)
+                    reclaimed = self._compact_legacy_prefix(next_offset, len(frames))
                 else:
                     self._flush_checkpoint_if_due()
                 with self._lock:
@@ -1169,6 +1161,39 @@ class SharedIndexSpoolRecorder:
                     self._failed_error = f"{type(exc).__name__}: {exc}"[:300]
                     self._metrics["recorder_errors"] += 1
                 return
+
+    def _compact_legacy_prefix(self, next_offset: int, frame_count: int) -> int:
+        """Measure the full checkpoint/compaction protocol, even on failure."""
+        started, cpu_started = monotonic_ns(), thread_time_ns()
+        reclaimed = 0
+        completed = False
+        try:
+            # Confirm checkpoint zero BEFORE changing the physical file.
+            self._persist_checkpoint(0)
+            with self._lock:
+                self._cursor = 0
+            reclaimed = self.spool.compact_prefix(next_offset)
+            if not reclaimed:
+                # Deferred copy: restore the checkpoint for the original file.
+                with self._lock:
+                    self._cursor = next_offset
+                    self._checkpoint_dirty_frames = frame_count
+                    self._checkpoint_dirty_since = monotonic()
+                self._flush_checkpoint_if_due(force=True)
+            completed = True
+            return reclaimed
+        finally:
+            elapsed = max(0, monotonic_ns() - started)
+            cpu_elapsed = max(0, thread_time_ns() - cpu_started)
+            with self._lock:
+                metrics = self._metrics
+                metrics["legacy_compaction_count"] += 1
+                metrics["legacy_compaction_deferred_count"] += int(completed and not reclaimed)
+                metrics["legacy_compaction_error_count"] += int(not completed)
+                metrics["legacy_compaction_total_ns"] += elapsed
+                metrics["legacy_compaction_max_ns"] = max(metrics["legacy_compaction_max_ns"], elapsed)
+                metrics["legacy_compaction_cpu_total_ns"] += cpu_elapsed
+                metrics["legacy_compaction_cpu_max_ns"] = max(metrics["legacy_compaction_cpu_max_ns"], cpu_elapsed)
 
     def _retire_committed_segments(self) -> None:
         # Never retire a segment based only on the in-memory SQLite cursor.
