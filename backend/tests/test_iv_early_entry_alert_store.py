@@ -1418,3 +1418,48 @@ def test_reversal_uses_exchange_source_order_not_previous_evaluation_clock():
     assert store.record(setup(2,"BEARISH",24989,stamp-6*10**9))["reason"]=="REVERSAL_EVIDENCE_UNAVAILABLE"
     # New source tick is still older than prior local alert processing time.
     assert store.record(setup(3,"BEARISH",24989,stamp-2*10**9))["accepted"]
+
+
+def test_idle_outbox_poll_does_not_require_sqlite_writer_lock(tmp_path):
+    from sqlalchemy import event
+
+    engine = create_engine("sqlite:///" + str(tmp_path / "outbox.sqlite"),
+                           connect_args={"timeout": 0.05})
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        Base.metadata.create_all(engine, tables=[
+            IVEarlyEntryAlertEvent.__table__, IVEarlyEntryCooldown.__table__,
+            IVEarlyEntryNotificationOutbox.__table__,
+        ])
+        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+        worker = TelegramOutboxWorker(session_factory)
+        statements = []
+
+        def record_sql(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement.lstrip().split()[0].upper())
+
+        with engine.connect() as blocker:
+            blocker.exec_driver_sql("BEGIN IMMEDIATE")
+            event.listen(engine, "before_cursor_execute", record_sql)
+            try:
+                result = worker.process_one(now_ns=candidate().observed_at_ns,
+                    sender=lambda payload: (_ for _ in ()).throw(AssertionError("unexpected send")),
+                    configured=True)
+                assert result == {"processed": False, "reason": "NO_DUE_NOTIFICATION"}
+                assert statements == ["SELECT"]
+            finally:
+                event.remove(engine, "before_cursor_execute", record_sql)
+                blocker.rollback()
+        store = AlertCooldownStore(session_factory)
+        assert store.record(candidate())["accepted"]
+        sent = []
+        result = worker.process_one(now_ns=candidate().observed_at_ns,
+                                    sender=sent.append, configured=True)
+        assert result["status"] == "SENT"
+        assert len(sent) == 1
+        assert not worker.process_one(now_ns=candidate().observed_at_ns,
+                                      sender=sent.append, configured=True)["processed"]
+        assert len(sent) == 1
+    finally:
+        engine.dispose()
