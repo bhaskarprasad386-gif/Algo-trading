@@ -79,6 +79,10 @@ def prepare_attachment(
         raise ValueError("IV_SPOOL_MUST_USE_SEPARATE_DATABASE")
     if not callable(getattr(sampler, "configure_durable_history", None)):
         raise TypeError("IV_SAMPLER_ATTACHMENT_UNSUPPORTED")
+    # Never let SQLite create a spool in an unintended/missing directory.
+    # Deployment must provision and permission the isolated location first.
+    if not spool_file.parent.is_dir():
+        raise RuntimeError('IV_SPOOL_DIRECTORY_MISSING')
     if spool_file.exists() and not spool_file.is_file():
         raise RuntimeError('IV_SPOOL_PATH_NOT_FILE')
     if spool_file.parent.resolve() == destination.parent.resolve():
