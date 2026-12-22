@@ -214,6 +214,29 @@ def compression_pipe(pipe, key, *, decode=False):
             raise
 
 
+def upload_rate_limit_bytes_per_second():
+    """Optional per-component source-read cap; disabled by default.
+
+    Set ALGO_SNAPSHOT_MAX_READ_MIB_S to a positive integer for live-safe
+    bandwidth sharing. Invalid values fail closed rather than silently
+    removing an operator-requested limit.
+    """
+    raw = os.environ.get('ALGO_SNAPSHOT_MAX_READ_MIB_S', '0')
+    if not re.fullmatch(r'[0-9]{1,4}', raw):
+        raise ValueError('invalid ALGO_SNAPSHOT_MAX_READ_MIB_S')
+    mib = int(raw)
+    return mib * 1024 * 1024
+
+
+def throttle_source_read(total, started, bytes_per_second):
+    """Bound average source-read throughput without retaining extra data."""
+    if bytes_per_second:
+        target_elapsed = total / bytes_per_second
+        remaining = target_elapsed - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
+
+
 def stream_component(path,key,expected):
     """Compress to the pipe, hash exact source bytes, and hash decompressed cloud bytes."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -226,6 +249,7 @@ def stream_component(path,key,expected):
         sha = hashlib.sha256()
         total = 0
         started = time.monotonic()
+        max_read_bytes_per_second = upload_rate_limit_bytes_per_second()
         last_progress = started
         print('PHYSICAL_UPLOAD_STARTED',path.name,'bytes',expected[2],flush=True)
         with subprocess.Popen(stream_command()+['rcat',key],stdin=subprocess.PIPE) as proc:
@@ -237,6 +261,7 @@ def stream_component(path,key,expected):
                             raise ValueError('component grew')
                         sha.update(chunk)
                         out.write(chunk)
+                        throttle_source_read(total, started, max_read_bytes_per_second)
                         now = time.monotonic()
                         if now - last_progress >= 30:
                             print('PHYSICAL_UPLOAD_PROGRESS',path.name,'bytes',total,
