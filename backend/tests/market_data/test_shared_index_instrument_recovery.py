@@ -127,6 +127,10 @@ def test_duplicate_gap_requests_for_same_instrument_are_coalesced():
         assert entered.wait(1.0)
         assert supervisor.request(key, session_id="s", previous_sequence=3, current_sequence=5)
         assert supervisor.snapshot()["metrics"]["coalesced_requests"] == 1
+        # Release the blocked snapshot while the worker is still running.
+        # stop() intentionally cancels late resubscribe after shutdown starts.
+        release.set()
+        assert _wait(lambda: calls == [key])
     finally:
         release.set()
         assert supervisor.stop(timeout=2.0, drain=True)
