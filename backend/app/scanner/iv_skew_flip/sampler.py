@@ -435,6 +435,16 @@ class IVOneSecondSampler:
                 raise RuntimeError("IV_DURABLE_HISTORY_ALREADY_CONFIGURED")
             self._durable_history_pipeline = pipeline
 
+    def detach_durable_history(self, pipeline):
+        """Only detach the owned pipeline while the sampler is quiescent."""
+        with self._sample_lock:
+            thread = getattr(self, "_thread", None)
+            if thread is not None and thread.is_alive():
+                raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
+            if getattr(self, "_durable_history_pipeline", None) is not pipeline:
+                raise RuntimeError("IV_DURABLE_HISTORY_OWNER_MISMATCH")
+            self._durable_history_pipeline = None
+
     def _stage_durable_history(self, samples, acknowledge_source):
         """Stage observations before acknowledging their source."""
         pipeline = getattr(self, "_durable_history_pipeline", None)
