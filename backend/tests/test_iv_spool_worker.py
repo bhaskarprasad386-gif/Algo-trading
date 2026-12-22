@@ -1,0 +1,53 @@
+"""Commit-before-ACK and restart recovery regression tests."""
+import pytest
+
+from app.scanner.iv_skew_flip.durable_spool import DurableIVSpool
+from app.scanner.iv_skew_flip.spool_worker import IVSpoolDrain
+
+
+def test_failed_destination_commit_never_acks(tmp_path):
+    spool = DurableIVSpool(tmp_path / "spool.sqlite")
+    spool.append("CE:100", {"iv": 12.0})
+    def failing(_batch):
+        raise RuntimeError("database locked")
+    drain = IVSpoolDrain(spool, failing)
+    with pytest.raises(RuntimeError, match="database locked"):
+        drain.drain_once()
+    assert DurableIVSpool(tmp_path / "spool.sqlite").pending_count() == 1
+
+
+def test_recovery_replays_in_fifo_and_acks(tmp_path):
+    path = tmp_path / "spool.sqlite"
+    spool = DurableIVSpool(path)
+    spool.append("CE:100", {"iv": 12.0})
+    spool.append("PE:101", {"iv": 13.0})
+    persisted = {}
+    def commit(batch):
+        for row in batch:
+            persisted.setdefault(row["identity"], row["payload"])
+    worker = IVSpoolDrain(DurableIVSpool(path), commit, batch_size=1)
+    assert worker.drain_once().acknowledged == 1
+    assert worker.drain_once().acknowledged == 1
+    assert worker.drain_once().attempted == 0
+    assert list(persisted) == ["CE:100", "PE:101"]
+    assert DurableIVSpool(path).pending_count() == 0
+
+
+def test_commit_success_ack_failure_remains_replay_safe(tmp_path, monkeypatch):
+    spool = DurableIVSpool(tmp_path / "spool.sqlite")
+    spool.append("CE:100", {"iv": 12.0})
+    destination = {}
+    def commit(batch):
+        for row in batch:
+            destination.setdefault(row["identity"], row["payload"])
+    drain = IVSpoolDrain(spool, commit)
+    original_ack = spool.acknowledge
+    def fail_ack(_ids):
+        raise RuntimeError("ack unavailable")
+    monkeypatch.setattr(spool, "acknowledge", fail_ack)
+    with pytest.raises(RuntimeError, match="ack unavailable"):
+        drain.drain_once()
+    assert spool.pending_count() == 1
+    monkeypatch.setattr(spool, "acknowledge", original_ack)
+    assert drain.drain_once().acknowledged == 1
+    assert len(destination) == 1
