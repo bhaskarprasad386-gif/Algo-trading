@@ -40,6 +40,10 @@ class IVSpoolAttachment:
         self.started = True
 
     def stop(self, timeout: float = 5.0) -> bool:
+        # Shutdown may be requested twice (rollover followed by runtime stop).
+        # A detached attachment must not detach the same pipeline again.
+        if not self.started:
+            return True
         # The sampler must stop producing before the spool drain stops.
         # Otherwise queued samples can grow with no active destination worker.
         thread = getattr(self.sampler, "_thread", None)
