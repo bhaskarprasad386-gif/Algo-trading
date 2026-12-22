@@ -331,6 +331,8 @@ def qualify_remote_physical_restore(manifest_key, *, scratch_dir=None):
     Uses temporary disk rather than holding the restored database in RAM.
     Only a successfully restored DB/WAL pair qualifies as recoverable.
     """
+    # Reserve enough free scratch disk before downloading any large DB. The
+    # readback itself is streamed and never buffered in Python memory.
     cmd = stream_command()
     with subprocess.Popen(cmd + ['cat', manifest_key], stdout=subprocess.PIPE) as proc:
         try:
@@ -353,6 +355,15 @@ def qualify_remote_physical_restore(manifest_key, *, scratch_dir=None):
     files = manifest.get('files')
     if not isinstance(files, dict) or database not in files or set(files) - {database, database + '-wal'}:
         raise ValueError('invalid physical restore component set')
+    # Require enough disk for all uncompressed components plus a fixed margin.
+    # No live journal is touched and no partial restore survives failure.
+    required = sum(entry.get('bytes', 0) for entry in files.values()
+                   if isinstance(entry, dict) and type(entry.get('bytes')) is int)
+    if required <= 0 or required > 2**63 - 1:
+        raise ValueError('invalid restore size')
+    scratch_root = Path(scratch_dir) if scratch_dir is not None else Path(tempfile.gettempdir())
+    if shutil.disk_usage(scratch_root).free < required + 512 * 1024**2:
+        raise OSError('insufficient isolated restore disk reserve')
     with tempfile.TemporaryDirectory(prefix='algo-restore-', dir=scratch_dir) as temp:
         directory = Path(temp)
         for name, entry in files.items():
