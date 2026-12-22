@@ -289,7 +289,7 @@ def stream_component(path,key,expected):
                                   'of',expected[2],'elapsed_seconds',round(now-started,1),flush=True)
                             last_progress = now
                 if proc.wait():
-                    raise RuntimeError('upload failed')
+                    raise ConnectionError('physical upload transport failed')
             except BaseException:
                 proc.kill()
                 raise
@@ -315,7 +315,9 @@ def stream_component(path,key,expected):
                         print('PHYSICAL_READBACK_PROGRESS',path.name,'bytes',size,
                               'of',total,'elapsed_seconds',round(now-readback_started,1),flush=True)
                         last_readback_progress = now
-            if proc.wait() or (size,check.hexdigest()) != (total,sha.hexdigest()):
+            if proc.wait():
+                raise ConnectionError('physical readback transport failed')
+            if (size,check.hexdigest()) != (total,sha.hexdigest()):
                 raise ValueError('physical readback mismatch')
         except BaseException:
             proc.kill()
