@@ -930,3 +930,40 @@ def test_page_push_persist_exception_fences_delta_and_retries_marker():
     finally:
         marker_ok.set()
         publisher.close(timeout_seconds=3)
+
+
+def test_page_journal_retries_only_fast_preallocation_sqlite_busy(monkeypatch, tmp_path):
+    import sqlite3
+    from sqlalchemy import create_engine, event, select
+    from sqlalchemy.exc import OperationalError
+
+    engine = create_engine("sqlite:///" + str(tmp_path / "page.sqlite"))
+    push.metadata.create_all(engine)
+    monkeypatch.setattr(push, "engine", engine)
+    monkeypatch.setattr(push, "monotonic", lambda: 1.0)
+    delays = []
+    monkeypatch.setattr(push, "sleep", delays.append)
+    with engine.begin() as conn:
+        conn.execute(push.sequences.insert().values(page="early-impulse", sequence=0))
+    failures = ["UPDATE"]
+
+    def lock_once(conn, cursor, statement, parameters, context, executemany):
+        if failures and statement.lstrip().upper().startswith(failures[0]):
+            failures.pop(0)
+            orig = sqlite3.OperationalError("database is locked")
+            orig.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise OperationalError(statement, parameters, orig)
+
+    event.listen(engine, "before_cursor_execute", lock_once)
+    try:
+        assert push._persist_page_update("early-impulse", "PATCH", {"rows": []})
+        assert delays == [0.025]
+        failures.append("INSERT")
+        assert not push._persist_page_update("early-impulse", "PATCH", {"rows": [1]})
+        assert delays == [0.025]  # no retry after sequence allocation
+        with engine.connect() as conn:
+            assert conn.execute(select(push.sequences.c.sequence)).scalar_one() == 1
+            assert conn.execute(select(push.events.c.page_sequence)).scalars().all() == [1]
+    finally:
+        event.remove(engine, "before_cursor_execute", lock_once)
+        engine.dispose()
