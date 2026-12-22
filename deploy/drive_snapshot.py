@@ -677,6 +677,12 @@ if __name__=='__main__':
         upgrade_streaming()
     elif sys.argv[1:]==['first']:
         run(True)
+    elif len(sys.argv) == 3 and sys.argv[1] == 'verify-restore':
+        # Explicit opt-in only. No scheduler, live shard, or backup receipt mutation.
+        manifest_key = sys.argv[2]
+        if not manifest_key.startswith(PHYSICAL_REMOTE.rsplit('-v1', 1)[0]):
+            raise SystemExit('Restore manifest must be inside the configured physical archive')
+        print(json.dumps(qualify_remote_physical_restore(manifest_key), sort_keys=True), flush=True)
     elif sys.argv[1:]==['run']:
         run()
     else:
