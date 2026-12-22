@@ -64,3 +64,25 @@ def test_start_is_idempotent():
     pipeline.start.assert_called_once()
     sampler.configure_durable_history.assert_called_once()
     assert attachment.stop()
+
+
+def test_cannot_stop_spool_while_sampler_is_running():
+    sampler = Mock()
+    sampler._thread.is_alive.return_value = True
+    pipeline = Mock()
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    attachment.started = True
+    with pytest.raises(RuntimeError, match="IV_SPOOL_SAMPLER_STILL_RUNNING"):
+        attachment.stop()
+    pipeline.stop.assert_not_called()
+
+
+def test_stopped_sampler_allows_spool_shutdown():
+    sampler = Mock()
+    sampler._thread.is_alive.return_value = False
+    pipeline = Mock()
+    pipeline.stop.return_value = True
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    attachment.started = True
+    assert attachment.stop()
+    assert not attachment.started
