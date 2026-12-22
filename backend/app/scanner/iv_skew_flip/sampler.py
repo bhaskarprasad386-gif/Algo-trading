@@ -419,6 +419,22 @@ class IVOneSecondSampler:
         finally:
             session.close()
 
+    def configure_durable_history(self, pipeline):
+        """Opt-in durable persistence; never enabled implicitly."""
+        if pipeline is None:
+            raise ValueError("IV_DURABLE_PIPELINE_REQUIRED")
+        self._durable_history_pipeline = pipeline
+
+    def _stage_durable_history(self, samples, acknowledge_source):
+        """Stage observations before acknowledging their source."""
+        pipeline = getattr(self, "_durable_history_pipeline", None)
+        if pipeline is None:
+            raise RuntimeError("IV_DURABLE_PIPELINE_NOT_CONFIGURED")
+        return pipeline.stage(
+            samples,
+            acknowledge_source=acknowledge_source,
+        )
+
     def _persist_history(self, samples: list[OptionMetricSample]) -> int:
         if self.history_session_factory is None or not samples:
             return 0
@@ -718,13 +734,15 @@ class IVOneSecondSampler:
                 # Delayed observations are not discarded merely because their
                 # source timestamp is older than the in-memory rolling window.
                 # Bound outage memory by count, not by an arbitrary age gate.
+                # Preserve all uncommitted historical observations.
+                # Never silently discard records under backlog pressure.
+                # Production enablement requires bounded durable-spool
+                # integration to avoid unbounded memory growth.
                 max_pending = 50000
                 if len(self._pending_history) > max_pending:
-                    overflow = len(self._pending_history) - max_pending
-                    removable = [key for key in self._pending_history if key not in projection_keys][:overflow]
-                    for key in removable:
-                        self._pending_history.pop(key, None)
-                    self._history_persistence_dropped_count += len(removable)
+                    self._history_persistence_error = (
+                        "IV_HISTORY_BACKLOG_ABOVE_MEMORY_TARGET"
+                    )
                 if callable(projection_reader):
                     # One sampler cycle must not retry a 50k-row outage backlog
                     # in a single transaction. Reserve space for the entire
@@ -748,7 +766,17 @@ class IVOneSecondSampler:
         # sample lock above preserves one-cycle-at-a-time cursor ordering.
         write_started = monotonic()
         try:
-            self._persist_history(list(persistence_batch))
+            (
+                    (
+                        lambda result: result.staged + result.already_staged
+                    )(self._stage_durable_history(
+                        list(persistence_batch),
+                        acknowledge_source=lambda: None,
+                    ))
+                    if getattr(self, "_durable_history_pipeline", None)
+                    is not None
+                    else self._persist_history(list(persistence_batch))
+                )
             persistence_error = None
             active_contracts = getattr(getattr(self.quote_source, "_universe", None), "contracts", None)
             active_identities = None if active_contracts is None else {

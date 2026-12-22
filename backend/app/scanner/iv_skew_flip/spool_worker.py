@@ -79,28 +79,56 @@ class IVSpoolWorker:
         self.stop_event = Event()
         self.thread: Thread | None = None
         self.last_error: str | None = None
+        self.consecutive_failures = 0
+        self.retry_delay_seconds = 0.0
+        self.total_failures = 0
+        self.total_successful_batches = 0
+        self._lifecycle_lock = Lock()
 
     def start(self) -> None:
-        if self.thread is not None and self.thread.is_alive():
-            return
-        self.stop_event.clear()
-        self.thread = Thread(target=self._run, name="iv-spool-drain", daemon=True)
-        self.thread.start()
+        with self._lifecycle_lock:
+            if self.thread is not None and self.thread.is_alive():
+                if self.stop_event.is_set():
+                    raise RuntimeError("IV_SPOOL_WORKER_STOP_PENDING")
+                return
+            self.stop_event.clear()
+            self.thread = Thread(
+                target=self._run,
+                name="iv-spool-drain",
+                daemon=True,
+            )
+            self.thread.start()
 
     def _run(self) -> None:
         while not self.stop_event.is_set():
             try:
                 result = self.drain.drain_once()
                 self.last_error = None
+                self.consecutive_failures = 0
+                self.retry_delay_seconds = 0.0
                 if result.attempted:
+                    self.total_successful_batches += 1
                     continue
             except Exception as exc:
                 self.last_error = type(exc).__name__
+                self.consecutive_failures += 1
+                self.total_failures += 1
+                exponent = min(self.consecutive_failures - 1, 6)
+                self.retry_delay_seconds = min(
+                    self.idle_seconds * (2 ** exponent),
+                    5.0,
+                )
+                self.stop_event.wait(self.retry_delay_seconds)
+                continue
             self.stop_event.wait(self.idle_seconds)
 
     def stop(self, timeout: float = 5.0) -> bool:
-        self.stop_event.set()
-        if self.thread is not None:
-            self.thread.join(timeout)
-            return not self.thread.is_alive()
-        return True
+        if timeout < 0:
+            raise ValueError("timeout must be nonnegative")
+        with self._lifecycle_lock:
+            self.stop_event.set()
+            thread = self.thread
+        if thread is None:
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()

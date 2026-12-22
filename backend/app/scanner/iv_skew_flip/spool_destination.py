@@ -20,6 +20,9 @@ IV_FIELDS = frozenset({
     "sampled_at_ns", "observation_kind", "iv", "iv_source",
     "iv_timestamp_ns", "oi", "oi_timestamp_ns", "bid", "ask",
     "ltp", "mark", "volume",
+    "native_iv_capture_digest",
+    "iv_change_since_prev",
+    "iv_interval_seconds",
 })
 REQUIRED = frozenset({
     "token", "underlying", "expiry", "strike", "option_type",
