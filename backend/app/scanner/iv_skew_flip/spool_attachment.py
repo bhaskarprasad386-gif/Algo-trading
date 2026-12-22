@@ -1,0 +1,64 @@
+"""Opt-in IV spool attachment with explicit lifecycle ownership.
+
+No production runtime imports or activates this module automatically.
+Call only after native-IV schema preflight passes and an operator approves
+the rollout. The spool is isolated from the destination database.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from .durable_spool import DurableIVSpool
+from .native_iv_preflight import inspect_database
+from .spool_integration import DurableIVHistoryPipeline
+
+
+class IVSpoolAttachment:
+    def __init__(self, *, sampler: Any, pipeline: DurableIVHistoryPipeline):
+        self.sampler = sampler
+        self.pipeline = pipeline
+        self.started = False
+
+    def start(self) -> None:
+        if self.started:
+            return
+        self.pipeline.start()
+        try:
+            self.sampler.configure_durable_history(self.pipeline)
+        except BaseException:
+            if not self.pipeline.stop():
+                raise RuntimeError("IV_SPOOL_WORKER_STOP_TIMEOUT")
+            raise
+        self.started = True
+
+    def stop(self, timeout: float = 5.0) -> bool:
+        # Never clear the sampler's pipeline before all staged rows have
+        # been acknowledged or the sampler has been stopped by its owner.
+        stopped = self.pipeline.stop(timeout)
+        if stopped:
+            self.started = False
+        return stopped
+
+    def health(self) -> dict:
+        return {"attached": self.started, **self.pipeline.health()}
+
+
+def prepare_attachment(
+    *, sampler: Any, session_factory: Any, database: str | Path,
+    spool_path: str | Path, batch_size: int = 512, max_pending: int = 100_000,
+) -> IVSpoolAttachment:
+    schema = inspect_database(database)
+    if not schema["ready"]:
+        raise RuntimeError("IV_NATIVE_SCHEMA_NOT_READY")
+    destination = Path(database).resolve()
+    spool_file = Path(spool_path).resolve()
+    if spool_file == destination:
+        raise ValueError("IV_SPOOL_MUST_USE_SEPARATE_DATABASE")
+    if not callable(getattr(sampler, "configure_durable_history", None)):
+        raise TypeError("IV_SAMPLER_ATTACHMENT_UNSUPPORTED")
+    spool = DurableIVSpool(spool_file, max_pending=max_pending)
+    pipeline = DurableIVHistoryPipeline(
+        spool=spool, session_factory=session_factory, batch_size=batch_size
+    )
+    return IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
