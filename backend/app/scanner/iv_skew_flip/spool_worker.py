@@ -6,7 +6,7 @@ sampler behaviour or Telegram delivery. Start it only after a reviewed rollout.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any, Callable
 
 from .durable_spool import DurableIVSpool
@@ -31,20 +31,27 @@ class IVSpoolDrain:
         self.spool = spool
         self.commit_batch = commit_batch
         self.batch_size = batch_size
+        # Single owner per drain instance: prevent overlapping peek/commit/ACK.
+        self._drain_lock = Lock()
 
     def drain_once(self) -> DrainResult:
-        rows = self.spool.peek(self.batch_size)
-        if not rows:
-            return DrainResult(0, 0)
-        # The callback MUST be idempotent by source identity and MUST return
-        # only after the destination transaction has committed successfully.
-        # On any exception, leave the entire batch available for replay.
-        self.commit_batch([{"identity": identity, "payload": payload}
-                           for _, identity, payload in rows])
-        acknowledged = self.spool.acknowledge([row_id for row_id, _, _ in rows])
-        if acknowledged != len(rows):
-            raise RuntimeError("IV_SPOOL_ACK_MISMATCH")
-        return DrainResult(len(rows), acknowledged)
+        # A competing caller must not commit or acknowledge the same rows.
+        # Deployment must still enforce one drain owner per spool database.
+        if not self._drain_lock.acquire(blocking=False):
+            raise RuntimeError("IV_SPOOL_DRAIN_ALREADY_RUNNING")
+        try:
+            rows = self.spool.peek(self.batch_size)
+            if not rows:
+                return DrainResult(0, 0)
+            # Destination must commit idempotently before spool acknowledgement.
+            self.commit_batch([{"identity": identity, "payload": payload}
+                               for _, identity, payload in rows])
+            acknowledged = self.spool.acknowledge([row_id for row_id, _, _ in rows])
+            if acknowledged != len(rows):
+                raise RuntimeError("IV_SPOOL_ACK_MISMATCH")
+            return DrainResult(len(rows), acknowledged)
+        finally:
+            self._drain_lock.release()
 
 
 class IVSpoolWorker:
