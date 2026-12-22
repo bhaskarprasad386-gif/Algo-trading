@@ -7,6 +7,7 @@ regardless of age, while OI history advances only on a newer broker observation.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from itertools import islice
 from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
@@ -14,7 +15,7 @@ from threading import Event, RLock, Thread
 from time import monotonic, time_ns
 from typing import Any, Callable
 
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, select
 from zoneinfo import ZoneInfo
 
 from app.models.iv_option_observation import IVOptionObservation, exchange_observation_filter, is_exchange_observation
@@ -69,6 +70,10 @@ class OptionMetricSample:
 
 class IVOneSecondSampler:
     """Retain source-timestamped OI history; local IV calculation is disabled."""
+
+    HISTORY_WRITE_BATCH_SIZE = 2048
+    HISTORY_PRUNE_BATCH_SIZE = 4096
+    HISTORY_PRUNE_BACKLOG_INTERVAL_NS = 5_000_000_000
 
     def __init__(
         self,
@@ -130,6 +135,8 @@ class IVOneSecondSampler:
         self._history_pruned_option_rows = 0
         self._history_pruned_spot_rows = 0
         self._history_prune_error: str | None = None
+        self._history_prune_backlog = False
+        self._history_stage_max_ms = {"write": 0.0, "prune": 0.0}
         self._last_source_timestamp: dict[str, int] = {}
         self._last_sampled_at_ns: int | None = None
         self._last_sample_duration_ms = 0.0
@@ -358,22 +365,38 @@ class IVOneSecondSampler:
         if self.history_session_factory is None:
             return
         last = self._last_history_prune_ns
-        if last is not None and now_ns >= last and now_ns - last < self._history_prune_interval_ns:
+        interval = (self.HISTORY_PRUNE_BACKLOG_INTERVAL_NS if self._history_prune_backlog
+                    else self._history_prune_interval_ns)
+        if last is not None and now_ns >= last and now_ns - last < interval:
             return
         cutoff_ns = now_ns - self.history_limit * 1_000_000_000
         session = self.history_session_factory()
         try:
-            option_result = session.execute(delete(IVOptionObservation).where(
+            # Delete bounded primary-key pages rather than an entire outage
+            # backlog while holding the shared writer lock. The retention
+            # predicate is unchanged. Continue a full page on a paced cycle.
+            limit = self.HISTORY_PRUNE_BATCH_SIZE
+            option_ids = select(IVOptionObservation.id).where(
                 IVOptionObservation.underlying == self.config.symbol,
                 IVOptionObservation.source_timestamp_ns < cutoff_ns,
-            ))
-            spot_result = session.execute(delete(IVSpotObservation).where(
+            ).order_by(IVOptionObservation.source_timestamp_ns, IVOptionObservation.id).limit(limit)
+            spot_times = select(IVSpotObservation.source_timestamp_ns).where(
                 IVSpotObservation.underlying == self.config.symbol,
                 IVSpotObservation.source_timestamp_ns < cutoff_ns,
-            ))
+            ).order_by(IVSpotObservation.source_timestamp_ns).limit(limit)
+            option_result = session.execute(delete(IVOptionObservation).where(
+                IVOptionObservation.id.in_(option_ids),
+            ).execution_options(synchronize_session=False))
+            spot_result = session.execute(delete(IVSpotObservation).where(
+                IVSpotObservation.underlying == self.config.symbol,
+                IVSpotObservation.source_timestamp_ns.in_(spot_times),
+            ).execution_options(synchronize_session=False))
             session.commit()
-            self._history_pruned_option_rows += max(0, int(option_result.rowcount or 0))
-            self._history_pruned_spot_rows += max(0, int(spot_result.rowcount or 0))
+            options = max(0, int(option_result.rowcount or 0))
+            spots = max(0, int(spot_result.rowcount or 0))
+            self._history_pruned_option_rows += options
+            self._history_pruned_spot_rows += spots
+            self._history_prune_backlog = options >= limit or spots >= limit
             self._history_prune_error = None
             self._last_history_prune_ns = now_ns
         except Exception as exc:
@@ -697,19 +720,20 @@ class IVOneSecondSampler:
                     # partially committed projection. The normal runner caps
                     # matching records at 1,536, leaving at least 512 retry slots.
                     selected = {key: self._pending_history[key] for key in projection_samples}
-                    batch_limit = max(2048, len(selected))
+                    batch_limit = max(self.HISTORY_WRITE_BATCH_SIZE, len(selected))
                     for key, sample in self._pending_history.items():
                         if len(selected) >= batch_limit:
                             break
                         selected.setdefault(key, sample)
                     persistence_batch = tuple(selected.values())
                 else:
-                    persistence_batch = tuple(self._pending_history.values())
+                    persistence_batch = tuple(islice(self._pending_history.values(), self.HISTORY_WRITE_BATCH_SIZE))
             else:
                 persistence_batch = tuple(sample for _, sample in pending_history)
             self._last_history_persistence_batch_size = len(persistence_batch)
         # Keep the state lock out of the SQL transaction. The dedicated
         # sample lock above preserves one-cycle-at-a-time cursor ordering.
+        write_started = monotonic()
         try:
             self._persist_history(list(persistence_batch))
             persistence_error = None
@@ -745,16 +769,25 @@ class IVOneSecondSampler:
             # and silently lose durable observations during a DB outage.
             # Keep raw driver text out of the API snapshot; it can contain connection details.
             persistence_error = f"{type(exc).__name__}"
+        finally:
+            with self._lock:
+                self._history_stage_max_ms["write"] = max(
+                    self._history_stage_max_ms["write"], (monotonic() - write_started) * 1000)
         # Do not issue a second database transaction when the durable write
         # already failed. The next successful persistence cycle will also run
         # retention maintenance; this avoids amplifying DB outages with a
         # separate prune connection on every sampler tick.
         if persistence_error is None:
+            prune_started = monotonic()
             try:
                 self._prune_durable_history(sampled_at)
             except Exception:
                 # Retention maintenance must never interrupt the live feed/sampler.
                 pass
+            finally:
+                with self._lock:
+                    self._history_stage_max_ms["prune"] = max(
+                        self._history_stage_max_ms["prune"], (monotonic() - prune_started) * 1000)
         with self._lock:
             self._history_persistence_error = persistence_error
             changes: dict[str, dict[str, float | int | None]] = {}
@@ -870,6 +903,7 @@ class IVOneSecondSampler:
                 previous._history_persistence_dropped_count, previous._sample_deadline_misses,
                 previous._max_sample_duration_ms, previous._last_history_prune_ns,
                 previous._history_pruned_option_rows, previous._history_pruned_spot_rows,
+                previous._history_prune_backlog, dict(previous._history_stage_max_ms),
             )
         with self._lock:
             self._sampler_generation = max(self._sampler_generation, cumulative[0] + 1)
@@ -881,6 +915,9 @@ class IVOneSecondSampler:
                 self._last_history_prune_ns = max(self._last_history_prune_ns or 0, cumulative[5])
             self._history_pruned_option_rows = max(self._history_pruned_option_rows, cumulative[6])
             self._history_pruned_spot_rows = max(self._history_pruned_spot_rows, cumulative[7])
+            self._history_prune_backlog = self._history_prune_backlog or cumulative[8]
+            for stage, value in cumulative[9].items():
+                self._history_stage_max_ms[stage] = max(self._history_stage_max_ms[stage], value)
         # Pending writes already accepted by the sampler belong to the
         # durable journal even if their contract leaves the active roster.
         # Carry them for SQL retry only, never as new-roster live/history rows.
@@ -1052,13 +1089,17 @@ class IVOneSecondSampler:
             persisted_count = self._history_persisted_count
             sample_timing = {"last_duration_ms": self._last_sample_duration_ms,
                              "max_duration_ms": self._max_sample_duration_ms,
-                             "deadline_misses": self._sample_deadline_misses}
+                             "deadline_misses": self._sample_deadline_misses,
+                             "history_stage_max_ms": {key: round(value, 3)
+                                 for key, value in self._history_stage_max_ms.items()}}
             history_retention = {
                 "window_seconds": self.history_limit,
                 "pruned_option_rows": self._history_pruned_option_rows,
                 "pruned_spot_rows": self._history_pruned_spot_rows,
                 "last_error": self._history_prune_error,
                 "last_prune_at_ns": self._last_history_prune_ns,
+                "backlog_possible": self._history_prune_backlog,
+                "batch_limit_per_table": self.HISTORY_PRUNE_BATCH_SIZE,
             }
         live_metrics = [
             {
