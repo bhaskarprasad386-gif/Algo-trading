@@ -278,3 +278,44 @@ def test_low_disk_space_blocks_spool_initialization(tmp_path, monkeypatch):
         assert not (spool_dir / "pending.db").exists()
     finally:
         engine.dispose()
+
+
+def test_spool_connection_is_closed_after_success_and_failure(tmp_path, monkeypatch):
+    from app.scanner.iv_skew_flip import durable_spool
+
+    spool = durable_spool.DurableIVSpool(tmp_path / "isolated.db")
+    original_connect = durable_spool.sqlite3.connect
+    connections = []
+
+    class TrackingConnection:
+        def __init__(self, actual):
+            self.actual = actual
+            self.closed = False
+
+        def __getattr__(self, name):
+            return getattr(self.actual, name)
+
+        def __enter__(self):
+            self.actual.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.actual.__exit__(*args)
+
+        def close(self):
+            self.closed = True
+            self.actual.close()
+
+    def tracked_connect(*args, **kwargs):
+        connection = TrackingConnection(original_connect(*args, **kwargs))
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(durable_spool.sqlite3, "connect", tracked_connect)
+    assert spool.append("T:1", {"token": "T", "source_timestamp_ns": 1})
+    assert spool.pending_count() == 1
+    with pytest.raises(ValueError):
+        spool.peek(0)
+    with pytest.raises(durable_spool.SpoolIdentityConflictError):
+        spool.append("T:1", {"token": "T", "source_timestamp_ns": 2})
+    assert connections and all(connection.closed for connection in connections)
