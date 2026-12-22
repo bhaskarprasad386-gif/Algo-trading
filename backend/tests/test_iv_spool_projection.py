@@ -71,3 +71,35 @@ def test_conflicting_identity_aborts_entire_projection(tmp_path):
             acknowledge_source=lambda: pytest.fail("source ACK before atomic commit"),
         )
     assert spool.pending_count() == 0
+
+
+def test_replayed_projection_ack_after_durable_restart(tmp_path):
+    """A replayed source cursor may ACK only after all identities survive reopen."""
+    path = tmp_path / "spool.db"
+    initial = DurableIVSpool(path, max_pending=3)
+    first = [row("a", 1), row("b", 2)]
+    stage_iv_projection(initial, first, acknowledge_source=lambda: None)
+    restarted = DurableIVSpool(path, max_pending=3)
+    ack_counts = []
+    result = stage_iv_projection(
+        restarted, first + [row("c", 3)],
+        acknowledge_source=lambda: ack_counts.append(restarted.pending_count()),
+    )
+    assert (result.staged, result.already_staged) == (1, 2)
+    assert ack_counts == [3]
+    assert DurableIVSpool(path, max_pending=3).pending_count() == 3
+
+
+def test_replay_capacity_rejection_preserves_preexisting_rows(tmp_path):
+    """Capacity rejection must neither ACK nor partially append a replay."""
+    path = tmp_path / "spool.db"
+    spool = DurableIVSpool(path, max_pending=2)
+    stage_iv_projection(spool, [row("a", 1)], acknowledge_source=lambda: None)
+    acked = []
+    with pytest.raises(SpoolCapacityError):
+        stage_iv_projection(
+            spool, [row("a", 1), row("b", 2), row("c", 3)],
+            acknowledge_source=lambda: acked.append(True),
+        )
+    assert acked == []
+    assert DurableIVSpool(path, max_pending=2).pending_count() == 1
