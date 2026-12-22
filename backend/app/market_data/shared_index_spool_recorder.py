@@ -1028,8 +1028,16 @@ class SharedIndexSpoolRecorder:
         pressure_limit = min(self.COMPACTION_PRESSURE_BYTES, max(1, self.spool.max_bytes // 2))
         if extent >= pressure_limit or self._stop.is_set():
             return True
+        # The exclusive IPC child's local queue is empty between commands.
+        # That is not evidence of idle ingress: the parent's pending groups
+        # are invisible here, and compaction can race their next fsync.
+        # Keep the legacy file intact below the existing pressure watermark
+        # in this mode; the usual durable checkpoint remains authoritative.
+        # Capacity-pressure and shutdown paths above still run the original
+        # crash-safe compaction protocol. No change to the on-disk format.
         with self._lock:
-            if self._append_pending or self._append_in_flight or self._append_flushing:
+            if (self._exclusive_append or self._append_pending
+                    or self._append_in_flight or self._append_flushing):
                 self._metrics["spool_compaction_pressure_deferrals"] += 1
                 return False
         return True
