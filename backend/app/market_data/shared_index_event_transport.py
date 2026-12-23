@@ -471,6 +471,10 @@ class SharedIndexEventTransport:
         }
         self._last_error: dict[str, str | None] = {lane: None for lane in LANES}
         self._last_out_of_order_sequence: dict[str, dict[str, Any] | None] = {lane: None for lane in LANES}
+        self._out_of_order_exchange_time_counts = {
+            lane: {"NEWER": 0, "SAME": 0, "OLDER": 0, "UNVERIFIABLE": 0}
+            for lane in LANES
+        }
         self._lane_generation = {lane: 0 for lane in LANES}
         self._last_recovery: dict[str, dict[str, Any] | None] = {lane: None for lane in LANES}
         self._sequence_tracker = ProviderSequenceTracker()
@@ -742,7 +746,7 @@ class SharedIndexEventTransport:
             if sequence_status.get("status") == "OUT_OF_ORDER":
                 self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
                 # Keep the provider cursor and fail closed. The sample contains
-                # only numeric sequence values: do not expose broker session IDs
+                # numeric sequence/timestamp values: never expose broker session IDs
                 # or instrument identifiers in health endpoints.
                 previous_record = self._recent_admitted.get(instrument_key)
                 previous_exchange_ns = (
@@ -752,18 +756,20 @@ class SharedIndexEventTransport:
                     else None
                 )
                 current_exchange_ns = getattr(record, "exchange_timestamp_ns", None)
+                exchange_time_order = (
+                    "UNVERIFIABLE"
+                    if previous_exchange_ns is None or current_exchange_ns is None
+                    else "NEWER" if current_exchange_ns > previous_exchange_ns
+                    else "SAME" if current_exchange_ns == previous_exchange_ns
+                    else "OLDER"
+                )
+                self._out_of_order_exchange_time_counts[lane][exchange_time_order] += 1
                 self._last_out_of_order_sequence[lane] = {
                     "previous": sequence_status.get("previous"),
                     "current": sequence_status.get("current"),
                     "previous_exchange_timestamp_ns": previous_exchange_ns,
                     "current_exchange_timestamp_ns": current_exchange_ns,
-                    "exchange_time_order": (
-                        "UNVERIFIABLE"
-                        if previous_exchange_ns is None or current_exchange_ns is None
-                        else "NEWER" if current_exchange_ns > previous_exchange_ns
-                        else "SAME" if current_exchange_ns == previous_exchange_ns
-                        else "OLDER"
-                    ),
+                    "exchange_time_order": exchange_time_order,
                 }
                 return TransportAdmission.REJECTED
             # Carry the verified cursor/epoch directly in the final event,
@@ -1188,6 +1194,7 @@ class SharedIndexEventTransport:
                     "handler_stall_threshold_ns": self._handler_stall_ns,
                     "last_error": self._last_error[lane],
                     "last_out_of_order_sequence": dict(self._last_out_of_order_sequence[lane]) if self._last_out_of_order_sequence[lane] else None,
+                    "out_of_order_exchange_time_counts": dict(self._out_of_order_exchange_time_counts[lane]),
                     "service_time_semantics": "CLAIM_TO_COMPLETION_INCLUDING_DURABLE_WAIT",
                 })
                 if keyed is not None:
