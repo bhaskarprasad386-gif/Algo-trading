@@ -740,6 +740,16 @@ class SharedIndexEventTransport:
                 return TransportAdmission.REJECTED
             if sequence_status.get("status") == "OUT_OF_ORDER":
                 self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
+                # Preserve the provider cursor and fail closed. Record a bounded
+                # sample so a broken per-token sequence assumption can be
+                # distinguished from genuinely delayed broker packets.
+                self._last_error[lane] = (
+                    "provider sequence out of order: "
+                    f"instrument={instrument_key[:72]} "
+                    f"session={str(session_id or '')[-48:]} "
+                    f"previous={sequence_status.get('previous')} "
+                    f"current={sequence_status.get('current')}"
+                )[:240]
                 return TransportAdmission.REJECTED
             # Carry the verified cursor/epoch directly in the final event,
             # avoiding a second dataclass allocation under the ingress lock.
