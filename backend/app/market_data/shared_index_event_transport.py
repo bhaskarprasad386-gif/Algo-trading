@@ -470,7 +470,7 @@ class SharedIndexEventTransport:
             for lane in LANES
         }
         self._last_error: dict[str, str | None] = {lane: None for lane in LANES}
-        self._last_out_of_order_sequence: dict[str, dict[str, int] | None] = {lane: None for lane in LANES}
+        self._last_out_of_order_sequence: dict[str, dict[str, Any] | None] = {lane: None for lane in LANES}
         self._lane_generation = {lane: 0 for lane in LANES}
         self._last_recovery: dict[str, dict[str, Any] | None] = {lane: None for lane in LANES}
         self._sequence_tracker = ProviderSequenceTracker()
@@ -744,9 +744,26 @@ class SharedIndexEventTransport:
                 # Keep the provider cursor and fail closed. The sample contains
                 # only numeric sequence values: do not expose broker session IDs
                 # or instrument identifiers in health endpoints.
+                previous_record = self._recent_admitted.get(instrument_key)
+                previous_exchange_ns = (
+                    previous_record.exchange_timestamp_ns
+                    if previous_record is not None
+                    and previous_record.provider_session_id == session_id
+                    else None
+                )
+                current_exchange_ns = getattr(record, "exchange_timestamp_ns", None)
                 self._last_out_of_order_sequence[lane] = {
                     "previous": sequence_status.get("previous"),
                     "current": sequence_status.get("current"),
+                    "previous_exchange_timestamp_ns": previous_exchange_ns,
+                    "current_exchange_timestamp_ns": current_exchange_ns,
+                    "exchange_time_order": (
+                        "UNVERIFIABLE"
+                        if previous_exchange_ns is None or current_exchange_ns is None
+                        else "NEWER" if current_exchange_ns > previous_exchange_ns
+                        else "SAME" if current_exchange_ns == previous_exchange_ns
+                        else "OLDER"
+                    ),
                 }
                 return TransportAdmission.REJECTED
             # Carry the verified cursor/epoch directly in the final event,
