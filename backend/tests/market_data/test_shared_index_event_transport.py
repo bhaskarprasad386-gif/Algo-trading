@@ -1260,3 +1260,28 @@ def test_transport_diagnostic_materialization_does_not_hold_ingress_lock(monkeyp
         if writer.ident is not None:
             writer.join(3)
         assert transport.stop(timeout=3)
+
+
+
+def test_out_of_order_diagnostic_is_bounded_and_does_not_expose_session_identity():
+    session = "private-broker-session:3:2:1"
+    transport = SharedIndexEventTransport(
+        lambda event: None, capacity_per_lane=16, partitions_per_lane=2,
+    )
+    transport.start()
+    try:
+        first = _record("FUT-SEQ", InstrumentType.FUTURE, 100, session=session)
+        older = _record("FUT-SEQ", InstrumentType.FUTURE, 97, session=session)
+        assert transport.enqueue_result(first) is TransportAdmission.ACCEPTED
+        assert transport.enqueue_result(older) is TransportAdmission.REJECTED
+        lane = transport.snapshot()["lanes"]["futures"]
+        assert lane["last_out_of_order_sequence"] == {"previous": 100, "current": 97}
+        assert lane["provider_sequence_out_of_order_rejected"] == 1
+        assert lane["last_error"] is None
+        assert session not in str(lane)
+        assert "FUT-SEQ" not in str(lane)
+        assert transport.enqueue_result(
+            _record("FUT-SEQ", InstrumentType.FUTURE, 101, session=session)
+        ) is TransportAdmission.ACCEPTED
+    finally:
+        assert transport.stop(timeout=2.0)
