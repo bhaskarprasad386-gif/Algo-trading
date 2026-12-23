@@ -470,6 +470,7 @@ class SharedIndexEventTransport:
             for lane in LANES
         }
         self._last_error: dict[str, str | None] = {lane: None for lane in LANES}
+        self._last_out_of_order_sequence: dict[str, dict[str, int] | None] = {lane: None for lane in LANES}
         self._lane_generation = {lane: 0 for lane in LANES}
         self._last_recovery: dict[str, dict[str, Any] | None] = {lane: None for lane in LANES}
         self._sequence_tracker = ProviderSequenceTracker()
@@ -740,16 +741,13 @@ class SharedIndexEventTransport:
                 return TransportAdmission.REJECTED
             if sequence_status.get("status") == "OUT_OF_ORDER":
                 self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
-                # Preserve the provider cursor and fail closed. Record a bounded
-                # sample so a broken per-token sequence assumption can be
-                # distinguished from genuinely delayed broker packets.
-                self._last_error[lane] = (
-                    "provider sequence out of order: "
-                    f"instrument={instrument_key[:72]} "
-                    f"session={str(session_id or '')[-48:]} "
-                    f"previous={sequence_status.get('previous')} "
-                    f"current={sequence_status.get('current')}"
-                )[:240]
+                # Keep the provider cursor and fail closed. The sample contains
+                # only numeric sequence values: do not expose broker session IDs
+                # or instrument identifiers in health endpoints.
+                self._last_out_of_order_sequence[lane] = {
+                    "previous": sequence_status.get("previous"),
+                    "current": sequence_status.get("current"),
+                }
                 return TransportAdmission.REJECTED
             # Carry the verified cursor/epoch directly in the final event,
             # avoiding a second dataclass allocation under the ingress lock.
@@ -1172,6 +1170,7 @@ class SharedIndexEventTransport:
                     "oldest_in_flight_age_ns": oldest_inflight,
                     "handler_stall_threshold_ns": self._handler_stall_ns,
                     "last_error": self._last_error[lane],
+                    "last_out_of_order_sequence": dict(self._last_out_of_order_sequence[lane]) if self._last_out_of_order_sequence[lane] else None,
                     "service_time_semantics": "CLAIM_TO_COMPLETION_INCLUDING_DURABLE_WAIT",
                 })
                 if keyed is not None:
