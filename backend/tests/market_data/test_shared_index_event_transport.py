@@ -1314,6 +1314,8 @@ def test_rejected_sequence_diagnostic_compares_exchange_time_without_admitting(
         assert transport.enqueue_result(older_sequence) is TransportAdmission.REJECTED
         diagnostic = transport.snapshot()["lanes"]["futures"]["last_out_of_order_sequence"]
         assert diagnostic["exchange_time_order"] == expected_order
+        assert transport.snapshot()["lanes"]["futures"]["out_of_order_exchange_time_counts"][expected_order] == 1
+        assert sum(transport.snapshot()["lanes"]["futures"]["out_of_order_exchange_time_counts"].values()) == 1
         assert diagnostic["previous_exchange_timestamp_ns"] == 1_000_000
         assert diagnostic["current_exchange_timestamp_ns"] == current_timestamp
         assert transport.snapshot()["lanes"]["futures"]["accepted"] == 1
