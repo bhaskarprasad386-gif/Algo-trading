@@ -289,7 +289,10 @@ def test_native_iv_schema_and_metadata_persistence(tmp_path):
         bid=99.0, ask=101.0, volume=500, oi_timestamp_ns=1_000_000_000,
         iv_source=None, iv_timestamp_ns=None,
     )
-    IVOneSecondSampler._persist_samples_with_session(Session(), [sample_with_iv, sample_without_iv])
+    sampler = IVOneSecondSampler.__new__(IVOneSecondSampler)
+    sampler.history_session_factory = Session
+    inserted = sampler._persist_history([sample_with_iv, sample_without_iv])
+    assert inserted == 2
 
     with engine.connect() as conn:
         rows = conn.execute(text(
