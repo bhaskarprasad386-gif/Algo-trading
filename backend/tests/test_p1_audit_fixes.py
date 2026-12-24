@@ -291,6 +291,7 @@ def test_native_iv_schema_and_metadata_persistence(tmp_path):
     )
     sampler = IVOneSecondSampler.__new__(IVOneSecondSampler)
     sampler.history_session_factory = Session
+    sampler._history_persisted_count = 0
     inserted = sampler._persist_history([sample_with_iv, sample_without_iv])
     assert inserted == 2
 
