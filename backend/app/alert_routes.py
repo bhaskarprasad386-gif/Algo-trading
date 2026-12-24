@@ -74,6 +74,7 @@ def get_config(db: Session = Depends(get_db)):
     if user is None:
         raise HTTPException(status_code=404, detail="user not found")
     return {"status":"success","alerts":{"enabled":bool(user.alerts_enabled)}, "strategies":sorted(STRATEGIES),
+            "rules_supported": bool(STRATEGIES),
             "metrics":sorted(ALERT_METRICS), "operators":sorted(ALERT_OPERATORS),
             "notification_channels":{"whatsapp": bool(__import__("app.core.config", fromlist=["settings"]).settings.WHATSAPP_ENABLED), "telegram": bool(__import__("app.core.config", fromlist=["settings"]).settings.TELEGRAM_ENABLED), "email": bool(__import__("app.core.config", fromlist=["settings"]).settings.EMAIL_ENABLED)},
             "notification_preferences":{"whatsapp": bool(user.whatsapp_alerts_enabled), "telegram": bool(user.telegram_alerts_enabled), "email": bool(user.email_alerts_enabled), "email_address": user.alert_email or ""},
@@ -83,6 +84,9 @@ def get_config(db: Session = Depends(get_db)):
 def get_alert_status(db: Session = Depends(get_db)):
     """Return durable alert health/status without suppressing scanner results."""
     uid = current_user_id(db)
+    user = db.query(User).filter(User.id == uid).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="user not found")
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     cutoff = now - timedelta(days=30)
     active_rules = db.query(AlertRule).filter(
@@ -100,7 +104,8 @@ def get_alert_status(db: Session = Depends(get_db)):
     return {
         **optional_status_context(),
         "status": "success",
-        "alerts": {"enabled": bool(db.query(User).filter(User.id == uid).first().alerts_enabled)},
+        "alerts": {"enabled": bool(user.alerts_enabled)},
+        "rules_supported": bool(STRATEGIES),
         "active_rules": active_rules,
         "triggered_30d": triggered_30d,
         "history_30d": triggered_30d,
@@ -181,9 +186,11 @@ def add_alert_contact(request: AlertContactRequest, db: Session = Depends(get_db
         raise HTTPException(status_code=422, detail="mobile number or email address required")
     if number and (not number.isdigit() or len(number) < 7):
         raise HTTPException(status_code=422, detail="invalid mobile number")
+    user = db.query(User).filter(User.id == uid).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="user not found")
     row = AlertContact(user_id=uid, mobile_number=number, **request.model_dump(exclude={"mobile_number"}))
     db.add(row)
-    user = db.query(User).filter(User.id == uid).first()
     if email:
         user.alert_email = email
     db.commit(); db.refresh(row)
@@ -206,9 +213,11 @@ def update_alert_contact(contact_id: int, request: AlertContactRequest, db: Sess
         raise HTTPException(status_code=422, detail="mobile number or email address required")
     if number and (not number.isdigit() or len(number) < 7):
         raise HTTPException(status_code=422, detail="invalid mobile number")
+    user = db.query(User).filter(User.id == uid).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="user not found")
     for key, value in request.model_dump().items():
         setattr(row, key, value)
-    user = db.query(User).filter(User.id == uid).first()
     if email:
         user.alert_email = email
     row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)

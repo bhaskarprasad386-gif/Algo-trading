@@ -2342,3 +2342,87 @@ def test_strategy_epoch_fence_is_separate_from_readiness_contract():
     assert runner.strategy_epoch_snapshot() == (False, 14)
     with runner.strategy_epoch_guard(14) as current:
         assert current is False
+
+
+def test_choose_nearest_future_rolls_at_1530_ist_on_expiry_day():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    rows = [
+        {"exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "FUTIDX", "expiry": "26NOV2026", "token": "101", "symbol": "NIFTYNOVFUT", "lotsize": "75"},
+        {"exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "FUTIDX", "expiry": "31DEC2026", "token": "102", "symbol": "NIFTYDECFUT", "lotsize": "75"},
+    ]
+    before_close = datetime(2026, 11, 26, 15, 29, tzinfo=ist)
+    at_close = datetime(2026, 11, 26, 15, 30, tzinfo=ist)
+    assert SharedIndexMarketDataRunner.choose_nearest_future(rows, "NIFTY", now=before_close)["expiry"] == "2026-11-26"
+    assert SharedIndexMarketDataRunner.choose_nearest_future(rows, "NIFTY", now=at_close)["expiry"] == "2026-12-31"
+
+
+def test_futures_rollover_invalidates_cache_across_1530_ist(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import app.market_data.shared_index_market_data_runner as runner_module
+
+    ist = ZoneInfo("Asia/Kolkata")
+
+    class FakeClockDateTime:
+        current = datetime(2026, 11, 26, 15, 29, tzinfo=ist)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current if tz is None else cls.current.astimezone(tz)
+
+    clean_rows = [
+        row for row in _rows()
+        if not (row.get("instrumenttype") == "FUTIDX" and row.get("expiry") == "26NOV2026")
+    ]
+    clean_rows.extend([
+        {"exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "FUTIDX", "expiry": "26NOV2026", "token": "101", "symbol": "NIFTYNOVFUT", "lotsize": "75"},
+        {"exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "FUTIDX", "expiry": "31DEC2026", "token": "102", "symbol": "NIFTYDECFUT", "lotsize": "75"},
+        {"exch_seg": "NFO", "name": "BANKNIFTY", "instrumenttype": "FUTIDX", "expiry": "26NOV2026", "token": "201", "symbol": "BANKNIFTYNOVFUT", "lotsize": "30"},
+        {"exch_seg": "NFO", "name": "BANKNIFTY", "instrumenttype": "FUTIDX", "expiry": "31DEC2026", "token": "202", "symbol": "BANKNIFTYDECFUT", "lotsize": "30"},
+    ])
+    monkeypatch.setattr(runner_module, "datetime", FakeClockDateTime)
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(clean_rows), manager=manager)
+    try:
+        runner.start(clean_rows)
+        assert runner._futures_expiries == {"NIFTY": "2026-11-26", "BANKNIFTY": "2026-11-26"}
+        assert runner._check_futures_rollover() == ()
+
+        FakeClockDateTime.current = datetime(2026, 11, 26, 15, 30, tzinfo=ist)
+        rolled = runner._check_futures_rollover()
+        assert rolled == ("NIFTY", "BANKNIFTY")
+        assert runner._futures_expiries == {"NIFTY": "2026-12-24", "BANKNIFTY": "2026-12-24"}
+    finally:
+        runner.stop()
+
+
+def test_dashboard_spot_snapshot_clamps_small_negative_clock_skew(monkeypatch):
+    import time as time_mod
+    from types import SimpleNamespace
+
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=manager)
+    fixed_now = 2_000_000_000_000_000_000
+    monkeypatch.setattr(time_mod, "time_ns", lambda: fixed_now)
+    runner._running = True
+    monkeypatch.setattr(
+        runner,
+        "_spot_records_snapshot",
+        lambda: {
+            "NIFTY": SimpleNamespace(
+                timestamp_ns=fixed_now + 500_000_000,
+                as_dict=lambda: {"underlying": "NIFTY", "instrument_type": "index", "ltp": 24000.0},
+            ),
+            "BANKNIFTY": SimpleNamespace(
+                timestamp_ns=fixed_now + 2_000_000_000,
+                as_dict=lambda: {"underlying": "BANKNIFTY", "instrument_type": "index", "ltp": 52000.0},
+            ),
+        },
+    )
+    snap = runner.dashboard_spot_snapshot()
+    by_sym = {row["underlying"]: row["feed_age_seconds"] for row in snap["records"]}
+    assert by_sym["NIFTY"] == 0.0
+    assert by_sym["BANKNIFTY"] == -2.0

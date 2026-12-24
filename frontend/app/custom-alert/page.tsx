@@ -5,24 +5,24 @@ import { Bell, Bot, Plus, Trash2 } from "lucide-react";
 import { Card, PageTitle } from "@/components/ui";
 import { appConfig } from "@/lib/config";
 
-const scanners = [
-  { id: "cash-future", label: "Cash-Future" },
-  { id: "calendar-spread", label: "Calendar Spread" },
-  { id: "synthetic-future-cash-carry", label: "Synthetic Arbitrage" },
-];
+type ScannerOption = { id: string; label: string };
+const scannerLabels: Record<string, string> = {};
+const defaultMetrics = [{ id: "gap", label: "Gap" }, { id: "gross_profit", label: "Gross Profit" }, { id: "net_profit", label: "Net Profit" }];
+const defaultOperators = [">=", ">", "<=", "<", "="];
 
-const metricsByScanner: Record<string, Array<{ id: string; label: string }>> = {
-  "cash-future": [{id:"gap",label:"Gap"},{id:"gross_profit",label:"Gross Profit"},{id:"net_profit",label:"Net Profit"}],
-  "calendar-spread": [{id:"gap",label:"Gap"},{id:"gross_profit",label:"Gross Profit"}],
-  "synthetic-future-cash-carry": [{id:"gap",label:"Executable Edge"},{id:"gross_profit",label:"Gross Profit"}],
-};
-const operators = [">=", ">", "<=", "<", "="];
+function formatStrategyLabel(strategyId: string): string {
+  return scannerLabels[strategyId] || strategyId.split("-").map((part) => (part ? part[0].toUpperCase() + part.slice(1) : "")).join(" ");
+}
 
 export default function CustomAlertPage() {
   const [alertEnabled, setAlertEnabled] = useState(true);
   const [masterSaving, setMasterSaving] = useState(false);
   const [alertName, setAlertName] = useState("");
-  const [scanner, setScanner] = useState("cash-future");
+  const [scanners, setScanners] = useState<ScannerOption[]>([]);
+  const [availableMetrics, setAvailableMetrics] = useState<Array<{ id: string; label: string }>>(defaultMetrics);
+  const [operators, setOperators] = useState<string[]>(defaultOperators);
+  const [rulesSupported, setRulesSupported] = useState(false);
+  const [scanner, setScanner] = useState("");
   const [metric, setMetric] = useState("gap");
   const [operator, setOperator] = useState(">=");
   const [threshold, setThreshold] = useState("");
@@ -50,12 +50,25 @@ export default function CustomAlertPage() {
 
 
   const base = appConfig.apiBaseUrl.replace(/\/$/, "");
-  const metrics = metricsByScanner[scanner];
+  const metrics = availableMetrics;
 
   const loadConfig = async () => {
     const response = await fetch(`${base}/api/v1/alerts/config`, { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
+    const strategyIds = Array.isArray(data?.strategies) ? data.strategies.map(String).filter(Boolean) : [];
+    const nextScanners = strategyIds.map((id: string) => ({ id, label: formatStrategyLabel(id) }));
+    const nextMetrics = Array.isArray(data?.metrics) && data.metrics.length
+      ? data.metrics.map((id: string) => ({ id: String(id), label: String(id).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) }))
+      : defaultMetrics;
+    const nextOperators = Array.isArray(data?.operators) && data.operators.length ? data.operators.map(String) : defaultOperators;
+    setScanners(nextScanners);
+    setAvailableMetrics(nextMetrics);
+    setOperators(nextOperators);
+    setRulesSupported(Boolean(data?.rules_supported ?? nextScanners.length > 0));
+    setScanner((current) => (current && strategyIds.includes(current) ? current : (strategyIds[0] || "")));
+    setMetric((current) => (current && nextMetrics.some((m: { id: string }) => m.id === current) ? current : nextMetrics[0].id));
+    setOperator((current) => (current && nextOperators.includes(current) ? current : nextOperators[0]));
     setAlertEnabled(Boolean(data?.alerts?.enabled));
     setBotChannels({whatsapp:Boolean(data?.notification_channels?.whatsapp), telegram:Boolean(data?.notification_channels?.telegram), email:Boolean(data?.notification_channels?.email)});
     setBotPreferences({whatsapp:data?.notification_preferences?.whatsapp !== false, telegram:data?.notification_preferences?.telegram !== false, email:data?.notification_preferences?.email !== false});
@@ -110,6 +123,7 @@ export default function CustomAlertPage() {
   };
 
   const saveRule = async () => {
+    if (!rulesSupported || !scanner) return setError("Custom alert rules are not currently supported for active scanners.");
     const numeric = Number(threshold);
     if (!alertName.trim()) return setError("Enter an alert name.");
     const selectedContact = selectedContactId == null ? null : contacts.find((contact) => Number(contact.id) === selectedContactId);
@@ -168,8 +182,8 @@ export default function CustomAlertPage() {
   const editRule = (rule: any) => {
     setEditingRuleId(Number(rule.id));
     setAlertName(String(rule.name || ""));
-    setScanner(String(rule.strategy_id || "cash-future"));
-    setMetric(String(rule.metric || "gap"));
+    setScanner(String(rule.strategy_id || scanners[0]?.id || ""));
+    setMetric(String(rule.metric || metrics[0]?.id || "gap"));
     setOperator(String(rule.operator || ">="));
     setThreshold(String(rule.threshold ?? ""));
     const contact = contacts.find((c) => String(c.mobile_number || "") === String(rule.mobile_number || "").replace(/^91/, ""));
@@ -236,18 +250,23 @@ export default function CustomAlertPage() {
       <Card className="p-5">
         <h2 className="text-base font-semibold theme-text">Create Custom Alert</h2>
         <p className="mt-1 text-sm theme-muted">The condition applies to the complete selected scanner, not a single symbol.</p>
+        {!rulesSupported && (
+          <p className="mt-3 rounded-xl border theme-border theme-surface px-3 py-2 text-xs theme-muted">
+            Scanner-wide custom alert rules are retired while active scanners use dedicated live alert channels. Alert Master, Notification Bots, Contacts, and deleting any legacy rules remain available.
+          </p>
+        )}
         <div className="mt-4 grid gap-4 sm:grid-cols-2">
-          <label className="space-y-2 text-sm"><span className="font-medium theme-text">Alert Name</span><input className="min-h-11 w-full px-3" value={alertName} onChange={(e)=>setAlertName(e.target.value)} placeholder="e.g. Cash-Future Gap Alert" /></label>
-          <label className="space-y-2 text-sm"><span className="font-medium theme-text">Scanner / Strategy</span><select className="min-h-11 w-full px-3" value={scanner} onChange={(e)=>{const next=e.target.value;setScanner(next);setMetric(metricsByScanner[next][0].id);}}>{scanners.map(x=><option key={x.id} value={x.id}>{x.label}</option>)}</select></label>
-          <label className="space-y-2 text-sm"><span className="font-medium theme-text">Metric</span><select className="min-h-11 w-full px-3" value={metric} onChange={(e)=>setMetric(e.target.value)}>{metrics.map(x=><option key={x.id} value={x.id}>{x.label}</option>)}</select></label>
+          <label className="space-y-2 text-sm"><span className="font-medium theme-text">Alert Name</span><input className="min-h-11 w-full px-3" disabled={!rulesSupported} value={alertName} onChange={(e)=>setAlertName(e.target.value)} placeholder="e.g. Volatility Alert" /></label>
+          <label className="space-y-2 text-sm"><span className="font-medium theme-text">Scanner / Strategy</span><select className="min-h-11 w-full px-3" disabled={!rulesSupported || scanners.length === 0} value={scanner} onChange={(e)=>{const next=e.target.value;setScanner(next);}}>{scanners.length === 0 ? <option value="">No rule scanners active</option> : scanners.map(x=><option key={x.id} value={x.id}>{x.label}</option>)}</select></label>
+          <label className="space-y-2 text-sm"><span className="font-medium theme-text">Metric</span><select className="min-h-11 w-full px-3" disabled={!rulesSupported} value={metric} onChange={(e)=>setMetric(e.target.value)}>{metrics.map(x=><option key={x.id} value={x.id}>{x.label}</option>)}</select></label>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_1.4fr]">
-            <label className="space-y-2 text-sm"><span className="font-medium theme-text">Operator</span><select className="min-h-11 w-full px-3" value={operator} onChange={(e)=>setOperator(e.target.value)}>{operators.map(x=><option key={x}>{x}</option>)}</select></label>
-            <label className="space-y-2 text-sm"><span className="font-medium theme-text">Threshold</span><input className="min-h-11 w-full px-3" inputMode="decimal" value={threshold} onChange={(e)=>setThreshold(e.target.value)} placeholder="Enter value" /></label>
+            <label className="space-y-2 text-sm"><span className="font-medium theme-text">Operator</span><select className="min-h-11 w-full px-3" disabled={!rulesSupported} value={operator} onChange={(e)=>setOperator(e.target.value)}>{operators.map(x=><option key={x}>{x}</option>)}</select></label>
+            <label className="space-y-2 text-sm"><span className="font-medium theme-text">Threshold</span><input className="min-h-11 w-full px-3" disabled={!rulesSupported} inputMode="decimal" value={threshold} onChange={(e)=>setThreshold(e.target.value)} placeholder="Enter value" /></label>
           </div>
         </div>
         <div className="mt-4 flex flex-wrap items-end gap-3">
           <div className="min-w-[240px] flex-1"><span className="block mb-2 text-sm font-medium theme-text">Alert Contact</span>{contacts.length ? <select aria-label="Alert contact" className="min-h-11 w-full px-3" value={selectedContactId ?? ""} onChange={(e)=>setSelectedContactId(e.target.value ? Number(e.target.value) : null)}>{contacts.map((contact)=><option key={contact.id} value={contact.id} disabled={!contact.enabled}>{contact.label} • +{contact.mobile_number}{contact.enabled ? "" : " • OFF"}</option>)}</select> : <button type="button" onClick={()=>setContactOpen(true)} className="min-h-11 w-full rounded-xl border theme-border theme-surface px-3 text-left text-sm theme-text"><Plus className="mr-2 inline h-4 w-4"/>Add mobile number</button>}</div>
-          <button type="button" onClick={editingRuleId == null ? saveRule : updateRule} disabled={saving} className="inline-flex min-h-11 items-center gap-2 rounded-xl border theme-border theme-accent-bg px-4 text-sm font-semibold">{saving ? "Saving…" : editingRuleId == null ? <><Plus className="h-4 w-4"/>Save Alert</> : "Update Alert"}</button>
+          <button type="button" onClick={editingRuleId == null ? saveRule : updateRule} disabled={saving || !rulesSupported} className="inline-flex min-h-11 items-center gap-2 rounded-xl border theme-border theme-accent-bg px-4 text-sm font-semibold disabled:opacity-50">{saving ? "Saving…" : editingRuleId == null ? <><Plus className="h-4 w-4"/>Save Alert</> : "Update Alert"}</button>
         </div>
         {status && <p className="mt-3 text-sm theme-success">{status}</p>}
         {error && <p className="mt-3 text-sm theme-danger">{error}</p>}

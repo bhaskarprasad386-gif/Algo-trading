@@ -38,7 +38,8 @@ const now = Date.parse("2026-12-07T09:15:00+05:30");
 const operations = {schema_version:1, checked_at: new Date(now - 100).toISOString(), overview:{market_session:"OPEN",indices:[]}, runtime_feed:{}, shared_runner:{enabled:true}, iv_runner:{health:{status:"RUNNING"}}};
 test("heartbeat-only, malformed, future and expired data cannot refresh operations", () => {
   assert.equal(dashboardSampleTime(operations, now), now-100);
-  for (const invalid of [undefined, {}, {...operations,schema_version:2}, {...operations,status:"UNAVAILABLE"}, {...operations, checked_at:new Date(now+1).toISOString()}, {...operations, checked_at:new Date(now-6001).toISOString()}]) assert.equal(dashboardSampleTime(invalid, now), null);
+  assert.equal(dashboardSampleTime({...operations, checked_at:new Date(now+5000).toISOString()}, now), now+5000);
+  for (const invalid of [undefined, {}, {...operations,schema_version:2}, {...operations,status:"UNAVAILABLE"}, {...operations, checked_at:new Date(now+5001).toISOString()}, {...operations, checked_at:new Date(now-6001).toISOString()}]) assert.equal(dashboardSampleTime(invalid, now), null);
 });
 test("cached duplicates and out-of-order recovery cannot rewind dashboard", () => {
   assert.equal(acceptDashboardSample(now,now),false);

@@ -605,12 +605,12 @@ class IVSkewFlipRuntime:
                 )
                 if universe.expiry != selected_expiry:
                     raise RuntimeError("SHARED_RUNNER_EXPIRY_MISMATCH")
-            universe_date = date.fromisoformat(selected_expiry)
-            available_expiries = self._cached_expiry_candidates(symbol, rows, universe_date)
+            selection_day = _universe_selection_date(now, (selected_expiry,))
+            available_expiries = self._cached_expiry_candidates(symbol, rows, selection_day)
             tokens = universe.tokens
             with self._lock:
                 self._expiry_diagnostics[symbol] = {
-                    "selection_date": universe_date.isoformat(),
+                    "selection_date": now.astimezone(IST).date().isoformat(),
                     "available_expiries": available_expiries,
                     "selected_expiry": universe.expiry,
                     "selector": "SHARED_RUNNER_AUTHORITATIVE",
@@ -1698,11 +1698,11 @@ class IVSkewFlipRuntime:
             try:
                 rows = self._rows_by_stream.get(stream_id, ())
                 selected_expiry = self._master_expiry(stream_id, config, rows, now)
-                selection_date = date.fromisoformat(selected_expiry)
-                available_expiries = self._cached_expiry_candidates(stream_id, rows, selection_date)
+                selection_day = _universe_selection_date(now, (selected_expiry,))
+                available_expiries = self._cached_expiry_candidates(stream_id, rows, selection_day)
                 with self._lock:
                     self._expiry_diagnostics[stream_id] = {
-                        "selection_date": selection_date.isoformat(),
+                        "selection_date": now.astimezone(IST).date().isoformat(),
                         "available_expiries": available_expiries,
                         "selected_expiry": selected_expiry,
                         "selector": "SHARED_RUNNER_AUTHORITATIVE",
@@ -2819,4 +2819,3 @@ class IVSkewFlipRuntime:
 
 
 __all__ = ["IVSkewFlipRuntime"]
-

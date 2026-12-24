@@ -134,19 +134,23 @@ configure_shared_index_runner_health_snapshot(_shared_index_runner_health_snapsh
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
 provider_readiness_bridge = ProviderReadinessBridge()
+_impulse_chat_id = str(settings.TELEGRAM_CHAT_ID or "").strip() or next(
+    (item.strip() for item in str(settings.TELEGRAM_ADMIN_CHAT_IDS or "").split(",") if item.strip()),
+    "",
+)
 _impulse_notifier = TelegramNotifier(TelegramConfig(
     bot_token=settings.TELEGRAM_BOT_TOKEN, enabled=settings.TELEGRAM_ENABLED,
 ))
 if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
     from app.scanner.early_impulse_durable_delivery import DurableImpulseDelivery
     early_impulse_alerts = DurableImpulseDelivery(
-        _impulse_notifier, settings.TELEGRAM_CHAT_ID,
+        _impulse_notifier, _impulse_chat_id,
         path=environ.get("EARLY_IMPULSE_OUTBOX_PATH", ""),
         confirmation_only=True,
         session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
     )
 else:
-    early_impulse_alerts = EarlyImpulseAlerts(_impulse_notifier, settings.TELEGRAM_CHAT_ID,
+    early_impulse_alerts = EarlyImpulseAlerts(_impulse_notifier, _impulse_chat_id,
         confirmation_only=True)
 early_impulse_health = EarlyImpulseHealth(early_impulse_alerts.offer_health)
 
@@ -509,7 +513,7 @@ async def lifespan(app: FastAPI):
             try:
                 # Allow the durable spool and SQLite writer to drain within
                 # systemd's 120-second stop budget.
-                shared_index_observation_journal.close(timeout=90.0)
+                await asyncio.to_thread(shared_index_observation_journal.close, timeout=90.0)
             except Exception:
                 app_logger.exception("Shared index observation journal shutdown failed")
             shared_index_observation_journal = None
@@ -1537,69 +1541,6 @@ def _iv_snapshot_saved_today(day, underlying: str = "NIFTY", expected_contracts:
         return received_iv_contracts == expected
 
 
-async def _iv_option_snapshot_daily_loop():
-    """Persist bounded broker-IV snapshots independently for each active index chain."""
-    last_attempt = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
-    next_delay = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
-    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
-    expected_by_symbol = LOCKED_OPTION_CONTRACT_COUNTS
-    while True:
-        now = datetime.now(IST)
-        current_time = now.time()
-        runtime = iv_skew_flip_runtime
-        runner_on = runtime is not None and runtime.lifecycle_status() == "RUNNING"
-        capture_window = time(9, 20) <= current_time <= time(15, 30, 20)
-        if runner_on and capture_window:
-            near_close = time(15, 28) <= current_time <= time(15, 30, 20)
-            for symbol in ("NIFTY", "BANKNIFTY"):
-                already_saved = False
-                if near_close:
-                    try:
-                        already_saved = await asyncio.to_thread(
-                            _iv_snapshot_saved_today, now.date(), symbol, expected_by_symbol[symbol]
-                        )
-                    except Exception:
-                        app_logger.exception("IV %s EOD snapshot completion check failed", symbol)
-                if already_saved:
-                    continue
-                stream_id = {"NIFTY": "NIFTY_WEEKLY", "BANKNIFTY": "BANKNIFTY_MONTHLY"}[symbol]
-                # RUNNING is published before each chain's first ATM/expiry
-                # refresh attaches its option feed. Skip quietly during bootstrap
-                # instead of emitting a false failure and consuming retry time.
-                if not runtime.broker_snapshot_ready(stream_id):
-                    continue
-                monotonic_now = time_module.monotonic()
-                retry_delay = 15.0 if near_close else (next_delay[symbol] or 300.0)
-                if monotonic_now - last_attempt[symbol] < retry_delay:
-                    continue
-                last_attempt[symbol] = monotonic_now
-                try:
-                    result = await asyncio.to_thread(_capture_iv_broker_option_snapshot, symbol)
-                    received = int(result.get("iv_received_contracts") or 0)
-                    expected = int(result.get("expected_contracts") or expected_by_symbol[symbol])
-                    if received >= expected:
-                        next_delay[symbol] = 300.0
-                        app_logger.info(
-                            "IV Angel One %s option snapshot persisted: expiry=%s contracts=%s IV=%s",
-                            symbol, result.get("expiry"), result.get("saved_contracts"), received,
-                        )
-                    else:
-                        next_delay[symbol] = 15.0 if near_close else (60.0 if received > 0 else 300.0)
-                        app_logger.warning(
-                            "IV Angel One %s snapshot incomplete; preserving last valid IV and retrying: expiry=%s IV=%s/%s",
-                            symbol, result.get("expiry"), received, expected,
-                        )
-                except Exception:
-                    next_delay[symbol] = 15.0 if near_close else 300.0
-                    app_logger.exception("IV Angel One %s snapshot failed; next retry in %.0fs", symbol, next_delay[symbol])
-        else:
-            # OFF pauses all broker calls; re-enable starts each stream promptly.
-            for symbol in last_attempt:
-                last_attempt[symbol] = 0.0
-                next_delay[symbol] = 0.0
-        await asyncio.sleep(15)
-
-
 @app.post("/api/v1/scanner/iv-skew-flip/snapshot")
 def capture_iv_skew_flip_broker_snapshot(underlying: str = "NIFTY"):
     """Manually fetch Angel One Greeks + FULL quote for the selected active IV chain."""
@@ -2022,5 +1963,3 @@ def _health_check_sync():
         "database": "Connected",
         "database_pool": database_pool_snapshot(),
     }
-
-

@@ -1,7 +1,7 @@
 name: Backend Tests
 on:
   push:
-    branches: [main, fix/shared-runner-diagnostics-batch6]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -86,12 +86,9 @@ jobs:
           LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
         run: >-
           python -m pytest backend/tests -q --tb=short -r fE
-          -k "not test_commodity_selection_is_dynamic_current_near_and_actual_strikes"
           --timeout=60 --timeout-method=thread --maxfail=100
           --ignore=backend/tests/test_universal_result_main_integration.py
           --ignore=backend/tests/test_historical_catalog_replay.py
-          --ignore-glob='backend/tests/test_weekly_swing_scanner.py'
-          --ignore-glob='backend/tests/test_weekly_swing_scheduler.py'
           --ignore-glob='backend/tests/test_dual_execution.py'
           --ignore-glob='backend/tests/test_execution_queue_dynamic*.py'
           --ignore-glob='backend/tests/test_backtest*.py'

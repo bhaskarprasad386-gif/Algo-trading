@@ -3584,3 +3584,202 @@ def test_shared_owner_journals_delayed_advancing_sequence_without_regressing_lat
         transport.stop(timeout=2.0)
         journal.close()
         cache.delete(item.key.value)
+
+
+def test_queued_connect_waiting_for_shared_admission_is_not_evicted_before_admission():
+    registry = InstrumentRegistry()
+    item = descriptor("101")
+    registry.register(item)
+    FakeSocket.instances.clear()
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._connect_call_wait_seconds = 0.05
+    manager._connect_timeout_seconds = 1.0
+    manager._recovery_interval_seconds = 60.0
+    hold_admission = Event()
+    release_admission = Event()
+
+    def blocker():
+        with common_websocket_module._SHARED_BROKER_CONNECT_ADMISSION_LOCK:
+            hold_admission.set()
+            release_admission.wait(timeout=3.0)
+
+    blocker_thread = Thread(target=blocker, daemon=True)
+    blocker_thread.start()
+    assert hold_admission.wait(timeout=2.0)
+    try:
+        manager.subscribe("cash", [item.key])
+        assert len(FakeSocket.instances) == 1
+        queued_socket = FakeSocket.instances[0]
+        group = SocketGroup(1, 0)
+        with manager._lock:
+            manager._socket_created_at[group] -= 2.0
+            assert (group, manager._socket_generation[group]) not in manager._connect_admission_granted_at
+
+        # Exceeded _connect_timeout_seconds while still queued for shared admission: must NOT evict.
+        assert manager.recover_disconnected(min_age_seconds=0.0) == 0
+        assert queued_socket.closed is False
+
+        release_admission.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not queued_socket.connected:
+            time.sleep(0.02)
+        assert queued_socket.connected is True
+        with manager._lock:
+            assert (group, manager._socket_generation[group]) in manager._connect_admission_granted_at
+    finally:
+        release_admission.set()
+        blocker_thread.join(timeout=3.0)
+        manager.close()
+
+
+def test_control_rejection_frame_triggers_socket_failure_recovery(monkeypatch):
+    registry = InstrumentRegistry()
+    item = descriptor("101")
+    registry.register(item)
+
+    class ControlMarketSocket(MarketDataWebSocket):
+        def __init__(self):
+            super().__init__(auth=None, auto_reconnect=False)
+            self.closed_calls = 0
+
+        def connect(self, **kwargs):
+            with self._lock:
+                self.on_data = kwargs.get("on_data")
+                self.on_failure = kwargs.get("on_failure")
+                self.on_control_message = kwargs.get("on_control_message")
+                self._connected = True
+                self._connecting = False
+
+        def close(self):
+            with self._lock:
+                self._connected = False
+                self._connecting = False
+                self.closed_calls += 1
+
+    manager = CommonWebSocketManager(registry, socket_factory=ControlMarketSocket)
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe("cash", [item.key])
+        group = SocketGroup(1, 0)
+        with manager._lock:
+            sock = manager._sockets[group]
+            gen = manager._socket_generation[group]
+        assert sock.on_control_message is not None
+
+        sock.on_control_message({
+            "correlationID": "abc1234567",
+            "errorCode": "E1002",
+            "errorMessage": "Subscription Limit Exceeded",
+        })
+
+        with manager._lock:
+            pending = manager._socket_failure_callback_pending.get(group)
+        assert pending is not None
+        assert pending[0] is sock
+        assert pending[1] == gen
+        assert "BROKER_SUBSCRIPTION_REJECTED:E1002" in pending[2]
+    finally:
+        manager.close()
+
+
+def test_futures_shard_3_2_silent_recovery_isolates_spot_shards_and_recovers_futures():
+    registry = InstrumentRegistry()
+    nifty_spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="NSE",
+        underlying="NIFTY",
+    )
+    bank_spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26009"),
+        symbol="BANKNIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="NSE",
+        underlying="BANKNIFTY",
+    )
+    nifty_fut = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "55001"),
+        symbol="NIFTY30DEC26FUT",
+        instrument_type="future",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-30",
+        underlying="NIFTY",
+    )
+    bank_fut = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "55002"),
+        symbol="BANKNIFTY30DEC26FUT",
+        instrument_type="future",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-30",
+        underlying="BANKNIFTY",
+    )
+    registry.register_many([nifty_spot, bank_spot, nifty_fut, bank_fut])
+
+    class ShardSocket:
+        def __init__(self):
+            self.connected = False
+            self.connecting = False
+            self.on_data = None
+            self.on_failure = None
+            self.closed = False
+
+        def connect(self, **kwargs):
+            self.on_data = kwargs.get("on_data")
+            self.on_failure = kwargs.get("on_failure")
+            self.connected = True
+            self.connecting = False
+
+        def subscribe_groups(self, *_args, **_kwargs):
+            return None
+
+        def unsubscribe_groups(self, *_args, **_kwargs):
+            return None
+
+        def close(self):
+            self.connected = False
+            self.closed = True
+
+    manager = CommonWebSocketManager(registry, socket_factory=ShardSocket)
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe("spot", [nifty_spot.key, bank_spot.key], mode=3)
+        manager.subscribe("futures", [nifty_fut.key, bank_fut.key], mode=3)
+        g0, g1, g2 = SocketGroup(3, 0), SocketGroup(3, 1), SocketGroup(3, 2)
+        with manager._lock:
+            s0, s1, s2 = manager._sockets[g0], manager._sockets[g1], manager._sockets[g2]
+            gen0, gen1, gen2 = manager._socket_generation[g0], manager._socket_generation[g1], manager._socket_generation[g2]
+            now = time.monotonic()
+            # Keep Spot shards 3:0 and 3:1 fresh while Futures shard 3:2 is silent.
+            manager._socket_created_at[g0] = now - 20.0
+            manager._socket_created_at[g1] = now - 20.0
+            manager._socket_created_at[g2] = now - 20.0
+            manager._last_raw_frame_at_by_group[g0] = now
+            manager._last_raw_frame_at_by_group[g1] = now
+            manager._last_raw_frame_at_by_exchange_type[(g0, 1)] = now
+            manager._last_raw_frame_at_by_exchange_type[(g1, 1)] = now
+            manager._last_raw_frame_at_by_group[g2] = now - 20.0
+            manager._last_raw_frame_at_by_exchange_type[(g2, 2)] = now - 20.0
+            if manager._async_callback_dispatch:
+                manager._async_ingress_by_group[g0] = (gen0, now)
+                manager._async_ingress_by_group[g1] = (gen1, now)
+                manager._async_ingress_by_exchange[(g0, 1)] = (gen0, now)
+                manager._async_ingress_by_exchange[(g1, 1)] = (gen1, now)
+                manager._async_ingress_by_group[g2] = (gen2, now - 20.0)
+                manager._async_ingress_by_exchange[(g2, 2)] = (gen2, now - 20.0)
+
+        recovered = manager.recover_disconnected(min_age_seconds=0.0, silent_age_seconds=5.0)
+        assert recovered == 1
+        assert s2.closed is True
+        assert s0.closed is False and s1.closed is False
+
+        with manager._lock:
+            assert manager._sockets[g0] is s0 and manager._socket_generation[g0] == gen0
+            assert manager._sockets[g1] is s1 and manager._socket_generation[g1] == gen1
+            assert manager._sockets[g2] is not s2 and manager._socket_generation[g2] > gen2
+    finally:
+        manager.close()

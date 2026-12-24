@@ -156,7 +156,8 @@ def main() -> None:
                 chat_id = str(chat.get("id", ""))
                 if chat_id not in ADMIN_IDS:
                     continue
-                text = (message.get("text") or "").strip().split()[0] if message.get("text") else ""
+                parts = (message.get("text") or "").strip().split()
+                text = parts[0] if parts else ""
                 if not text.startswith("/"):
                     continue
                 try:

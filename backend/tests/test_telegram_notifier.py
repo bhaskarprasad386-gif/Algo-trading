@@ -78,3 +78,14 @@ def test_alert_dispatch_cooldown_applies_across_distinct_event_timestamps(db_ses
         AlertEvent("iv-skew-flip", "same-logical-event", "ABC", 101_000_000_000, "within cooldown", metadata={"gross_profit": 500}),
     ) == 0
     assert sent == [("111222333", "first")]
+
+
+def test_telegram_control_bot_command_parser_ignores_whitespace_only_text():
+    from pathlib import Path
+    bot_path = Path(__file__).resolve().parents[2] / "deploy" / "telegram_control_bot.py"
+    source = bot_path.read_text(encoding="utf-8")
+    assert 'parts = (message.get("text") or "").strip().split()' in source
+    for message in ({"text": "   \n\t  "}, {"text": ""}, {}):
+        parts = (message.get("text") or "").strip().split()
+        text = parts[0] if parts else ""
+        assert text == ""

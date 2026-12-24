@@ -948,3 +948,23 @@ def test_heartbeat_health_reports_server_ping_and_pong_frames_without_timeout_cl
     assert health["server_ping_count"] == 3
     assert health["pong_count"] == 5
     assert health["ping_timeout_verifiable"] is False
+
+
+def test_subscribe_unsubscribe_and_unsubscribe_groups_use_wire_correlation_id(monkeypatch):
+    monkeypatch.setattr(websocket_module, "SmartWebSocketV2", FakeSocket)
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    client.connect(1, ["101"], correlation_id="common-3-0")
+    sdk = FakeSocket.instances[-1]
+
+    client.subscribe_groups({2: ["201"]})
+    client.subscribe(["101", "102"])
+    client.unsubscribe(["102"])
+    client.unsubscribe_groups({2: ["201"]})
+
+    assert len(sdk.subscriptions) == 3
+    assert len(sdk.unsubscriptions) == 2
+    for corr_id, _mode, _payload in sdk.subscriptions + sdk.unsubscriptions:
+        assert len(corr_id) == 10
+        assert corr_id.isalnum()
+        assert corr_id == client._wire_correlation_id
+    client.close()

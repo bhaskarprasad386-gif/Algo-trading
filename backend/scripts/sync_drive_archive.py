@@ -15,18 +15,22 @@ def main():
     args = parser.parse_args()
     from app.market_data.drive_archive_lock import archive_lock
     with archive_lock(args.catalog):
-        run(args)
+        run(args, parser=parser)
 
-def run(args):
+def run(args, parser=None):
     ArchiveCatalog(args.catalog).bind_remote(args.remote)
+    def _fail(message: str):
+        if parser is not None:
+            parser.error(message)
+        raise SystemExit(message)
     if args.check_quota:
         import json
         from app.market_data.drive_archive_quota import quota
         print("DRIVE_ARCHIVE_QUOTA=" + json.dumps(quota(args.remote), sort_keys=True))
     if args.compressed_staging and not args.sealed_directory:
-        parser.error("--compressed-staging requires --sealed-directory")
+        _fail("--compressed-staging requires --sealed-directory")
     if args.journal and not args.sealed_directory:
-        parser.error("--journal requires --sealed-directory")
+        _fail("--journal requires --sealed-directory")
     if args.journal:
         from app.market_data.drive_archive_daily import generate_daily
         print(f"DRIVE_ARCHIVE_GENERATED={generate_daily(args.journal, args.sealed_directory)}")

@@ -48,8 +48,10 @@ export function dashboardSampleTime(operations: any, now: number): number | null
       !operations.shared_runner || typeof operations.shared_runner.enabled !== "boolean" ||
       !operations.iv_runner?.health) return null;
   const time = Date.parse(operations.checked_at);
-  const age = sampleAge(now, time);
-  return age == null || age > 6 ? null : time;
+  if (!Number.isFinite(time)) return null;
+  if ((time - now) / 1000 > 5) return null;
+  const age = Math.max(0, (now - time) / 1000);
+  return age > 6 ? null : time;
 }
 export function acceptDashboardSample(time: number | null, previous: number | null): boolean {
   return time != null && (previous == null || time > previous);

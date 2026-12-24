@@ -83,3 +83,27 @@ def test_live_recorder_persists_cadence_timeframe(tmp_path):
     )
     assert [row.payload["ltp"] for row in rows] == [123.45, 123.55]
     catalog.close()
+
+
+def test_live_recorder_preserves_pending_batch_when_ingest_raises(tmp_path, monkeypatch):
+    catalog = HistoricalCatalog(str(tmp_path / "history.db"))
+    recorder = LiveMarketDataRecorder(catalog, batch_size=2)
+    original_ingest = catalog.ingest_events
+
+    def fail_once(*args, **kwargs):
+        raise RuntimeError("transient sqlite lock")
+
+    monkeypatch.setattr(catalog, "ingest_events", fail_once)
+    assert recorder.on_tick({"token": "404", "symbol": "NIFTYFUT", "ltp": 25000}) == 0
+    try:
+        recorder.on_tick({"token": "404", "symbol": "NIFTYFUT", "ltp": 25010})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected ingest failure")
+
+    assert recorder.pending_count() == 2
+    monkeypatch.setattr(catalog, "ingest_events", original_ingest)
+    assert recorder.flush() == 2
+    assert recorder.pending_count() == 0
+    catalog.close()

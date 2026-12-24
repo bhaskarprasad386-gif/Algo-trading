@@ -342,3 +342,23 @@ assert Runtime().scanner is not None
     result=subprocess.run([sys.executable,"-c",script],cwd=Path(__file__).resolve().parents[1],
                           capture_output=True,text=True,timeout=10)
     assert result.returncode==0,result.stderr
+
+
+def test_safe_frontier_remains_false_while_spot_epoch_is_none(monkeypatch):
+    c = PositioningScanner()
+    f = frame()
+    # Keep NIFTY futures ticks, omit NIFTY index ticks so spot_lane.epoch stays None.
+    f["tapes"]["NIFTY"]["index"] = []
+    f["arrivals"]["NIFTY"]["index"] = []
+    calls = []
+    orig_lane = c._lane
+
+    def spy_lane(frame_arg, events_arg, symbol, kind, *, allow_alerts=False):
+        calls.append((symbol, kind, allow_alerts))
+        return orig_lane(frame_arg, events_arg, symbol, kind, allow_alerts=allow_alerts)
+
+    monkeypatch.setattr(c, "_lane", spy_lane)
+    out = c.step(f)
+    assert c.lanes[("NIFTY", "index")].epoch is None
+    assert ("NIFTY", "future", False) in calls
+    assert index(out)["recent_alerts"] == []

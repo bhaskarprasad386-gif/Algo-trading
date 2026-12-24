@@ -428,3 +428,8 @@ def test_armed_revalidation_tracks_forward_retest_and_freezes_entry(direction):
     assert step(6, 4)["armed_revalidation"] == audit
     assert scanner.recent_alerts["NIFTY"][-1]["armed_revalidation"] == audit
     assert arm["armed_revalidation"]["adverse_extension"] == 0
+
+
+def test_vptx_market_open_fails_closed_for_unverified_year():
+    unverified = int(datetime(2027, 1, 4, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp() * 1000)
+    assert market_open(unverified) is False

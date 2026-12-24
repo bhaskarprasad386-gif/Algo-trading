@@ -16,6 +16,15 @@ from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbo
 from .models import AlertCandidate, AlertState
 
 
+def _begin_immediate_if_sqlite(session: Any) -> None:
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        conn = session.connection()
+        raw = getattr(conn.connection, "driver_connection", conn.connection)
+        if not getattr(raw, "in_transaction", False):
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 class _DuplicateDirectionalEpisode(Exception):
     """Internal rollback signal; no contract cooldown/outbox changes commit."""
 
@@ -563,6 +572,7 @@ class AlertCooldownStore:
             raise ValueError("unsupported lifecycle transition")
         session = self.session_factory()
         try:
+            _begin_immediate_if_sqlite(session)
             row = session.get(IVEarlyEntryAlertEvent, int(event_id))
             if row is None or row.state != AlertState.EARLY_ENTRY.value:
                 return False
@@ -593,6 +603,7 @@ class AlertCooldownStore:
         session = self.session_factory()
         changed = 0
         try:
+            _begin_immediate_if_sqlite(session)
             query = session.query(IVEarlyEntryAlertEvent).filter(
                 IVEarlyEntryAlertEvent.strategy == "OI_WALL_REJECTION",
                 IVEarlyEntryAlertEvent.state == AlertState.EARLY_ENTRY.value,

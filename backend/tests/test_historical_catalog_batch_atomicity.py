@@ -108,3 +108,24 @@ def test_callback_watermark_only_updates_on_advance_but_keeps_all_ticks(tmp_path
         assert catalog._db.execute("SELECT COUNT(*) FROM watermark_updates").fetchone()[0] == 1
     finally:
         catalog.close()
+
+
+def test_historical_catalog_busy_timeout_precedes_wal_and_supports_read_only(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "ro-test.sqlite3"
+    writer = HistoricalCatalog(str(db_path))
+    try:
+        writer.ingest((HistoricalRecord("provider", "NFO:101", "1m", 100, {"close": 100}),))
+        assert writer._db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert str(writer._db.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+
+        reader = HistoricalCatalog(str(db_path), read_only=True)
+        try:
+            assert reader.count(source="provider", timeframe="1m") == 1
+            with pytest.raises(sqlite3.OperationalError):
+                reader._db.execute("CREATE TABLE forbidden (x INT)")
+        finally:
+            reader.close()
+    finally:
+        writer.close()

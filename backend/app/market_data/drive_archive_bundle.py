@@ -3,7 +3,9 @@ from contextlib import closing
 from pathlib import Path
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
+import os
 import re
+import shutil
 from .drive_archive_compression import transform
 from .drive_archive_transfer import _guard, _digest
 from .shared_replay_archive import verify_archive
@@ -35,8 +37,12 @@ def enroll_compressed(catalog, sealed_directory, staging, *, limit=1):
         target=root/name
         if target.exists():
             import tempfile
-            with tempfile.TemporaryDirectory(dir=root) as tmp:
-                transform(target,Path(tmp)/"check",expected_sha256=seal["sha256"],expected_size=seal["size"],max_output_bytes=seal["size"],decompress=True)
+            try:
+                with tempfile.TemporaryDirectory(dir=root) as tmp:
+                    transform(target,Path(tmp)/"check",expected_sha256=seal["sha256"],expected_size=seal["size"],max_output_bytes=seal["size"],decompress=True)
+            except Exception:
+                target.unlink(missing_ok=True)
+                transform(artifact,target,expected_sha256=seal["sha256"],expected_size=seal["size"],max_output_bytes=seal["size"]+max(65536,seal["size"]//100))
         else:
             transform(artifact,target,expected_sha256=seal["sha256"],expected_size=seal["size"],max_output_bytes=seal["size"]+max(65536,seal["size"]//100))
         catalog.enqueue(day.isoformat(),name,target,_digest(target),target.stat().st_size)
@@ -65,7 +71,15 @@ def restore_compressed(catalog, remote, day, name, destination, scratch, *, max_
         compressed=root/(name+".gz")
         catalog.fetch(remote,day,compressed.name,compressed)
         artifact=root/name
-        transform(compressed,artifact,expected_sha256=seal["sha256"],expected_size=seal["size"],max_output_bytes=max_bytes,decompress=True)
+        info=transform(compressed,artifact,expected_sha256=seal["sha256"],expected_size=seal["size"],max_output_bytes=max_bytes,decompress=True)
         verify_archive(artifact)
-        # Publish into caller-owned destination using verified streaming copy.
-        return transform(compressed,destination,expected_sha256=seal["sha256"],expected_size=seal["size"],max_output_bytes=max_bytes,decompress=True)
+        # Publish verified artifact atomically into caller-owned destination without double-decompression.
+        dest_path=Path(destination)
+        dest_path.parent.mkdir(parents=True,exist_ok=True)
+        stage_dest=dest_path.with_name(f".{dest_path.name}.{os.getpid()}.tmp")
+        try:
+            shutil.copyfile(artifact,stage_dest)
+            os.replace(stage_dest,dest_path)
+        finally:
+            stage_dest.unlink(missing_ok=True)
+        return info

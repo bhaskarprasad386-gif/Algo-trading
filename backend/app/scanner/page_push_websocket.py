@@ -894,8 +894,16 @@ def _origin_allowed(websocket: WebSocket) -> bool:
         if (normalized := _normalize_origin(value.strip())) is not None
     }
     scheme, host, _port = requested
-    return requested in configured or (
-        scheme in {"http", "https"} and host in {"localhost", "127.0.0.1", "::1"}
+    same_origin = None
+    ws_url = getattr(websocket, "url", None)
+    ws_netloc = getattr(ws_url, "netloc", None) if ws_url is not None else None
+    if ws_netloc:
+        ws_scheme = "https" if getattr(ws_url, "scheme", "") == "wss" else "http"
+        same_origin = _normalize_origin(f"{ws_scheme}://{ws_netloc}")
+    return (
+        requested == same_origin
+        or requested in configured
+        or (scheme in {"http", "https"} and host in {"localhost", "127.0.0.1", "::1"})
     )
 
 

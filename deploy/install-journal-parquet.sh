@@ -24,9 +24,15 @@ if [[ -e $state ]]; then
     [[ $(stat -c %u:%a "$state") == 0:700 ]] || fail "Require private root state directory"
 fi
 config=$state/rclone.conf
-if [[ ! -e $config ]]; then config=/var/lib/algo-drive-archive/rclone.conf; fi
-[[ -f $config && ! -L $config && $(stat -c %u:%a "$config") == 0:600 ]] ||
-    fail "Require root-owned mode 0600 rclone.conf at $state or /var/lib/algo-drive-archive"
+fallback=/var/lib/algo-drive-archive/rclone.conf
+if [[ ! -e $config ]]; then config=$fallback; fi
+if [[ $config == "$fallback" ]] && archive_uid=$(id -u algo-archive 2>/dev/null); then
+    [[ -f $config && ! -L $config && ( $(stat -c %u:%a "$config") == 0:600 || $(stat -c %u:%a "$config") == "$archive_uid:600" ) ]] ||
+        fail "Require root or algo-archive mode 0600 rclone.conf at $config"
+else
+    [[ -f $config && ! -L $config && $(stat -c %u:%a "$config") == 0:600 ]] ||
+        fail "Require root-owned mode 0600 rclone.conf at $state or /var/lib/algo-drive-archive"
+fi
 grep -Fxq '[gdrive]' "$config" || fail "Missing gdrive remote"
 for path in "$envfile" "$units/$name.service" "$units/$name.timer" "$release"; do
     [[ ! -e $path && ! -L $path ]] || fail "Existing installation or conflict at $path"
@@ -91,6 +97,7 @@ install -d -m 0700 "$state"
 if [[ $config != "$state/rclone.conf" ]]; then
     tmpconfig=$(mktemp "$state/.rclone.XXXXXXXX")
     cat "$config" > "$tmpconfig"
+    chmod 0600 "$tmpconfig"
     ln "$tmpconfig" "$state/rclone.conf"
     rm -f "$tmpconfig"
     unset tmpconfig

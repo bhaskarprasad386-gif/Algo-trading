@@ -4,6 +4,8 @@ import asyncio
 from pathlib import Path
 import json
 import copy
+import os
+import tempfile
 from zoneinfo import ZoneInfo
 from statistics import mean, pstdev
 from math import isfinite
@@ -11,6 +13,7 @@ import threading
 import time
 from fastapi import APIRouter, HTTPException, Query
 
+from app.core.live_exchange_calendar import NFO_HOLIDAYS_2026 as NSE_CAPITAL_MARKET_HOLIDAYS
 from app.market_data.nifty200_universe import NIFTY200_SYMBOLS
 
 router = APIRouter(prefix="/api/v1/scanner/weekly-swing", tags=["Weekly Swing Scanner"])
@@ -20,13 +23,6 @@ router = APIRouter(prefix="/api/v1/scanner/weekly-swing", tags=["Weekly Swing Sc
 SCAN_BATCH_SIZE = 50
 SCAN_BATCH_INTERVAL_SECONDS = 300
 HISTORICAL_REQUEST_PAUSE_SECONDS = 0.4
-NSE_CAPITAL_MARKET_HOLIDAYS = {
-    date(2026, 1, 15), date(2026, 1, 26), date(2026, 3, 3), date(2026, 3, 26),
-    date(2026, 3, 31), date(2026, 4, 3), date(2026, 4, 14),
-    date(2026, 5, 1), date(2026, 5, 28), date(2026, 6, 26),
-    date(2026, 9, 14), date(2026, 10, 2), date(2026, 10, 20),
-    date(2026, 11, 10), date(2026, 11, 24), date(2026, 12, 25),
-}
 CACHE_SCHEMA_VERSION = 1
 _SCAN_LOCK = threading.Lock()
 _SCAN_STATE = {
@@ -111,11 +107,19 @@ def _load_cached_rows(ticker):
 def _save_cached_rows(ticker, rows):
     path = _cache_path(ticker)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
     payload = {"schema_version": CACHE_SCHEMA_VERSION, "symbol": ticker,
                "saved_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(), "rows": rows}
-    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".json.tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, separators=(",", ":")))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _nse_today():

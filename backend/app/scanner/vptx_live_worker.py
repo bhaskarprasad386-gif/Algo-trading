@@ -14,6 +14,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, NSE_FNO_TRADING_HOLIDAYS_2026
+from app.core.live_exchange_calendar import SUPPORTED_YEARS, exchange_is_open
 from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, MIN_TICKS
 from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
@@ -52,7 +53,8 @@ def warning_delivery_reason(anchor, previous, opposing_active):
 
 def market_open(now_ms: int) -> bool:
     dt = datetime.fromtimestamp(now_ms / 1000, IST)
-    return (dt.weekday() < 5 and dt.date() not in NSE_EQUITY_TRADING_HOLIDAYS_2026
+    return (dt.year in SUPPORTED_YEARS and exchange_is_open("NFO", dt)
+            and dt.date() not in NSE_EQUITY_TRADING_HOLIDAYS_2026
             and dt.date() not in NSE_FNO_TRADING_HOLIDAYS_2026
             and clock_time(9, 15) <= dt.time() < clock_time(15, 30))
 

@@ -918,7 +918,7 @@ class MarketDataWebSocket:
                 self.tokens = []
             socket = self.websocket
             connected = self._connected
-            correlation_id = self.correlation_id
+            correlation_id = self._wire_correlation_id
             current_mode = self.mode
         if socket and connected:
             socket.unsubscribe(correlation_id, current_mode, [{"exchangeType": e, "tokens": t} for e, t in normalized.items()])
@@ -941,11 +941,11 @@ class MarketDataWebSocket:
             socket = self.websocket
             exchange_type = self.exchange_type
             connected = self._connected
-            correlation_id = self.correlation_id
+            correlation_id = self._wire_correlation_id
             current_mode = self.mode
-            current_tokens = list(self.tokens)
+            payload = self._token_groups()
         if socket and connected and exchange_type is not None:
-            socket.subscribe(correlation_id, current_mode, self._token_groups())
+            socket.subscribe(correlation_id, current_mode, payload)
 
     def unsubscribe(self, tokens: list[str]):
         """Unsubscribe tokens and remove them from the remembered set."""
@@ -963,7 +963,7 @@ class MarketDataWebSocket:
             socket = self.websocket
             exchange_type = self.exchange_type
             connected = self._connected
-            correlation_id = self.correlation_id
+            correlation_id = self._wire_correlation_id
             current_mode = self.mode
         if socket and connected and exchange_type is not None:
             socket.unsubscribe(correlation_id, current_mode, [{"exchangeType": exchange_type, "tokens": normalized}])

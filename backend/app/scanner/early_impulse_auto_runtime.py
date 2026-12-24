@@ -107,13 +107,14 @@ class EarlyImpulseAutoRuntime:
         return self._alert_status() if self._alert_status is not None else {"configured": False, "running": False}
 
     def snapshot(self) -> dict:
-        states = {index: adapter.snapshot() for index, adapter in self.adapters.items()}
-        primary = states["NIFTY"]
-        return {
-            **primary,
-            "desired_enabled": self._desired,
-            "indices": states,
-            "auto_selected": True,
-            "auto_errors": dict(self._errors),
-            "telegram": self.telegram_snapshot(),
-        }
+        with self._lock:
+            states = {index: adapter.snapshot() for index, adapter in self.adapters.items()}
+            primary = states["NIFTY"]
+            return {
+                **primary,
+                "desired_enabled": self._desired,
+                "indices": states,
+                "auto_selected": True,
+                "auto_errors": dict(self._errors),
+                "telegram": self.telegram_snapshot(),
+            }
