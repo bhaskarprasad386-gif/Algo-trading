@@ -81,8 +81,12 @@ class IVEarlyEntryAlertEngine:
     """Consumes existing sampler data; never creates feeds or sends orders."""
 
     def __init__(self, store: Any, *, retention_minutes: int = 390,
-                 frame_capture=None, research_observer=None, ai_shadow_lane=None) -> None:
+                 frame_capture=None, research_observer=None, ai_shadow_lane=None,
+                 max_iv_age_ns: int | None = None,
+                 max_iv_comparison_interval_ns: int | None = None) -> None:
         self.store = store
+        self._max_iv_age_ns = max_iv_age_ns
+        self._max_iv_comparison_interval_ns = max_iv_comparison_interval_ns
         # Injection only, disabled in normal production construction.
         self._frame_capture = frame_capture
         # Offline replay injection only; no production observer is configured.
@@ -292,6 +296,8 @@ class IVEarlyEntryAlertEngine:
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
                     current_spot=live_spot_price, current_spot_timestamp_ns=live_spot_stamp,
                     early_futures=early_futures,
+                    max_iv_age_ns=self._max_iv_age_ns,
+                    max_iv_comparison_interval_ns=self._max_iv_comparison_interval_ns,
                 )
                 result = evaluate_strategy_a(**strategy_inputs)
                 # Re-evaluate only where the range gate differs. Shadow outputs
@@ -371,6 +377,7 @@ class IVEarlyEntryAlertEngine:
                     entry_quote=entry_quote, direction=direction,
                     underlying=underlying, wall_tolerance_points=wall_tolerance_points,
                     spot_sync_tolerance_points=spot_sync_tolerance_points,
+                    max_iv_age_ns=self._max_iv_age_ns,
                 )
                 if result.candidate is not None:
                     candidates.append(result.candidate)
