@@ -9,6 +9,7 @@ from pathlib import Path
 import fcntl
 import re
 import sqlite3
+import time
 from uuid import uuid4
 
 SYMBOLS = {"NIFTY", "BANKNIFTY"}
@@ -65,9 +66,16 @@ class DurableImpulseOutbox:
                 CREATE TABLE IF NOT EXISTS alerts(
                     id TEXT PRIMARY KEY, symbol TEXT NOT NULL, stage TEXT NOT NULL,
                     message TEXT NOT NULL, source_ns INTEGER NOT NULL,
-                    status TEXT NOT NULL, attempt TEXT);
+                    status TEXT NOT NULL, attempt TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at REAL NOT NULL DEFAULT 0.0);
                 CREATE INDEX IF NOT EXISTS pending_stage ON alerts(status,stage);
             """)
+            existing_cols={row[1] for row in self.db.execute("PRAGMA table_info(alerts)").fetchall()}
+            if "attempts" not in existing_cols:
+                self.db.execute("ALTER TABLE alerts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            if "next_attempt_at" not in existing_cols:
+                self.db.execute("ALTER TABLE alerts ADD COLUMN next_attempt_at REAL NOT NULL DEFAULT 0.0")
             with self.db:
                 self._count("unknown",self.db.execute(
                     "UPDATE alerts SET status='UNKNOWN' WHERE status='IN_FLIGHT'").rowcount)
@@ -138,29 +146,57 @@ class DurableImpulseOutbox:
                     (symbol,source_ns)).fetchone():
                 self._count("superseded")
                 return "SUPERSEDED"
-            self.db.execute("INSERT INTO alerts VALUES(?,?,?,?,?,'PENDING',NULL)",
+            self.db.execute("INSERT INTO alerts VALUES(?,?,?,?,?,'PENDING',NULL,0,0.0)",
                             (event_id,symbol,stage,message,source_ns))
             self._count("committed")
             self._prune()
             return "COMMITTED"
 
-    def claim(self):
+    def claim(self,*,now=None):
+        now_ts=time.time() if now is None else float(now)
         with self.db:
             # One unresolved network attempt at a time per durable owner.
             if self.db.execute("SELECT 1 FROM alerts WHERE status='IN_FLIGHT' LIMIT 1").fetchone():
                 return None
             row=self.db.execute("""SELECT id,message,symbol,stage FROM alerts
-                WHERE status='PENDING' ORDER BY (stage='WARNING'),rowid LIMIT 1""").fetchone()
+                WHERE status='PENDING' AND next_attempt_at<=?
+                ORDER BY (stage='WARNING'),rowid LIMIT 1""",(now_ts,)).fetchone()
             if not row:return None
             attempt=uuid4().hex
             self.db.execute("UPDATE alerts SET status='IN_FLIGHT',attempt=? WHERE id=? AND status='PENDING'",
                             (attempt,row[0]))
             return Claim(row[0],attempt,row[1],row[2],row[3])
 
-    def finish(self,claim,outcome):
-        if outcome not in ("SENT","UNKNOWN","REJECTED"):
-            raise ValueError("terminal delivery outcome required")
+    def finish(self,claim,outcome,*,retry_after=0.0,now=None,max_attempts=4):
+        if outcome not in ("SENT","UNKNOWN","REJECTED","RETRY"):
+            raise ValueError("terminal or RETRY delivery outcome required")
+        now_ts=time.time() if now is None else float(now)
         with self.db:
+            if outcome=="RETRY":
+                row=self.db.execute(
+                    "SELECT attempts FROM alerts WHERE id=? AND status='IN_FLIGHT' AND attempt=?",
+                    (claim.event_id,claim.attempt_id),
+                ).fetchone()
+                if not row:
+                    return False
+                next_attempts=int(row[0] or 0)+1
+                if next_attempts<max_attempts:
+                    delay=max(1.0,float(retry_after or 1.0))
+                    self.db.execute(
+                        "UPDATE alerts SET status='PENDING',attempt=NULL,attempts=?,next_attempt_at=? "
+                        "WHERE id=? AND status='IN_FLIGHT' AND attempt=?",
+                        (next_attempts,now_ts+delay,claim.event_id,claim.attempt_id),
+                    )
+                    self._count("retried")
+                    return True
+                outcome="UNKNOWN"
+                self.db.execute(
+                    "UPDATE alerts SET status='UNKNOWN',attempts=? WHERE id=? AND status='IN_FLIGHT' AND attempt=?",
+                    (next_attempts,claim.event_id,claim.attempt_id),
+                )
+                self._count("unknown")
+                self._prune()
+                return True
             n=self.db.execute("UPDATE alerts SET status=? WHERE id=? AND status='IN_FLIGHT' AND attempt=?",
                               (outcome,claim.event_id,claim.attempt_id)).rowcount
             if n:self._count(outcome.lower())
@@ -173,4 +209,4 @@ class DurableImpulseOutbox:
             pending[stage]=n
         return {"pending_entries":pending["ENTRY"],"pending_warnings":pending["WARNING"],
                 **{k:int(self._get(k)) for k in ("committed","duplicate","overflow","cancelled",
-                                                "superseded","sent","unknown","rejected")}}
+                                                 "superseded","sent","unknown","rejected","retried")}}

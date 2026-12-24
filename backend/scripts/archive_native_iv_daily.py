@@ -158,8 +158,9 @@ def main():
         subprocess.run(cmd, check=True, timeout=90)
 
     # Share the existing backup worker's lock; never stop or restart it.
-    # Missing lock or busy backup is a hard failure, not a fallback upload.
-    with BACKUP_LOCK.open("rb") as lock:
+    # Missing lock file is created safely; busy backup remains a hard failure.
+    BACKUP_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with BACKUP_LOCK.open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for unit in BACKUP_UNITS:
             state = subprocess.check_output(

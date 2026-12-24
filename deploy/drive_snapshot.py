@@ -594,6 +594,53 @@ def run(bootstrap=False):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         batch(bootstrap)
 
+def online_sqlite_snapshot(p, db):
+    """Create a consistent read-only SQLite backup in staging without interrupting live WAL writers."""
+    use_zstd = os.access(ZSTD, os.X_OK)
+    suffix_ext = 'zst' if use_zstd else 'gz'
+    remote = PHYSICAL_REMOTE.removesuffix('-v1') + '-v2' if use_zstd else PHYSICAL_REMOTE
+    root = f'{remote}/{p.name}/{os.urandom(16).hex()}'
+    staging_dir = Path(tempfile.mkdtemp(prefix='online-sqlite-snap-', dir=str(STATE if STATE.exists() else tempfile.gettempdir())))
+    staged_db = staging_dir / p.name
+    try:
+        with closing(sqlite3.connect(p.as_uri() + '?mode=ro', uri=True, timeout=5.0)) as src:
+            src.execute('PRAGMA query_only=ON')
+            with closing(sqlite3.connect(staged_db)) as dst:
+                src.backup(dst, pages=256)
+        with closing(sqlite3.connect(staged_db.as_uri() + '?mode=ro', uri=True, timeout=5.0)) as chk:
+            chk.execute('PRAGMA query_only=ON')
+            if chk.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
+                raise ValueError('integrity check failed')
+            rows = chk.execute(
+                "SELECT count(*) FROM data_catalog WHERE source='shared-index-runner' AND timeframe='tick'"
+            ).fetchone()[0]
+            if not rows:
+                raise ValueError('empty index journal')
+        identity = physical_identity(staged_db)['']
+        files = {p.name: stream_component(staged_db, f'{root}/{p.name}.{suffix_ext}', identity)}
+        manifest = dict(
+            format='sqlite-online-backup-v2' if use_zstd else 'sqlite-online-backup-v1',
+            database=p.name,
+            records=rows,
+            files=files,
+            source_quick_check='ok',
+            captured_at=dt.datetime.now(IST).isoformat(),
+        )
+        if use_zstd:
+            manifest.update(compression='zstd', level=3)
+        key = f'{root}/manifest.json'
+        payload = json.dumps(manifest, sort_keys=True).encode()
+        readback_manifest(key, payload)
+        with db:
+            db.execute(
+                'INSERT INTO physical_copies VALUES(?,?,?,?,?)',
+                (p.name, json.dumps({'online_backup': identity}, sort_keys=True), rows, key, dt.datetime.now(IST).isoformat()),
+            )
+        print('ONLINE_BACKUP_READBACK_VERIFIED', p.name, rows, key, flush=True)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
 def physical_snapshot_with_retry(p, db, *, attempts=2, delay_seconds=2):
     """Retry only transport failures, always using a fresh physical archive root.
 
@@ -605,6 +652,11 @@ def physical_snapshot_with_retry(p, db, *, attempts=2, delay_seconds=2):
     for attempt in range(1, attempts + 1):
         try:
             return physical_snapshot(p, db)
+        except ValueError as exc:
+            if 'physical source changed' in str(exc):
+                print('PHYSICAL_SOURCE_BUSY_FALLBACK_ONLINE', p.name, flush=True)
+                return online_sqlite_snapshot(p, db)
+            raise
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
                 BrokenPipeError, ConnectionError) as exc:
             if attempt == attempts:

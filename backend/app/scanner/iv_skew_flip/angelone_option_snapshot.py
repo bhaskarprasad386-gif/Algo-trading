@@ -202,6 +202,21 @@ def capture_angelone_option_snapshot(
                 ltp=ltp,
                 mark=mark,
                 volume=volume,
+                native_iv_capture_digest=(
+                    str(greek.get("native_iv_capture_digest"))[:128]
+                    if iv is not None and isinstance(greek.get("native_iv_capture_digest"), str) and greek.get("native_iv_capture_digest").strip()
+                    else None
+                ),
+                iv_change_since_prev=(
+                    float(greek.get("iv_change_since_prev"))
+                    if iv is not None and isinstance(greek.get("iv_change_since_prev"), (int, float))
+                    else None
+                ),
+                iv_interval_seconds=(
+                    float(greek.get("iv_interval_seconds"))
+                    if iv is not None and isinstance(greek.get("iv_interval_seconds"), (int, float)) and float(greek.get("iv_interval_seconds")) > 0
+                    else None
+                ),
             ))
             saved += 1
             iv_count += int(iv is not None)
