@@ -1,0 +1,122 @@
+"""Regression tests for Futures sequence session-reset reconciliation and control callbacks."""
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from app.market_data.contracts import (
+    InstrumentKey,
+    InstrumentType,
+    MarketDataRecord,
+)
+from app.market_data.provider_sequence_tracker import ProviderSequenceTracker
+from app.market_data.shared_index_event_transport import (
+    SharedIndexEventTransport,
+    TransportAdmission,
+)
+from app.market_data.websocket import MarketDataWebSocket
+
+IST = ZoneInfo("Asia/Kolkata")
+NS = 1_000_000_000
+
+
+def _ist_ns(y: int, m: int, d: int, hh: int, mm: int) -> int:
+    return int(datetime(y, m, d, hh, mm, tzinfo=IST).timestamp()) * NS
+
+
+def _fut_record(seq_ts: int, exchange_ts: int | None, ltp: float) -> MarketDataRecord:
+    return MarketDataRecord(
+        instrument=InstrumentKey(exchange="NFO", segment="NFO", token="FUT_NIFTY_1"),
+        symbol="NIFTY24DECFUT",
+        instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=seq_ts,
+        exchange_timestamp_ns=exchange_ts,
+        ltp=ltp,
+        received_at_monotonic_ns=1_000_000,
+    )
+
+
+def test_same_day_duplicate_and_out_of_order_and_ist_session_reset():
+    tracker = ProviderSequenceTracker()
+    day1_open = _ist_ns(2026, 12, 24, 9, 15)
+    day1_close = _ist_ns(2026, 12, 24, 15, 29)
+    day2_open = _ist_ns(2026, 12, 25, 9, 15)
+
+    # 1. Baseline & contiguous on Day 1
+    assert tracker.observe("FUT1", "s1", 100, exchange_timestamp_ns=day1_open)["status"] == "BASELINE"
+    assert tracker.observe("FUT1", "s1", 101, exchange_timestamp_ns=day1_close)["status"] == "CONTIGUOUS"
+
+    # 2. Same-day duplicate & out-of-order
+    assert tracker.observe("FUT1", "s1", 101, exchange_timestamp_ns=day1_close)["status"] == "DUPLICATE"
+    assert tracker.observe("FUT1", "s1", 99, exchange_timestamp_ns=day1_close)["status"] == "OUT_OF_ORDER"
+
+    # 3. Legitimate next-session reset in IST (is_nonadvancing_sequence must be False!)
+    assert tracker.is_nonadvancing_sequence("FUT1", "s1", 1, exchange_timestamp_ns=day2_open) is False
+    reset = tracker.observe("FUT1", "s1", 1, exchange_timestamp_ns=day2_open)
+    assert reset["status"] == "BASELINE"
+    assert reset["reset_reason"] == "EXCHANGE_SESSION_ROLLOVER"
+    assert reset["previous_session_day"] == "2026-12-24"
+    assert reset["session_day"] == "2026-12-25"
+
+    # 4. Late previous-session packet must NOT reset or advance Day 2 baseline
+    assert tracker.is_nonadvancing_sequence("FUT1", "s1", 500, exchange_timestamp_ns=day1_close) is True
+    late = tracker.observe("FUT1", "s1", 500, exchange_timestamp_ns=day1_close)
+    assert late["status"] == "OUT_OF_ORDER"
+    assert late["reason"] == "LATE_PREVIOUS_SESSION_PACKET"
+    assert tracker.observe("FUT1", "s1", 2, exchange_timestamp_ns=day2_open)["status"] == "CONTIGUOUS"
+
+
+def test_reconnect_generation_change_resets_cursor():
+    tracker = ProviderSequenceTracker()
+    day1 = _ist_ns(2026, 12, 24, 10, 0)
+    assert tracker.observe("FUT1", "proc:3:1:1", 50, exchange_timestamp_ns=day1)["status"] == "BASELINE"
+    gen2 = tracker.observe("FUT1", "proc:3:1:2", 1, exchange_timestamp_ns=day1)
+    assert gen2["status"] == "BASELINE"
+    assert tracker.snapshot()["session_resets"] == 1
+
+
+def test_futures_delivery_continuity_and_untrusted_local_timestamp_guard():
+    delivered: list[float] = []
+    transport = SharedIndexEventTransport(
+        on_event=lambda evt: delivered.append(evt.record.ltp),
+        capacity_per_lane=16,
+    )
+    transport.start()
+    try:
+        day1 = _ist_ns(2026, 12, 24, 15, 29)
+        day2 = _ist_ns(2026, 12, 25, 9, 15)
+
+        # Day 1 seq=10 accepted
+        r1 = transport.submit(_fut_record(day1, day1, 24000.0), provider_session_id="p:3:2:1", provider_sequence_number=10)
+        assert r1 == TransportAdmission.ACCEPTED
+
+        # Unverified local timestamp (exchange_timestamp_ns=None) with lower seq=1 must NOT reset session!
+        r_untrusted = transport.submit(_fut_record(day2, None, 24005.0), provider_session_id="p:3:2:1", provider_sequence_number=1)
+        assert r_untrusted == TransportAdmission.REJECTED
+
+        # Verified Day 2 exchange_timestamp_ns with lower seq=1 DOES reset & deliver
+        r2 = transport.submit(_fut_record(day2, day2, 24010.0), provider_session_id="p:3:2:1", provider_sequence_number=1)
+        assert r2 == TransportAdmission.ACCEPTED
+
+        # Late Day 1 packet after Day 2 rollover is rejected
+        r_late = transport.submit(_fut_record(day1, day1, 23990.0), provider_session_id="p:3:2:1", provider_sequence_number=20)
+        assert r_late == TransportAdmission.REJECTED
+
+        transport.drain(timeout=2.0)
+        assert delivered == [24000.0, 24010.0]
+    finally:
+        transport.stop()
+
+
+def test_websocket_connect_accepts_and_preserves_on_control_message(monkeypatch):
+    ws = MarketDataWebSocket("api-key", "client", "jwt", "feed-token", auto_reconnect=False)
+    monkeypatch.setattr(ws, "_start_transport", lambda *_args, **_kwargs: None)
+
+    received: list[dict] = []
+    cb = lambda msg: received.append(msg)
+    ws.connect(exchange_type=2, tokens=["FUT1"], on_control_message=cb)
+    assert ws.on_control_message is cb
+
+    # Omitting on_control_message on reconnect preserves existing callback
+    ws.connect(exchange_type=2, tokens=["FUT1"])
+    assert ws.on_control_message is cb

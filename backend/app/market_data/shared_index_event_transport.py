@@ -712,13 +712,18 @@ class SharedIndexEventTransport:
             # was rejected by the bounded queue before it ever entered it.
             depth_before = queue.qsize() if self._keyed_dispatch else sum(
                 item.qsize() for item in self._queues[lane])
+            exchange_ts = record.exchange_timestamp_ns
             if (depth_before >= self._capacity_per_lane
-                    and not self._sequence_tracker.is_nonadvancing_sequence(instrument_key, session_id, sequence)):
+                    and not self._sequence_tracker.is_nonadvancing_sequence(
+                        instrument_key, session_id, sequence, exchange_timestamp_ns=exchange_ts,
+                    )):
                 self._metrics[lane]["overflow_events"] += 1
                 self._overflowed.add(lane)
                 self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
                 return TransportAdmission.LANE_FENCED
-            sequence_status = self._sequence_tracker.observe(instrument_key, session_id, sequence)
+            sequence_status = self._sequence_tracker.observe(
+                instrument_key, session_id, sequence, exchange_timestamp_ns=exchange_ts,
+            )
             if decoded_epoch is None:
                 self._metrics[lane]["epoch_unverifiable_observations"] += 1
             else:
