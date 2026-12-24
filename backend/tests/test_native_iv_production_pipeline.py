@@ -65,7 +65,7 @@ def _greek_rows(universe: ResolvedOptionUniverse, ce_iv: float = 14.5, pe_iv: fl
 def _quotes(universe: ResolvedOptionUniverse, ts_ns: int) -> tuple[SimpleNamespace, ...]:
     return tuple(
         SimpleNamespace(
-            underlying=c.underlying, expiry=c.expiry, strike=c.strike,
+            underlying=universe.underlying, expiry=c.expiry, strike=c.strike,
             option_type=c.option_type, token=c.token, timestamp_ns=ts_ns,
             broker_iv=None, iv_source=None, iv_timestamp_ns=None,
             broker_iv_change_points=None, broker_iv_interval_seconds=None,
@@ -84,7 +84,10 @@ def test_live_freshness_enforced_in_enrich_and_enrich_available_while_research_i
         def option_greeks(self, _u, _e):
             return {"data": _greek_rows(u)}
 
-    cache = AngelOneBrokerIVCache(client=_Client(), max_age_seconds=90.0, clock_ns=lambda: clock[0])
+    cache = AngelOneBrokerIVCache(
+        client=_Client(), max_age_seconds=90.0, clock_ns=lambda: clock[0],
+        enforce_live_max_age=True,
+    )
     cache.set_universe("NIFTY_WEEKLY", u)
     cache._fetch("NIFTY_WEEKLY", u, generation=1)
 

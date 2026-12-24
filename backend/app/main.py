@@ -1117,6 +1117,7 @@ def _start_iv_skew_flip_runtime():
                 client=MarketDataClient(),
                 capture_sink=configured_history_sink(settings.IV_NATIVE_HISTORY_DIR),
                 session_policy=NSEFnoSessionPolicy(),
+                enforce_live_max_age=True,
             ),
             model_iv_lane=configured_model_iv_lane(settings),
             observation_journal=shared_index_observation_journal,

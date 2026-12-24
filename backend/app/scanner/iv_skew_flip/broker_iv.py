@@ -44,6 +44,7 @@ class AngelOneBrokerIVCache:
         capture_sink: Callable[..., str] | None = None,
         max_momentum_interval_seconds: float = 120.0,
         session_policy: NSEFnoSessionPolicy | None = None,
+        enforce_live_max_age: bool = False,
     ) -> None:
         if interval_seconds < 15.0 or interval_seconds > 120.0:
             raise ValueError("broker IV cadence must be between 15 and 120 seconds")
@@ -57,6 +58,7 @@ class AngelOneBrokerIVCache:
         self.max_momentum_interval_ns = int(max_momentum_interval_seconds * 1_000_000_000)
         self.clock_ns = clock_ns
         self._session_policy = session_policy
+        self.enforce_live_max_age = bool(enforce_live_max_age)
         self._lock = RLock()
         self._stop = Event()
         self._scheduler_wakeup = Event()
@@ -466,8 +468,16 @@ class AngelOneBrokerIVCache:
                 # A changed roster or stop therefore cannot lose a wakeup.
                 self._scheduler_wakeup.wait(delay)
 
-    def enrich(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...] | None:
+    def enrich(
+        self,
+        stream_id: str,
+        quotes: tuple[Any, ...],
+        now_ns: int | None = None,
+        *,
+        enforce_max_age: bool | None = None,
+    ) -> tuple[Any, ...] | None:
         from dataclasses import replace
+        gate_age = self.enforce_live_max_age if enforce_max_age is None else bool(enforce_max_age)
         now = self.clock_ns() if now_ns is None else now_ns
         with self._lock:
             universe = self._universes.get(str(stream_id).upper())
@@ -486,7 +496,7 @@ class AngelOneBrokerIVCache:
             item = cache.get(key)
             if item is None or now < item.captured_at_ns:
                 return None
-            if now - item.captured_at_ns > self.max_age_ns:
+            if gate_age and now - item.captured_at_ns > self.max_age_ns:
                 with self._lock:
                     self._diagnostics_counters["age_rejected"] += 1
                 return None
@@ -510,16 +520,21 @@ class AngelOneBrokerIVCache:
         quotes: tuple[Any, ...],
         now_ns: int | None = None,
         *,
-        policy: str = LIVE_SIGNAL_POLICY,
+        policy: str | None = None,
     ) -> tuple[Any, ...]:
         """Attach broker IV values according to explicit freshness policy.
 
-        LIVE_SIGNAL enforces self.max_age_ns so stale local captures never
-        authorize live signals. RESEARCH preserves age-neutral historical IV.
+        LIVE_SIGNAL (or enforce_live_max_age=True) enforces self.max_age_ns so
+        stale local captures never authorize live signals. RESEARCH preserves
+        age-neutral historical IV.
         """
         from dataclasses import replace
-        if policy not in {LIVE_SIGNAL_POLICY, RESEARCH_POLICY}:
-            raise ValueError(f"unsupported IV enrichment policy: {policy}")
+        effective_policy = (
+            policy if policy is not None
+            else (LIVE_SIGNAL_POLICY if self.enforce_live_max_age else RESEARCH_POLICY)
+        )
+        if effective_policy not in {LIVE_SIGNAL_POLICY, RESEARCH_POLICY}:
+            raise ValueError(f"unsupported IV enrichment policy: {effective_policy}")
         now = self.clock_ns() if now_ns is None else now_ns
         key = str(stream_id).strip().upper()
         with self._lock:
@@ -545,7 +560,7 @@ class AngelOneBrokerIVCache:
             if age_ns < 0:
                 enriched.append(quote)
                 continue
-            if policy == LIVE_SIGNAL_POLICY and age_ns > self.max_age_ns:
+            if effective_policy == LIVE_SIGNAL_POLICY and age_ns > self.max_age_ns:
                 stale_rejected += 1
                 enriched.append(quote)
                 continue
