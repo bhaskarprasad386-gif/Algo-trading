@@ -78,7 +78,7 @@ def test_reconnect_generation_change_resets_cursor():
 def test_futures_delivery_continuity_and_untrusted_local_timestamp_guard():
     delivered: list[float] = []
     transport = SharedIndexEventTransport(
-        on_event=lambda evt: delivered.append(evt.record.ltp),
+        handler=lambda evt: delivered.append(evt.record.ltp),
         capacity_per_lane=16,
     )
     transport.start()
@@ -109,14 +109,19 @@ def test_futures_delivery_continuity_and_untrusted_local_timestamp_guard():
 
 
 def test_websocket_connect_accepts_and_preserves_on_control_message(monkeypatch):
-    ws = MarketDataWebSocket("api-key", "client", "jwt", "feed-token", auto_reconnect=False)
-    monkeypatch.setattr(ws, "_start_transport", lambda *_args, **_kwargs: None)
+    from types import SimpleNamespace
+    import pytest
+
+    ws = MarketDataWebSocket(auth=SimpleNamespace(), auto_reconnect=False)
+    monkeypatch.setattr(ws, "_build_socket", lambda: (_ for _ in ()).throw(RuntimeError("stop_after_assign")))
 
     received: list[dict] = []
     cb = lambda msg: received.append(msg)
-    ws.connect(exchange_type=2, tokens=["FUT1"], on_control_message=cb)
+    with pytest.raises(RuntimeError, match="stop_after_assign"):
+        ws.connect(exchange_type=2, tokens=["FUT1"], reconnect_attempts=0, on_control_message=cb)
     assert ws.on_control_message is cb
 
     # Omitting on_control_message on reconnect preserves existing callback
-    ws.connect(exchange_type=2, tokens=["FUT1"])
+    with pytest.raises(RuntimeError, match="stop_after_assign"):
+        ws.connect(exchange_type=2, tokens=["FUT1"], reconnect_attempts=0)
     assert ws.on_control_message is cb
