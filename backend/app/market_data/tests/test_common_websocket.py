@@ -3680,3 +3680,106 @@ def test_control_rejection_frame_triggers_socket_failure_recovery(monkeypatch):
         assert "BROKER_SUBSCRIPTION_REJECTED:E1002" in pending[2]
     finally:
         manager.close()
+
+
+def test_futures_shard_3_2_silent_recovery_isolates_spot_shards_and_recovers_futures():
+    registry = InstrumentRegistry()
+    nifty_spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="NSE",
+        underlying="NIFTY",
+    )
+    bank_spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26009"),
+        symbol="BANKNIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="NSE",
+        underlying="BANKNIFTY",
+    )
+    nifty_fut = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "55001"),
+        symbol="NIFTY30DEC26FUT",
+        instrument_type="future",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-30",
+        underlying="NIFTY",
+    )
+    bank_fut = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "55002"),
+        symbol="BANKNIFTY30DEC26FUT",
+        instrument_type="future",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-30",
+        underlying="BANKNIFTY",
+    )
+    registry.register_many([nifty_spot, bank_spot, nifty_fut, bank_fut])
+
+    class ShardSocket:
+        def __init__(self):
+            self.connected = False
+            self.connecting = False
+            self.on_data = None
+            self.on_failure = None
+            self.closed = False
+
+        def connect(self, **kwargs):
+            self.on_data = kwargs.get("on_data")
+            self.on_failure = kwargs.get("on_failure")
+            self.connected = True
+            self.connecting = False
+
+        def subscribe_groups(self, *_args, **_kwargs):
+            return None
+
+        def unsubscribe_groups(self, *_args, **_kwargs):
+            return None
+
+        def close(self):
+            self.connected = False
+            self.closed = True
+
+    manager = CommonWebSocketManager(registry, socket_factory=ShardSocket)
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe("spot", [nifty_spot.key, bank_spot.key], mode=3)
+        manager.subscribe("futures", [nifty_fut.key, bank_fut.key], mode=3)
+        g0, g1, g2 = SocketGroup(3, 0), SocketGroup(3, 1), SocketGroup(3, 2)
+        with manager._lock:
+            s0, s1, s2 = manager._sockets[g0], manager._sockets[g1], manager._sockets[g2]
+            gen0, gen1, gen2 = manager._socket_generation[g0], manager._socket_generation[g1], manager._socket_generation[g2]
+            now = time.monotonic()
+            # Keep Spot shards 3:0 and 3:1 fresh while Futures shard 3:2 is silent.
+            manager._socket_created_at[g0] = now - 20.0
+            manager._socket_created_at[g1] = now - 20.0
+            manager._socket_created_at[g2] = now - 20.0
+            manager._last_raw_frame_at_by_group[g0] = now
+            manager._last_raw_frame_at_by_group[g1] = now
+            manager._last_raw_frame_at_by_exchange_type[(g0, 1)] = now
+            manager._last_raw_frame_at_by_exchange_type[(g1, 1)] = now
+            manager._last_raw_frame_at_by_group[g2] = now - 20.0
+            manager._last_raw_frame_at_by_exchange_type[(g2, 2)] = now - 20.0
+            if manager._async_callback_dispatch:
+                manager._async_ingress_by_group[g0] = (gen0, now)
+                manager._async_ingress_by_group[g1] = (gen1, now)
+                manager._async_ingress_by_exchange[(g0, 1)] = (gen0, now)
+                manager._async_ingress_by_exchange[(g1, 1)] = (gen1, now)
+                manager._async_ingress_by_group[g2] = (gen2, now - 20.0)
+                manager._async_ingress_by_exchange[(g2, 2)] = (gen2, now - 20.0)
+
+        recovered = manager.recover_disconnected(min_age_seconds=0.0, silent_age_seconds=5.0)
+        assert recovered == 1
+        assert s2.closed is True
+        assert s0.closed is False and s1.closed is False
+
+        with manager._lock:
+            assert manager._sockets[g0] is s0 and manager._socket_generation[g0] == gen0
+            assert manager._sockets[g1] is s1 and manager._socket_generation[g1] == gen1
+            assert manager._sockets[g2] is not s2 and manager._socket_generation[g2] > gen2
+    finally:
+        manager.close()

@@ -2244,3 +2244,79 @@ def test_expedited_alerts_run_on_non_expiry_day_after_refresh_stream(monkeypatch
 
     runtime._run_expedited_alerts(dict(runtime._samplers))
     assert evaluated == ["NIFTY", "BANKNIFTY"]
+
+
+def test_native_iv_sampler_persists_nifty_weekly_and_banknifty_monthly_observations(tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.core.database import Base
+    import app.models  # noqa: F401
+    from app.models.iv_option_observation import IVOptionObservation
+    from app.scanner.iv_skew_flip.broker_iv import AngelOneBrokerIVCache
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+    from app.scanner.iv_skew_flip.sampler import IVOneSecondSampler
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'iv_persist.sqlite3'}")
+    Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    now_ns = 1_795_425_000_000_000_000
+
+    for stream_id, symbol, expiry, strike, spot_px, ce_tok, pe_tok in (
+        ("NIFTY_WEEKLY", "NIFTY", "2026-11-24", 26000.0, 26010.0, "1001", "1002"),
+        ("BANKNIFTY_MONTHLY", "BANKNIFTY", "2026-11-26", 58000.0, 58020.0, "2001", "2002"),
+    ):
+        contracts = (
+            SimpleNamespace(strike=strike, option_type="CE", token=ce_tok),
+            SimpleNamespace(strike=strike, option_type="PE", token=pe_tok),
+        )
+        universe = SimpleNamespace(underlying=symbol, expiry=expiry, contracts=contracts)
+        expiry_label = "24NOV2026" if symbol == "NIFTY" else "26NOV2026"
+        cache = AngelOneBrokerIVCache(
+            client=SimpleNamespace(
+                option_greeks=lambda *_a, **_kw: {
+                    "status": True,
+                    "data": [
+                        {"expiry": expiry_label, "strikePrice": str(int(strike)), "optionType": "CE", "impliedVolatility": "14.25"},
+                        {"expiry": expiry_label, "strikePrice": str(int(strike)), "optionType": "PE", "impliedVolatility": "15.10"},
+                    ],
+                }
+            ),
+            clock_ns=lambda: now_ns,
+        )
+        cache.set_universe(stream_id, universe)
+        cache._fetch(stream_id, universe, cache._roster_generation[stream_id])
+
+        quotes = (
+            OptionQuote(underlying=symbol, expiry=expiry, strike=strike, option_type="CE", timestamp_ns=now_ns - 1_000_000_000, ltp=120.0, bid=119.5, ask=120.5, oi=50000, volume=1200, token=ce_tok),
+            OptionQuote(underlying=symbol, expiry=expiry, strike=strike, option_type="PE", timestamp_ns=now_ns - 1_000_000_000, ltp=130.0, bid=129.5, ask=130.5, oi=52000, volume=1300, token=pe_tok),
+        )
+        cfg = dict(CHAIN_CONFIGS)[stream_id]
+        quote_source = SimpleNamespace(_universe=universe, latest_quotes=lambda q=quotes: q)
+        sampler = IVOneSecondSampler(
+            quote_source=quote_source,
+            spot_provider=lambda px=spot_px: SpotSnapshot(px, now_ns),
+            config=cfg,
+            clock_ns=lambda: now_ns,
+            clock_datetime=lambda: datetime.fromtimestamp(now_ns / 1e9, tz=IST),
+            history_session_factory=SessionLocal,
+            quote_enricher=lambda q, ts, c=cache, sid=stream_id: c.enrich_available(sid, q, now_ns=ts),
+        )
+        sampler.sample_once()
+
+    with SessionLocal() as db:
+        rows = db.query(IVOptionObservation).order_by(IVOptionObservation.underlying, IVOptionObservation.option_type).all()
+        assert len(rows) == 4
+        assert {(r.underlying, r.expiry, r.option_type, r.iv_source) for r in rows} == {
+            ("BANKNIFTY", "2026-11-26", "CE", "ANGEL_ONE"),
+            ("BANKNIFTY", "2026-11-26", "PE", "ANGEL_ONE"),
+            ("NIFTY", "2026-11-24", "CE", "ANGEL_ONE"),
+            ("NIFTY", "2026-11-24", "PE", "ANGEL_ONE"),
+        }
+        assert all(
+            r.iv is not None and r.iv_timestamp_ns == now_ns
+            and r.oi is not None and r.volume is not None and r.bid is not None and r.ask is not None
+            for r in rows
+        )
+    engine.dispose()

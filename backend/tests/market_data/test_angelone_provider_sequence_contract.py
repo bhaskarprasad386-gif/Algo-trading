@@ -65,3 +65,43 @@ def test_zero_or_negative_exchange_timestamp_falls_back_instead_of_returning_zer
             assert record.exchange_timestamp_ns == 1_800_000_000_000_000_000
         else:
             assert record.exchange_timestamp_ns is None
+
+
+def test_futures_out_of_order_sequence_rejected_and_resets_on_new_socket_generation():
+    from app.market_data.shared_index_event_transport import SharedIndexEventTransport, TransportAdmission
+
+    accepted = []
+    transport = SharedIndexEventTransport(
+        lambda event: accepted.append((event.provider_session_id, event.provider_sequence_number)),
+        keyed_dispatch=True,
+    )
+    fut_desc = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "55001"),
+        symbol="NIFTY30DEC26FUT",
+        instrument_type="future",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-30",
+        underlying="NIFTY",
+    )
+    normalizer = AngelOneTickNormalizer()
+    transport.start()
+    try:
+        r10 = normalizer.normalize(fut_desc, _payload(10))
+        r09 = normalizer.normalize(fut_desc, _payload(9))
+        r11 = normalizer.normalize(fut_desc, _payload(11))
+        r01_new = normalizer.normalize(fut_desc, _payload(1))
+
+        from dataclasses import replace
+        s1 = "proc1:3:2:1"
+        s2 = "proc1:3:2:2"
+        assert transport.enqueue_result(replace(r10, provider_session_id=s1)) is TransportAdmission.ACCEPTED
+        assert transport.enqueue_result(replace(r09, provider_session_id=s1)) is TransportAdmission.REJECTED
+        assert transport.enqueue_result(replace(r11, provider_session_id=s1)) is TransportAdmission.ACCEPTED
+        assert transport.enqueue_result(replace(r01_new, provider_session_id=s2)) is TransportAdmission.ACCEPTED
+
+        snap = transport.snapshot()
+        assert snap["lanes"]["futures"]["provider_sequence_out_of_order_rejected"] == 1
+        assert snap["lanes"]["futures"]["accepted"] == 3
+    finally:
+        transport.stop(timeout=2.0, drain=True)

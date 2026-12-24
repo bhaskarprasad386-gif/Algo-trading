@@ -375,3 +375,39 @@ def test_invalid_health_calendar_timestamp_never_blocks_normal_entry(tmp_path):
     out.ingest(frame([event(1)]),configured=True)
     assert out.claim(10**12,frame=frame())[0]=="a"*64
     out.close()
+
+
+def test_duplicate_delayed_and_missed_early_entry_alerts_preserve_policy(tmp_path):
+    out = Outbox(tmp_path / "policy.sqlite3")
+    try:
+        # First attach establishes baseline at ordinal 0.
+        out.ingest(frame(), configured=True)
+        assert out.claim(1) is None
+
+        # Pre-arm ARMED warning (ordinal 1) is suppressed under EARLY_ENTRY_ONLY.
+        armed = event(1, group="a", status="ARMED")
+        out.ingest(frame([armed], latest=1), configured=True)
+        assert out.claim(1) is None
+
+        # Gap (ordinal 2 missed) and delayed delivery on ordinal 3 (observed_at_ms > source_at_ms).
+        delayed = event(3, group="b", status="TRIGGERED")
+        delayed["observed_at_ms"] = delayed["source_at_ms"] + 45_000
+        out.ingest(frame([delayed], latest=3), configured=True)
+        # Exact duplicate ingestion must not enqueue a second message.
+        out.ingest(frame([delayed], latest=3), configured=True)
+
+        claimed = out.claim(2)
+        assert claimed is not None
+        assert "EARLY ENTRY" in claimed[1]
+        assert "PRE-ARM WARNING" not in claimed[1]
+        assert "Source:" in claimed[1] and "Observed:" in claimed[1]
+        out.finish(claimed, ("SENT", 0), 2)
+        assert out.claim(3) is None
+
+        status = out.status(True, True, NOW)
+        assert status["alert_policy"] == "EARLY_ENTRY_ONLY"
+        assert status["sent"] == 1
+        assert status["missed"] == 1
+        assert status["suppressed_prearm"] == 1
+    finally:
+        out.close()
