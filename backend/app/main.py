@@ -71,6 +71,7 @@ from app.scanner.weekly_swing_scanner import router as weekly_swing_scanner_rout
 
 from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
 from app.scanner.iv_skew_flip.broker_iv import AngelOneBrokerIVCache
+from app.scanner.iv_skew_flip.nse_fno_session import NSEFnoSessionPolicy
 from app.scanner.iv_skew_flip.native_iv_capture import configured_history_sink
 from app.scanner.iv_skew_flip.iv_provenance import valid_persisted_native_iv
 from app.scanner.iv_skew_flip.model_iv_live import configured_model_iv_lane
@@ -1115,6 +1116,8 @@ def _start_iv_skew_flip_runtime():
             broker_iv_cache=AngelOneBrokerIVCache(
                 client=MarketDataClient(),
                 capture_sink=configured_history_sink(settings.IV_NATIVE_HISTORY_DIR),
+                session_policy=NSEFnoSessionPolicy(),
+                enforce_live_max_age=True,
             ),
             model_iv_lane=configured_model_iv_lane(settings),
             observation_journal=shared_index_observation_journal,

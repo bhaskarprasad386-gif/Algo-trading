@@ -6,6 +6,7 @@ from math import isfinite
 from statistics import median
 
 from ..iv_provenance import valid_alert_iv_input
+from ..nse_fno_session import same_ist_session
 from .models import AlertCandidate, AlertState, OptionObservation, SpotBar, StrategyEvaluation
 
 NS = 1_000_000_000
@@ -170,6 +171,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                          current_spot: float | None = None,
                          current_spot_timestamp_ns: int | None = None,
                          early_futures: dict | None = None,
+                         max_iv_age_ns: int | None = None,
+                         max_iv_comparison_interval_ns: int | None = None,
                          _short_joint: bool = False) -> StrategyEvaluation:
     """Evaluate independent source-event history against current live observations.
 
@@ -194,7 +197,10 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
             ce=ce, pe=pe, target=target, direction=direction,
             live_ce=live_ce, live_pe=live_pe, live_target=live_target,
             current_spot=current_spot, current_spot_timestamp_ns=current_spot_timestamp_ns,
-            early_futures=early_futures, _short_joint=True)
+            early_futures=early_futures,
+            max_iv_age_ns=max_iv_age_ns,
+            max_iv_comparison_interval_ns=max_iv_comparison_interval_ns,
+            _short_joint=True)
         if short.candidate is not None or short.reasons == ("JOINT_OPPOSITE_OPTION_PARTICIPATION",):
             return short
     min_bars = 2 if _short_joint else 15
@@ -254,6 +260,9 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         # from the prior captured event. Require each live leg to advance its
         # source-event key; this prevents reusing an unchanged snapshot without
         # imposing any maximum age or synchronization interval.
+        if (max_iv_age_ns is not None and row.iv_timestamp_ns is not None
+                and now_ns - row.iv_timestamp_ns > max_iv_age_ns):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("STALE_LIVE_IV",))
         live_event = (row.source_timestamp_ns, int(row.oi_timestamp_ns or 0))
         prior_event = (history[-1].source_timestamp_ns, int(history[-1].oi_timestamp_ns or 0))
         if live_event <= prior_event:
@@ -268,6 +277,16 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         return StrategyEvaluation(AlertState.WATCH, reasons=("UNSYNCHRONIZED_SPOT",))
 
     wanted, opposite = ((ce3, live_ce), (pe3, live_pe)) if direction == "BULLISH" else ((pe3, live_pe), (ce3, live_ce))
+    for prior_iv_row, live_iv_row in ((wanted[0][-2], wanted[1]), (opposite[0][-2], opposite[1])):
+        prior_iv_ts = prior_iv_row.iv_timestamp_ns
+        live_iv_ts = live_iv_row.iv_timestamp_ns
+        if (type(prior_iv_ts) is int and type(live_iv_ts) is int
+                and prior_iv_ts > 0 and live_iv_ts > 0):
+            if not same_ist_session(prior_iv_ts, live_iv_ts):
+                return StrategyEvaluation(AlertState.WATCH, reasons=("CROSS_SESSION_IV_COMPARISON",))
+            if (max_iv_comparison_interval_ns is not None
+                    and not 0 < (live_iv_ts - prior_iv_ts) <= max_iv_comparison_interval_ns):
+                return StrategyEvaluation(AlertState.WATCH, reasons=("EXCESSIVE_IV_COMPARISON_INTERVAL",))
     iv_jump = float(wanted[1].iv)-float(wanted[0][-2].iv)
     opposite_jump = float(opposite[1].iv)-float(opposite[0][-2].iv)
     threshold = 0.18 if direction == "BULLISH" else 0.20
@@ -440,7 +459,8 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
                          ce_wall_history: Sequence[OptionObservation],
                          pe_wall_history: Sequence[OptionObservation],
                          entry_quote: OptionObservation,
-                         direction: str) -> StrategyEvaluation:
+                         direction: str,
+                         max_iv_age_ns: int | None = None) -> StrategyEvaluation:
     """Early OI-wall rejection trigger, before a full reversal is confirmed.
 
     For BULLISH, the PE-OI support wall must persist across three distinct
@@ -472,6 +492,9 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
     if any(row.source_timestamp_ns > now_ns or row.spot_timestamp_ns > now_ns
            or row.oi_timestamp_ns is None or row.oi_timestamp_ns > now_ns for row in wall_rows):
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_WALL_TIMESTAMP",))
+    if (max_iv_age_ns is not None and latest.iv_timestamp_ns is not None
+            and now_ns - latest.iv_timestamp_ns > max_iv_age_ns):
+        return StrategyEvaluation(AlertState.WATCH, reasons=("STALE_LIVE_IV",))
     wall_oi_timestamps = [row.oi_timestamp_ns for row in wall_rows]
     if any(
         current is None or previous is None or current <= previous
@@ -484,6 +507,9 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
         return StrategyEvaluation(AlertState.WATCH, reasons=("ENTRY_CONTRACT_MISMATCH",))
     if _structurally_valid(entry_quote, underlying, now_ns):
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_ENTRY_OBSERVATION",))
+    if (max_iv_age_ns is not None and entry_quote.iv_timestamp_ns is not None
+            and now_ns - entry_quote.iv_timestamp_ns > max_iv_age_ns):
+        return StrategyEvaluation(AlertState.WATCH, reasons=("STALE_LIVE_IV",))
     if (entry_quote.source_timestamp_ns > now_ns or entry_quote.spot_timestamp_ns > now_ns
             or entry_quote.oi_timestamp_ns is None or entry_quote.oi_timestamp_ns > now_ns):
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_ENTRY_TIMESTAMP",))

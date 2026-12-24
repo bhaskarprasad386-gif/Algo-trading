@@ -14,6 +14,10 @@ from typing import Any, Callable
 
 from app.market_data.client import MarketDataClient
 from .angelone_option_snapshot import _number, _rows, _validated_greeks_by_key
+from .nse_fno_session import NSEFnoSessionPolicy, same_ist_session
+
+LIVE_SIGNAL_POLICY = "LIVE_SIGNAL"
+RESEARCH_POLICY = "RESEARCH"
 
 
 @dataclass(frozen=True)
@@ -38,15 +42,23 @@ class AngelOneBrokerIVCache:
         self, *, client: Any | None = None, interval_seconds: float = 30.0,
         max_age_seconds: float = 90.0, clock_ns: Callable[[], int] = time_ns,
         capture_sink: Callable[..., str] | None = None,
+        max_momentum_interval_seconds: float = 120.0,
+        session_policy: NSEFnoSessionPolicy | None = None,
+        enforce_live_max_age: bool = False,
     ) -> None:
         if interval_seconds < 15.0 or interval_seconds > 120.0:
             raise ValueError("broker IV cadence must be between 15 and 120 seconds")
         if max_age_seconds < interval_seconds or max_age_seconds > 180.0:
             raise ValueError("broker IV freshness must cover cadence and remain <=180 seconds")
+        if max_momentum_interval_seconds < interval_seconds:
+            raise ValueError("momentum comparison window must cover broker IV cadence")
         self.client = client or MarketDataClient()
         self.interval_seconds = float(interval_seconds)
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
+        self.max_momentum_interval_ns = int(max_momentum_interval_seconds * 1_000_000_000)
         self.clock_ns = clock_ns
+        self._session_policy = session_policy
+        self.enforce_live_max_age = bool(enforce_live_max_age)
         self._lock = RLock()
         self._stop = Event()
         self._scheduler_wakeup = Event()
@@ -66,6 +78,18 @@ class AngelOneBrokerIVCache:
         self._capture_saved = 0
         self._capture_failed = 0
         self._last_capture_digest = None
+        self._diagnostics_counters: dict[str, int] = {
+            "age_rejected": 0,
+            "cross_session_comparisons_rejected": 0,
+            "excessive_interval_comparisons_rejected": 0,
+            "broker_no_data": 0,
+            "auth_failures": 0,
+            "network_errors": 0,
+            "partial_chain": 0,
+            "capture_persistence_failures": 0,
+            "outside_session_polls_suspended": 0,
+            "calendar_unverified_suspensions": 0,
+        }
 
     @staticmethod
     def _failure_details(exc: Exception) -> dict[str, str]:
@@ -264,11 +288,22 @@ class AngelOneBrokerIVCache:
                 for cache_key, value in tuple(staged.items()):
                     prior = previous.get(cache_key)
                     if prior is not None and captured > prior.captured_at_ns:
-                        staged[cache_key] = replace(
-                            value,
-                            change_points=round((value.value - prior.value) * 100.0, 4),
-                            interval_seconds=round((captured - prior.captured_at_ns) / 1_000_000_000, 3),
-                        )
+                        interval_ns = captured - prior.captured_at_ns
+                        interval_s = round(interval_ns / 1_000_000_000, 3)
+                        if not same_ist_session(prior.captured_at_ns, captured):
+                            self._diagnostics_counters["cross_session_comparisons_rejected"] += 1
+                            staged[cache_key] = replace(value, change_points=None, interval_seconds=interval_s)
+                        elif interval_ns > self.max_momentum_interval_ns:
+                            self._diagnostics_counters["excessive_interval_comparisons_rejected"] += 1
+                            staged[cache_key] = replace(value, change_points=None, interval_seconds=interval_s)
+                        else:
+                            staged[cache_key] = replace(
+                                value,
+                                change_points=round((value.value - prior.value) * 100.0, 4),
+                                interval_seconds=interval_s,
+                            )
+                if staged and len(staged) != len(expected):
+                    self._diagnostics_counters["partial_chain"] += 1
                 self._cache.update(staged)
                 self._status[stream_id] = {
                     "status": ("LIVE" if len(staged) == len(expected)
@@ -277,6 +312,10 @@ class AngelOneBrokerIVCache:
                     "underlying": key[0],
                     "expiry": key[1],
                     "captured_at_ns": captured if staged else None,
+                    "request_started_ns": attempted_at,
+                    "response_received_ns": captured,
+                    "broker_source_time_verified": False,
+                    "capture_timestamp_provenance": "LOCAL_REST_RESPONSE_CAPTURE_NOT_EXCHANGE_TIME",
                     "last_success_at_ns": captured if staged else previous_status.get("last_success_at_ns"),
                     "last_attempt_at_ns": attempted_at,
                     "last_completed_at_ns": captured,
@@ -310,6 +349,12 @@ class AngelOneBrokerIVCache:
         except Exception as exc:
             details = self._failure_details(exc)
             with self._lock:
+                if details["error_category"] == "BROKER_NO_DATA":
+                    self._diagnostics_counters["broker_no_data"] += 1
+                elif details["error_category"] == "AUTH_ERROR":
+                    self._diagnostics_counters["auth_failures"] += 1
+                elif details["error_category"] == "NETWORK_ERROR":
+                    self._diagnostics_counters["network_errors"] += 1
                 if (self._stop.is_set() or self._universes.get(stream_id) != universe
                         or self._roster_generation.get(stream_id) != generation):
                     return
@@ -341,6 +386,7 @@ class AngelOneBrokerIVCache:
         except Exception:
             with self._lock:
                 self._capture_failed += 1
+                self._diagnostics_counters["capture_persistence_failures"] += 1
             return
         with self._lock:
             self._capture_saved += 1
@@ -364,6 +410,28 @@ class AngelOneBrokerIVCache:
             self._scheduler_wakeup.clear()
             if self._stop.is_set():
                 return None, None
+            if self._session_policy is not None:
+                now_ns = self.clock_ns()
+                decision = self._session_policy.evaluate(now_ns)
+                if not decision.is_open:
+                    self._diagnostics_counters["outside_session_polls_suspended"] += 1
+                    if not decision.calendar_verified:
+                        self._diagnostics_counters["calendar_unverified_suspensions"] += 1
+                    for sid in self._universes:
+                        st = self._status.setdefault(sid, {})
+                        st["polling_suspended"] = True
+                        st["session_reason"] = decision.reason
+                        st["calendar_verified"] = decision.calendar_verified
+                    if decision.next_open_ns is not None and decision.next_open_ns > now_ns:
+                        delay = min(60.0, max(0.5, (decision.next_open_ns - now_ns) / 1_000_000_000))
+                    else:
+                        delay = 60.0
+                    return None, delay
+                for sid in self._universes:
+                    st = self._status.setdefault(sid, {})
+                    st["polling_suspended"] = False
+                    st["session_reason"] = decision.reason
+                    st["calendar_verified"] = decision.calendar_verified
             now = monotonic()
             choices = []
             for stream_id, universe in self._universes.items():
@@ -400,8 +468,16 @@ class AngelOneBrokerIVCache:
                 # A changed roster or stop therefore cannot lose a wakeup.
                 self._scheduler_wakeup.wait(delay)
 
-    def enrich(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...] | None:
+    def enrich(
+        self,
+        stream_id: str,
+        quotes: tuple[Any, ...],
+        now_ns: int | None = None,
+        *,
+        enforce_max_age: bool | None = None,
+    ) -> tuple[Any, ...] | None:
         from dataclasses import replace
+        gate_age = self.enforce_live_max_age if enforce_max_age is None else bool(enforce_max_age)
         now = self.clock_ns() if now_ns is None else now_ns
         with self._lock:
             universe = self._universes.get(str(stream_id).upper())
@@ -420,6 +496,10 @@ class AngelOneBrokerIVCache:
             item = cache.get(key)
             if item is None or now < item.captured_at_ns:
                 return None
+            if gate_age and now - item.captured_at_ns > self.max_age_ns:
+                with self._lock:
+                    self._diagnostics_counters["age_rejected"] += 1
+                return None
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
                 iv_timestamp_ns=item.captured_at_ns,
@@ -434,13 +514,27 @@ class AngelOneBrokerIVCache:
             return None
         return tuple(enriched)
 
-    def enrich_available(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...]:
-        """Attach only fresh broker IV values; leave missing contracts explicitly empty.
+    def enrich_available(
+        self,
+        stream_id: str,
+        quotes: tuple[Any, ...],
+        now_ns: int | None = None,
+        *,
+        policy: str | None = None,
+    ) -> tuple[Any, ...]:
+        """Attach broker IV values according to explicit freshness policy.
 
-        This is the display/sampler path. Signal evaluation continues to use
-        enrich(), which requires complete coverage of the selected universe.
+        LIVE_SIGNAL (or enforce_live_max_age=True) enforces self.max_age_ns so
+        stale local captures never authorize live signals. RESEARCH preserves
+        age-neutral historical IV.
         """
         from dataclasses import replace
+        effective_policy = (
+            policy if policy is not None
+            else (LIVE_SIGNAL_POLICY if self.enforce_live_max_age else RESEARCH_POLICY)
+        )
+        if effective_policy not in {LIVE_SIGNAL_POLICY, RESEARCH_POLICY}:
+            raise ValueError(f"unsupported IV enrichment policy: {effective_policy}")
         now = self.clock_ns() if now_ns is None else now_ns
         key = str(stream_id).strip().upper()
         with self._lock:
@@ -454,6 +548,7 @@ class AngelOneBrokerIVCache:
             for contract in universe.contracts
         }
         enriched = []
+        stale_rejected = 0
         for quote in quotes:
             identity = (quote.underlying.upper(), quote.expiry, float(quote.strike),
                         quote.option_type.upper(), str(quote.token or ""))
@@ -465,6 +560,10 @@ class AngelOneBrokerIVCache:
             if age_ns < 0:
                 enriched.append(quote)
                 continue
+            if effective_policy == LIVE_SIGNAL_POLICY and age_ns > self.max_age_ns:
+                stale_rejected += 1
+                enriched.append(quote)
+                continue
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
                 iv_timestamp_ns=item.captured_at_ns,
@@ -472,7 +571,14 @@ class AngelOneBrokerIVCache:
                 broker_iv_interval_seconds=item.interval_seconds,
                 native_iv_capture_digest=item.capture_digest,
             ))
+        if stale_rejected:
+            with self._lock:
+                self._diagnostics_counters["age_rejected"] += stale_rejected
         return tuple(enriched)
+
+    def enrich_research(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...]:
+        """Explicit age-neutral enrichment for historical/research consumers."""
+        return self.enrich_available(stream_id, quotes, now_ns=now_ns, policy=RESEARCH_POLICY)
 
     def research_values(self, stream_id: str, *, now_ns: int) -> tuple[BrokerIVValue, ...]:
         """Read one accepted native response for research; never schedule REST.
@@ -508,6 +614,8 @@ class AngelOneBrokerIVCache:
                               "attempted": self._capture_sequence,
                               "saved": self._capture_saved, "failed": self._capture_failed,
                               "last_digest": self._last_capture_digest}
+            counters = dict(self._diagnostics_counters)
+        session_decision = self._session_policy.evaluate(now) if self._session_policy is not None else None
         fresh = sum(0 <= now - item.captured_at_ns <= self.max_age_ns for item in cache)
         for stream_id, status in statuses.items():
             underlying = str(status.get("underlying") or "").upper()
@@ -532,6 +640,7 @@ class AngelOneBrokerIVCache:
             status["in_flight_age_ms"] = (round((now-attempt)/1e6, 3)
                 if status.get("request_in_flight") and type(attempt) is int and 0 < attempt <= now else None)
             status["capture_timestamp_provenance"] = "LOCAL_REST_RESPONSE_CAPTURE_NOT_EXCHANGE_TIME"
+            status["broker_source_time_verified"] = False
             if previous_status == "ERROR":
                 status["status"] = "DEGRADED" if fresh_items else "ERROR"
             elif not available_items:
@@ -546,10 +655,15 @@ class AngelOneBrokerIVCache:
             "cadence_seconds": self.interval_seconds,
             "scheduler_policy": "MONOTONIC_DEADLINE_OLDEST_DUE_SERIAL",
             "max_age_seconds": self.max_age_ns / 1_000_000_000,
+            "max_momentum_interval_seconds": self.max_momentum_interval_ns / 1_000_000_000,
+            "broker_origin_freshness_verified": False,
+            "calendar_verified": session_decision.calendar_verified if session_decision is not None else None,
+            "session_reason": session_decision.reason if session_decision is not None else None,
             "fresh_cached_contracts": fresh,
             "chains": statuses,
             "rest_calls_from_websocket_callback": 0,
             "historical_capture": capture_status,
+            "diagnostics": counters,
         }
 
     def stop(self, timeout_seconds: float = 3.0) -> None:
