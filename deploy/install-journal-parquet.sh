@@ -24,9 +24,8 @@ if [[ -e $state ]]; then
     [[ $(stat -c %u:%a "$state") == 0:700 ]] || fail "Require private root state directory"
 fi
 config=$state/rclone.conf
-if [[ ! -e $config ]]; then config=/var/lib/algo-drive-archive/rclone.conf; fi
 [[ -f $config && ! -L $config && $(stat -c %u:%a "$config") == 0:600 ]] ||
-    fail "Require root-owned mode 0600 rclone.conf at $state or /var/lib/algo-drive-archive"
+    fail "Require root-owned mode 0600 rclone.conf at $state"
 grep -Fxq '[gdrive]' "$config" || fail "Missing gdrive remote"
 for path in "$envfile" "$units/$name.service" "$units/$name.timer" "$release"; do
     [[ ! -e $path && ! -L $path ]] || fail "Existing installation or conflict at $path"
@@ -88,13 +87,6 @@ source_dir=$release/deploy/systemd
 sed -i "s|^WorkingDirectory=.*|WorkingDirectory=$release/backend|" "$source_dir/$name.service"
 systemd-analyze verify "$source_dir/$name.service" "$source_dir/$name.timer"
 install -d -m 0700 "$state"
-if [[ $config != "$state/rclone.conf" ]]; then
-    tmpconfig=$(mktemp "$state/.rclone.XXXXXXXX")
-    cat "$config" > "$tmpconfig"
-    ln "$tmpconfig" "$state/rclone.conf"
-    rm -f "$tmpconfig"
-    unset tmpconfig
-fi
 RCLONE_CONFIG="$state/rclone.conf" rclone lsf gdrive:AlgoTrading-Historical/physical-snapshots-v2/ \
     --dirs-only --retries 1 | grep 'shared_index_observations_' >/dev/null
 create_file() {

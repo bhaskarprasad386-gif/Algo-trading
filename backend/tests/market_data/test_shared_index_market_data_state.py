@@ -764,3 +764,40 @@ def test_coarse_metric_tail_updates_preserve_raw_fifo_and_reuse_history_buffers(
     assert len(histories[1]) == len(histories[2]) == len(histories[3]) == 1
     assert histories[1][-1][1] == 102 and histories[2][-1] == (stamp, 11) and histories[3][-1] == (stamp, 16)
     assert all(mapping[key.value] is history for mapping, history in zip((state._observation_history, state._tick_history, state._oi_history, state._volume_history), histories))
+
+
+def test_delayed_coarse_timestamp_tick_does_not_overwrite_existing_metric_bucket():
+    state = SharedIndexMarketDataState()
+    inst = InstrumentKey("NFO", "NFO", "delayed-bucket-preserve")
+    t1 = time_ns() - 5_000_000_000
+    t2 = t1 + 1_000_000_000
+    assert state.on_record(MarketDataRecord(
+        instrument=inst, symbol="NIFTYFUT", instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=t1, ltp=25000.0, oi=1000, volume=500, underlying="NIFTY",
+        provider_session_id="sess", provider_sequence_number=1,
+    ))
+    assert state.on_record(MarketDataRecord(
+        instrument=inst, symbol="NIFTYFUT", instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=t2, ltp=25010.0, oi=1100, volume=550, underlying="NIFTY",
+        provider_session_id="sess", provider_sequence_number=2,
+    ))
+    assert state.on_record(MarketDataRecord(
+        instrument=inst, symbol="NIFTYFUT", instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=t1, ltp=24999.0, oi=999, volume=499, underlying="NIFTY",
+        provider_session_id="sess", provider_sequence_number=3,
+    ))
+    key = inst.value
+    assert state._oi_history[key][0] == (t1, 1000)
+    assert state._volume_history[key][0] == (t1, 500)
+    assert state._tick_history[key][0][1] == 25000.0
+
+
+def test_invalid_zero_timestamp_tick_increments_drop_counter():
+    state = SharedIndexMarketDataState()
+    inst = InstrumentKey("NFO", "NFO", "zero-ts-drop")
+    bad = MarketDataRecord(
+        instrument=inst, symbol="NIFTYFUT", instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=0, ltp=25000.0, underlying="NIFTY",
+    )
+    assert state.on_record(bad) is False
+    assert state.snapshot()["invalid_timestamp_ticks_dropped"] == 1

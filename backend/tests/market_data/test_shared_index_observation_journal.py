@@ -1713,3 +1713,36 @@ def test_journal_shutdown_does_not_discover_additional_shards(tmp_path, monkeypa
     monkeypatch.setattr(journal.repository.catalog, "_catalogs_for_read", forbidden)
     journal.close()
     journal.close()
+
+
+def test_journal_replay_reads_do_not_wait_for_writer_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    path = str(tmp_path / "nonblocking-replay.sqlite3")
+    journal = SharedIndexObservationJournal(path)
+    try:
+        record = _record("NIFTY", 1_800_000_000_000_000_000)
+        assert journal.admit_with_sequence(record)[0] is True
+        deadline = monotonic() + 3.0
+        while len(journal.replay_arrivals_page(instrument=record.instrument.value, after_sequence=0)["events"]) < 1 and monotonic() < deadline:
+            sleep(0.01)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with journal._serialized_repository._lock:
+                future = pool.submit(journal._serialized_repository.read_all_arrivals, after_sequence=0, limit=10)
+                rows = future.result(timeout=2.0)
+                assert len(rows) == 1
+    finally:
+        journal.close()
+
+
+def test_systemd_stop_timeout_covers_journal_close_budget():
+    from pathlib import Path
+    import re
+
+    service_path = Path(__file__).resolve().parents[3] / "deploy" / "algo-trading.service"
+    text = service_path.read_text(encoding="utf-8")
+    match = re.search(r"^TimeoutStopSec=(\d+)\s*$", text, re.MULTILINE)
+    assert match is not None
+    assert int(match.group(1)) >= 120

@@ -71,7 +71,9 @@ class AngelOneTickNormalizer:
             if raw is None:
                 continue
             try:
-                return max(0, int(str(raw).strip()))
+                parsed = int(str(raw).strip())
+                if parsed > 0:
+                    return parsed
             except (TypeError, ValueError, OverflowError):
                 continue
 
@@ -90,6 +92,9 @@ class AngelOneTickNormalizer:
             if number is None:
                 return time_ns() if fallback else None
             integer = int(number)
+
+        if integer <= 0:
+            return time_ns() if fallback else None
 
         # SmartAPI exchange_timestamp is milliseconds; generic timestamp/feed_time
         # aliases can be seconds. Infer epoch units by magnitude.
@@ -213,4 +218,3 @@ class AngelOneTickNormalizer:
             payload=dict(payload),
         )
         return record
-

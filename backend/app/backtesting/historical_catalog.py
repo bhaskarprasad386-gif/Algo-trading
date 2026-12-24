@@ -47,19 +47,41 @@ class HistoricalCatalog:
         return max(cls._SQLITE_INT_MIN, min(value, cls._SQLITE_INT_MAX))
 
     def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL",
-                 shared_replay_receipts: bool = False) -> None:
+                 shared_replay_receipts: bool = False, read_only: bool = False) -> None:
         self.path = path
+        self.read_only = bool(read_only)
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
             raise ValueError("synchronous must be NORMAL or FULL")
         self.synchronous = synchronous
+        if self.read_only and path != ":memory:":
+            from pathlib import Path
+            uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+            self._db = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            self._db.execute("PRAGMA busy_timeout=5000")
+            self._db.execute("PRAGMA query_only=ON")
+            self.shared_replay_proof_floor = None
+            return
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.execute("PRAGMA foreign_keys=ON")
-        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA busy_timeout=5000")
+        from time import monotonic, sleep
+        deadline = monotonic() + 5.0
+        while True:
+            try:
+                self._db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if not any(t in msg for t in ("database is locked", "database table is locked", "database schema is locked")):
+                    raise
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise
+                sleep(min(0.025, remaining))
         # SQLite's synchronous setting is connection-local. Keep it on the
         # long-lived catalog connection used for every subsequent write.
         self._db.execute(f"PRAGMA synchronous={synchronous}")
-        self._db.execute("PRAGMA busy_timeout=5000")
         self._db.execute("PRAGMA wal_autocheckpoint=1000")
         self._db.execute("""CREATE TABLE IF NOT EXISTS data_catalog (
             source TEXT NOT NULL, instrument TEXT NOT NULL, timeframe TEXT NOT NULL,

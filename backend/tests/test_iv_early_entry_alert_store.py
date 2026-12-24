@@ -1504,3 +1504,41 @@ def test_idle_outbox_poll_does_not_require_sqlite_writer_lock(tmp_path):
         assert len(sent) == 1
     finally:
         engine.dispose()
+
+
+def test_alert_store_lifecycle_mutations_start_with_begin_immediate(tmp_path):
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from app.core.database import Base
+    from app.scanner.iv_skew_flip.alerts.models import AlertState
+    from app.scanner.iv_skew_flip.alerts.store import AlertCooldownStore
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'store-immediate.sqlite'}",
+        connect_args={"check_same_thread": False},
+    )
+    try:
+        Base.metadata.create_all(engine, tables=[
+            IVEarlyEntryAlertEvent.__table__, IVEarlyEntryCooldown.__table__,
+            IVEarlyEntryNotificationOutbox.__table__,
+        ])
+        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+        store = AlertCooldownStore(session_factory)
+        recorded = store.record(candidate())
+        assert recorded["accepted"]
+        statements = []
+
+        def record_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+            statements.append(statement.strip().upper())
+
+        event.listen(engine, "before_cursor_execute", record_sql)
+        try:
+            assert store.transition(recorded["event_id"], AlertState.INVALIDATED, reason="TEST")
+            assert statements[0] == "BEGIN IMMEDIATE"
+            statements.clear()
+            assert store.invalidate_breached_oi_walls(spot=25000.0, observed_at_ns=candidate().observed_at_ns) == 0
+            assert statements[0] == "BEGIN IMMEDIATE"
+        finally:
+            event.remove(engine, "before_cursor_execute", record_sql)
+    finally:
+        engine.dispose()

@@ -626,3 +626,14 @@ def test_future_dated_cache_rows_are_excluded_and_current_tail_is_fetched(monkey
     rows, last_day = scanner._load_cached_rows("TEST")
     assert all(date.fromisoformat(row[0][:10]) <= end for row in rows)
     assert last_day == end
+
+
+def test_save_cached_rows_writes_atomically_with_unique_temp_file(monkeypatch, tmp_path):
+    from app.scanner import weekly_swing_scanner as scanner
+
+    monkeypatch.setattr(scanner, "_cache_root", lambda: tmp_path)
+    scanner._save_cached_rows("INFY", [["2026-10-23 09:15", "100", "105", "98", "102", "1000"]])
+    files = sorted(p.name for p in tmp_path.iterdir())
+    assert files == ["INFY.json"]
+    rows, _ = scanner._load_cached_rows("INFY")
+    assert len(rows) == 1

@@ -336,7 +336,8 @@ class PositioningScanner:
                 process=changed or symbol in retries
                 previous_spot_epoch = self.lanes[(symbol,"index")].epoch
                 a,_ = self._lane(frame,events,symbol,"index") if process else (False,False)
-                safe_frontier = (previous_spot_epoch == self.lanes[(symbol,"index")].epoch
+                spot_lane = self.lanes[(symbol,"index")]
+                safe_frontier = (spot_lane.epoch is not None and previous_spot_epoch == spot_lane.epoch
                                  and not any((symbol,k) in self.recovery.gap_lanes for k in ("index","future")))
                 b,_ = self._lane(frame,events,symbol,"future",allow_alerts=safe_frontier) if process else (False,False)
                 updates[symbol] = a or b or symbol in self.revisions or symbol in retries

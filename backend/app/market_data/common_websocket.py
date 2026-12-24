@@ -7,6 +7,7 @@ ticks to consumer callbacks. Strategy code never opens a broker WebSocket.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, time as datetime_time
 from math import isfinite
@@ -262,6 +263,7 @@ class CommonWebSocketManager:
         self._last_exchange_tick_received_at: dict[int, float] = {}
         self._last_raw_frame_at_by_exchange_type: dict[tuple[SocketGroup, int], float] = {}
         self._socket_created_at: dict[SocketGroup, float] = {}
+        self._connect_admission_granted_at: dict[tuple[SocketGroup, int], float] = {}
         # Keep transport activity, successful routing, and consumer delivery as
         # separate clocks; a mapping/callback issue must not masquerade as a dead socket.
         self._last_raw_frame_at_by_group: dict[SocketGroup, float] = {}
@@ -995,8 +997,12 @@ class CommonWebSocketManager:
                     # A transport can become unusable before its SDK wrapper
                     # publishes the close callback. Never send incremental
                     # subscribe/unsubscribe operations to a known-dead socket.
+                    now_mono = time.monotonic()
                     with self._lock:
-                        created_at = self._socket_created_at.get(group, time.monotonic())
+                        created_at = self._socket_created_at.get(group, now_mono)
+                        pending_generation = self._connect_pending_generation.get(group)
+                        current_generation = self._socket_generation.get(group)
+                        connect_timeout = self._pending_connect_timeout_locked(group, current_generation)
                     # Test doubles and third-party wrappers may not expose a
                     # connection-state property. Treat an unknown state as
                     # unknown, not as a confirmed disconnect; otherwise every
@@ -1004,14 +1010,11 @@ class CommonWebSocketManager:
                     connected_state = getattr(socket, "connected", None)
                     connecting = bool(getattr(socket, "connecting", False))
                     connect_timed_out = connecting and (
-                        time.monotonic() - created_at >= self._connect_timeout_seconds
+                        now_mono - created_at >= self._connect_timeout_seconds
                     )
-                    with self._lock:
-                        pending_generation = self._connect_pending_generation.get(group)
-                        current_generation = self._socket_generation.get(group)
                     connect_pending = (
                         pending_generation == current_generation
-                        and time.monotonic() - created_at < self._connect_timeout_seconds
+                        and now_mono - created_at < connect_timeout
                     )
                     disconnected = connected_state is False and (
                         not connecting or connect_timed_out
@@ -1194,6 +1197,34 @@ class CommonWebSocketManager:
     def _broker_cooldown_remaining(self) -> float:
         return shared_broker_cooldown_remaining()
 
+    def _pending_connect_timeout_locked(self, group: SocketGroup, generation: int | None) -> float:
+        base_timeout = max(1.0, float(self._connect_timeout_seconds))
+        if generation is not None and (group, generation) in self._connect_admission_granted_at:
+            return base_timeout
+        return max(
+            base_timeout * max(1, int(self._max_sockets)) + 15.0,
+            60.0,
+        )
+
+    def _handle_control_message(
+        self, group: SocketGroup, socket: Any, generation: int, payload: Any
+    ) -> None:
+        """Handle broker JSON text control/rejection frames for a shard."""
+        if not isinstance(payload, Mapping):
+            return
+        error_code = str(payload.get("errorCode") or "").strip()
+        error_message = str(payload.get("errorMessage") or "").strip()
+        correlation_id = str(payload.get("correlationID") or "").strip()
+        if not error_code and not error_message:
+            return
+        app_logger.warning(
+            "Common feed broker control rejection group=%s generation=%s correlation_id=%s error_code=%s error_message=%s",
+            f"{group.mode}:{group.shard}", generation, correlation_id or "unknown",
+            error_code or "none", error_message[:240] or "none",
+        )
+        reason = f"BROKER_SUBSCRIPTION_REJECTED:{error_code or error_message}"
+        self._handle_socket_failure(group, socket, generation, reason)
+
     def _handle_socket_failure(
         self, group: SocketGroup, socket: Any, generation: int, reason: Any
     ) -> None:
@@ -1262,6 +1293,9 @@ class CommonWebSocketManager:
                             event, group, generation, received_ns
                         )
                     )
+                    connect_kwargs["on_control_message"] = (
+                        lambda payload: self._handle_control_message(group, socket, generation, payload)
+                    )
                 # Keep broker-wide admission through handshake success/failure.
                 # MarketDataWebSocket.connect now starts run_forever in a tracked
                 # thread and returns once the handshake outcome is known.
@@ -1308,7 +1342,19 @@ class CommonWebSocketManager:
                     ):
                         self._close_socket_bounded(socket)
                         return
-                    if not _still_current():
+                    with self._lock:
+                        if not (
+                            self._sockets.get(group) is socket
+                            and self._socket_generation.get(group) == generation
+                            and not self._closed
+                        ):
+                            stale_before_connect = True
+                        else:
+                            stale_before_connect = False
+                            admitted_at = time.monotonic()
+                            self._socket_created_at[group] = admitted_at
+                            self._connect_admission_granted_at[(group, generation)] = admitted_at
+                    if stale_before_connect:
                         self._close_socket_bounded(socket)
                         return
                     try:
@@ -2325,11 +2371,15 @@ class CommonWebSocketManager:
                 # A normal async handshake gets a grace period, but a socket
                 # that remains "connecting" beyond the deadline is wedged.
                 # Replace it so the supervisor can retry with fresh auth/socket.
+                current_generation = self._socket_generation.get(group)
                 connect_pending = (
                     group in self._connect_pending_generation
-                    and self._connect_pending_generation[group] == self._socket_generation.get(group)
+                    and self._connect_pending_generation[group] == current_generation
                 )
-                if (connecting or connect_pending) and age < max(1.0, self._connect_timeout_seconds):
+                connect_timeout = self._pending_connect_timeout_locked(group, current_generation)
+                if (connecting and age < max(1.0, self._connect_timeout_seconds)) or (
+                    connect_pending and age < connect_timeout
+                ):
                     continue
                 if age < max(1.0, float(min_age_seconds)):
                     continue
@@ -4198,6 +4248,7 @@ class CommonWebSocketManager:
                 self._sockets.clear()
                 self._socket_tokens.clear()
                 self._socket_created_at.clear()
+                self._connect_admission_granted_at.clear()
                 self._last_raw_frame_at_by_group.clear()
                 self._async_ingress_by_group.clear()
                 self._async_ingress_by_exchange.clear()

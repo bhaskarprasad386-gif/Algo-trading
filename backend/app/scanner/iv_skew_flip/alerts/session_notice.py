@@ -172,6 +172,11 @@ class SessionNoticeWorker:
         with self.session_factory() as session:
             try:
                 with session.begin():
+                    if session.get_bind().dialect.name == "sqlite":
+                        conn = session.connection()
+                        raw = getattr(conn.connection, "driver_connection", conn.connection)
+                        if not getattr(raw, "in_transaction", False):
+                            conn.exec_driver_sql("BEGIN IMMEDIATE")
                     row = session.get(IVSessionNotice, row_key)
                     if row is None:
                         row = IVSessionNotice(session_date=day, stream=stream, status="PENDING",

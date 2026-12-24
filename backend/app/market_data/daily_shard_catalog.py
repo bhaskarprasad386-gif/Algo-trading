@@ -7,6 +7,7 @@ without bound. Shards are strategy-neutral and preserve exact record identity.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import heapq
 import re
@@ -186,6 +187,53 @@ class DailyMarketDataShardCatalog:
         # manifest publisher or on the callback thread.
         with self._catalog_lock:
             return self._receipt_floors.get(path.name)
+
+    @contextmanager
+    def read_only_view(self):
+        """Yield a transient read-only shard reader that never blocks journal writes."""
+        paths: list[Path] = []
+        if self.base_path.is_file():
+            paths.append(self.base_path)
+        for path in self.shard_paths():
+            if self.base_path.is_file() and path.resolve() == self.base_path.resolve():
+                continue
+            if path.is_file():
+                paths.append(path)
+        catalogs: list[HistoricalCatalog] = []
+        for path in paths:
+            try:
+                catalog = HistoricalCatalog(str(path), read_only=True)
+            except sqlite3.OperationalError:
+                continue
+            try:
+                has_table = catalog._db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_catalog'"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                has_table = None
+            if has_table is None:
+                catalog.close()
+                continue
+            catalogs.append(catalog)
+        reader = DailyMarketDataShardCatalog.__new__(DailyMarketDataShardCatalog)
+        reader._synchronous = self._synchronous
+        reader._shared_replay_receipts = self._shared_replay_receipts
+        reader.base_path = self.base_path
+        reader._catalogs = {Path(c.path): c for c in catalogs}
+        reader._receipt_floors = {}
+        reader._catalog_lock = RLock()
+        reader._instrument_cache = {}
+        reader._instrument_shard_cache = {}
+        reader._legacy = None
+        reader._catalogs_for_read = lambda cats=tuple(catalogs): cats  # type: ignore[method-assign]
+        try:
+            yield reader
+        finally:
+            for catalog in catalogs:
+                try:
+                    catalog.close()
+                except Exception:
+                    pass
 
     def _catalogs_for_read(self) -> tuple[HistoricalCatalog, ...]:
         catalogs: list[HistoricalCatalog] = []

@@ -111,9 +111,10 @@ class LiveMarketDataRecorder:
             if len(self._pending) < self.batch_size:
                 return 0
             batch = tuple(self._pending)
+            ingest = self.catalog.ingest_events if is_event_timeframe(self.timeframe) else self.catalog.ingest
+            inserted = ingest(batch, ingested_at_ns=received_ns)
             self._pending.clear()
-        ingest = self.catalog.ingest_events if is_event_timeframe(self.timeframe) else self.catalog.ingest
-        return ingest(batch, ingested_at_ns=received_ns)
+            return inserted
 
     def flush(self) -> int:
         """Durably persist all currently buffered ticks and clear the buffer."""
@@ -121,9 +122,10 @@ class LiveMarketDataRecorder:
             if not self._pending:
                 return 0
             batch = tuple(self._pending)
+            ingest = self.catalog.ingest_events if is_event_timeframe(self.timeframe) else self.catalog.ingest
+            inserted = ingest(batch, ingested_at_ns=time_ns())
             self._pending.clear()
-        ingest = self.catalog.ingest_events if is_event_timeframe(self.timeframe) else self.catalog.ingest
-        return ingest(batch, ingested_at_ns=time_ns())
+            return inserted
 
     def pending_count(self) -> int:
         with self._lock:

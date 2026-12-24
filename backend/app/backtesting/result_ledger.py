@@ -128,6 +128,7 @@ class BacktestResultLedger:
     def __init__(self, path: str = ":memory:") -> None:
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA busy_timeout=5000")
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA foreign_keys=ON")
         self._transaction_depth = 0
@@ -567,4 +568,3 @@ class BacktestResultLedger:
                LIMIT ?""",
             (run_id, after_timestamp_ns, after_timestamp_ns, after_equity_id, limit),
         ))
-

@@ -284,6 +284,11 @@ class TelegramOutboxWorker:
         session = self.session_factory()
         try:
             with session.begin():
+                if session.get_bind().dialect.name == "sqlite":
+                    conn = session.connection()
+                    raw = getattr(conn.connection, "driver_connection", conn.connection)
+                    if not getattr(raw, "in_transaction", False):
+                        conn.exec_driver_sql("BEGIN IMMEDIATE")
                 row = (session.query(IVEarlyEntryNotificationOutbox)
                        .filter(IVEarlyEntryNotificationOutbox.id == claimed_id)
                        .with_for_update().one_or_none())
@@ -342,6 +347,11 @@ class TelegramOutboxWorker:
         session = self.session_factory()
         try:
             with session.begin():
+                if session.get_bind().dialect.name == "sqlite":
+                    conn = session.connection()
+                    raw = getattr(conn.connection, "driver_connection", conn.connection)
+                    if not getattr(raw, "in_transaction", False):
+                        conn.exec_driver_sql("BEGIN IMMEDIATE")
                 row = session.get(IVEarlyEntryNotificationOutbox, claimed_id)
                 if (row is None or row.status != "IN_FLIGHT"
                         or row.lease_token != claim_token):

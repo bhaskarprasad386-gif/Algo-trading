@@ -3584,3 +3584,99 @@ def test_shared_owner_journals_delayed_advancing_sequence_without_regressing_lat
         transport.stop(timeout=2.0)
         journal.close()
         cache.delete(item.key.value)
+
+
+def test_queued_connect_waiting_for_shared_admission_is_not_evicted_before_admission():
+    registry = InstrumentRegistry()
+    item = descriptor("101")
+    registry.register(item)
+    FakeSocket.instances.clear()
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._connect_call_wait_seconds = 0.05
+    manager._connect_timeout_seconds = 1.0
+    manager._recovery_interval_seconds = 60.0
+    hold_admission = Event()
+    release_admission = Event()
+
+    def blocker():
+        with common_websocket_module._SHARED_BROKER_CONNECT_ADMISSION_LOCK:
+            hold_admission.set()
+            release_admission.wait(timeout=3.0)
+
+    blocker_thread = Thread(target=blocker, daemon=True)
+    blocker_thread.start()
+    assert hold_admission.wait(timeout=2.0)
+    try:
+        manager.subscribe("cash", [item.key])
+        assert len(FakeSocket.instances) == 1
+        queued_socket = FakeSocket.instances[0]
+        group = SocketGroup(1, 0)
+        with manager._lock:
+            manager._socket_created_at[group] -= 2.0
+            assert (group, manager._socket_generation[group]) not in manager._connect_admission_granted_at
+
+        # Exceeded _connect_timeout_seconds while still queued for shared admission: must NOT evict.
+        assert manager.recover_disconnected(min_age_seconds=0.0) == 0
+        assert queued_socket.closed is False
+
+        release_admission.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not queued_socket.connected:
+            time.sleep(0.02)
+        assert queued_socket.connected is True
+        with manager._lock:
+            assert (group, manager._socket_generation[group]) in manager._connect_admission_granted_at
+    finally:
+        release_admission.set()
+        blocker_thread.join(timeout=3.0)
+        manager.close()
+
+
+def test_control_rejection_frame_triggers_socket_failure_recovery(monkeypatch):
+    registry = InstrumentRegistry()
+    item = descriptor("101")
+    registry.register(item)
+
+    class ControlMarketSocket(MarketDataWebSocket):
+        def __init__(self):
+            super().__init__(auth=None, auto_reconnect=False)
+            self.closed_calls = 0
+
+        def connect(self, **kwargs):
+            with self._lock:
+                self.on_data = kwargs.get("on_data")
+                self.on_failure = kwargs.get("on_failure")
+                self.on_control_message = kwargs.get("on_control_message")
+                self._connected = True
+                self._connecting = False
+
+        def close(self):
+            with self._lock:
+                self._connected = False
+                self._connecting = False
+                self.closed_calls += 1
+
+    manager = CommonWebSocketManager(registry, socket_factory=ControlMarketSocket)
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe("cash", [item.key])
+        group = SocketGroup(1, 0)
+        with manager._lock:
+            sock = manager._sockets[group]
+            gen = manager._socket_generation[group]
+        assert sock.on_control_message is not None
+
+        sock.on_control_message({
+            "correlationID": "abc1234567",
+            "errorCode": "E1002",
+            "errorMessage": "Subscription Limit Exceeded",
+        })
+
+        with manager._lock:
+            pending = manager._socket_failure_callback_pending.get(group)
+        assert pending is not None
+        assert pending[0] is sock
+        assert pending[1] == gen
+        assert "BROKER_SUBSCRIPTION_REJECTED:E1002" in pending[2]
+    finally:
+        manager.close()

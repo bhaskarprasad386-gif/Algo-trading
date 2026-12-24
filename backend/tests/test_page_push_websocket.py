@@ -967,3 +967,17 @@ def test_page_journal_retries_only_fast_preallocation_sqlite_busy(monkeypatch, t
     finally:
         event.remove(engine, "before_cursor_execute", lock_once)
         engine.dispose()
+
+
+def test_origin_policy_allows_same_origin_non_localhost_upgrade(monkeypatch):
+    monkeypatch.delenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", raising=False)
+    same_origin_ws = SimpleNamespace(
+        headers={"origin": "https://82.41.67.22"},
+        url=SimpleNamespace(scheme="wss", netloc="82.41.67.22"),
+    )
+    cross_origin_ws = SimpleNamespace(
+        headers={"origin": "https://evil.example"},
+        url=SimpleNamespace(scheme="wss", netloc="82.41.67.22"),
+    )
+    assert push._origin_allowed(same_origin_ws) is True
+    assert push._origin_allowed(cross_origin_ws) is False

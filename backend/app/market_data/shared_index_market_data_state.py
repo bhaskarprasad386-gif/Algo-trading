@@ -81,6 +81,7 @@ class SharedIndexMarketDataState:
         self._observe_next = 0
         self._accepted = 0
         self._stale_dropped = 0
+        self._invalid_timestamp_dropped = 0
         self._out_of_order = 0
         self._delayed_processed = 0
         self._capacity_dropped = 0
@@ -254,7 +255,11 @@ class SharedIndexMarketDataState:
     def _preflight_record(self, record: Any) -> bool:
         key = getattr(getattr(record, "instrument", None), "value", "")
         ts = getattr(record, "timestamp_ns", None)
-        if not key or isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+        if not key:
+            return False
+        if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+            with self._lock:
+                self._invalid_timestamp_dropped += 1
             return False
         with self._lock:
             return self._preflight_locked(record, key, ts, self._latest.get(key))
@@ -265,14 +270,14 @@ class SharedIndexMarketDataState:
         observations, ticks, oi, volume = histories
         ts = record.timestamp_ns
         if record.oi is not None:
-            self._insert_bounded_history(oi, (ts, record.oi), ts, _HISTORY_TIMESTAMP, replace_equal=True)
-        self._insert_bounded_history(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), ts, _HISTORY_TIMESTAMP, replace_equal=True)
+            self._insert_bounded_history(oi, (ts, record.oi), ts, _HISTORY_TIMESTAMP, replace_equal=not delayed)
+        self._insert_bounded_history(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), ts, _HISTORY_TIMESTAMP, replace_equal=not delayed)
         if not delayed:
             observations.append(record)
         else:
             self._insert_bounded_history(observations, record, ts, lambda item: item.timestamp_ns, retain_equal=True)
         if record.volume is not None:
-            self._insert_bounded_history(volume, (ts, record.volume), ts, _HISTORY_TIMESTAMP, replace_equal=True)
+            self._insert_bounded_history(volume, (ts, record.volume), ts, _HISTORY_TIMESTAMP, replace_equal=not delayed)
 
     def _preflight_batch(self, records: tuple[Any, ...]) -> tuple[bool, ...]:
         if not isinstance(records, tuple) or not 1 <= len(records) <= 8:
@@ -284,7 +289,10 @@ class SharedIndexMarketDataState:
             previous = self._latest.get(key)
             if len(records) == 1:
                 ts = records[0].timestamp_ns
-                return (ts > 0 and self._preflight_locked(records[0], key, ts, previous),)
+                if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+                    self._invalid_timestamp_dropped += 1
+                    return (False,)
+                return (self._preflight_locked(records[0], key, ts, previous),)
             # Most groups (advancing time, or coarse source time with
             # advancing provider identity / sequence-less quote changes)
             # require only a private latest pointer. Clone bounded history
@@ -294,7 +302,8 @@ class SharedIndexMarketDataState:
             accepted = []
             for record in records:
                 ts = record.timestamp_ns
-                if ts <= 0:
+                if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+                    self._invalid_timestamp_dropped += 1
                     accepted.append(False)
                     continue
                 if histories is None and previous is not None:
@@ -854,6 +863,7 @@ class SharedIndexMarketDataState:
             latest = tuple(self._latest.items())
             accepted = self._accepted
             stale = self._stale_dropped
+            invalid_timestamp_dropped = self._invalid_timestamp_dropped
             out_of_order = self._out_of_order
             delayed_processed = self._delayed_processed
             capacity_dropped = self._capacity_dropped
@@ -922,6 +932,7 @@ class SharedIndexMarketDataState:
             "max_feed_age_seconds": max(ages.values(), default=None),
             "accepted_ticks": accepted,
             "stale_ticks_dropped": stale,
+            "invalid_timestamp_ticks_dropped": invalid_timestamp_dropped,
             "out_of_order_ticks_dropped": out_of_order,
             "delayed_ticks_processed": delayed_processed,
             "capacity_ticks_dropped": capacity_dropped,

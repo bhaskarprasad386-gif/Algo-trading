@@ -5,7 +5,7 @@ durable, the bounded pre-commit ingress is not. No auto fallback to the
 legacy sender, no blind retry of ambiguous network outcomes.
 """
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -17,6 +17,7 @@ from .early_impulse_alerts import alert_text
 from .early_impulse_durable_outbox import DurableImpulseOutbox
 
 IST = ZoneInfo("Asia/Kolkata")
+EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def session_identity():
@@ -77,7 +78,7 @@ class DurableImpulseDelivery:
             stamp=datetime.fromisoformat(signal["timestamp"])
             if stamp.tzinfo is None:raise ValueError("missing observed timezone")
             day=stamp.astimezone(IST).date().isoformat()
-            source_ns=int(stamp.timestamp()*1e9)
+            source_ns=((stamp.astimezone(timezone.utc)-EPOCH_UTC)//timedelta(microseconds=1))*1000
             identity=signal["delivery_identity"]
             if not isinstance(identity,(tuple,list)) or len(identity)!=5:
                 raise ValueError("missing delivery provenance")
@@ -117,8 +118,17 @@ class DurableImpulseDelivery:
                 # in flight cannot be revoked. Health is non-trading.
                 if not self.stop_event.is_set() and self.configured and (
                     claim is None or (self.session()==day and self.session_open())):
-                    if self.notifier.send_text(self.chat_id,message):
-                        outcome="SENT"
+                    send_result = getattr(self.notifier, "send_result", None)
+                    if callable(send_result):
+                        result = send_result(self.chat_id, message)
+                        if getattr(result, "ok", False):
+                            outcome = "SENT"
+                        elif getattr(result, "status", None) == "REJECTED":
+                            outcome = "REJECTED"
+                        else:
+                            outcome = "UNKNOWN"
+                    elif self.notifier.send_text(self.chat_id, message):
+                        outcome = "SENT"
                 else:outcome="REJECTED"
             except Exception:pass
             self.done.put_nowait((claim,outcome))

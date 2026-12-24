@@ -6,7 +6,7 @@ It publishes latest tick state for future strategy consumers. Application lifesp
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, time as datetime_time
 from threading import Condition, Event, RLock, Thread
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
@@ -433,6 +433,7 @@ class SharedIndexMarketDataRunner:
         self._futures_expiries: dict[str, str] = {}
         self._option_expiry_selection: dict[str, dict[str, Any]] = {}
         self._futures_selection_date: date | None = None
+        self._futures_selection_after_close: bool | None = None
         self._futures_selection_cache: dict[str, dict] = {}
         self._master_refresh_interval_seconds = 24 * 60 * 60.0
         # Failed refreshes retry on a bounded short interval, not the full 24h cadence.
@@ -448,12 +449,19 @@ class SharedIndexMarketDataRunner:
         self._control_worker_stopped.set()
 
     @staticmethod
-    def choose_nearest_future(rows: Iterable[dict], underlying: str, *, today: date | None = None) -> dict:
+    def choose_nearest_future(
+        rows: Iterable[dict],
+        underlying: str,
+        *,
+        today: date | None = None,
+        now: datetime | None = None,
+    ) -> dict:
         symbol = str(underlying).strip().upper()
         if symbol not in LOCKED:
             raise ValueError("futures selection is restricted to NIFTY/BANKNIFTY")
-        current = today or datetime.now(IST).date()
-        candidates = []
+        local_now = (now or datetime.now(IST)).astimezone(IST)
+        current = today or local_now.date()
+        parsed_candidates = []
         for row in rows:
             if (str(row.get("exch_seg", "")).strip().upper() != "NFO"
                     or str(row.get("name", "")).strip().upper() != symbol
@@ -463,12 +471,20 @@ class SharedIndexMarketDataRunner:
                 expiry = _parse_expiry(row.get("expiry"))
             except (TypeError, ValueError):
                 continue
-            if expiry < current:
-                continue
             token = str(row.get("token", "")).strip()
             trading_symbol = str(row.get("symbol", "")).strip()
             if token and trading_symbol:
-                candidates.append((expiry, token, trading_symbol, row))
+                parsed_candidates.append((expiry, token, trading_symbol, row))
+        all_dates = {item[0] for item in parsed_candidates}
+        expired_today = (
+            local_now.date() == current
+            and (local_now.hour, local_now.minute) >= (15, 30)
+            and current in all_dates
+        )
+        candidates = [
+            item for item in parsed_candidates
+            if (item[0] > current if expired_today else item[0] >= current)
+        ]
         if not candidates:
             raise LookupError(f"no active NFO FUTIDX contract listed for {symbol}")
         expiry, token, trading_symbol, row = min(candidates, key=lambda item: item[0])
@@ -602,6 +618,7 @@ class SharedIndexMarketDataRunner:
                     self._option_expiry_selection = refreshed_expiries
                     # A refreshed master may contain a corrected contract list.
                     self._futures_selection_date = None
+                    self._futures_selection_after_close = None
                     self._futures_selection_cache.clear()
                     self._master_last_refresh_at = datetime.now(IST).isoformat()
                     self._master_refresh_error = None
@@ -695,13 +712,19 @@ class SharedIndexMarketDataRunner:
                 from .common_strategy_feed import CommonStrategyMarketFeed
                 replacements = []
                 expiry_updates = {}
-                selection_date = datetime.now(IST).date()
-                if self._futures_selection_date != selection_date:
+                local_now = datetime.now(IST)
+                selection_date = local_now.date()
+                after_close = local_now.time() >= datetime_time(15, 30)
+                if (
+                    self._futures_selection_date != selection_date
+                    or self._futures_selection_after_close != after_close
+                ):
                     self._futures_selection_cache = {
                         underlying: self.choose_nearest_future(self._rows, underlying, today=selection_date)
                         for underlying in LOCKED
                     }
                     self._futures_selection_date = selection_date
+                    self._futures_selection_after_close = after_close
                 for underlying in LOCKED:
                     selected = self._futures_selection_cache[underlying]
                     if self._futures_expiries.get(underlying) == selected["expiry"]:
@@ -1235,7 +1258,9 @@ class SharedIndexMarketDataRunner:
                 # before the first spot pair triggers option bootstrap.
                 self._sync_state_universe()
                 self._futures_expiries = future_expiries
-                self._futures_selection_date = datetime.now(IST).date()
+                local_now = datetime.now(IST)
+                self._futures_selection_date = local_now.date()
+                self._futures_selection_after_close = local_now.time() >= datetime_time(15, 30)
                 self._futures_selection_cache = {
                     underlying: self.choose_nearest_future(rows, underlying, today=self._futures_selection_date)
                     for underlying in LOCKED
@@ -1260,6 +1285,7 @@ class SharedIndexMarketDataRunner:
                 self._bootstrap_inflight = False
                 self._futures_expiries.clear()
                 self._futures_selection_date = None
+                self._futures_selection_after_close = None
                 self._futures_selection_cache.clear()
                 self._started_at = None
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
@@ -1602,7 +1628,16 @@ class SharedIndexMarketDataRunner:
         now_ns = __import__("time").time_ns()
         return {
             "enabled": running,
-            "records": [dict(record.as_dict(), feed_age_seconds=(now_ns - record.timestamp_ns) / 1e9) for record in records],
+            "records": [
+                dict(
+                    record.as_dict(),
+                    feed_age_seconds=(
+                        0.0 if -1_000_000_000 <= (now_ns - record.timestamp_ns) < 0
+                        else (now_ns - record.timestamp_ns) / 1e9
+                    ),
+                )
+                for record in records
+            ],
         }
 
     def token_coverage_snapshot(self) -> dict:
@@ -1971,4 +2006,3 @@ class SharedIndexMarketDataRunner:
 
 
 __all__ = ["SharedIndexMarketDataRunner", "choose_locked_expiry"]
-

@@ -356,3 +356,38 @@ def test_option_universe_guard_and_runner_epoch_transition_have_no_lock_cycle():
     assert not lifecycle.is_alive()
     assert not guard.is_alive()
     assert adapter.runner._run_generation == 12
+
+
+def test_early_impulse_auto_runtime_snapshot_waits_for_runtime_lock():
+    from types import SimpleNamespace
+    from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
+
+    runtime = EarlyImpulseAutoRuntime(SimpleNamespace(consumer_snapshot=lambda *_a, **_kw: {}))
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    snapshot_done = threading.Event()
+    captured = {}
+
+    def hold_lock():
+        with runtime._lock:
+            lock_held.set()
+            assert release_lock.wait(timeout=2.0)
+            runtime._desired = False
+
+    holder = threading.Thread(target=hold_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=1.0)
+
+    def read_snapshot():
+        captured["snapshot"] = runtime.snapshot()
+        snapshot_done.set()
+
+    reader = threading.Thread(target=read_snapshot, daemon=True)
+    reader.start()
+    assert not snapshot_done.wait(timeout=0.05)
+
+    release_lock.set()
+    assert snapshot_done.wait(timeout=1.0)
+    holder.join(timeout=1.0)
+    reader.join(timeout=1.0)
+    assert captured["snapshot"]["desired_enabled"] is False

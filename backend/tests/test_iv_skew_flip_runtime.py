@@ -2183,3 +2183,64 @@ def test_future_trigger_does_not_replay_regressed_or_rotated_marker():
     assert not runtime._queue_future_changes(baseline,{"NIFTY":("NFO:NFO:101","2026-12-29",99,2)})
     assert not runtime._queue_future_changes(baseline,{"NIFTY":("NFO:NFO:102","2027-01-26",101,2)})
     assert not runtime._alert_wakeup.is_set()
+
+
+def test_expedited_alerts_run_on_non_expiry_day_after_refresh_stream(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    from types import SimpleNamespace
+
+    trading_day = datetime(2026, 11, 23, 10, 0, tzinfo=IST)
+    now_ns = int(trading_day.timestamp() * 1_000_000_000)
+    nifty_rows = tuple(
+        make_rows("NIFTY", "24NOV2026", 26000, 50)
+        + make_rows("NIFTY", "26NOV2026", 26000, 50)
+    )
+    bank_rows = tuple(make_rows("BANKNIFTY", "26NOV2026", 58000, 100))
+    runtime = IVSkewFlipRuntime(
+        instrument_master=FakeMaster(nifty_rows + bank_rows),
+        spot_feed=FakeSpotFeed(),
+        clock_datetime=lambda: trading_day,
+        clock_ns=lambda: now_ns,
+    )
+    runtime._started = True
+    runner_status = {"enabled": True, "initial_option_bootstrap_done": True}
+    runtime.shared_runner = SimpleNamespace(
+        snapshot=lambda: runner_status,
+        health_snapshot=lambda: runner_status,
+    )
+
+    evaluated = []
+    monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda _ts: None)
+    monkeypatch.setattr(
+        runtime,
+        "_evaluate_partial_native_alerts",
+        lambda **kwargs: evaluated.append(kwargs["config"].symbol),
+    )
+
+    for stream_id, rows, atm in (
+        ("NIFTY_WEEKLY", nifty_rows, 26000.0),
+        ("BANKNIFTY_MONTHLY", bank_rows, 58000.0),
+    ):
+        cfg = dict(CHAIN_CONFIGS)[stream_id]
+        runtime._rows_by_stream[stream_id] = rows
+        universe = runtime_module.resolve_option_universe(
+            rows, underlying=cfg.symbol, expiry_type=cfg.expiry_type,
+            spot=atm, today=trading_day.date(),
+            strike_count=runtime_module.LOCKED_OPTION_STRIKE_COUNTS[cfg.symbol],
+        )
+        runtime._option_feeds[stream_id] = SimpleNamespace(
+            resolved_universe=lambda u=universe: u,
+            attachment_matches=lambda _u: True,
+            latest_quotes=lambda: (),
+            snapshot=lambda **kwargs: {"expected_contracts": 2, "available_contracts": 2},
+        )
+        runtime._samplers[stream_id] = SimpleNamespace(start=lambda: None)
+        runtime._universe_tokens[stream_id] = universe.tokens
+        runtime._refresh_stream(stream_id, cfg, SpotSnapshot(atm, now_ns), trading_day)
+        assert stream_id not in runtime._blocked_streams
+        assert runtime._expiry_diagnostics[stream_id]["selection_date"] == "2026-11-23"
+        expected_expiry = "2026-11-24" if stream_id == "NIFTY_WEEKLY" else "2026-11-26"
+        assert runtime._expiry_diagnostics[stream_id]["selected_expiry"] == expected_expiry
+
+    runtime._run_expedited_alerts(dict(runtime._samplers))
+    assert evaluated == ["NIFTY", "BANKNIFTY"]

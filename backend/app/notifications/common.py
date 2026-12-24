@@ -179,6 +179,8 @@ class AlertService:
         sent = False
         if bool(getattr(user, "whatsapp_alerts_enabled", True)) and getattr(user, "mobile_number", None):
             sent = self._notifier.send_text(user.mobile_number, event.message) or sent
+        if bool(getattr(user, "telegram_alerts_enabled", True)) and getattr(user, "telegram_chat_id", None):
+            sent = self._telegram.send_text(user.telegram_chat_id, event.message) or sent
         if bool(getattr(user, "email_alerts_enabled", True)) and getattr(user, "alert_email", None):
             sent = self._email.send_text(user.alert_email, subject, event.message) or sent
         if sent:

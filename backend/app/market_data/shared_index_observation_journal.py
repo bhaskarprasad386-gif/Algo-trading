@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 import heapq
 import os
 import sqlite3
@@ -95,6 +96,17 @@ class _SerializedJournalRepository:
         # Do not queue health readers behind full historical replay or writes.
         return self.repository.stats()
 
+    @contextmanager
+    def _read_catalog(self):
+        catalog = getattr(self.repository, "catalog", None)
+        factory = getattr(catalog, "read_only_view", None)
+        if callable(factory):
+            with factory() as ro_catalog:
+                yield ro_catalog
+            return
+        with self._lock:
+            yield catalog
+
     def read_events(
         self,
         *,
@@ -118,8 +130,8 @@ class _SerializedJournalRepository:
             raise ValueError("through_timestamp_ns cannot precede cursor")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
-        with self._lock:
-            iterator = self.repository.catalog.iter_records(
+        with self._read_catalog() as catalog:
+            iterator = catalog.iter_records(
                 source=SharedIndexObservationJournal.SOURCE,
                 instrument=instrument,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
@@ -140,8 +152,8 @@ class _SerializedJournalRepository:
 
     def instruments(self) -> tuple[str, ...]:
         """List instruments represented in the durable observation stream."""
-        with self._lock:
-            return self.repository.catalog.instruments(
+        with self._read_catalog() as catalog:
+            return catalog.instruments(
                 source=SharedIndexObservationJournal.SOURCE,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
             )
@@ -154,8 +166,8 @@ class _SerializedJournalRepository:
             raise ValueError("after_sequence must be a non-negative integer")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
-        with self._lock:
-            return tuple(self.repository.catalog.iter_all_records_by_sequence(
+        with self._read_catalog() as catalog:
+            return tuple(catalog.iter_all_records_by_sequence(
                 source=SharedIndexObservationJournal.SOURCE,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
                 after_sequence=after_sequence,
@@ -163,16 +175,16 @@ class _SerializedJournalRepository:
             ))
 
     def max_sequence(self, *, instrument: str) -> int:
-        with self._lock:
-            return self.repository.catalog.max_sequence(
+        with self._read_catalog() as catalog:
+            return catalog.max_sequence(
                 source=SharedIndexObservationJournal.SOURCE,
                 instrument=instrument,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
             )
 
     def max_sequence_all(self) -> int:
-        with self._lock:
-            return self.repository.catalog.max_sequence_for_stream(
+        with self._read_catalog() as catalog:
+            return catalog.max_sequence_for_stream(
                 source=SharedIndexObservationJournal.SOURCE,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
             )
@@ -180,8 +192,8 @@ class _SerializedJournalRepository:
     def read_arrivals(self, *, instrument: str, after_sequence: int = 0, limit: int = 1000) -> tuple[HistoricalRecord, ...]:
         if not instrument.strip():
             raise ValueError("instrument is required")
-        with self._lock:
-            return tuple(self.repository.catalog.iter_records_by_sequence(
+        with self._read_catalog() as catalog:
+            return tuple(catalog.iter_records_by_sequence(
                 source=SharedIndexObservationJournal.SOURCE,
                 instrument=instrument,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,

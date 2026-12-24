@@ -262,3 +262,62 @@ def test_email_alert_preference_blocks_email_dispatch(db_session, monkeypatch):
     )
     assert count == 0
     assert sent == []
+
+
+def test_alert_routes_missing_user_returns_404_and_config_flags_rules_supported(db_session, monkeypatch):
+    from fastapi import HTTPException
+    from app import alert_routes
+    from app.models import User
+
+    monkeypatch.setattr(alert_routes, "current_user_id", lambda _db: 999999)
+    for call in (
+        lambda: alert_routes.get_config(db_session),
+        lambda: alert_routes.get_alert_status(db_session),
+        lambda: alert_routes.add_alert_contact(
+            alert_routes.AlertContactRequest(label="Test", mobile_number="9876543210"),
+            db_session,
+        ),
+        lambda: alert_routes.update_alert_contact(
+            1,
+            alert_routes.AlertContactRequest(label="Test", mobile_number="9876543210"),
+            db_session,
+        ),
+    ):
+        try:
+            call()
+        except HTTPException as exc:
+            assert exc.status_code == 404
+        else:
+            raise AssertionError("expected 404 HTTPException when user does not exist")
+
+    user = User(id=9114, email="config-check@example.com", hashed_password="x", alerts_enabled=True)
+    db_session.add(user)
+    db_session.commit()
+    monkeypatch.setattr(alert_routes, "current_user_id", lambda _db: 9114)
+    cfg = alert_routes.get_config(db_session)
+    status = alert_routes.get_alert_status(db_session)
+    assert cfg["rules_supported"] is bool(alert_routes.STRATEGIES)
+    assert status["rules_supported"] is bool(alert_routes.STRATEGIES)
+
+
+def test_notification_only_dispatch_delivers_telegram_when_enabled(monkeypatch):
+    from types import SimpleNamespace
+    from app.notifications.common import AlertEvent, AlertService
+
+    user = SimpleNamespace(
+        id=9115,
+        alerts_enabled=True,
+        telegram_alerts_enabled=True,
+        telegram_chat_id="555666777",
+        whatsapp_alerts_enabled=False,
+        email_alerts_enabled=False,
+    )
+    service = AlertService()
+    sent = []
+    monkeypatch.setattr(service._telegram, "send_text", lambda chat_id, msg: sent.append((chat_id, msg)) or True)
+    delivered = service.dispatch_user(
+        user,
+        AlertEvent("iv-skew-flip", "direct-tg", "NIFTY", 7000, "hello telegram"),
+    )
+    assert delivered is True
+    assert sent == [("555666777", "hello telegram")]

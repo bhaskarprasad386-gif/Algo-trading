@@ -47,3 +47,21 @@ def test_missing_or_zero_provider_sequence_remains_unavailable():
     descriptor = _descriptor("option")
     assert normalizer.normalize(descriptor, _payload(0)).provider_sequence_number is None
     assert normalizer.normalize(descriptor, {"exchange_timestamp_ns": 1_800_000_000_000_000_000}).provider_sequence_number is None
+
+
+def test_zero_or_negative_exchange_timestamp_falls_back_instead_of_returning_zero():
+    normalizer = AngelOneTickNormalizer()
+    descriptor = _descriptor("option")
+    for payload in (
+        {"exchange_timestamp": 0, "last_traded_price": 2_200_000},
+        {"exchange_timestamp": -5, "last_traded_price": 2_200_000},
+        {"exchange_timestamp_ns": 0, "last_traded_price": 2_200_000},
+        {"exchange_timestamp_ns": 0, "exchange_timestamp": 1_800_000_000_000, "last_traded_price": 2_200_000},
+    ):
+        record = normalizer.normalize(descriptor, payload)
+        assert record.timestamp_ns > 0
+        if payload.get("exchange_timestamp") == 1_800_000_000_000:
+            assert record.timestamp_ns == 1_800_000_000_000_000_000
+            assert record.exchange_timestamp_ns == 1_800_000_000_000_000_000
+        else:
+            assert record.exchange_timestamp_ns is None

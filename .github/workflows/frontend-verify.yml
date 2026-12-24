@@ -2,7 +2,7 @@ name: Frontend Verify
 
 on:
   push:
-    branches: [main, fix/shared-runner-diagnostics-batch6]
+    branches: [main]
     paths:
       - "frontend/**"
       - ".github/workflows/frontend-verify.yml"
@@ -47,4 +47,3 @@ jobs:
 
       - name: Build Next.js application
         run: npm run build:next
-
