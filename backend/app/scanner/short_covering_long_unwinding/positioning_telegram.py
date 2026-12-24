@@ -6,6 +6,7 @@ No broker, strategy, feed, ORM, or real send in tests.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
+import json
 import logging
 from math import isfinite
 import os
@@ -151,13 +152,23 @@ class PositioningOutbox(Outbox):
                 self._increment("baseline_skipped",latest)
                 return
             same=previous==stream_id
-            if same and self._get("generation","")!=generation:
-                return
+            if same:
+                current_gen=self._get("generation","")
+                if current_gen!=generation:
+                    retired=json.loads(self._get("retired_generations","[]"))
+                    if generation in retired:
+                        self._increment("stale_generation_suppressed")
+                        return
+                    if current_gen:
+                        retired.append(current_gen)
+                        self._put("retired_generations",json.dumps(retired[-64:]))
+                    self._increment("generation_rollovers")
             cursor=int(self._get("ordinal")) if same else 0
             if same and latest<=cursor:
                 return
             if not same:
                 self._increment("stream_restarts")
+                self._put("retired_generations","[]")
                 n=self.db.execute("UPDATE alerts SET status='CANCELLED' WHERE status='PENDING' AND id LIKE 'warning:%'").rowcount
                 self._increment("cancelled_prearm",n)
             if self.allow_warnings:

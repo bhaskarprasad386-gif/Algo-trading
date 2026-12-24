@@ -113,6 +113,7 @@ class DurableImpulseDelivery:
             except Empty:continue
             claim,day,message=task
             outcome="UNKNOWN"
+            retry_after=0.0
             try:
                 # Final session check, not age rejection. A request already
                 # in flight cannot be revoked. Health is non-trading.
@@ -125,13 +126,16 @@ class DurableImpulseDelivery:
                             outcome = "SENT"
                         elif getattr(result, "status", None) == "REJECTED":
                             outcome = "REJECTED"
+                        elif getattr(result, "status", None) == "RETRY":
+                            outcome = "RETRY"
+                            retry_after = float(getattr(result, "retry_after_seconds", 1.0) or 1.0)
                         else:
                             outcome = "UNKNOWN"
                     elif self.notifier.send_text(self.chat_id, message):
                         outcome = "SENT"
                 else:outcome="REJECTED"
             except Exception:pass
-            self.done.put_nowait((claim,outcome))
+            self.done.put_nowait((claim,outcome,retry_after))
             self.wake.set()
 
     def _owner_loop(self):
@@ -153,14 +157,17 @@ class DurableImpulseDelivery:
                     day=current
                     with self.lock:self.fault=None
                     self.ready.set()
-                try:claim,outcome=self.done.get_nowait()
+                try:claim,outcome,retry_after=self.done.get_nowait()
                 except Empty:pass
                 else:
                     if claim is None:self._count("health_sent" if outcome=="SENT" else "health_failed")
                     else:
-                        box.finish(claim,outcome)
+                        box.finish(claim,outcome,retry_after=retry_after)
                         prefix="warning_" if claim.stage=="WARNING" else ""
-                        self._count(prefix+("sent" if outcome=="SENT" else "failed"))
+                        if outcome=="SENT":
+                            self._count(prefix+"sent")
+                        elif outcome!="RETRY":
+                            self._count(prefix+"failed")
                     inflight=False
                 # Drain bounded ingress even while Telegram is blocked.
                 for q in (self.entries,self.warnings):

@@ -487,6 +487,9 @@ class IVOneSecondSampler:
                     "ltp": item.ltp,
                     "mark": item.mark,
                     "volume": item.volume,
+                    "native_iv_capture_digest": item.native_iv_capture_digest,
+                    "iv_change_since_prev": item.iv_change_since_prev,
+                    "iv_interval_seconds": item.iv_interval_seconds,
                 })
             rows = list(rows_by_key.values())
             if rows:
