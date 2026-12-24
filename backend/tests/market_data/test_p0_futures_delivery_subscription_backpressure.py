@@ -389,7 +389,7 @@ def test_spool_full_and_ipc_queue_saturation_do_not_fence_lane_and_recover(tmp_p
     assert res == (False,)
     assert state.durable_admission_failed() is False
     assert state.snapshot()["durable_backpressure_errors"] == 1
-    assert state.snapshot()["durable_admission_errors"] == 0
+    assert state.snapshot()["durable_admission_errors"] == 1
 
     # 2. IPC queue saturation in SharedIndexRecorderProcess raises SpoolBackpressureError
     proc = SharedIndexRecorderProcess(str(db_path), spool_path=str(spool_path), ipc_capacity=1)

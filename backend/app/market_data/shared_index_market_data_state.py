@@ -373,6 +373,7 @@ class SharedIndexMarketDataState:
 
     def _transient_backpressure_error(self, count: int = 1) -> bool:
         with self._lock:
+            self._admission_errors += count
             self._transient_backpressure_errors += count
         return False
 
