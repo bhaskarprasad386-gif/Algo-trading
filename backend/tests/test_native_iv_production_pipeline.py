@@ -16,6 +16,7 @@ from app.scanner.iv_skew_flip.broker_iv import (
     LIVE_SIGNAL_POLICY,
     RESEARCH_POLICY,
 )
+from app.scanner.iv_skew_flip.engine import OptionQuote
 from app.scanner.iv_skew_flip.iv_provenance import valid_alert_iv_input, valid_native_iv
 from app.scanner.iv_skew_flip.native_iv_capture import (
     NativeIVCaptureStore,
@@ -62,14 +63,12 @@ def _greek_rows(universe: ResolvedOptionUniverse, ce_iv: float = 14.5, pe_iv: fl
     ]
 
 
-def _quotes(universe: ResolvedOptionUniverse, ts_ns: int) -> tuple[SimpleNamespace, ...]:
+def _quotes(universe: ResolvedOptionUniverse, ts_ns: int) -> tuple[OptionQuote, ...]:
     return tuple(
-        SimpleNamespace(
+        OptionQuote(
             underlying=universe.underlying, expiry=c.expiry, strike=c.strike,
-            option_type=c.option_type, token=c.token, timestamp_ns=ts_ns,
-            broker_iv=None, iv_source=None, iv_timestamp_ns=None,
-            broker_iv_change_points=None, broker_iv_interval_seconds=None,
-            native_iv_capture_digest=None,
+            option_type=c.option_type, timestamp_ns=ts_ns, ltp=100.0,
+            bid=99.5, ask=100.5, oi=1000, volume=500, token=c.token,
         )
         for c in universe.contracts
     )
