@@ -21,6 +21,7 @@ class NormalizedCallbackDisposition(Enum):
 
     EXACT_DUPLICATE_REJECTED = "EXACT_DUPLICATE_REJECTED"
     LANE_FENCED_REJECTED = "LANE_FENCED_REJECTED"
+    ADMISSION_REJECTED = "ADMISSION_REJECTED"
 
 
 class OptionType(str, Enum):

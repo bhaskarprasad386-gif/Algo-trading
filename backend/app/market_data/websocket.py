@@ -308,6 +308,7 @@ class MarketDataWebSocket:
         self._reconnect_count = 0
         self._last_error = None
         self._reconnect_lock = Lock()
+        self._subscribe_send_lock = Lock()
         # Invalidates reconnect workers that were queued before close().
         self._lifecycle_generation = 0
         self._auto_reconnect = bool(auto_reconnect)
@@ -476,10 +477,15 @@ class MarketDataWebSocket:
                 self._last_subscription_response = None
                 self._consecutive_failures = 0
                 self._last_error = None
+                initial_payload = (
+                    self._token_groups()
+                    if self.exchange_type is not None and self.tokens
+                    else []
+                )
             app_logger.info("Angel One WebSocket connected")
             emit_lifecycle("OPEN")
-            if self.exchange_type is not None and self.tokens:
-                self._subscribe_initial_bounded(socket)
+            if initial_payload:
+                self._subscribe_initial_bounded(socket, initial_payload)
 
         # The SDK can emit on_error followed by on_close for one disconnect.
         # Notify the shared manager only once, so it requests one recovery.
@@ -590,20 +596,35 @@ class MarketDataWebSocket:
         socket.on_close = handle_close
         return socket
 
-    def _subscribe_initial_bounded(self, socket: Any) -> None:
+    def _subscribe_initial_bounded(self, socket: Any, initial_payload: list[dict] | None = None) -> None:
         """Bound the local SDK send; this is not broker-side acceptance."""
         completed = Event()
         failure: dict[str, Exception] = {}
-        payload = self._token_groups()
-        correlation_id = self._wire_correlation_id
-        mode = self.mode
+        if initial_payload is None:
+            with self._lock:
+                payload = self._token_groups()
+                correlation_id = self._wire_correlation_id
+                mode = self.mode
+        else:
+            payload = initial_payload
+            with self._lock:
+                correlation_id = self._wire_correlation_id
+                mode = self.mode
 
         def _subscribe() -> None:
+            acquired = self._subscribe_send_lock.acquire(
+                timeout=max(0.01, self._socket_operation_timeout_seconds)
+            )
+            if not acquired:
+                failure["exception"] = TimeoutError("subscribe send lock timed out")
+                completed.set()
+                return
             try:
                 socket.subscribe(correlation_id, mode, payload)
             except Exception as exc:
                 failure["exception"] = exc
             finally:
+                self._subscribe_send_lock.release()
                 completed.set()
 
         subscribe_worker = Thread(
@@ -878,20 +899,36 @@ class MarketDataWebSocket:
         if not normalized:
             return
         with self._lock:
+            added_groups: dict[int, list[str]] = {}
             for exchange_type, tokens in normalized.items():
                 current = self.subscriptions.setdefault(exchange_type, [])
-                self.subscriptions[exchange_type] = list(dict.fromkeys(current + tokens))
+                existing = set(current)
+                added = [token for token in tokens if token not in existing]
+                if added:
+                    added_groups[exchange_type] = added
+                    self.subscriptions[exchange_type] = current + added
             self.exchange_type = next(iter(self.subscriptions))
             self.tokens = list(self.subscriptions[self.exchange_type])
+            previous_mode = self.mode
+            mode_changed = mode is not None and mode != previous_mode
             if mode is not None:
                 self.mode = mode
             socket = self.websocket
             connected = self._connected
             correlation_id = self._wire_correlation_id
             current_mode = self.mode
-            payload = self._token_groups()
-        if socket and connected:
-            socket.subscribe(correlation_id, current_mode, payload)
+            if mode_changed:
+                payload = self._token_groups()
+            elif added_groups:
+                payload = [
+                    {"exchangeType": exchange_type, "tokens": tokens}
+                    for exchange_type, tokens in sorted(added_groups.items())
+                ]
+            else:
+                payload = []
+        if socket and connected and payload:
+            with self._subscribe_send_lock:
+                socket.subscribe(correlation_id, current_mode, payload)
 
     def unsubscribe_groups(self, groups: dict[int, list[str]]) -> None:
         """Remove exchange/token groups from the shared Angel session."""

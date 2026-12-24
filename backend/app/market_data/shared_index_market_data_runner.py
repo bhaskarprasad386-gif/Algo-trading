@@ -867,6 +867,8 @@ class SharedIndexMarketDataRunner:
                 return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
             if outcome is TransportAdmission.LANE_FENCED:
                 return NormalizedCallbackDisposition.LANE_FENCED_REJECTED
+            if outcome is TransportAdmission.REJECTED:
+                return NormalizedCallbackDisposition.ADMISSION_REJECTED
             if outcome is not TransportAdmission.ACCEPTED:
                 # Surface bounded-transport rejection to the existing callback
                 # error counters; never report a dropped normalized event as delivered.

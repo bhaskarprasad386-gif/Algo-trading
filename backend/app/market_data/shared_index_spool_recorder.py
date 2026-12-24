@@ -33,6 +33,10 @@ class SpoolRecorderError(RuntimeError):
     """The background recorder failed and admission is fenced until recovery."""
 
 
+class SpoolBackpressureError(SpoolRecorderError):
+    """Transient spool or IPC queue capacity exhaustion; recorder remains healthy."""
+
+
 class SharedIndexSpoolRecorder:
     """One bounded-memory, ordered SQLite recorder over an append-only spool."""
 
@@ -580,6 +584,8 @@ class SharedIndexSpoolRecorder:
             self._append_condition.notify_all()
         self._wake.set()
         if error is not None:
+            if isinstance(error, SpoolFullError):
+                raise SpoolBackpressureError(f"exclusive spool append failed: {error}") from error
             raise SpoolRecorderError(f"exclusive spool append failed: {error}") from error
         return offsets
 
@@ -828,7 +834,8 @@ class SharedIndexSpoolRecorder:
             except Exception as exc:
                 append_duration_ns = max(0, monotonic_ns() - append_started_ns)
                 capacity_rejection = isinstance(exc, SpoolFullError)
-                error = SpoolRecorderError(
+                error_cls = SpoolBackpressureError if capacity_rejection else SpoolRecorderError
+                error = error_cls(
                     f"spool append group failed: {type(exc).__name__}: {exc}"
                 )
                 with self._append_condition:

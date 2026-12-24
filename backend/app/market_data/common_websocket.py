@@ -228,6 +228,7 @@ class CommonWebSocketManager:
         self._normalized_delivery_errors = 0
         self._normalized_exact_duplicate_rejections = 0
         self._normalized_lane_fenced_rejections = 0
+        self._normalized_admission_rejections = 0
         self._last_delivery_error: str | None = None
         self._normalizer_errors = 0
         self._last_normalizer_error: str | None = None
@@ -431,6 +432,8 @@ class CommonWebSocketManager:
                 outcome = "duplicate_rejected"
             elif callback_kind == "normalized" and result is NormalizedCallbackDisposition.LANE_FENCED_REJECTED:
                 outcome = "lane_fenced_rejected"
+            elif callback_kind == "normalized" and result is NormalizedCallbackDisposition.ADMISSION_REJECTED:
+                outcome = "admission_rejected"
             return result
         except Exception:
             outcome = "error"
@@ -442,6 +445,7 @@ class CommonWebSocketManager:
                 metrics = by_kind.setdefault(callback_kind, {
                     "attempts": 0, "successes": 0, "errors": 0, "slow": 0,
                     "exact_duplicate_rejections": 0, "lane_fenced_rejections": 0,
+                    "admission_rejections": 0,
                     "duration_total_ns": 0, "duration_max_ns": 0,
                 })
                 metrics["attempts"] += 1
@@ -449,6 +453,7 @@ class CommonWebSocketManager:
                     "success": "successes", "error": "errors",
                     "duplicate_rejected": "exact_duplicate_rejections",
                     "lane_fenced_rejected": "lane_fenced_rejections",
+                    "admission_rejected": "admission_rejections",
                 }[outcome]
                 metrics[metric_key] += 1
                 metrics["duration_total_ns"] += duration_ns
@@ -3146,6 +3151,17 @@ class CommonWebSocketManager:
                             self._last_delivery_error = "shared event lane fenced; see event transport recovery diagnostics"
                         non_delivery = True
                         break
+                    if result is NormalizedCallbackDisposition.ADMISSION_REJECTED:
+                        # Explicit sequence/epoch rejection, not an unexpected
+                        # callback crash. Never count as delivered or refresh
+                        # successful-delivery liveness.
+                        with self._lock:
+                            self._normalized_admission_rejections += 1
+                            self._normalized_delivery_errors += 1
+                            self._delivery_errors += 1
+                            self._last_delivery_error = "shared event admission rejected; see sequence/epoch diagnostics"
+                        non_delivery = True
+                        break
                     with self._lock:
                         generation_retired = (
                             group not in self._sockets
@@ -3762,6 +3778,7 @@ class CommonWebSocketManager:
                 "normalized_delivery_errors": self._normalized_delivery_errors,
                 "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
                 "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
+                "normalized_admission_rejections": self._normalized_admission_rejections,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
@@ -4026,6 +4043,7 @@ class CommonWebSocketManager:
                 "normalized_delivery_errors": self._normalized_delivery_errors,
                 "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
                 "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
+                "normalized_admission_rejections": self._normalized_admission_rejections,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
