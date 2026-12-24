@@ -21,7 +21,7 @@ from typing import Any
 from .contracts import MarketDataRecord
 from .shared_index_admission_continuation import AdmissionTicket, notify_admission_wakeups
 from .shared_index_spool_recorder import (
-    SharedIndexSpoolRecorder, SpoolRecorderError, _append_collector_needs_wake,
+    SharedIndexSpoolRecorder, SpoolBackpressureError, SpoolRecorderError, _append_collector_needs_wake,
 )
 
 MAX_BATCH = 64
@@ -659,7 +659,7 @@ class SharedIndexRecorderProcess:
                 raise SpoolRecorderError(self._failed or "durable recorder is not accepting")
             if self._pending_records + self._active_records + count > self._capacity:
                 self._metrics["ipc_rejected"] += count
-                raise SpoolRecorderError("bounded recorder IPC queue full")
+                raise SpoolBackpressureError("bounded recorder IPC queue full")
             previous_pending = self._pending_records
             self._pending.append({"records": records, "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
                                   "enqueued_ns": monotonic_ns()})

@@ -7,8 +7,10 @@ ordering, and bounded shutdown are the contract.
 from __future__ import annotations
 
 import time
+from datetime import datetime as RealDateTime
 from threading import Event
 
+import app.market_data.shared_index_market_data_runner as runner_module
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.contracts import (
@@ -113,7 +115,15 @@ def _wait(predicate, timeout=8.0):
     return bool(predicate())
 
 
+class _FrozenDateTime(RealDateTime):
+    @classmethod
+    def now(cls, tz=None):
+        fixed = RealDateTime(2026, 12, 1, 10, 0)
+        return fixed.replace(tzinfo=tz) if tz is not None else fixed
+
+
 def test_runner_three_lane_load_isolation_and_durable_order_survive_release(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_module, "datetime", _FrozenDateTime)
     master = _Master()
     manager = _Manager()
     journal = SharedIndexObservationJournal(

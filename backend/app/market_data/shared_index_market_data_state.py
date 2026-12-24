@@ -14,6 +14,7 @@ from .shared_admission_roster import AdmissionRosterStamp
 _HISTORY_TIMESTAMP = itemgetter(0)
 
 from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
+from .shared_index_spool_recorder import SpoolBackpressureError
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 from .contracts import MarketDataRecord
 
@@ -56,6 +57,7 @@ class SharedIndexMarketDataState:
         self._submit_admission = submit_admission
         self._submit_batch_admission = submit_batch_admission
         self._admission_errors = 0
+        self._transient_backpressure_errors = 0
         self._admission_failed = False
         self._admission_rejected = 0
         # Durable journal admission and live-state publication are distinct
@@ -369,12 +371,20 @@ class SharedIndexMarketDataState:
             self._admission_failed = True
         return False
 
+    def _transient_backpressure_error(self, count: int = 1) -> bool:
+        with self._lock:
+            self._admission_errors += count
+            self._transient_backpressure_errors += count
+        return False
+
     def on_record(self, record: Any) -> bool:
         try:
             journal_record = self._prepare_record_for_admission(record)
             if journal_record is None:
                 return False
             admission = self._admit(journal_record) if self._admit is not None else True
+        except SpoolBackpressureError:
+            return self._transient_backpressure_error()
         except Exception:
             return self._admission_error()
         return self._complete_record(record, admission)
@@ -390,12 +400,16 @@ class SharedIndexMarketDataState:
             ticket = self._submit_admission(journal_record)
             if not isinstance(ticket, AdmissionTicket):
                 raise TypeError("invalid durable admission receipt")
+        except SpoolBackpressureError:
+            return self._transient_backpressure_error()
         except Exception:
             return self._admission_error()
 
         def resume(fence_reason: str | None) -> bool:
             try:
                 admission = ticket.result(timeout=0)
+            except SpoolBackpressureError:
+                return self._transient_backpressure_error()
             except Exception:
                 return self._admission_error()
             return self._complete_record(record, admission, fence_reason=fence_reason)
@@ -413,6 +427,9 @@ class SharedIndexMarketDataState:
             ticket = self._submit_batch_admission(journal_records)
             if not isinstance(ticket, AdmissionTicket):
                 raise TypeError("invalid durable batch receipt")
+        except SpoolBackpressureError:
+            self._transient_backpressure_error(sum(admitted))
+            return (False,) * len(records)
         except Exception:
             self._admission_error(sum(admitted))
             return (False,) * len(records)
@@ -427,6 +444,8 @@ class SharedIndexMarketDataState:
                 return False
             try:
                 admission = ticket.result(timeout=0)
+            except SpoolBackpressureError:
+                return self._transient_backpressure_error()
             except Exception:
                 return self._admission_error()
             return self._complete_record(records[index], admission, fence_reason=fence_reason)
@@ -457,6 +476,8 @@ class SharedIndexMarketDataState:
                 durable_admitted = True
                 with self._lock:
                     self._durable_admitted += 1
+            except SpoolBackpressureError:
+                return self._transient_backpressure_error()
             except Exception:
                 return self._admission_error()
         if fence_reason is not None:
@@ -872,6 +893,7 @@ class SharedIndexMarketDataState:
             cache_publish_errors = self._cache_publish_errors
             observe_errors = self._observe_errors
             admission_errors = self._admission_errors
+            transient_backpressure_errors = self._transient_backpressure_errors
             admission_failed = self._admission_failed
             admission_rejected = self._admission_rejected
             durable_admitted = self._durable_admitted
@@ -941,6 +963,7 @@ class SharedIndexMarketDataState:
             "cache_publish_errors": cache_publish_errors,
             "observation_callback_errors": observe_errors,
             "durable_admission_errors": admission_errors,
+            "durable_backpressure_errors": transient_backpressure_errors,
             "durable_admission_failed": admission_failed,
             "durable_admission_rejected": admission_rejected,
             "durable_admitted_ticks": durable_admitted,

@@ -2131,8 +2131,7 @@ def test_ingress_distinguishes_exact_duplicate_from_real_rejection(monkeypatch):
             assert runner._callbacks_inflight == 0
         monkeypatch.setattr(runner._event_transport, "enqueue_result",
                             lambda *args, **kwargs: TransportAdmission.REJECTED)
-        with pytest.raises(RuntimeError, match="rejected a normalized observation"):
-            runner._on_record(object())
+        assert runner._on_record(object()) is NormalizedCallbackDisposition.ADMISSION_REJECTED
         assert runner._callbacks_inflight == 0
     finally:
         runner.stop()
