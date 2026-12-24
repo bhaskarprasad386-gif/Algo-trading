@@ -27,7 +27,7 @@ from app.scanner.iv_skew_flip.native_iv_qualification import (
     qualify_observation_pair,
 )
 from app.scanner.iv_skew_flip.nse_fno_session import NSEFnoSessionPolicy, same_ist_session
-from app.scanner.iv_skew_flip.universe import OptionContract, ResolvedOptionUniverse
+from app.scanner.iv_skew_flip.universe import ResolvedOptionContract, ResolvedOptionUniverse
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -39,11 +39,16 @@ def _ts_ist(y: int, m: int, d: int, hh: int, mm: int, ss: int = 0) -> int:
 def _universe(expiry: str = "2026-12-31", strike: float = 24000.0) -> ResolvedOptionUniverse:
     return ResolvedOptionUniverse(
         underlying="NIFTY",
-        expiry=expiry,
         expiry_type="WEEKLY",
+        expiry=expiry,
+        spot_exchange="NSE",
+        option_exchange="NFO",
+        strike_step=50.0,
+        atm_strike=strike,
+        strikes=(strike,),
         contracts=(
-            OptionContract("NIFTY", expiry, strike, "CE", f"CE_{expiry}_{int(strike)}", 75, "NFO"),
-            OptionContract("NIFTY", expiry, strike, "PE", f"PE_{expiry}_{int(strike)}", 75, "NFO"),
+            ResolvedOptionContract(f"NIFTY{int(strike)}CE", f"CE_{expiry}_{int(strike)}", "NFO", expiry, strike, "CE", 75),
+            ResolvedOptionContract(f"NIFTY{int(strike)}PE", f"PE_{expiry}_{int(strike)}", "NFO", expiry, strike, "PE", 75),
         ),
     )
 
