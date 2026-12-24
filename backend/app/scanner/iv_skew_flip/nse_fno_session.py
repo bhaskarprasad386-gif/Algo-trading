@@ -10,6 +10,7 @@ from typing import Mapping
 from zoneinfo import ZoneInfo
 
 from app.backtesting.nse_2026_holidays import NSE_FNO_TRADING_HOLIDAYS_2026
+from app.backtesting.nse_2027_holidays import NSE_FNO_TRADING_HOLIDAYS_2027
 
 IST = ZoneInfo("Asia/Kolkata")
 DEFAULT_OPEN = time(9, 15)
@@ -84,7 +85,10 @@ class NSEFnoSessionPolicy:
         self.open_time = open_time
         self.close_time = close_time
 
-        merged_years: dict[int, frozenset[date]] = {2026: NSE_FNO_TRADING_HOLIDAYS_2026}
+        merged_years: dict[int, frozenset[date]] = {
+            2026: NSE_FNO_TRADING_HOLIDAYS_2026,
+            2027: NSE_FNO_TRADING_HOLIDAYS_2027,
+        }
         merged_special: dict[date, tuple[time, time]] = {}
 
         ext_path = calendar_path if calendar_path is not None else os.environ.get(CALENDAR_ENV_VAR)

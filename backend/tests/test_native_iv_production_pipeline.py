@@ -213,11 +213,33 @@ def test_final_signal_boundary_enforces_freshness_and_same_session_momentum():
     assert valid_alert_iv_input("BROKER_NATIVE", "ANGEL_ONE", day2 - 95 * NS, day2) is True
 
 
-def test_market_session_calendar_weekend_holiday_special_session_and_2027_rollover():
-    policy = NSEFnoSessionPolicy(
-        holidays_by_year={2026: frozenset({date(2026, 12, 25)})},
-        special_sessions={date(2026, 11, 8): (time(18, 0), time(19, 0))},
-    )
+def test_market_session_calendar_weekend_holiday_special_session_and_2027_rollover(tmp_path):
+    # Default version-controlled policy includes verified 2026 & 2027 F&O calendars
+    default_policy = NSEFnoSessionPolicy()
+    assert 2026 in default_policy.verified_years and 2027 in default_policy.verified_years
+
+    # Valid January 2027 sessions remain OPEN and do not suspend Native IV polling
+    for jan_day in (1, 4, 25):
+        dec = default_policy.evaluate(_ts_ist(2027, 1, jan_day, 10, 0))
+        assert dec.is_open is True and dec.calendar_verified is True and dec.reason == "IN_SESSION"
+
+    # Official 2027 F&O holidays (NSE/FAOP/78112) are CLOSED
+    assert default_policy.evaluate(_ts_ist(2027, 1, 26, 11, 0)).reason == "EXCHANGE_HOLIDAY"
+    assert default_policy.evaluate(_ts_ist(2027, 3, 22, 11, 0)).reason == "EXCHANGE_HOLIDAY"
+    assert default_policy.evaluate(_ts_ist(2027, 10, 29, 11, 0)).reason == "EXCHANGE_HOLIDAY"
+
+    # Unverified future year (2028 without circular) fails closed
+    yr_2028 = default_policy.evaluate(_ts_ist(2028, 1, 3, 10, 0))
+    assert yr_2028.is_open is False and yr_2028.calendar_verified is False
+    assert yr_2028.reason == "CALENDAR_UNVERIFIED_YEAR"
+
+    # JSON calendar loading (holidays_by_year + special_sessions)
+    cal_file = tmp_path / "nse_fno_calendar.json"
+    cal_file.write_text(json.dumps({
+        "holidays_by_year": {"2026": ["2026-12-25"]},
+        "special_sessions": {"2027-10-29": {"open": "18:15", "close": "19:15"}},
+    }), encoding="utf-8")
+    policy = NSEFnoSessionPolicy(calendar_path=str(cal_file))
     # Regular session open
     assert policy.evaluate(_ts_ist(2026, 12, 24, 10, 0)).is_open is True
     # After market close
@@ -226,22 +248,23 @@ def test_market_session_calendar_weekend_holiday_special_session_and_2027_rollov
     assert policy.evaluate(_ts_ist(2026, 12, 26, 11, 0)).reason == "WEEKEND"
     # Verified holiday (Christmas)
     assert policy.evaluate(_ts_ist(2026, 12, 25, 11, 0)).reason == "EXCHANGE_HOLIDAY"
-    # Special session (Muhurat)
-    assert policy.evaluate(_ts_ist(2026, 11, 8, 18, 30)).is_open is True
-    assert policy.evaluate(_ts_ist(2026, 11, 8, 11, 0)).reason == "OUTSIDE_SPECIAL_SESSION"
-    # 2027 without calendar fails closed
-    dec_2027 = policy.evaluate(_ts_ist(2027, 1, 4, 10, 0))
-    assert dec_2027.is_open is False and dec_2027.calendar_verified is False
-    assert dec_2027.reason == "CALENDAR_UNVERIFIED_YEAR"
+    # Special session (2027 Diwali Muhurat)
+    assert policy.evaluate(_ts_ist(2027, 10, 29, 18, 30)).is_open is True
+    assert policy.evaluate(_ts_ist(2027, 10, 29, 11, 0)).reason == "OUTSIDE_SPECIAL_SESSION"
 
-    # Scheduler suspends REST polling outside session without tight loops
+    # Scheduler suspends REST polling outside session without tight loops,
+    # and resumes immediately on valid Jan 2027 trading session
     clock = [_ts_ist(2026, 12, 25, 11, 0)]
     u = _universe()
-    cache = AngelOneBrokerIVCache(client=SimpleNamespace(), clock_ns=lambda: clock[0], session_policy=policy)
+    cache = AngelOneBrokerIVCache(client=SimpleNamespace(), clock_ns=lambda: clock[0], session_policy=default_policy)
     cache.set_universe("NIFTY_WEEKLY", u)
     req, delay = cache._reserve_next_request()
     assert req is None and 0.5 <= delay <= 60.0
     assert cache.snapshot()["diagnostics"]["outside_session_polls_suspended"] == 1
+
+    clock[0] = _ts_ist(2027, 1, 4, 10, 0)
+    req_jan, delay_jan = cache._reserve_next_request()
+    assert req_jan is not None and delay_jan == 0.0
 
 
 def test_rest_failure_recovery_roster_concurrency_and_capture_integrity(tmp_path):
