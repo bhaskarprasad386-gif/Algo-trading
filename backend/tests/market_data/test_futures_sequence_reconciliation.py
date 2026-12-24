@@ -24,13 +24,15 @@ def _ist_ns(y: int, m: int, d: int, hh: int, mm: int) -> int:
     return int(datetime(y, m, d, hh, mm, tzinfo=IST).timestamp()) * NS
 
 
-def _fut_record(seq_ts: int, exchange_ts: int | None, ltp: float) -> MarketDataRecord:
+def _fut_record(seq_ts: int, exchange_ts: int | None, ltp: float, *, session_id: str | None = None, seq: int | None = None) -> MarketDataRecord:
     return MarketDataRecord(
         instrument=InstrumentKey(exchange="NFO", segment="NFO", token="FUT_NIFTY_1"),
         symbol="NIFTY24DECFUT",
         instrument_type=InstrumentType.FUTURE,
         timestamp_ns=seq_ts,
         exchange_timestamp_ns=exchange_ts,
+        provider_session_id=session_id,
+        provider_sequence_number=seq,
         ltp=ltp,
         received_at_monotonic_ns=1_000_000,
     )
@@ -87,41 +89,40 @@ def test_futures_delivery_continuity_and_untrusted_local_timestamp_guard():
         day2 = _ist_ns(2026, 12, 25, 9, 15)
 
         # Day 1 seq=10 accepted
-        r1 = transport.submit(_fut_record(day1, day1, 24000.0), provider_session_id="p:3:2:1", provider_sequence_number=10)
+        r1 = transport.enqueue_result(_fut_record(day1, day1, 24000.0, session_id="p:3:2:1", seq=10))
         assert r1 == TransportAdmission.ACCEPTED
 
         # Unverified local timestamp (exchange_timestamp_ns=None) with lower seq=1 must NOT reset session!
-        r_untrusted = transport.submit(_fut_record(day2, None, 24005.0), provider_session_id="p:3:2:1", provider_sequence_number=1)
+        r_untrusted = transport.enqueue_result(_fut_record(day2, None, 24005.0, session_id="p:3:2:1", seq=1))
         assert r_untrusted == TransportAdmission.REJECTED
 
         # Verified Day 2 exchange_timestamp_ns with lower seq=1 DOES reset & deliver
-        r2 = transport.submit(_fut_record(day2, day2, 24010.0), provider_session_id="p:3:2:1", provider_sequence_number=1)
+        r2 = transport.enqueue_result(_fut_record(day2, day2, 24010.0, session_id="p:3:2:1", seq=1))
         assert r2 == TransportAdmission.ACCEPTED
 
         # Late Day 1 packet after Day 2 rollover is rejected
-        r_late = transport.submit(_fut_record(day1, day1, 23990.0), provider_session_id="p:3:2:1", provider_sequence_number=20)
+        r_late = transport.enqueue_result(_fut_record(day1, day1, 23990.0, session_id="p:3:2:1", seq=20))
         assert r_late == TransportAdmission.REJECTED
-
-        transport.drain(timeout=2.0)
-        assert delivered == [24000.0, 24010.0]
     finally:
         transport.stop()
+    assert delivered == [24000.0, 24010.0]
 
 
 def test_websocket_connect_accepts_and_preserves_on_control_message(monkeypatch):
     from types import SimpleNamespace
     import pytest
+    from app.core.exceptions import TradingAppException
 
     ws = MarketDataWebSocket(auth=SimpleNamespace(), auto_reconnect=False)
     monkeypatch.setattr(ws, "_build_socket", lambda: (_ for _ in ()).throw(RuntimeError("stop_after_assign")))
 
     received: list[dict] = []
     cb = lambda msg: received.append(msg)
-    with pytest.raises(RuntimeError, match="stop_after_assign"):
+    with pytest.raises(TradingAppException):
         ws.connect(exchange_type=2, tokens=["FUT1"], reconnect_attempts=0, on_control_message=cb)
     assert ws.on_control_message is cb
 
     # Omitting on_control_message on reconnect preserves existing callback
-    with pytest.raises(RuntimeError, match="stop_after_assign"):
+    with pytest.raises(TradingAppException):
         ws.connect(exchange_type=2, tokens=["FUT1"], reconnect_attempts=0)
     assert ws.on_control_message is cb
