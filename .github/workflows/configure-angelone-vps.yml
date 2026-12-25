@@ -18,6 +18,7 @@ jobs:
           VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
           ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
           ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
@@ -35,7 +36,14 @@ jobs:
           printf '%s' "$VPS_KEY_B64" | base64 --decode > /tmp/vps_key
           chmod 600 /tmp/vps_key
           mkdir -p ~/.ssh
-          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
+          : "${VPS_KNOWN_HOSTS:?Verified host key required}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh-keygen -F "$VPS_HOST" -f ~/.ssh/known_hosts >/dev/null || exit 1
+          printf '%s\n' "Host *" "  StrictHostKeyChecking yes" "  GlobalKnownHostsFile /dev/null" "  UpdateHostKeys no" > ~/.ssh/config
+          chmod 600 ~/.ssh/config
 
           export CONFIG_PAYLOAD_B64="$(
             printf '%s\n' \

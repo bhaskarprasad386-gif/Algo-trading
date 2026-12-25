@@ -22,28 +22,21 @@ jobs:
         env:
           VPS_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_HOST: 82.41.67.22
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
         run: |
           set -u -o pipefail
           printf '%s' "$VPS_KEY" | base64 --decode > /tmp/vps_key
           chmod 600 /tmp/vps_key
           mkdir -p ~/.ssh
-          # Retry host-key discovery and report failures instead of silently
-          # aborting before the remote probe and evidence upload.
-          keyscan_ok=0
-          for attempt in 1 2 3; do
-            if timeout 8 ssh-keyscan -T 5 -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/tmp/vps-keyscan.err; then
-              keyscan_ok=1
-              break
-            fi
-            sleep 2
-          done
-          if [ "$keyscan_ok" -ne 1 ]; then
-            echo "VPS_SSH_KEYSCAN=FAILED"
-            echo "VPS_SSH_KEYSCAN_ERROR=$(tr '\n' ' ' < /tmp/vps-keyscan.err | cut -c1-500)"
-            exit 1
-          fi
-          echo "VPS_SSH_KEYSCAN=OK"
+          : "${VPS_KNOWN_HOSTS:?Verified host key required}"
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh-keygen -F "$VPS_HOST" -f ~/.ssh/known_hosts >/dev/null || exit 1
+          printf '%s\n' "Host *" "  StrictHostKeyChecking yes" "  GlobalKnownHostsFile /dev/null" "  UpdateHostKeys no" > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          echo "SSH_PINNED_HOST_KEY_READY"
 
           set +e
           ssh -i /tmp/vps_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE' 2> >(python3 deploy/redact-sensitive-logs.py | tee /tmp/vps-ssh-stderr.txt >&2) | python3 deploy/redact-sensitive-logs.py | tee /tmp/vps-health-probe.txt
@@ -560,15 +553,15 @@ jobs:
           echo "IV_FRONTEND_ORIGIN_HTTP=$frontend_code"
 
           echo "=== LOCAL CERTIFICATE METADATA (READ ONLY) ==="
-          cert_dir=/etc/letsencrypt/live/82.41.67.22
+          cert_dir=/etc/letsencrypt/live/109.122.43.73
           if [ -r "$cert_dir/cert.pem" ]; then
             openssl x509 -in "$cert_dir/cert.pem" -noout -dates -issuer -ext subjectAltName 2>/dev/null || true
-            if openssl x509 -in "$cert_dir/cert.pem" -noout -checkip 82.41.67.22 >/dev/null 2>&1; then
+            if openssl x509 -in "$cert_dir/cert.pem" -noout -checkip 109.122.43.73 >/dev/null 2>&1; then
               echo "LOCAL_CERT_IP_SAN=PASS"
             else
               echo "LOCAL_CERT_IP_SAN=FAIL"
             fi
-            if openssl verify -verify_ip 82.41.67.22 -CApath /etc/ssl/certs -untrusted "$cert_dir/chain.pem" "$cert_dir/cert.pem" >/dev/null 2>&1; then
+            if openssl verify -verify_ip 109.122.43.73 -CApath /etc/ssl/certs -untrusted "$cert_dir/chain.pem" "$cert_dir/cert.pem" >/dev/null 2>&1; then
               echo "LOCAL_CERT_TRUST=PASS"
             else
               echo "LOCAL_CERT_TRUST=FAIL"
@@ -611,7 +604,7 @@ jobs:
           set -u
           # Use the runner's trust store and IP identity check. No redirects
           # or insecure fallback. Keep TLS evidence separate from VPS origin.
-          if health_code=$(curl -q --proto '=https' --silent --show-error --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' https://82.41.67.22/health); then
+          if health_code=$(curl -q --proto '=https' --silent --show-error --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' https://109.122.43.73/health); then
             health_rc=0
           else
             health_rc=$?
@@ -619,7 +612,7 @@ jobs:
           echo "PUBLIC_HEALTH_HTTP=$health_code" | tee -a /tmp/vps-health-probe.txt
           if [ "$health_rc" -eq 0 ] && [[ "$health_code" =~ ^[1-5][0-9][0-9]$ ]]; then
             echo "PUBLIC_HTTPS_TRUST=PASS" | tee -a /tmp/vps-health-probe.txt
-            if route=$(curl -q --proto '=https' --silent --show-error --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{content_type}' https://82.41.67.22/strategies/iv-skew-flip); then
+            if route=$(curl -q --proto '=https' --silent --show-error --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{content_type}' https://109.122.43.73/strategies/iv-skew-flip); then
               route_rc=0
             else
               route_rc=$?

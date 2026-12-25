@@ -15,6 +15,7 @@ jobs:
           VPS_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           printf '%s' "$VPS_KEY" | base64 --decode > /tmp/vps_key
@@ -22,7 +23,14 @@ jobs:
           ssh-keygen -y -f /tmp/vps_key > /tmp/vps_pub
           echo "KEY_PARSE_OK"
           mkdir -p ~/.ssh
-          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
+          : "${VPS_KNOWN_HOSTS:?Verified host key required}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh-keygen -F "$VPS_HOST" -f ~/.ssh/known_hosts >/dev/null || exit 1
+          printf '%s\n' "Host *" "  StrictHostKeyChecking yes" "  GlobalKnownHostsFile /dev/null" "  UpdateHostKeys no" > ~/.ssh/config
+          chmod 600 ~/.ssh/config
           ssh -i /tmp/vps_key -o IdentitiesOnly=yes -o BatchMode=yes "$VPS_USER@$VPS_HOST" '
             set -u
             echo "SSH_OK"

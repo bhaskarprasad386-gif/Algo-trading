@@ -661,8 +661,8 @@ def test_dispatcher_only_selects_currently_subscribed_channels(monkeypatch):
 
 
 def test_origin_normalization_treats_implicit_and_explicit_default_ports_equally():
-    assert push._normalize_origin("https://82.41.67.22") == ("https", "82.41.67.22", 443)
-    assert push._normalize_origin("https://82.41.67.22:443/") == ("https", "82.41.67.22", 443)
+    assert push._normalize_origin("https://109.122.43.73") == ("https", "109.122.43.73", 443)
+    assert push._normalize_origin("https://109.122.43.73:443/") == ("https", "109.122.43.73", 443)
     assert push._normalize_origin("http://localhost") == ("http", "localhost", 80)
 
 
@@ -680,11 +680,11 @@ def test_origin_normalization_rejects_malformed_or_non_origin_urls():
 
 def test_configured_origin_matches_implicit_default_port(monkeypatch):
     class FakeWebSocket:
-        headers = {"origin": "https://82.41.67.22"}
+        headers = {"origin": "https://109.122.43.73"}
 
-    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://82.41.67.22:443/")
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://109.122.43.73:443/")
     assert push._origin_allowed(FakeWebSocket()) is True
-    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://82.41.67.22:8443")
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://109.122.43.73:8443")
     assert push._origin_allowed(FakeWebSocket()) is False
 
 

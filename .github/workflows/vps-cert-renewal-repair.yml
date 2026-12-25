@@ -89,7 +89,7 @@ jobs:
       - name: Verify public HTTPS and IV page push using strict TLS
         run: |
           set -euo pipefail
-          test "$(curl -q --proto '=https' -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' https://82.41.67.22/health)" = 200
-          route=$(curl -q --proto '=https' -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{content_type}' https://82.41.67.22/strategies/iv-skew-flip)
+          test "$(curl -q --proto '=https' -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' https://109.122.43.73/health)" = 200
+          route=$(curl -q --proto '=https' -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{content_type}' https://109.122.43.73/strategies/iv-skew-flip)
           [[ "$route" == '200 text/html'* ]]
           timeout 15s python3 deploy/iv-page-wss-probe.py
