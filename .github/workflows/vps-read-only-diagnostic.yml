@@ -58,32 +58,7 @@ jobs:
           ls -lh "$APP_DIR/backend/algo_trading.db"* "$APP_DIR/backend/shared_index_observations_2026_12_"*.sqlite3 2>/dev/null || true
           echo "=== NATIVE_IV_PREFLIGHT_RO ==="
           if [ -f "$APP_DIR/backend/algo_trading.db" ]; then
-            python3 -I - <<'PY' || true
-import json, sqlite3
-from pathlib import Path
-p = Path("/opt/Algo-Trading/backend/algo_trading.db").resolve()
-wal = Path(str(p) + "-wal")
-con = sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=5)
-con.execute("PRAGMA query_only=ON")
-qc = con.execute("PRAGMA quick_check(1)").fetchone()[0]
-cols = [r[1] for r in con.execute('PRAGMA table_info("iv_option_observations")')]
-req = ["native_iv_capture_digest", "iv_change_since_prev", "iv_interval_seconds"]
-missing = [c for c in req if c not in cols]
-rows = con.execute(
-    "SELECT underlying, COALESCE(iv_source, 'NULL'), COUNT(*), MIN(source_timestamp_ns), MAX(source_timestamp_ns) "
-    "FROM iv_option_observations GROUP BY underlying, iv_source"
-).fetchall() if cols else []
-print(json.dumps({
-    "db_bytes": p.stat().st_size,
-    "wal_bytes": wal.stat().st_size if wal.is_file() else 0,
-    "quick_check": qc,
-    "column_count": len(cols),
-    "missing_columns": missing,
-    "ready": bool(cols) and not missing,
-    "rows_by_source": rows,
-}, sort_keys=True))
-con.close()
-PY
+            python3 -I -c 'import json, sqlite3, pathlib; p = pathlib.Path("/opt/Algo-Trading/backend/algo_trading.db").resolve(); wal = pathlib.Path(str(p) + "-wal"); con = sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=5); con.execute("PRAGMA query_only=ON"); qc = con.execute("PRAGMA quick_check(1)").fetchone()[0]; cols = [r[1] for r in con.execute("PRAGMA table_info(\"iv_option_observations\")")]; req = ["native_iv_capture_digest", "iv_change_since_prev", "iv_interval_seconds"]; missing = [c for c in req if c not in cols]; rows = con.execute("SELECT underlying, COALESCE(iv_source, '\''NULL'\''), COUNT(*), MIN(source_timestamp_ns), MAX(source_timestamp_ns) FROM iv_option_observations GROUP BY underlying, iv_source").fetchall() if cols else []; print(json.dumps({"db_bytes": p.stat().st_size, "wal_bytes": wal.stat().st_size if wal.is_file() else 0, "quick_check": qc, "column_count": len(cols), "missing_columns": missing, "ready": bool(cols) and not missing, "rows_by_source": rows}, sort_keys=True)); con.close()' || true
           fi
           echo "=== NATIVE_IV_HISTORY_DIR_COUNTS ==="
           HIST_DIR=$(grep -E '^IV_NATIVE_HISTORY_DIR=' "$APP_DIR/backend/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)
