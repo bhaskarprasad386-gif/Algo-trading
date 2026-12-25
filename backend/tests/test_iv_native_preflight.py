@@ -76,3 +76,26 @@ def test_cli_modules_run_without_optional_dependencies(tmp_path):
         "iv_interval_seconds",
     ]
 
+
+def test_preflight_quick_check_and_row_counts_are_readonly(tmp_path):
+    db_path = tmp_path / "history.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute(
+            "CREATE TABLE iv_option_observations ("
+            "id INTEGER PRIMARY KEY, underlying TEXT, iv_source TEXT, source_timestamp_ns INTEGER, "
+            "native_iv_capture_digest VARCHAR(128), iv_change_since_prev FLOAT, iv_interval_seconds FLOAT)"
+        )
+        db.execute(
+            "INSERT INTO iv_option_observations (underlying, iv_source, source_timestamp_ns) "
+            "VALUES ('NIFTY', 'ANGEL_ONE', 1000), ('BANKNIFTY', 'ANGEL_ONE', 2000)"
+        )
+    result = inspect_database(db_path, quick_check=True, row_counts=True)
+    assert result["ready"] is True
+    assert result["quick_check"] == "ok"
+    assert result["db_bytes"] > 0
+    assert result["wal_bytes"] >= 0
+    assert [r["underlying"] for r in result["row_summary"]] == ["BANKNIFTY", "NIFTY"]
+    assert [r["rows"] for r in result["row_summary"]] == [1, 1]
+
+

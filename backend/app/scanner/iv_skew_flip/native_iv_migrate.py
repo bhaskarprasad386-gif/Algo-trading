@@ -18,26 +18,49 @@ import tempfile
 from .native_iv_preflight import REQUIRED_COLUMNS, TABLE, inspect_database
 
 
+def _sidecar_wal_bytes(source: Path) -> int:
+    wal = Path(f"{source}-wal")
+    try:
+        return wal.stat().st_size if wal.is_file() else 0
+    except OSError:
+        return 0
+
+
 def migrate(path: str | Path, backup_dir: str | Path, *, apply: bool = False) -> dict:
     source = Path(path).resolve(strict=True)
     status = inspect_database(source)
     if not status["table_exists"]:
         raise RuntimeError("IV_SCHEMA_TABLE_MISSING")
+    source_bytes = source.stat().st_size
+    wal_bytes = _sidecar_wal_bytes(source)
+    effective_bytes = source_bytes + wal_bytes
+    required_bytes = effective_bytes + max(256 * 1024 * 1024, effective_bytes // 10)
     if not status["missing_columns"]:
-        return {"status": "ALREADY_READY", "added": [], "backup": None}
+        return {
+            "status": "ALREADY_READY",
+            "added": [],
+            "backup": None,
+            "source_bytes": source_bytes,
+            "wal_bytes": wal_bytes,
+            "required_bytes": required_bytes,
+        }
     if not apply:
-        return {"status": "DRY_RUN", "missing": status["missing_columns"]}
+        return {
+            "status": "DRY_RUN",
+            "missing": status["missing_columns"],
+            "source_bytes": source_bytes,
+            "wal_bytes": wal_bytes,
+            "required_bytes": required_bytes,
+        }
     backup_directory = Path(backup_dir).resolve(strict=True)
     if not backup_directory.is_dir():
         raise RuntimeError("IV_BACKUP_DIRECTORY_MISSING")
     if source.parent == backup_directory:
         raise RuntimeError("IV_BACKUP_MUST_BE_SEPARATE_DIRECTORY")
-    # The backup API writes a complete SQLite snapshot, not a tiny WAL diff.
-    # Refuse to start if the target filesystem cannot hold the database plus
-    # a conservative 10% headroom. This prevents filling the live VPS disk.
-    source_bytes = source.stat().st_size
+    # The backup API writes a complete SQLite snapshot merging committed WAL
+    # frames into the backup file. Factor both main DB and -wal into required
+    # headroom so a multi-GB uncheckpointed WAL never fills the live VPS disk.
     free_bytes = shutil.disk_usage(backup_directory).free
-    required_bytes = source_bytes + max(256 * 1024 * 1024, source_bytes // 10)
     if free_bytes < required_bytes:
         raise RuntimeError("IV_BACKUP_INSUFFICIENT_FREE_SPACE")
     # Do not overwrite an earlier backup. The SQLite backup API captures a
@@ -48,8 +71,8 @@ def migrate(path: str | Path, backup_dir: str | Path, *, apply: bool = False) ->
     backup = Path(name)
     backup_verified = False
     try:
-        with sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=5) as reader:
-            with sqlite3.connect(backup, timeout=5) as writer:
+        with sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=15) as reader:
+            with sqlite3.connect(backup, timeout=15) as writer:
                 reader.backup(writer, pages=256, sleep=0.1)
                 check = writer.execute("PRAGMA quick_check").fetchone()
                 if check is None or check[0] != "ok":
@@ -61,7 +84,7 @@ def migrate(path: str | Path, backup_dir: str | Path, *, apply: bool = False) ->
                 if not snapshot:
                     raise RuntimeError("IV_BACKUP_TABLE_MISSING")
         backup_verified = True
-        with sqlite3.connect(source, timeout=5) as db:
+        with sqlite3.connect(source, timeout=15) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 columns = {r[1] for r in db.execute(
@@ -81,7 +104,15 @@ def migrate(path: str | Path, backup_dir: str | Path, *, apply: bool = False) ->
         verified = inspect_database(source)
         if not verified["ready"]:
             raise RuntimeError("IV_MIGRATION_POSTCHECK_FAILED")
-        return {"status": "MIGRATED", "added": added, "backup": str(backup)}
+        return {
+            "status": "MIGRATED",
+            "added": added,
+            "backup": str(backup),
+            "source_bytes": source_bytes,
+            "wal_bytes": wal_bytes,
+            "required_bytes": required_bytes,
+            "free_bytes": free_bytes,
+        }
     except BaseException:
         # Preserve verified snapshots on migration failure; remove partial
         # copies so they cannot be mistaken for usable restore points.

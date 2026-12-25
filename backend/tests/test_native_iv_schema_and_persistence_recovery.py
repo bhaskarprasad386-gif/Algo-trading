@@ -325,3 +325,22 @@ def test_spool_commit_recovers_after_schema_migration(monkeypatch):
             assert row.iv_interval_seconds == pytest.approx(30.0)
     finally:
         engine.dispose()
+
+
+def test_sqlite_configuration_sets_bounded_wal_journal_size_limit(tmp_path):
+    import sqlite3
+    from app.core import database
+
+    db_path = tmp_path / "bounded_wal.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        configure = getattr(database, "_configure_sqlite", None)
+        assert callable(configure)
+        configure(conn, None)
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        limit = conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+        assert str(mode).lower() == "wal"
+        assert limit == 67108864
+    finally:
+        conn.close()
+

@@ -47,6 +47,58 @@ jobs:
           echo
           echo "=== RETIRED_SCANNERS ==="
           echo "No retired scanner endpoints are queried."
+          echo "=== GIT_AND_DISK ==="
+          APP_DIR=/opt/Algo-Trading
+          if [ -d "$APP_DIR/.git" ]; then
+            echo "CHECKOUT_SHA=$(git -C "$APP_DIR" rev-parse HEAD 2>/dev/null || true)"
+            echo "RUNTIME_DEPLOYED_SHA=$(cat /opt/algo-trading-runtime-deployed.sha 2>/dev/null || echo MISSING)"
+            git -C "$APP_DIR" status --short --branch --untracked-files=no 2>/dev/null || true
+          fi
+          df -h / "$APP_DIR/backend" 2>/dev/null || true
+          ls -lh "$APP_DIR/backend/algo_trading.db"* "$APP_DIR/backend/shared_index_observations_2026_12_"*.sqlite3 2>/dev/null || true
+          echo "=== NATIVE_IV_PREFLIGHT_RO ==="
+          if [ -f "$APP_DIR/backend/algo_trading.db" ]; then
+            python3 -I - <<'PY' || true
+import json, sqlite3
+from pathlib import Path
+p = Path("/opt/Algo-Trading/backend/algo_trading.db").resolve()
+wal = Path(str(p) + "-wal")
+con = sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=5)
+con.execute("PRAGMA query_only=ON")
+qc = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+cols = [r[1] for r in con.execute('PRAGMA table_info("iv_option_observations")')]
+req = ["native_iv_capture_digest", "iv_change_since_prev", "iv_interval_seconds"]
+missing = [c for c in req if c not in cols]
+rows = con.execute(
+    "SELECT underlying, COALESCE(iv_source, 'NULL'), COUNT(*), MIN(source_timestamp_ns), MAX(source_timestamp_ns) "
+    "FROM iv_option_observations GROUP BY underlying, iv_source"
+).fetchall() if cols else []
+print(json.dumps({
+    "db_bytes": p.stat().st_size,
+    "wal_bytes": wal.stat().st_size if wal.is_file() else 0,
+    "quick_check": qc,
+    "column_count": len(cols),
+    "missing_columns": missing,
+    "ready": bool(cols) and not missing,
+    "rows_by_source": rows,
+}, sort_keys=True))
+con.close()
+PY
+          fi
+          echo "=== NATIVE_IV_HISTORY_DIR_COUNTS ==="
+          HIST_DIR=$(grep -E '^IV_NATIVE_HISTORY_DIR=' "$APP_DIR/backend/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)
+          if [ -n "$HIST_DIR" ] && [ -d "$HIST_DIR" ]; then
+            echo "IV_NATIVE_HISTORY_DIR_CONFIGURED=true"
+            for day in 2026-12-22 2026-12-23 2026-12-24 2026-12-25; do
+              count=$(find "$HIST_DIR/$day" -maxdepth 2 -type f 2>/dev/null | wc -l || echo 0)
+              echo "HIST_FILES_${day}=$count"
+            done
+          else
+            echo "IV_NATIVE_HISTORY_DIR_CONFIGURED=false"
+          fi
+          echo "=== DRIVE_BACKUP_STATUS_RO ==="
+          systemctl show algo-drive-snapshot.timer algo-drive-snapshot.service algo-native-iv-history.timer -p LoadState -p ActiveState -p SubState -p Result -p LastTriggerUSec -p NextElapseUSecRealtime --no-pager 2>/dev/null || true
+          ls -lh /var/lib/algo-drive-snapshot/ 2>/dev/null || true
           echo "=== RECENT_ANGEL_WS_LOGS ==="
           journalctl -u algo-trading.service --since "30 minutes ago" --no-pager 2>/dev/null | grep -Ei "angel|websocket|dns|name resolution|login|connect" | tail -120 || true
           echo "=== RECENT_RESTARTS ==="
