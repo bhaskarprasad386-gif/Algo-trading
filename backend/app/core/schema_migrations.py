@@ -2,6 +2,146 @@ from sqlalchemy import inspect, text
 
 from app.core.database import engine
 
+NATIVE_IV_OBSERVATION_COLUMNS: dict[str, str] = {
+    "native_iv_capture_digest": "VARCHAR(128)",
+    "iv_change_since_prev": "FLOAT",
+    "iv_interval_seconds": "FLOAT",
+}
+
+REQUIRED_IV_OPTION_OBSERVATION_COLUMNS: tuple[str, ...] = (
+    "id",
+    "token",
+    "underlying",
+    "expiry",
+    "strike",
+    "option_type",
+    "source_timestamp_ns",
+    "spot_timestamp_ns",
+    "spot_price",
+    "sampled_at_ns",
+    "iv",
+    "iv_source",
+    "observation_kind",
+    "iv_timestamp_ns",
+    "oi",
+    "oi_timestamp_ns",
+    "bid",
+    "ask",
+    "ltp",
+    "mark",
+    "volume",
+    *NATIVE_IV_OBSERVATION_COLUMNS.keys(),
+)
+
+
+def _migrate_iv_option_observations(connection, *, create_table: bool) -> list[str]:
+    """Ensure iv_option_observations has all required legacy + Native IV columns and indexes."""
+    if create_table:
+        observation_id_type = "SERIAL" if connection.dialect.name == "postgresql" else "INTEGER"
+        connection.execute(text(f"""
+            CREATE TABLE IF NOT EXISTS iv_option_observations (
+                id {observation_id_type} PRIMARY KEY,
+                token VARCHAR(64) NOT NULL,
+                underlying VARCHAR(32) NOT NULL,
+                expiry VARCHAR(32) NOT NULL,
+                strike FLOAT NOT NULL,
+                option_type VARCHAR(2) NOT NULL,
+                source_timestamp_ns BIGINT NOT NULL,
+                spot_timestamp_ns BIGINT NOT NULL,
+                spot_price FLOAT,
+                sampled_at_ns BIGINT NOT NULL,
+                iv FLOAT,
+                iv_source VARCHAR(24) NOT NULL DEFAULT 'LOCAL_MODEL',
+                observation_kind VARCHAR(24),
+                iv_timestamp_ns BIGINT,
+                oi BIGINT,
+                oi_timestamp_ns BIGINT,
+                bid FLOAT,
+                ask FLOAT,
+                ltp FLOAT,
+                mark FLOAT,
+                volume BIGINT,
+                native_iv_capture_digest VARCHAR(128),
+                iv_change_since_prev FLOAT,
+                iv_interval_seconds FLOAT
+            )
+        """))
+
+    observation_columns = {column["name"] for column in inspect(connection).get_columns("iv_option_observations")}
+    added: list[str] = []
+    if "spot_price" not in observation_columns:
+        connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN spot_price FLOAT"))
+        added.append("spot_price")
+    if "iv_source" not in observation_columns:
+        connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN iv_source VARCHAR(24) NOT NULL DEFAULT 'LOCAL_MODEL'"))
+        added.append("iv_source")
+    if "oi_timestamp_ns" not in observation_columns:
+        # Legacy rows cannot prove when their retained OI was observed.
+        # Leave NULL and require a fresh broker OI tick before using them.
+        connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN oi_timestamp_ns BIGINT"))
+        added.append("oi_timestamp_ns")
+    if "iv_timestamp_ns" not in observation_columns:
+        # Broker Greeks carry a response-capture timestamp distinct from
+        # the option quote exchange timestamp. Legacy unknown timestamps
+        # stay NULL rather than being invented from sampled_at_ns.
+        connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN iv_timestamp_ns BIGINT"))
+        added.append("iv_timestamp_ns")
+    if "observation_kind" not in observation_columns:
+        # Add a nullable provenance field without rewriting old history.
+        connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN observation_kind VARCHAR(24)"))
+        added.append("observation_kind")
+    for name, sql_type in NATIVE_IV_OBSERVATION_COLUMNS.items():
+        if name not in observation_columns:
+            connection.execute(text(f"ALTER TABLE iv_option_observations ADD COLUMN {name} {sql_type}"))
+            added.append(name)
+
+    connection.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_iv_option_observation_source "
+        "ON iv_option_observations (token, source_timestamp_ns)"
+    ))
+    connection.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_iv_option_observation_contract_time "
+        "ON iv_option_observations (underlying, expiry, token, source_timestamp_ns)"
+    ))
+    connection.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_iv_option_observation_expiry_time "
+        "ON iv_option_observations (underlying, expiry, source_timestamp_ns)"
+    ))
+    connection.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_iv_option_observation_time "
+        "ON iv_option_observations (source_timestamp_ns)"
+    ))
+    return added
+
+
+def verify_iv_option_observations_schema(target_engine=None, *, raise_on_unready: bool = False) -> dict:
+    """Read-only verification that iv_option_observations matches ORM metadata."""
+    db_engine = engine if target_engine is None else target_engine
+    with db_engine.connect() as connection:
+        inspector = inspect(connection)
+        tables = set(inspector.get_table_names())
+        if "iv_option_observations" not in tables:
+            result = {
+                "table_exists": False,
+                "column_count": 0,
+                "missing_columns": list(REQUIRED_IV_OPTION_OBSERVATION_COLUMNS),
+                "ready": False,
+            }
+        else:
+            columns = {column["name"] for column in inspector.get_columns("iv_option_observations")}
+            missing = [col for col in REQUIRED_IV_OPTION_OBSERVATION_COLUMNS if col not in columns]
+            result = {
+                "table_exists": True,
+                "column_count": len(columns),
+                "missing_columns": missing,
+                "ready": not missing,
+            }
+    if raise_on_unready and not result["ready"]:
+        raise RuntimeError(
+            f"IV_NATIVE_SCHEMA_NOT_READY: table_exists={result['table_exists']} missing={result['missing_columns']}"
+        )
+    return result
+
 
 def run_schema_migrations() -> None:
     """Serialize startup migrations across PostgreSQL application workers."""
@@ -24,6 +164,9 @@ def _run_schema_migrations(connection) -> None:
     tables = set(inspector.get_table_names())
     connection.commit()
     if "users" not in tables:
+        if "iv_option_observations" in tables:
+            with connection.begin():
+                _migrate_iv_option_observations(connection, create_table=False)
         return
 
     columns = {column["name"] for column in inspector.get_columns("users")}
@@ -165,63 +308,7 @@ def _run_schema_migrations(connection) -> None:
         # Source-time uniqueness makes retries idempotent across sampler restarts.
         # PostgreSQL needs SERIAL for generated integer primary keys; SQLite
         # uses INTEGER PRIMARY KEY backed by rowid.
-        observation_id_type = "SERIAL" if connection.dialect.name == "postgresql" else "INTEGER"
-        connection.execute(text(f"""
-            CREATE TABLE IF NOT EXISTS iv_option_observations (
-                id {observation_id_type} PRIMARY KEY,
-                token VARCHAR(64) NOT NULL,
-                underlying VARCHAR(32) NOT NULL,
-                expiry VARCHAR(32) NOT NULL,
-                strike FLOAT NOT NULL,
-                option_type VARCHAR(2) NOT NULL,
-                source_timestamp_ns BIGINT NOT NULL,
-                spot_timestamp_ns BIGINT NOT NULL,
-                spot_price FLOAT,
-                sampled_at_ns BIGINT NOT NULL,
-                iv FLOAT,
-                iv_source VARCHAR(24) NOT NULL DEFAULT 'LOCAL_MODEL',
-                oi BIGINT,
-                oi_timestamp_ns BIGINT,
-                bid FLOAT,
-                ask FLOAT,
-                ltp FLOAT,
-                mark FLOAT,
-                volume BIGINT
-            )
-        """))
-        observation_columns = {column["name"] for column in inspect(connection).get_columns("iv_option_observations")}
-        if "spot_price" not in observation_columns:
-            connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN spot_price FLOAT"))
-        if "iv_source" not in observation_columns:
-            connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN iv_source VARCHAR(24) NOT NULL DEFAULT 'LOCAL_MODEL'"))
-        if "oi_timestamp_ns" not in observation_columns:
-            # Legacy rows cannot prove when their retained OI was observed.
-            # Leave NULL and require a fresh broker OI tick before using them.
-            connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN oi_timestamp_ns BIGINT"))
-        if "iv_timestamp_ns" not in observation_columns:
-            # Broker Greeks carry a response-capture timestamp distinct from
-            # the option quote exchange timestamp. Legacy unknown timestamps
-            # stay NULL rather than being invented from sampled_at_ns.
-            connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN iv_timestamp_ns BIGINT"))
-        if "observation_kind" not in observation_columns:
-            # Add a nullable provenance field without rewriting old history.
-            connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN observation_kind VARCHAR(24)"))
-        connection.execute(text(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_iv_option_observation_source "
-            "ON iv_option_observations (token, source_timestamp_ns)"
-        ))
-        connection.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_iv_option_observation_contract_time "
-            "ON iv_option_observations (underlying, expiry, token, source_timestamp_ns)"
-        ))
-        connection.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_iv_option_observation_expiry_time "
-            "ON iv_option_observations (underlying, expiry, source_timestamp_ns)"
-        ))
-        connection.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_iv_option_observation_time "
-            "ON iv_option_observations (source_timestamp_ns)"
-        ))
+        _migrate_iv_option_observations(connection, create_table=True)
 
         # Separate operational Telegram notices: one durable row per stream/day.
         # Run DDL under the existing startup advisory lock, before create_all.

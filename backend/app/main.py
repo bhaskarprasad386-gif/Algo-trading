@@ -32,7 +32,7 @@ from app.core.snapshot_http_response import (
     runtime_diagnostics_responses, feed_health_responses, dashboard_responses,
 )
 from app.core.dashboard_stream_telemetry import DashboardStreamTelemetry
-from app.core.schema_migrations import run_schema_migrations
+from app.core.schema_migrations import run_schema_migrations, verify_iv_option_observations_schema
 from app.core.iv_basket_guards import install_iv_basket_immutability_guards
 from app.models.broker_replay_eligibility_audit import BrokerReplayEligibilityAuditRecord  # noqa: F401 - register immutable operator review audit table
 from app.models.broker_order_event import BrokerOrderEventRecord  # noqa: F401 - register durable broker callback event table
@@ -101,6 +101,7 @@ from app.backtesting.universal_result_service import UniversalResultService
 
 run_schema_migrations()
 Base.metadata.create_all(bind=engine)
+verify_iv_option_observations_schema(engine, raise_on_unready=True)
 install_iv_basket_immutability_guards(engine)
 
 # Reuse one process-local instrument-master manager for live feed/API resolution.
