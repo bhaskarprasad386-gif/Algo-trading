@@ -268,8 +268,8 @@ def test_sampler_recovers_after_startup_migration_and_acks_projection(monkeypatc
             )
             assert [r.token for r in rows] == ["CE_1", "PE_1"]
             assert all(r.native_iv_capture_digest for r in rows)
-            assert rows[0].iv == pytest.approx(0.145)
-            assert rows[1].iv == pytest.approx(0.151)
+            assert rows[0].iv == pytest.approx(14.5)
+            assert rows[1].iv == pytest.approx(15.1)
     finally:
         engine.dispose()
 
