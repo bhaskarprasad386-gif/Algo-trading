@@ -103,3 +103,31 @@ def test_failed_backup_removes_partial_snapshot(tmp_path, monkeypatch):
     assert not list(backup_dir.iterdir())
     with original(path) as db:
         assert len(db.execute("PRAGMA table_info(iv_option_observations)").fetchall()) == 2
+
+
+def test_wal_size_is_included_in_required_backup_space(tmp_path, monkeypatch):
+    from collections import namedtuple
+    from app.scanner.iv_skew_flip import native_iv_migrate
+
+    path = tmp_path / "db.sqlite3"
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    make_db(path)
+    wal_path = tmp_path / "db.sqlite3-wal"
+    wal_size = 512 * 1024 * 1024  # 512 MiB simulated WAL
+    wal_path.write_bytes(b"\x00" * 1024)
+    real_stat = path.stat()
+
+    orig_sidecar = native_iv_migrate._sidecar_wal_bytes
+    monkeypatch.setattr(native_iv_migrate, "_sidecar_wal_bytes", lambda p: wal_size if p == path.resolve() else orig_sidecar(p))
+
+    dry = migrate(path, backup_dir, apply=False)
+    assert dry["wal_bytes"] == wal_size
+    assert dry["required_bytes"] >= real_stat.st_size + wal_size + (256 * 1024 * 1024)
+
+    # Free space enough for main DB alone (300 MiB) but below source + wal + headroom must fail closed.
+    Usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr(native_iv_migrate.shutil, "disk_usage", lambda _: Usage(10**10, 10**9, 300 * 1024 * 1024))
+    with pytest.raises(RuntimeError, match="IV_BACKUP_INSUFFICIENT_FREE_SPACE"):
+        migrate(path, backup_dir, apply=True)
+
