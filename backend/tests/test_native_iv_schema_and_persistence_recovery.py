@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.core import schema_migrations
 from app.models.iv_option_observation import IVOptionObservation
 from app.scanner.iv_skew_flip.broker_iv import AngelOneBrokerIVCache
-from app.scanner.iv_skew_flip.engine import OptionQuote
+from app.scanner.iv_skew_flip.engine import OptionQuote, ScannerConfig
 from app.scanner.iv_skew_flip.nse_fno_session import NSEFnoSessionPolicy
 from app.scanner.iv_skew_flip.sampler import IVOneSecondSampler, SpotSnapshot
 from app.scanner.iv_skew_flip.spool_destination import commit_iv_spool_batch
@@ -101,6 +101,8 @@ def test_schema_migrations_adds_native_iv_columns_to_legacy_db_preserving_rows(m
             "iv_change_since_prev",
             "iv_interval_seconds",
         ]
+        with pytest.raises(RuntimeError, match="IV_NATIVE_SCHEMA_NOT_READY"):
+            schema_migrations.verify_iv_option_observations_schema(engine, raise_on_unready=True)
 
         schema_migrations.run_schema_migrations()
         # Idempotent second pass must succeed without altering existing rows.
@@ -183,8 +185,8 @@ def test_sampler_recovers_after_startup_migration_and_acks_projection(monkeypatc
                 self._universe = universe
                 self.acked: list[int] = []
 
-            def projection_batch(self):
-                quotes = tuple(
+            def _build_quotes(self) -> tuple[OptionQuote, ...]:
+                return tuple(
                     OptionQuote(
                         underlying="NIFTY",
                         expiry="2026-12-31",
@@ -201,14 +203,15 @@ def test_sampler_recovers_after_startup_migration_and_acks_projection(monkeypatc
                     )
                     for c in universe.contracts
                 )
-                return 1, quotes
+
+            def latest_quotes(self) -> tuple[OptionQuote, ...]:
+                return self._build_quotes()
+
+            def projection_batch(self):
+                return 1, self._build_quotes()
 
             def acknowledge_projection(self, batch_id: int) -> None:
                 self.acked.append(batch_id)
-
-        class _SpotSource:
-            def snapshot(self):
-                return SpotSnapshot(price=24020.0, timestamp_ns=clock[0], age_ms=5.0, source="ANGEL_ONE")
 
         class _Client:
             def option_greeks(self, _u, _e):
@@ -231,13 +234,15 @@ def test_sampler_recovers_after_startup_migration_and_acks_projection(monkeypatc
 
         quote_source = _QuoteSource()
         sampler = IVOneSecondSampler(
-            config=type("Cfg", (), {"symbol": "NIFTY", "strike_step": 50.0})(),
+            config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
             quote_source=quote_source,
-            spot_source=_SpotSource(),
-            configured_expiry="2026-12-31",
+            spot_provider=lambda: SpotSnapshot(price=24020.0, timestamp_ns=clock[0]),
             history_session_factory=Session,
-            broker_iv_cache=broker_cache,
+            quote_enricher=lambda quotes, now_ns: broker_cache.enrich_available(
+                "NIFTY_WEEKLY", quotes, now_ns=now_ns
+            ),
             clock_ns=lambda: clock[0],
+            clock_datetime=lambda: datetime.fromtimestamp(clock[0] / 1_000_000_000, IST),
         )
 
         # Before migration: _restore_history raises OperationalError; _run() keeps sampler WAITING and withholds ACK.
@@ -247,7 +252,7 @@ def test_sampler_recovers_after_startup_migration_and_acks_projection(monkeypatc
 
         # Apply startup migration and retry: legacy row restores, new Native IV persists, projection ACK succeeds.
         schema_migrations.run_schema_migrations()
-        snapshot = sampler._sample_once_serialized(build_snapshot=True)
+        snapshot = sampler.sample_once()
         assert snapshot["status"] == "LIVE"
         assert snapshot["history_persistence_error"] is None
         assert quote_source.acked == [1]
@@ -303,7 +308,7 @@ def test_spool_commit_recovers_after_schema_migration(monkeypatch):
             },
         }]
 
-        with pytest.raises(Exception, match="no such column"):
+        with pytest.raises(Exception, match="no column named native_iv_capture_digest"):
             commit_iv_spool_batch(Session, batch)
 
         schema_migrations.run_schema_migrations()
