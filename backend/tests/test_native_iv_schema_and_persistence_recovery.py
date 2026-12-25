@@ -13,6 +13,7 @@ from app.core import schema_migrations
 from app.models.iv_option_observation import IVOptionObservation
 from app.scanner.iv_skew_flip.broker_iv import AngelOneBrokerIVCache
 from app.scanner.iv_skew_flip.engine import OptionQuote, ScannerConfig
+from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore
 from app.scanner.iv_skew_flip.nse_fno_session import NSEFnoSessionPolicy
 from app.scanner.iv_skew_flip.sampler import IVOneSecondSampler, SpotSnapshot
 from app.scanner.iv_skew_flip.spool_destination import commit_iv_spool_batch
@@ -140,7 +141,7 @@ def test_schema_migrations_upgrades_standalone_iv_db_without_users_table(monkeyp
         engine.dispose()
 
 
-def test_sampler_recovers_after_startup_migration_and_acks_projection(monkeypatch):
+def test_sampler_recovers_after_startup_migration_and_acks_projection(monkeypatch, tmp_path):
     engine = _sqlite_engine()
     try:
         monkeypatch.setattr(schema_migrations, "engine", engine)
@@ -226,6 +227,7 @@ def test_sampler_recovers_after_startup_migration_and_acks_projection(monkeypatc
             client=_Client(),
             max_age_seconds=90.0,
             clock_ns=lambda: clock[0],
+            capture_sink=NativeIVCaptureStore(tmp_path),
             session_policy=NSEFnoSessionPolicy(),
             enforce_live_max_age=True,
         )
