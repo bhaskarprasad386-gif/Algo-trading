@@ -745,7 +745,7 @@ class MarketDataWebSocket:
             if should_retry:
                 self._schedule_reconnect()
 
-    def connect(self, exchange_type: int | None = None, tokens: list[str] | None = None, mode: int = 1, correlation_id: str = "market-data", on_data: Optional[Callable] = None, reconnect_attempts: int = 3, reconnect_delay_seconds: float = 2.0, subscriptions: Optional[dict[int, list[str]]] = None, on_failure: Optional[Callable[[str], None]] = None, on_lifecycle: Optional[Callable[[str, int], None]] = None, _expected_lifecycle_generation: int | None = None):
+    def connect(self, exchange_type: int | None = None, tokens: list[str] | None = None, mode: int = 1, correlation_id: str = "market-data", on_data: Optional[Callable] = None, reconnect_attempts: int = 3, reconnect_delay_seconds: float = 2.0, subscriptions: Optional[dict[int, list[str]]] = None, on_failure: Optional[Callable[[str], None]] = None, on_lifecycle: Optional[Callable[[str, int], None]] = None, on_control_message: Optional[Callable[[dict[str, Any]], None]] = None, _expected_lifecycle_generation: int | None = None):
         """Connect and retry failed starts while preserving validated subscriptions."""
         if exchange_type is not None and (not isinstance(exchange_type, int) or isinstance(exchange_type, bool) or exchange_type <= 0):
             raise ValueError("exchange_type must be a positive integer")
@@ -767,6 +767,8 @@ class MarketDataWebSocket:
             raise ValueError("on_data must be callable")
         if on_lifecycle is not None and not callable(on_lifecycle):
             raise ValueError("on_lifecycle must be callable")
+        if on_control_message is not None and not callable(on_control_message):
+            raise ValueError("on_control_message must be callable")
         with self._lock:
             if _expected_lifecycle_generation is not None and (
                 self._stopping or self._lifecycle_generation != _expected_lifecycle_generation
@@ -782,6 +784,8 @@ class MarketDataWebSocket:
             self.on_data = on_data
             self.on_failure = on_failure
             self.on_lifecycle = on_lifecycle
+            if on_control_message is not None:
+                self.on_control_message = on_control_message
             # Only an explicit caller may reopen a stopped wrapper. Internal
             # reconnect workers must match the lifecycle generation they captured.
             if _expected_lifecycle_generation is None:

@@ -2,8 +2,21 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import date, datetime
 from threading import RLock
 from typing import Any
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _exchange_day(exchange_timestamp_ns: int | None) -> date | None:
+    if isinstance(exchange_timestamp_ns, bool) or not isinstance(exchange_timestamp_ns, int) or exchange_timestamp_ns <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(exchange_timestamp_ns / 1_000_000_000, IST).date()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 class ProviderSequenceTracker:
@@ -20,6 +33,7 @@ class ProviderSequenceTracker:
         self._instrument_lru: OrderedDict[str, None] = OrderedDict()
         self._lock = RLock()
         self._last: dict[tuple[str, str], int] = {}
+        self._last_exchange_day: dict[tuple[str, str], date] = {}
         self._metrics = {
             "observations": 0, "sequence_unavailable": 0, "gap_unverifiable": 0,
             "gaps": 0, "missing_sequence_count": 0, "duplicates": 0,
@@ -35,24 +49,50 @@ class ProviderSequenceTracker:
         self._latest_by_instrument[key] = dict(result)
         return result
 
-    def is_nonadvancing_sequence(self, instrument_key: str, session_id: str | None, sequence: int | None) -> bool:
+    def is_nonadvancing_sequence(
+        self,
+        instrument_key: str,
+        session_id: str | None,
+        sequence: int | None,
+        *,
+        exchange_timestamp_ns: int | None = None,
+    ) -> bool:
         """Check whether a frame is already at/below the current provider cursor.
 
         Used only on a full event queue so a duplicate/out-of-order observation
         cannot itself trigger overflow, while a rejected new sequence never
-        advances the ingress tracker.
+        advances the ingress tracker. A legitimate next-session sequence reset
+        is advancing and returns False.
         """
         if not session_id or isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
             return False
+        exchange_day = _exchange_day(exchange_timestamp_ns)
         with self._lock:
-            previous = self._last.get((str(instrument_key), str(session_id)))
-            return previous is not None and sequence <= previous
+            identity = (str(instrument_key), str(session_id))
+            previous = self._last.get(identity)
+            if previous is None:
+                return False
+            last_day = self._last_exchange_day.get(identity)
+            if exchange_day is not None and last_day is not None:
+                if exchange_day < last_day:
+                    return True
+                if exchange_day > last_day and sequence < previous:
+                    return False
+            return sequence <= previous
 
-    def observe(self, instrument_key: str, session_id: str | None, sequence: int | None) -> dict[str, Any]:
+    def observe(
+        self,
+        instrument_key: str,
+        session_id: str | None,
+        sequence: int | None,
+        *,
+        exchange_timestamp_ns: int | None = None,
+    ) -> dict[str, Any]:
         key = str(instrument_key or "")
         session = str(session_id or "")
         if not key:
             return {"status": "UNTRACKED"}
+        exchange_day = _exchange_day(exchange_timestamp_ns)
         with self._lock:
             self._metrics["observations"] += 1
             self._instrument_lru[key] = None
@@ -62,6 +102,7 @@ class ProviderSequenceTracker:
                 old_session = self._sessions.pop(retired, None)
                 if old_session is not None:
                     self._last.pop((retired, old_session), None)
+                    self._last_exchange_day.pop((retired, old_session), None)
                 self._last_gap.pop(retired, None)
                 self._unrecovered_gap_sessions.pop(retired, None)
                 self._latest_by_instrument.pop(retired, None)
@@ -84,16 +125,40 @@ class ProviderSequenceTracker:
                 # The transport fences retired socket generations before this
                 # tracker. Retain only the current sequence cursor per key.
                 self._last.pop((key, previous_session), None)
+                self._last_exchange_day.pop((key, previous_session), None)
                 self._unrecovered_gap_sessions.pop(key, None)
             self._sessions[key] = session
             identity = (key, session)
             previous = self._last.get(identity)
+            last_day = self._last_exchange_day.get(identity)
             if previous is None:
                 self._last[identity] = sequence
+                if exchange_day is not None:
+                    self._last_exchange_day[identity] = exchange_day
                 return self._record_status(
                     key, "BASELINE", session_id=session, previous=None, current=sequence,
                     unrecovered_gap=False,
                 )
+            if exchange_day is not None and last_day is not None:
+                if exchange_day < last_day:
+                    self._metrics["out_of_order"] += 1
+                    return self._record_status(
+                        key, "OUT_OF_ORDER", session_id=session, previous=previous, current=sequence,
+                        reason="LATE_PREVIOUS_SESSION_PACKET",
+                        unrecovered_gap=self._unrecovered_gap_sessions.get(key) == session,
+                    )
+                if exchange_day > last_day and sequence < previous:
+                    self._metrics["session_resets"] += 1
+                    self._unrecovered_gap_sessions.pop(key, None)
+                    self._last[identity] = sequence
+                    self._last_exchange_day[identity] = exchange_day
+                    return self._record_status(
+                        key, "BASELINE", session_id=session, previous=None, current=sequence,
+                        reset_reason="EXCHANGE_SESSION_ROLLOVER",
+                        previous_session_day=last_day.isoformat(),
+                        session_day=exchange_day.isoformat(),
+                        unrecovered_gap=False,
+                    )
             if sequence == previous:
                 self._metrics["duplicates"] += 1
                 return self._record_status(
@@ -111,6 +176,8 @@ class ProviderSequenceTracker:
 
             gap = sequence - previous - 1
             self._last[identity] = sequence
+            if exchange_day is not None and (last_day is None or exchange_day > last_day):
+                self._last_exchange_day[identity] = exchange_day
             if gap:
                 self._metrics["gaps"] += 1
                 self._metrics["missing_sequence_count"] += gap
