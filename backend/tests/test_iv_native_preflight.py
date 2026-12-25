@@ -39,3 +39,40 @@ def test_preflight_does_not_create_missing_database(tmp_path):
     else:
         raise AssertionError("missing database should fail")
     assert not path.exists()
+
+
+def test_cli_modules_run_without_optional_dependencies(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    blocker = tmp_path / "pyotp.py"
+    blocker.write_text('raise ModuleNotFoundError("blocked pyotp")\n', encoding="utf-8")
+    db_path = tmp_path / "history.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE iv_option_observations (id INTEGER PRIMARY KEY)")
+
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{tmp_path}{os.pathsep}{backend_dir}",
+    }
+    preflight = subprocess.run(
+        [sys.executable, "-m", "app.scanner.iv_skew_flip.native_iv_preflight", "--database", str(db_path)],
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert preflight.returncode == 1, preflight.stderr
+    payload = json.loads(preflight.stdout)
+    assert payload["ready"] is False
+    assert payload["missing_columns"] == [
+        "native_iv_capture_digest",
+        "iv_change_since_prev",
+        "iv_interval_seconds",
+    ]
+
