@@ -290,7 +290,10 @@ class AngelOneBrokerIVCache:
                     if prior is not None and captured > prior.captured_at_ns:
                         interval_ns = captured - prior.captured_at_ns
                         interval_s = round(interval_ns / 1_000_000_000, 3)
-                        if not same_ist_session(prior.captured_at_ns, captured):
+                        if (not same_ist_session(prior.captured_at_ns, captured)
+                                or (self._session_policy is not None
+                                    and (not self._session_policy.evaluate(prior.captured_at_ns).is_open
+                                         or not self._session_policy.evaluate(captured).is_open))):
                             self._diagnostics_counters["cross_session_comparisons_rejected"] += 1
                             staged[cache_key] = replace(value, change_points=None, interval_seconds=interval_s)
                         elif interval_ns > self.max_momentum_interval_ns:

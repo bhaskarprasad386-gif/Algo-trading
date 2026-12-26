@@ -332,3 +332,98 @@ def test_historical_qualification_layer_preserves_backward_compatibility():
     q_pair_after_hours = qualify_observation_pair(14.0, t_out - 30 * NS, 14.5, t_out)
     assert q_pair_after_hours["momentum_qualified"] is False
     assert "OUTSIDE_MARKET_SESSION" in q_pair_after_hours["flags"]
+
+
+@pytest.mark.parametrize("now,expected", [
+    (datetime(2026, 12, 24, 10, 0, tzinfo=IST), True),
+    (datetime(2026, 12, 25, 10, 0, tzinfo=IST), False),
+    (datetime(2026, 12, 26, 10, 0, tzinfo=IST), False),
+    (datetime(2026, 12, 28, 9, 14, tzinfo=IST), False),
+    (datetime(2026, 12, 28, 9, 15, tzinfo=IST), True),
+    (datetime(2026, 12, 28, 15, 30, tzinfo=IST), False),
+])
+def test_socket_silence_recovery_respects_exchange_calendar(monkeypatch, now, expected):
+    from app.market_data.common_websocket import _is_regular_trading_window
+
+    monkeypatch.delenv("ALGO_NSE_FNO_CALENDAR_PATH", raising=False)
+    assert _is_regular_trading_window(now) is expected
+
+
+def test_socket_silence_recovery_respects_special_session(tmp_path, monkeypatch):
+    from app.market_data.common_websocket import _is_regular_trading_window
+
+    calendar = tmp_path / "calendar.json"
+    calendar.write_text(json.dumps({
+        "special_sessions": {"2026-12-26": {"open": "18:00", "close": "19:00"}}
+    }))
+    monkeypatch.setenv("ALGO_NSE_FNO_CALENDAR_PATH", str(calendar))
+    assert _is_regular_trading_window(datetime(2026, 12, 26, 18, 30, tzinfo=IST))
+    assert not _is_regular_trading_window(datetime(2026, 12, 26, 10, 0, tzinfo=IST))
+
+
+def test_historical_qualification_rejects_invalid_identities_and_nonadvancing_prior():
+    t = _ts_ist(2026, 12, 24, 10, 0)
+    assert not qualify_native_capture(None)["raw_evidence_valid"]
+
+    def row(side, token, expiry="2026-12-31"):
+        return {"underlying": "NIFTY", "expiry": expiry, "strike": 24000.0,
+                "option_type": side, "token": token, "value": 0.15,
+                "source": "ANGEL_ONE", "captured_at_ns": t}
+
+    capture = {"captured_at_ns": t, "expected_contracts": 2,
+               "values": [row("CE", "a"), row("PE", "b")]}
+    assert qualify_native_capture(capture)["signal_qualified"]
+    assert not qualify_native_capture(capture, prior_capture=capture)["signal_qualified"]
+    for invalid_rows in (
+        [row("CE", "a"), row("PE", "a")],
+        [row("CE", "a"), row("PE", "b", "2027-01-05")],
+        [row("CE", "a"), dict(row("PE", "b"), strike=None)],
+    ):
+        result = qualify_native_capture(dict(capture, values=invalid_rows))
+        assert result["raw_evidence_valid"]
+        assert not result["signal_qualified"]
+        assert "CE_PE_PAIR_INCOMPLETE" in result["flags"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, 0.0, True, "14.0"])
+def test_historical_pair_rejects_invalid_iv(bad):
+    t = _ts_ist(2026, 12, 24, 10, 0)
+    result = qualify_observation_pair(bad, t - 30 * NS, 15.0, t)
+    assert result["raw_diff"] is None
+    assert not result["momentum_qualified"]
+
+
+def test_historical_pair_requires_both_timestamps_inside_session_and_unrounded_interval():
+    opening = _ts_ist(2026, 12, 24, 9, 15)
+    result = qualify_observation_pair(14.0, opening - 1 * NS, 15.0, opening + 1 * NS)
+    assert not result["momentum_qualified"]
+    active = opening + 5 * 60 * NS
+    result = qualify_observation_pair(14.0, active, 15.0, active + 120 * NS + 1)
+    assert not result["momentum_qualified"]
+    assert "LONG_IV_INTERVAL" in result["flags"]
+
+
+def test_live_broker_iv_rejects_premarket_comparison_when_session_policy_configured():
+    opening = _ts_ist(2026, 12, 24, 9, 15)
+    clock = [opening - 10 * NS]
+    u = _universe()
+    iv_seq = iter([14.0, 15.0, 15.5])
+
+    class Client:
+        def option_greeks(self, _u, _e):
+            return {"data": _greek_rows(u, ce_iv=next(iv_seq), pe_iv=15.0)}
+
+    cache = AngelOneBrokerIVCache(
+        client=Client(), clock_ns=lambda: clock[0],
+        session_policy=NSEFnoSessionPolicy(),
+    )
+    cache.set_universe("NIFTY_WEEKLY", u)
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    clock[0] = opening + 10 * NS
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    current = cache.enrich_available("NIFTY_WEEKLY", _quotes(u, clock[0]), now_ns=clock[0])
+    assert all(q.broker_iv_change_points is None for q in current)
+    clock[0] += 30 * NS
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    current = cache.enrich_available("NIFTY_WEEKLY", _quotes(u, clock[0]), now_ns=clock[0])
+    assert next(q for q in current if q.option_type == "CE").broker_iv_change_points == pytest.approx(0.5)

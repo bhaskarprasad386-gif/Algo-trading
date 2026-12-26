@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, time as datetime_time
+from datetime import datetime
 from math import isfinite
 from threading import Event, Lock, RLock, Thread, current_thread
 import sys
@@ -130,15 +130,16 @@ _INDIA_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
 def _is_regular_trading_window(now: datetime | None = None) -> bool:
-    """Whether NSE's regular weekday session is scheduled by the clock.
+    """Tick silence is actionable only in a verified NSE F&O session.
 
-    Tick silence is evidence of a broken feed only during regular market hours.
-    Outside that window, a healthy WebSocket can legitimately receive no ticks.
-    This is deliberately a clock-window guard, not an exchange-holiday calendar.
+    Use the same holiday/special-session policy as broker-native IV polling.
+    This gate affects silence detection only; actual disconnect and retirement
+    recovery must still work outside market hours.
     """
+    from app.scanner.iv_skew_flip.nse_fno_session import NSEFnoSessionPolicy
+
     current = (now or datetime.now(_INDIA_TIMEZONE)).astimezone(_INDIA_TIMEZONE)
-    local_time = current.timetz().replace(tzinfo=None)
-    return current.weekday() < 5 and datetime_time(9, 15) <= local_time <= datetime_time(15, 30)
+    return NSEFnoSessionPolicy().evaluate(int(current.timestamp() * 1_000_000_000)).is_open
 
 
 class CommonWebSocketManager:
