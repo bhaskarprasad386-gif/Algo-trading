@@ -105,7 +105,13 @@ class ReleaseGuardTests(unittest.TestCase):
         self.assertNotEqual(self.shell(command).returncode, 0)
 
     def test_orders_off_requires_boolean_false_at_both_levels(self):
-        self.fake_command("curl", 'printf "%s" "$STATUS_JSON"')
+        self.fake_command("curl", """
+case "${@: -1}" in
+  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
+  *) exit 22 ;;
+esac
+""")
         for payload, success in [
             ({"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": False}}, True),
             ({"status": "ok", "orders_enabled": True, "runtime": {"orders_enabled": False}}, False),
@@ -117,7 +123,7 @@ class ReleaseGuardTests(unittest.TestCase):
         ]:
             with self.subTest(payload=payload):
                 encoded = json.dumps(payload)
-                r = self.shell("verify_orders_off", STATUS_JSON=encoded)
+                r = self.shell("verify_orders_off", STATUS_JSON=encoded, COMMON_JSON=json.dumps({"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}))
                 self.assertEqual(r.returncode == 0, success)
                 self.assertNotIn(encoded, r.stdout + r.stderr)
         self.assertNotEqual(self.shell("verify_orders_off", STATUS_JSON="not json").returncode, 0)
