@@ -338,15 +338,11 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
             manager._reconcile()
         assert len(connect_calls) == 1
 
-        # Now connectivity recovers -> probe succeeds (1 group), then next pass connects remaining 2 groups!
+        # Now connectivity recovers -> probe (3:0) succeeds, then 3:1 and 3:2 immediately connect!
         fail_connect[0] = False
-        # Clear backoff from earlier failure so test deterministically checks probe -> full reconcile
         manager._group_reconnect.groups.clear()
         manager._reconcile()
-        assert len(connect_calls) == 2  # 1 probe attempt
-        assert len(manager._sockets) == 1
-
-        manager._reconcile()
+        assert len(connect_calls) == 4  # 1 failed probe + 3 connected groups
         assert len(manager._sockets) == 3
         assert set(manager._sockets.keys()) == {
             SocketGroup(3, 0),
