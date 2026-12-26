@@ -167,17 +167,36 @@ esac
         r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(cold), COMMON_JSON="invalid")
         self.assertNotEqual(r.returncode, 0)
 
-    def test_active_runtime_does_not_query_cold_start_fallback(self):
+    def test_active_runtime_requires_independent_common_feed_off(self):
         self.fake_command("curl", """
 case "${@: -1}" in
   */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
   *) exit 22 ;;
 esac
 """)
-        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(
-            {"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": False}}))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("mode=ACTIVE_RUNTIME", r.stdout)
+        active = {"status": "ok", "orders_enabled": False,
+                  "runtime": {"orders_enabled": False}}
+        common = {"status": "success", "owner": "SharedIndexMarketDataRunner",
+                  "live_orders": "OFF"}
+        for payload, corroboration, success in [
+            (active, common, True),
+            (active, {**common, "live_orders": "ON"}, False),
+            (active, {**common, "owner": "OTHER"}, False),
+            (active, {**common, "status": "error"}, False),
+            ({**active, "orders_enabled": True}, common, False),
+            ({**active, "runtime": {"orders_enabled": True}}, common, False),
+            (active, {}, False),
+        ]:
+            with self.subTest(payload=payload, corroboration=corroboration):
+                r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(payload),
+                               COMMON_JSON=json.dumps(corroboration))
+                self.assertEqual(r.returncode == 0, success, r.stdout + r.stderr)
+                if success:
+                    self.assertIn("mode=ACTIVE_RUNTIME", r.stdout)
+        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(active),
+                       COMMON_JSON="invalid")
+        self.assertNotEqual(r.returncode, 0)
 
     def test_service_identity_requires_active_positive_pid_and_start(self):
         self.fake_command("systemctl", 'printf "%s\\n" "$SERVICE_STATE"')
