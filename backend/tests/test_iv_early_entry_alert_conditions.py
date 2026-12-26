@@ -195,6 +195,7 @@ def test_strategy_a_accepts_real_broker_native_iv_and_rejects_invalid_provenance
         return replace(row, iv_input="BROKER_NATIVE", iv_source="ANGEL_ONE",
                        iv_timestamp_ns=row.source_timestamp_ns-120*NS)
     ce, pe = list(map(native, ce)), list(map(native, pe))
+    ce[-1] = replace(ce[-1], iv=10.5)  # distinct capture gain .20, above .18
     def evaluate(live):
         return evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
             ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",

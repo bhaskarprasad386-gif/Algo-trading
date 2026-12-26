@@ -63,9 +63,11 @@ def _session_expiry_reason(event, now_ns):
     Runtime opt-in preserves compatibility for explicit offline replay fixtures.
     """
     from .store import AlertCooldownStore
+    from app.core.live_exchange_calendar import nfo_scanner_is_open
     try:
         ist = ZoneInfo("Asia/Kolkata")
-        today = datetime.fromtimestamp(now_ns / 1e9, ist).date()
+        local = datetime.fromtimestamp(now_ns / 1e9, ist)
+        today = local.date()
         observed = datetime.fromtimestamp(event.observed_at_ns / 1e9, ist).date()
         expiry = AlertCooldownStore._parse_expiry_day(event.expiry)
     except (TypeError, ValueError, OverflowError, OSError):
@@ -78,6 +80,8 @@ def _session_expiry_reason(event, now_ns):
         return "INVALID_EXPIRY_FORMAT"
     if expiry < today:
         return "OPTION_EXPIRY_PASSED"
+    if not nfo_scanner_is_open(local) or (local.hour, local.minute) >= (15, 30):
+        return "MARKET_SESSION_CLOSED"
     # Current option/spot market observations must belong to the alert's
     # session. Historical baselines and delayed OI are intentionally exempt.
     try:
@@ -393,3 +397,4 @@ class TelegramOutboxWorker:
 
 
 __all__ = ["AmbiguousDeliveryError", "TelegramRateLimitError", "TelegramRejectedError", "TelegramOutboxWorker"]
+

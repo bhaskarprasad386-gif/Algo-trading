@@ -94,3 +94,23 @@ def exchange_is_open(exchange: str, value: datetime) -> bool:
 def any_exchange_open(value: datetime) -> bool:
     """True when at least one subscribed exchange has an open session."""
     return any(exchange_is_open(exchange, value) for exchange in ("NFO", "BFO", "MCX"))
+
+
+
+def nfo_scanner_is_open(value: datetime) -> bool:
+    """Regular NIFTY/BANKNIFTY scanner session, with scoped 2027 support."""
+    from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, NSE_FNO_TRADING_HOLIDAYS_2026
+    from app.backtesting.nse_2027_holidays import NSE_FNO_TRADING_HOLIDAYS_2027
+
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("live exchange calendar requires a timezone-aware datetime")
+    local = value.astimezone(IST)
+    if local.weekday() >= 5 or not time(9, 15) <= local.time() < time(15, 30):
+        return False
+    if local.year == 2027:
+        return local.date() not in NSE_FNO_TRADING_HOLIDAYS_2027
+    if local.year == 2026:
+        return (exchange_is_open("NFO", local)
+                and local.date() not in NSE_EQUITY_TRADING_HOLIDAYS_2026
+                and local.date() not in NSE_FNO_TRADING_HOLIDAYS_2026)
+    return False

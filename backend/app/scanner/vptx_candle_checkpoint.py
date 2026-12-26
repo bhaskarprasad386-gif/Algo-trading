@@ -18,7 +18,7 @@ from app.scanner.vptx_live_mailbox import read_snapshot, write_snapshot
 
 PATH = Path("/var/lib/algo-vptx/candle-context.json")
 MAX_BYTES = 8192
-SCHEMA = 1
+SCHEMA = 2
 SYMBOLS = ("NIFTY", "BANKNIFTY")
 
 
@@ -161,3 +161,4 @@ def restore(entry, generation, ring, tip, *, allow_session_change=False):
         return a
     except (ValueError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
         return None
+

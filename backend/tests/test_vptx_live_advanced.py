@@ -78,6 +78,7 @@ def test_forward_worker_calls_optional_policy_not_bootstrap_or_revision(monkeypa
     s.step(f,NOW+15000)
     assert calls==[] and s.notification_sequence==0
     f["tapes"]["NIFTY"]["future"].append(row(NOW+15000,25000,volume=1600))
+    f["published_at_ms"] = NOW+15000
     s.step(f,NOW+15000)
     assert calls and s.notification_sequence>=1
     before=len(calls)
@@ -135,3 +136,4 @@ def test_worker_bootstrap_reports_bounded_seed_without_notifications(monkeypatch
     assert item["advanced_context"]["status"]=="READY"
     assert item["candidates"][0]["advanced_entry_blocker"]=="BOOTSTRAP_NON_ACTIONABLE"
     assert s.notification_sequence==0
+

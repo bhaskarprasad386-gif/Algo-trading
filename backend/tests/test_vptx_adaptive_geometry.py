@@ -58,6 +58,7 @@ def test_geometry_frozen_at_arm_and_first_strong_shift(direction, sign):
     f,now=replay_frame(prices+[prices[-1]+sign*.6])
     rows=f["tapes"]["NIFTY"]["future"]
     rows[-1]["volume"]=rows[-2]["volume"]+200
+    f["published_at_ms"] = now+180000
     entry=candidate(s.step(f,now+180000))
     assert entry["status"]=="TRIGGERED"
     assert entry["pivot_margin"]==margin

@@ -84,6 +84,7 @@ def test_actual_reversal_prefixes_emit_identical_lifecycle_and_notification(sign
         f,now=replay_frame(base[:n])
         assert semantic_result(a.step(f,now))==semantic_result(b.step(f,now))
     f,now=replay_frame(base+[base[-1]+sign*i for i in (.4,.8,1.2,2,3)])
+    f["published_at_ms"] = now+180000
     out=a.step(f,now+180000)
     assert semantic_result(out)==semantic_result(b.step(f,now+180000))
     assert any(e["status"]=="TRIGGERED" for e in out["notification_stream"]["events"])

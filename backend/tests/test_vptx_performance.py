@@ -103,6 +103,7 @@ def test_eager_and_deferred_match_early_transitions_in_one_frame(sign):
     prices = sequence(sign, (4, 6, 8))
     for p in (prices[0], prices[-1]):
         f, now = ring_frame(p)
+        f["published_at_ms"] = now+600000
         out = a.step(deepcopy(f), now + 600000)
         old = b.step(deepcopy(f), now + 600000)
         assert semantic_result(out) == semantic_result(old)

@@ -7,11 +7,12 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right, insort_right
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable
 
 from .data_adapter import contract_identity, option_observation
 from .models import OptionObservation, SpotBar
+from ..nse_fno_session import same_ist_session
 
 NS_PER_MINUTE = 60_000_000_000
 
@@ -23,6 +24,7 @@ class _SpotBucket:
     high: float
     low: float
     close: float
+    first_source_ns: int
     last_source_ns: int
 
 
@@ -33,8 +35,15 @@ class SourceMinuteAggregator:
         self.retention_ns = retention_minutes * NS_PER_MINUTE
         self._options: dict[str, dict[tuple[int, int], OptionObservation]] = defaultdict(dict)
         self._option_keys: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        self._oi_keys: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        self._oi_rows: dict[str, dict[int, list[tuple[int, int]]]] = defaultdict(dict)
+        self._oi_keys: dict[str, list[int]] = defaultdict(list)
+        # A native capture has an independent clock; quote/OI revisions must
+        # never erase its prior distinct measurement.
+        self._iv_rows: dict[str, dict[int, OptionObservation]] = defaultdict(dict)
+        self._iv_keys: dict[str, list[int]] = defaultdict(list)
         self._spots: dict[int, _SpotBucket] = {}
+        self._spot_events: dict[int, float] = {}
+        self._spot_keys: list[int] = []
         self._last_spot_source_ns = 0
         self._completed_bars_minute: int | None = None
         self._completed_bars: tuple[SpotBar, ...] = ()
@@ -66,44 +75,94 @@ class SourceMinuteAggregator:
                     keys.append(event_key)
                 else:
                     insort_right(keys, event_key)
-            # Keep an ordered sparse OI index: absent OI must not make each
-            # wall lookup walk the entire no-OI session history.
+            # Index actual quote keys for each distinct OI capture. A
+            # replacement or expiry removes its former membership, so a
+            # corrected quote cannot leave phantom OI in the sparse tail.
+            oi_stamp = row.oi_timestamp_ns
             previous = rows.get(event_key)
-            had_oi = previous is not None and previous.oi is not None
-            has_oi = row.oi is not None
-            if had_oi != has_oi:
-                oi_keys = self._oi_keys[row.token]
-                if has_oi:
-                    if not oi_keys or event_key > oi_keys[-1]:
-                        oi_keys.append(event_key)
-                    else:
-                        insort_right(oi_keys, event_key)
+            old_valid = previous is not None and previous.oi is not None
+            new_valid = (row.oi is not None and type(oi_stamp) is int
+                         and 0 < oi_stamp and cutoff <= oi_stamp <= now_ns)
+            if old_valid and not new_valid:
+                self._remove_oi_key(row.token, event_key)
+            if new_valid:
+                captures = self._oi_rows[row.token]
+                group = captures.get(oi_stamp)
+                if group is None:
+                    insort_right(self._oi_keys[row.token], oi_stamp)
+                    captures[oi_stamp] = [event_key]
                 else:
-                    del oi_keys[bisect_left(oi_keys, event_key)]
+                    idx = bisect_left(group, event_key)
+                    if idx == len(group) or group[idx] != event_key:
+                        group.insert(idx, event_key)
             rows[event_key] = row
+            capture = row.iv_timestamp_ns
+            if (row.iv_input == "BROKER_NATIVE" and row.iv_source == "ANGEL_ONE"
+                    and row.iv is not None and type(capture) is int and cutoff <= capture <= now_ns and capture > 0):
+                captures = self._iv_rows[row.token]
+                if capture not in captures:
+                    insort_right(self._iv_keys[row.token], capture)
+                    captures[capture] = row
 
         self._ingest_spot(spot, now_ns=now_ns)
         self._prune(cutoff)
 
     def _ingest_spot(self, spot: Any, *, now_ns: int) -> None:
-        if spot is not None:
-            stamp = int(getattr(spot, "timestamp_ns", 0) or 0)
-            price = float(getattr(spot, "price", 0) or 0)
-            if 0 < stamp <= now_ns and stamp > self._last_spot_source_ns and price > 0:
-                minute = self._minute(stamp)
-                # A delayed but monotonic source observation may still change
-                # a previously completed bucket. Never reuse that stale OHLC.
-                if self._completed_bars_minute is not None and minute < self._completed_bars_minute:
-                    self._completed_bars_minute = None
-                current = self._spots.get(minute)
-                if current is None:
-                    self._spots[minute] = _SpotBucket(minute, price, price, price, price, stamp)
-                else:
-                    current.high = max(current.high, price)
-                    current.low = min(current.low, price)
-                    current.close = price
-                    current.last_source_ns = stamp
-                self._last_spot_source_ns = stamp
+        if spot is None:
+            return
+        stamp = int(getattr(spot, "timestamp_ns", 0) or 0)
+        price = float(getattr(spot, "price", 0) or 0)
+        if not (0 < stamp <= now_ns and stamp >= now_ns - self.retention_ns and price > 0):
+            return
+        if stamp not in self._spot_events:
+            insort_right(self._spot_keys, stamp)
+            self._spot_events[stamp] = price
+        minute = self._minute(stamp)
+        current = self._spots.get(minute)
+        if current is None:
+            self._spots[minute] = _SpotBucket(minute, price, price, price, price, stamp, stamp)
+        else:
+            current.high = max(current.high, price)
+            current.low = min(current.low, price)
+            if stamp < current.first_source_ns:
+                current.open, current.first_source_ns = price, stamp
+            if stamp > current.last_source_ns:
+                current.close, current.last_source_ns = price, stamp
+        if self._completed_bars_minute is not None and minute < self._completed_bars_minute:
+            self._completed_bars_minute = None
+        self._last_spot_source_ns = max(self._last_spot_source_ns, stamp)
+
+    def previous_iv_capture(self, live: OptionObservation, *, now_ns: int) -> OptionObservation | None:
+        """Latest distinct native capture prior to this capture, same contract."""
+        stamp = live.iv_timestamp_ns
+        if type(stamp) is not int:
+            return None
+        keys = self._iv_keys.get(live.token, ())
+        for idx in range(bisect_left(keys, min(stamp, now_ns + 1)) - 1, -1, -1):
+            row = self._iv_rows[live.token][keys[idx]]
+            if contract_identity(row) == contract_identity(live):
+                return row
+        return None
+
+    def _remove_oi_key(self, token: str, event_key: tuple[int, int]) -> None:
+        captures = self._oi_rows.get(token)
+        if not captures:
+            return
+        stamp = event_key[1]
+        group = captures.get(stamp)
+        if not group:
+            return
+        idx = bisect_left(group, event_key)
+        if idx == len(group) or group[idx] != event_key:
+            return
+        group.pop(idx)
+        if not group:
+            del captures[stamp]
+            keys = self._oi_keys[token]
+            keys.pop(bisect_left(keys, stamp))
+            if not keys:
+                del self._oi_keys[token]
+                del self._oi_rows[token]
 
     def _prune(self, cutoff: int) -> None:
         # Source keys are sorted even for delayed ticks. Remove only the
@@ -113,22 +172,34 @@ class SourceMinuteAggregator:
             if expired:
                 rows = self._options[token]
                 for key in keys[:expired]:
+                    self._remove_oi_key(token, key)
                     del rows[key]
                 del keys[:expired]
-            oi_keys = self._oi_keys.get(token)
-            if oi_keys:
-                del oi_keys[:bisect_left(oi_keys, (cutoff, float("-inf")))]
             if not keys:
                 del self._option_keys[token]
                 del self._options[token]
-                self._oi_keys.pop(token, None)
-        # Spot source timestamps advance monotonically, so insertion order
-        # is also bucket order. Retire only the expired prefix.
-        expired_spots = []
-        for stamp in self._spots:
-            if stamp >= cutoff:
-                break
-            expired_spots.append(stamp)
+        for token, keys in tuple(self._oi_keys.items()):
+            expired = bisect_left(keys, cutoff)
+            for stamp in keys[:expired]:
+                del self._oi_rows[token][stamp]
+            del keys[:expired]
+            if not keys:
+                del self._oi_keys[token]
+                del self._oi_rows[token]
+        for token, keys in tuple(self._iv_keys.items()):
+            expired = bisect_left(keys, cutoff)
+            for stamp in keys[:expired]:
+                del self._iv_rows[token][stamp]
+            del keys[:expired]
+            if not keys:
+                del self._iv_keys[token]
+                del self._iv_rows[token]
+        expired = bisect_left(self._spot_keys, cutoff)
+        for stamp in self._spot_keys[:expired]:
+            del self._spot_events[stamp]
+        del self._spot_keys[:expired]
+        # Late buckets may arrive out of insertion order.
+        expired_spots = [stamp for stamp in self._spots if stamp + NS_PER_MINUTE <= cutoff]
         if expired_spots:
             for stamp in expired_spots:
                 del self._spots[stamp]
@@ -146,21 +217,19 @@ class SourceMinuteAggregator:
                 for row in history_snapshot(str(token)):
                     if expected_identities is None or contract_identity(row) == expected_identities.get(token):
                         rows.append(row)
-        if rows:
-            self.ingest(rows, None, now_ns=now_ns)
-        if not restore_spot:
-            return len(rows)
-        # Restore the dedicated spot journal independently of option history.
-        # A valid spot journal can exist even with no durable option events.
+        # Restore the dedicated spot journal as independently timestamped
+        # evidence. Never attach a later spot price to an older quote.
         spot_events: dict[int, float] = {}
         spot_history = getattr(sampler, "spot_history_snapshot", None)
-        if callable(spot_history):
+        if restore_spot and callable(spot_history):
             for stamp, price in spot_history(now_ns=now_ns):
-                stamp = int(stamp)
-                price = float(price)
+                stamp, price = int(stamp), float(price)
                 if now_ns - self.retention_ns <= stamp <= now_ns and stamp > 0 and price > 0:
                     spot_events.setdefault(stamp, price)
-        if not spot_events:
+        # Raw samples retain their original independent source clocks; when
+        # no dedicated journal exists, their spot fields are spot observations,
+        # not proof that the quote occurred at that spot price.
+        if restore_spot and not spot_events:
             for row in rows:
                 stamp = int(getattr(row, "spot_timestamp_ns", 0) or 0)
                 price = float(getattr(row, "spot_price", 0) or 0)
@@ -169,6 +238,22 @@ class SourceMinuteAggregator:
         for stamp, price in sorted(spot_events.items()):
             spot = type("SpotEvent", (), {"timestamp_ns": stamp, "price": price})()
             self._ingest_spot(spot, now_ns=now_ns)
+        normalized = []
+        for sample in rows:
+            row = option_observation(sample)
+            if (row.spot_timestamp_ns > row.source_timestamp_ns
+                    or not same_ist_session(row.spot_timestamp_ns, row.source_timestamp_ns)):
+                pos = bisect_right(self._spot_keys, row.source_timestamp_ns) - 1
+                stamp = self._spot_keys[pos] if pos >= 0 else 0
+                if stamp and same_ist_session(stamp, row.source_timestamp_ns):
+                    row = replace(row, spot_timestamp_ns=stamp, spot_price=self._spot_events[stamp])
+                else:
+                    # Retain quote/IV/OI evidence but explicitly withhold a
+                    # nonexistent causal spot context. Raw history stays intact.
+                    row = replace(row, spot_timestamp_ns=0, spot_price=0.0)
+            normalized.append(row)
+        if normalized:
+            self.ingest_observations(normalized, None, now_ns=now_ns)
         self._prune(now_ns - self.retention_ns)
         return len(rows)
 
@@ -189,7 +274,23 @@ class SourceMinuteAggregator:
         """Read only the latest required prior events, retaining full history for replay."""
         if limit <= 0:
             return ()
-        keys = (self._oi_keys if oi_only else self._option_keys).get(str(token), ())
+        if oi_only:
+            keys = self._oi_keys.get(str(token), ())
+            captures = self._oi_rows.get(str(token), {})
+            rows = self._options.get(str(token), {})
+            result = []
+            for idx in range(bisect_right(keys, now_ns) - 1, -1, -1):
+                for key in captures[keys[idx]]:
+                    if key >= before or key[0] > now_ns:
+                        break
+                    row = rows[key]
+                    if predicate is None or predicate(row):
+                        result.append(row)
+                        break
+                if len(result) == limit:
+                    break
+            return tuple(reversed(result))
+        keys = self._option_keys.get(str(token), ())
         rows = self._options.get(str(token), {})
         end = min(bisect_left(keys, before), bisect_right(keys, (now_ns, float("inf"))))
         result = []
@@ -206,7 +307,7 @@ class SourceMinuteAggregator:
         if self._completed_bars_minute != current_minute:
             self._completed_bars = tuple(
                 SpotBar(row.start_ns, row.open, row.high, row.low, row.close)
-                for stamp, row in self._spots.items()
+                for stamp, row in sorted(self._spots.items())
                 if stamp < current_minute
             )
             self._completed_bars_minute = current_minute
@@ -214,3 +315,4 @@ class SourceMinuteAggregator:
 
     def option_tokens(self) -> tuple[str, ...]:
         return tuple(self._options)
+

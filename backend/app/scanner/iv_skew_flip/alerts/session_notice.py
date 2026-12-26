@@ -20,21 +20,22 @@ from sqlalchemy.exc import IntegrityError
 from app.backtesting.nse_2026_holidays import (
     NSE_EQUITY_TRADING_HOLIDAYS_2026, NSE_FNO_TRADING_HOLIDAYS_2026,
 )
-from app.market_data.market_session import MarketSession
+from app.core.live_exchange_calendar import nfo_scanner_is_open
 from app.models.iv_session_notice import IVSessionNotice
 from ..iv_provenance import valid_native_iv
 from .notifications import delivery_outcome, retry_delay_ns
 
 SCANNER_NAME = "Volatility Pulse Pro"
 IST = ZoneInfo("Asia/Kolkata")
-SESSION = MarketSession(holidays=NSE_EQUITY_TRADING_HOLIDAYS_2026 | NSE_FNO_TRADING_HOLIDAYS_2026)
 STREAMS = {"NIFTY_WEEKLY": ("NIFTY", "WEEKLY", 26), "BANKNIFTY_MONTHLY": ("BANKNIFTY", "MONTHLY", 22)}
 TERMINAL = frozenset(("SENT", "FAILED", "UNCERTAIN"))
 
 
 def session_window(now: datetime) -> tuple[str, int, int] | None:
     """Normal exchange session; holidays/weekends cannot produce a LIVE notice."""
-    if now.tzinfo is None or not SESSION.is_open(now):
+    if (now.tzinfo is None or not nfo_scanner_is_open(now)
+            or now.astimezone(IST).date() in (NSE_EQUITY_TRADING_HOLIDAYS_2026 | NSE_FNO_TRADING_HOLIDAYS_2026)
+            or now.astimezone(IST).time() >= time(15, 30)):
         return None
     local = now.astimezone(IST)
     day = local.date()
@@ -271,3 +272,4 @@ class SessionNoticeWorker:
         if error == "TELEGRAM_RATE_LIMITED":
             due = max(due, now_ns+retry_delay_ns(1, 5_000_000_000, retry_after))
         return self._remember(stream, status, due, error, attempts)
+

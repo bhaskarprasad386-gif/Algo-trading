@@ -173,6 +173,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                          early_futures: dict | None = None,
                          max_iv_age_ns: int | None = None,
                          max_iv_comparison_interval_ns: int | None = None,
+                         ce_iv_previous: OptionObservation | None = None,
+                         pe_iv_previous: OptionObservation | None = None,
                          _short_joint: bool = False) -> StrategyEvaluation:
     """Evaluate independent source-event history against current live observations.
 
@@ -200,6 +202,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
             early_futures=early_futures,
             max_iv_age_ns=max_iv_age_ns,
             max_iv_comparison_interval_ns=max_iv_comparison_interval_ns,
+            ce_iv_previous=ce_iv_previous, pe_iv_previous=pe_iv_previous,
             _short_joint=True)
         if short.candidate is not None or short.reasons == ("JOINT_OPPOSITE_OPTION_PARTICIPATION",):
             return short
@@ -277,18 +280,36 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         return StrategyEvaluation(AlertState.WATCH, reasons=("UNSYNCHRONIZED_SPOT",))
 
     wanted, opposite = ((ce3, live_ce), (pe3, live_pe)) if direction == "BULLISH" else ((pe3, live_pe), (ce3, live_ce))
-    for prior_iv_row, live_iv_row in ((wanted[0][-2], wanted[1]), (opposite[0][-2], opposite[1])):
-        prior_iv_ts = prior_iv_row.iv_timestamp_ns
-        live_iv_ts = live_iv_row.iv_timestamp_ns
-        if (type(prior_iv_ts) is int and type(live_iv_ts) is int
-                and prior_iv_ts > 0 and live_iv_ts > 0):
+    def prior_capture(live, history, explicit):
+        if live.iv_input != "BROKER_NATIVE":
+            return history[-2]
+        stamp = live.iv_timestamp_ns
+        if type(stamp) is not int:
+            return None
+        rows = [row for row in (*history, explicit) if row is not None
+                and _same_contract((live, row), live.option_type)
+                and type(row.iv_timestamp_ns) is int
+                and 0 < row.iv_timestamp_ns < stamp
+                and _positive(row.iv)
+                and row.iv_input == "BROKER_NATIVE"
+                and valid_alert_iv_input(row.iv_input, row.iv_source, row.iv_timestamp_ns, now_ns)]
+        return max(rows, key=lambda row: row.iv_timestamp_ns, default=None)
+
+    ce_previous = prior_capture(live_ce, ce3, ce_iv_previous)
+    pe_previous = prior_capture(live_pe, pe3, pe_iv_previous)
+    if ce_previous is None or pe_previous is None:
+        return StrategyEvaluation(AlertState.WATCH, reasons=("DISTINCT_NATIVE_IV_BASELINE_MISSING",))
+    for prior_iv_row, live_iv_row in ((ce_previous, live_ce), (pe_previous, live_pe)):
+        prior_iv_ts, live_iv_ts = prior_iv_row.iv_timestamp_ns, live_iv_row.iv_timestamp_ns
+        if type(prior_iv_ts) is int and type(live_iv_ts) is int and prior_iv_ts > 0 and live_iv_ts > 0:
             if not same_ist_session(prior_iv_ts, live_iv_ts):
                 return StrategyEvaluation(AlertState.WATCH, reasons=("CROSS_SESSION_IV_COMPARISON",))
             if (max_iv_comparison_interval_ns is not None
-                    and not 0 < (live_iv_ts - prior_iv_ts) <= max_iv_comparison_interval_ns):
+                    and not 0 < live_iv_ts - prior_iv_ts <= max_iv_comparison_interval_ns):
                 return StrategyEvaluation(AlertState.WATCH, reasons=("EXCESSIVE_IV_COMPARISON_INTERVAL",))
-    iv_jump = float(wanted[1].iv)-float(wanted[0][-2].iv)
-    opposite_jump = float(opposite[1].iv)-float(opposite[0][-2].iv)
+    ce_jump = float(live_ce.iv) - float(ce_previous.iv)
+    pe_jump = float(live_pe.iv) - float(pe_previous.iv)
+    iv_jump, opposite_jump = (ce_jump, pe_jump) if direction == "BULLISH" else (pe_jump, ce_jump)
     threshold = 0.18 if direction == "BULLISH" else 0.20
     if iv_jump < threshold or opposite_jump > 0.05:
         return StrategyEvaluation(AlertState.WATCH, reasons=("IV_FLIP_NOT_CONFIRMED",))
@@ -299,16 +320,15 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     current_increment = int(live_target.volume)-int(tgt[-1].volume)
     if any(delta < 0 for delta in baseline_increments) or current_increment < 0:
         return StrategyEvaluation(AlertState.WATCH, reasons=("CUMULATIVE_VOLUME_RESET",))
-    baseline = sum(baseline_increments)/len(baseline_increments)
-    volume_basis = "OBSERVATION_INCREMENT"
+    # Normalize all lanes to the actual source intervals. OI-only updates
+    # with identical quote timestamps cannot manufacture traded volume.
+    previous_interval = tgt[-1].source_timestamp_ns - tgt[0].source_timestamp_ns
+    current_interval = live_target.source_timestamp_ns - tgt[-1].source_timestamp_ns
+    if previous_interval <= 0 or current_interval <= 0:
+        return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_VOLUME_SOURCE_INTERVAL",))
+    baseline = sum(baseline_increments) * current_interval / previous_interval
+    volume_basis = "SOURCE_INTERVAL_NORMALIZED"
     if _short_joint:
-        # Compare actual source-interval volume rates, not polling counts.
-        previous_interval = tgt[-1].source_timestamp_ns-tgt[0].source_timestamp_ns
-        current_interval = live_target.source_timestamp_ns-tgt[-1].source_timestamp_ns
-        if previous_interval <= 0 or current_interval <= 0:
-            return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_VOLUME_SOURCE_INTERVAL",))
-        baseline = sum(baseline_increments)*current_interval/previous_interval
-        volume_basis = "SOURCE_INTERVAL_NORMALIZED"
         # Preserve a genuine local structure reference; do not chase a move
         # already extended outside the observed spot corridor.
         low, high = min(b.low for b in last_bars), max(b.high for b in last_bars)
@@ -316,9 +336,6 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                 or not last_bars[-1].timestamp_ns <= current_spot_timestamp_ns <= now_ns
                 or not low <= current_spot <= high):
             return StrategyEvaluation(AlertState.WATCH, reasons=("SHORT_JOINT_SPOT_OUTSIDE_CORRIDOR",))
-        if any(live.iv_timestamp_ns <= prior[-1].iv_timestamp_ns
-               for live, prior in ((live_ce, ce3), (live_pe, pe3))):
-            return StrategyEvaluation(AlertState.WATCH, reasons=("SHORT_JOINT_IV_NOT_ADVANCED",))
     if baseline <= 0 or current_increment < 2.5*baseline:
         return StrategyEvaluation(AlertState.WATCH, reasons=("VOLUME_EXPANSION_MISSING",))
 
@@ -401,7 +418,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         current_increment/baseline,
         ("Joint IV/option traded participation and futures early liquidity pressure before confirmed breakout"
          if joint_early else
-         "IV expansion, observed-interval volume surge, rising premium and falling OI before confirmed breakout"),
+         "IV expansion, source-interval normalized volume surge, rising premium and falling OI before confirmed breakout"),
         {
             "checks": {
                 "spot_bars_minimum": {"threshold": min_bars, "actual": len(last_bars), "passed": len(last_bars) >= min_bars},
@@ -423,7 +440,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                     "required": not joint_early,
                     "passed": (live_target.oi < tgt[-1].oi
                                if live_target.oi is not None and tgt[-1].oi is not None else False)},
-                "iv_provenance": {"actual": [row.iv_input for row in live_rows], "sources": [row.iv_source for row in live_rows], "capture_timestamps_ns": [row.iv_timestamp_ns for row in live_rows], "passed": True},
+                "iv_provenance": {"actual": [row.iv_input for row in live_rows], "sources": [row.iv_source for row in live_rows], "capture_timestamps_ns": [row.iv_timestamp_ns for row in live_rows], "baseline_capture_timestamps_ns": [ce_previous.iv_timestamp_ns, pe_previous.iv_timestamp_ns], "passed": True},
                 "market_depth": {"required": "positive bid/ask; ask >= bid", "passed": True},
                 "same_strike_expiry": {"strike": live_target.strike, "expiry": expiry, "passed": True},
                 "spot_sync": {"threshold_max_points": spot_sync_tolerance_points, "actual_max_points": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)), "passed": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)) <= spot_sync_tolerance_points},
@@ -566,3 +583,4 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
         },
     )
     return StrategyEvaluation(AlertState.EARLY_ENTRY, candidate)
+

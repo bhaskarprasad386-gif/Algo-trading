@@ -20,7 +20,7 @@ from urllib import error, request
 from zoneinfo import ZoneInfo
 
 from app.scanner.vptx_live_mailbox import RESULT_PATH, SOURCE, fresh, read_snapshot, write_snapshot
-from app.core.live_exchange_calendar import exchange_is_open
+from app.core.live_exchange_calendar import nfo_scanner_is_open
 
 STATUS_PATH = Path("/run/algo-vptx-telegram/status.json")
 DB_PATH = Path("/var/lib/algo-vptx-telegram/outbox.sqlite3")
@@ -95,7 +95,7 @@ def premarket_session(now):
         return None
     if not clock_time(9, 0) <= local.time() < clock_time(9, 15):
         return None
-    if not exchange_is_open("NFO", local.replace(hour=9, minute=15, second=0, microsecond=0)):
+    if not nfo_scanner_is_open(local.replace(hour=9, minute=15, second=0, microsecond=0)):
         return None
     return local.date().isoformat()
 
@@ -131,8 +131,10 @@ def health_message(now, *, allow_warnings=False):
 
 
 class Outbox:
-    def __init__(self, path, *, allow_warnings=False):
+    def __init__(self, path, *, allow_warnings=False, enforce_entry_identity=False):
         self.allow_warnings = allow_warnings
+        # Shared transport also serves Positioning; VPT-X production explicitly enables its own identity policy.
+        self.enforce_entry_identity = enforce_entry_identity
         self.db = sqlite3.connect(path, timeout=1)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -142,6 +144,8 @@ class Outbox:
             status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS delivery_timing(id TEXT PRIMARY KEY,
             source_ms INTEGER NOT NULL, enqueue_ms INTEGER NOT NULL, claim_ms INTEGER);
+          CREATE TABLE IF NOT EXISTS entry_evidence(id TEXT PRIMARY KEY, stream TEXT NOT NULL,
+            members_json TEXT NOT NULL);
         """)
         # A crashed sender may have reached Telegram. Never retry blindly.
         with self.db:
@@ -244,6 +248,9 @@ class Outbox:
                 self.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,'PENDING')",
                                 (group, alert_message(members, allow_warning=self.allow_warnings)))
                 self._record_timing(group, members[0]["source_at_ms"])
+                if not group.startswith("warning:"):
+                    self.db.execute("INSERT OR IGNORE INTO entry_evidence VALUES(?,?,?)",
+                                    (group, stream_id, json.dumps(members, separators=(",", ":"))))
                 if group.startswith("warning:"):
                     self._increment("warnings_queued")
                 pending += 1
@@ -284,6 +291,7 @@ class Outbox:
             (SELECT rowid FROM alerts WHERE status NOT IN ('PENDING','IN_FLIGHT')
              ORDER BY rowid DESC LIMIT -1 OFFSET ?)""", (MAX_TERMINAL,))
         self.db.execute("DELETE FROM delivery_timing WHERE id NOT IN (SELECT id FROM alerts)")
+        self.db.execute("DELETE FROM entry_evidence WHERE id NOT IN (SELECT id FROM alerts)")
 
     def bind_configuration(self, configured, token, chat):
         identity = sha256(json.dumps([token, chat]).encode()).hexdigest() if configured else "DISABLED"
@@ -299,6 +307,63 @@ class Outbox:
             self._increment("disabled", count)
             self._prune()
 
+    def _entry_admission(self, ident, now, frame):
+        """Return SEND, HOLD (uncertain live source), or RETIRE (obsolete)."""
+        evidence = self.db.execute("SELECT stream,members_json FROM entry_evidence WHERE id=?", (ident,)).fetchone()
+        if evidence is None:
+            return "RETIRE"  # Legacy pending entry has no verifiable identity.
+        try:
+            stream, encoded = evidence
+            members = json.loads(encoded)
+            local = datetime.fromtimestamp(now, IST)
+            now_ms = int(now * 1000)
+            if not members or not all(
+                    isinstance(e.get("signal_id"), str) and e["signal_id"]
+                    and e["source_at_ms"] <= e["observed_at_ms"] <= now_ms
+                    and datetime.fromtimestamp(e["source_at_ms"]/1000, IST).date() == local.date()
+                    and datetime.fromtimestamp(e["observed_at_ms"]/1000, IST).date() == local.date()
+                    for e in members):
+                return "RETIRE"
+            if not nfo_scanner_is_open(local) or local.time() >= clock_time(15, 30):
+                return "RETIRE"
+        except (TypeError, ValueError, KeyError, AttributeError, OverflowError, OSError):
+            return "RETIRE"
+        if not (isinstance(frame, dict) and frame.get("version") == 1
+                and frame.get("source") == SOURCE and frame.get("scanner_only") is True
+                and frame.get("order_routing_enabled") is False
+                and frame.get("market_open") is True and frame.get("source_heartbeat_ok") is True
+                and fresh(frame, now_ms)
+                and fresh({"published_at_ms": frame.get("source_published_at_ms")}, now_ms)):
+            return "HOLD"
+        notification = frame.get("notification_stream")
+        if not isinstance(notification, dict):
+            return "HOLD"
+        if notification.get("id") != stream:
+            return "RETIRE"
+        symbol = members[0]["underlying"]
+        symbols = frame.get("symbols")
+        if not isinstance(symbols, list):
+            return "HOLD"
+        view = next((row for row in symbols
+                     if isinstance(row, dict) and row.get("underlying") == symbol), None)
+        if not isinstance(view, dict) or view.get("status") != "LIVE":
+            return "HOLD"
+        candidates = view.get("candidates", ())
+        if not isinstance(candidates, (list, tuple)):
+            return "HOLD"
+        for e in members:
+            matching = next((c for c in candidates if isinstance(c, dict)
+                             and c.get("signal_id") == e["signal_id"]), None)
+            if matching is None or matching.get("status") != "TRIGGERED":
+                continue
+            price = matching.get("last_price")
+            side = 1 if e["direction"] == "BUY" else -1
+            if (type(price) in (int, float) and isfinite(price)
+                    and side * (price - e["invalidation_price"]) > 0
+                    and side * (e["entry_limit"] - price) >= 0):
+                return "SEND"
+        return "RETIRE"
+
     def claim(self, now, *, frame=None):
         if now < float(self._get("pause_until")):
             return None
@@ -307,9 +372,21 @@ class Outbox:
             # Recheck health at actual send admission, even after a 429 retry.
             # An unhealthy pending health item must not block reversal entries.
             health_id="health:"+day if day and health_ready(frame,now) else ""
-            item = self.db.execute("""SELECT id,message,attempts FROM alerts
+            rows = self.db.execute("""SELECT id,message,attempts FROM alerts
                 WHERE status='PENDING' AND (id NOT LIKE 'health:%' OR id=?)
-                ORDER BY (id LIKE 'health:%'),(id LIKE 'warning:%'),rowid LIMIT 1""",(health_id,)).fetchone()
+                ORDER BY (id LIKE 'health:%'),(id LIKE 'warning:%'),rowid""",(health_id,)).fetchall()
+            item = None
+            for row in rows:
+                if self.enforce_entry_identity and not row[0].startswith(("health:", "warning:")):
+                    decision = self._entry_admission(row[0], now, frame)
+                    if decision == "RETIRE":
+                        self.db.execute("UPDATE alerts SET status='CANCELLED' WHERE id=? AND status='PENDING'", (row[0],))
+                        self._increment("retired_entries")
+                        continue
+                    if decision == "HOLD":
+                        continue
+                item = row
+                break
             if item:
                 self.db.execute("UPDATE alerts SET status='IN_FLIGHT',attempts=attempts+1 WHERE id=?", (item[0],))
                 self.db.execute("UPDATE delivery_timing SET claim_ms=? WHERE id=?", (int(now*1000), item[0]))
@@ -354,7 +431,7 @@ class Outbox:
                     for k in ("last_"+field,"max_"+field)},
                 "health_session": self._get("health_session", ""),
                 "stream_attached": bool(self._get("stream", "")), "last_ordinal": int(self._get("ordinal")),
-                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm", "health_cancelled")}}
+                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm", "health_cancelled", "retired_entries")}}
 
 
 def send_message(token, chat_id, message, *, parse_mode=None):
@@ -389,7 +466,7 @@ def run():
     config = Path(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent")) / "telegram.json"
     enabled, token, chat = read_configuration(config)
     configured = bool(enabled and token and chat)
-    outbox = Outbox(DB_PATH, allow_warnings=os.environ.get("VPTX_EARLY_WARNINGS") == "1")
+    outbox = Outbox(DB_PATH, allow_warnings=False, enforce_entry_identity=True)
     outbox.bind_configuration(configured, token, chat)
     item = task = None
     last_error_log = -60.0
@@ -429,3 +506,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+
