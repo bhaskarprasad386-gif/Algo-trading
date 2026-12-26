@@ -138,7 +138,7 @@ def test_persistent_tcp_timeout_opens_circuit_backs_off_and_recovers(monkeypatch
     # Failure 1 -> 30s * 1.1 = 33s cooldown
     with pytest.raises(TradingAppException) as exc_info:
         auth.login()
-    assert exc_info.value.error_type == "LoginError"
+    assert exc_info.value.name == "LoginError"
     msg = str(exc_info.value.message)
     assert "NETWORK_CONNECT_TIMEOUT" in msg
     assert "super-secret-pin" not in msg
@@ -154,7 +154,7 @@ def test_persistent_tcp_timeout_opens_circuit_backs_off_and_recovers(monkeypatch
     for _ in range(5):
         with pytest.raises(TradingAppException) as open_exc:
             auth.ensure_session_fresh(3600.0)
-        assert open_exc.value.error_type == "AngelAuthCircuitOpen"
+        assert open_exc.value.name == "AngelAuthCircuitOpen"
     assert len(sdk_calls) == 1
     assert auth.circuit_snapshot()["suppressed_attempts"] == 5
 
@@ -246,7 +246,7 @@ def test_websocket_connect_sanitizes_last_error(monkeypatch):
     auth.ensure_session_fresh = fail_auth
     ws = MarketDataWebSocket(auth=auth, auto_reconnect=False)
     with pytest.raises(TradingAppException) as exc_info:
-        ws.connect({1: ["99926000"]}, mode=3, reconnect_attempts=0)
+        ws.connect(["99926000"], exchange_type=1, mode=3, reconnect_attempts=0)
 
     assert "SECRET_CLIENT" not in str(exc_info.value.message)
     assert "SECRET_PW" not in str(exc_info.value.message)
@@ -261,7 +261,7 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
 
     reg = InstrumentRegistry()
     nifty_spot = InstrumentDescriptor(
-        key=InstrumentKey("NSE", "99926000"),
+        key=InstrumentKey("NSE", "NSE", "99926000"),
         symbol="NIFTY",
         underlying="NIFTY",
         instrument_type=InstrumentType.INDEX,
@@ -271,7 +271,7 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
         tick_size=0.05,
     )
     banknifty_spot = InstrumentDescriptor(
-        key=InstrumentKey("NSE", "99926009"),
+        key=InstrumentKey("NSE", "NSE", "99926009"),
         symbol="BANKNIFTY",
         underlying="BANKNIFTY",
         instrument_type=InstrumentType.INDEX,
@@ -281,7 +281,7 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
         tick_size=0.05,
     )
     nifty_fut = InstrumentDescriptor(
-        key=InstrumentKey("NFO", "58872"),
+        key=InstrumentKey("NFO", "NFO", "58872"),
         symbol="NIFTYFUT",
         underlying="NIFTY",
         instrument_type=InstrumentType.FUTURE,

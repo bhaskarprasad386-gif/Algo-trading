@@ -157,7 +157,7 @@ def _safe_connect_error_text(exc: Any) -> str:
     lowered = text.lower()
     if (
         isinstance(exc, TradingAppException)
-        and exc.error_type in {"LoginError", "AngelAuthCircuitOpen", "WebSocketAuthError", "WebSocketConnectionError"}
+        and exc.name in {"LoginError", "AngelAuthCircuitOpen", "WebSocketAuthError", "WebSocketConnectionError"}
     ) or any(
         marker in lowered
         for marker in ("loginbypassword", "generatetoken", "totp", "password", "clientcode", "x-privatekey", "jwttoken", "feedtoken")
@@ -1194,7 +1194,7 @@ class CommonWebSocketManager:
                             "Common feed shard connect failed; continuing other required shards group=%s error=%s: %s",
                             f"{group.mode}:{group.shard}", type(exc).__name__, safe_err,
                         )
-                        if getattr(exc, "error_type", None) == "AngelAuthCircuitOpen":
+                        if getattr(exc, "name", None) == "AngelAuthCircuitOpen":
                             break
                 else:
                     # Keep the old acknowledged token set while the broker is
@@ -2382,12 +2382,10 @@ class CommonWebSocketManager:
                         for group, sequence in late_operations_to_ack.items():
                             if ready_after.get(group) == sequence:
                                 self._late_operation_reconcile_pending.pop(group, None)
+                retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 with self._lock:
-                    should_reset = bool(self._sockets) or not self.registry.subscriptions()
-                    if should_reset:
-                        retry_delay = max(0.1, float(self._recovery_interval_seconds))
-                        self._recovery_backoff_current_seconds = retry_delay
-                        self._recovery_backoff_resets += 1
+                    self._recovery_backoff_current_seconds = retry_delay
+                    self._recovery_backoff_resets += 1
             except Exception as exc:
                 safe_error = _safe_connect_error_text(exc)
                 with self._lock:

@@ -13,9 +13,9 @@ from app.core.logger import app_logger
 def classify_angel_error(exc: Any) -> str:
     """Classify an Angel One SDK/network/auth exception into a secret-free category."""
     if isinstance(exc, TradingAppException):
-        if exc.error_type == "AngelAuthCircuitOpen":
+        if exc.name == "AngelAuthCircuitOpen":
             return "AUTH_CIRCUIT_OPEN"
-        if exc.error_type == "ConfigError":
+        if exc.name == "ConfigError":
             return "CONFIG_MISSING"
     exc_type = type(exc).__name__.lower()
     text = str(exc or "").strip().lower()
@@ -37,7 +37,7 @@ def classify_angel_error(exc: Any) -> str:
 def sanitize_angel_error(exc: Any) -> str:
     """Return a sanitized, credential-free summary suitable for logs and API health."""
     category = classify_angel_error(exc)
-    if isinstance(exc, TradingAppException) and exc.error_type in {"AngelAuthCircuitOpen", "ConfigError"}:
+    if isinstance(exc, TradingAppException) and exc.name in {"AngelAuthCircuitOpen", "ConfigError"}:
         return f"{category}: {exc.message}"
     return f"{category} ({type(exc).__name__})"
 
@@ -188,9 +188,7 @@ class AngelOneAuth:
             result = fn()
         except BaseException as exc:
             with self._inflight_cond:
-                if isinstance(exc, TradingAppException) and exc.error_type == "ConfigError":
-                    self._probe_in_flight = False
-                elif isinstance(exc, TradingAppException) and exc.error_type == "AngelAuthCircuitOpen":
+                if isinstance(exc, TradingAppException) and exc.name in {"ConfigError", "AngelAuthCircuitOpen"}:
                     self._probe_in_flight = False
                 else:
                     self._record_auth_failure_locked(exc)
@@ -236,37 +234,44 @@ class AngelOneAuth:
 
     def _perform_login_locked(self) -> Dict[str, Any]:
         try:
-            self._validate_credentials()
-            self.smart_api = SmartConnect(api_key=self.api_key)
-            totp = pyotp.TOTP(self.totp_secret).now()
-            data = self.smart_api.generateSession(self.client_id, self.password, totp)
+            with self._state_lock:
+                self._validate_credentials()
+                api_key = self.api_key
+                client_id = self.client_id
+                password = self.password
+                totp_secret = self.totp_secret
+            smart_api = SmartConnect(api_key=api_key)
+            totp = pyotp.TOTP(totp_secret).now()
+            data = smart_api.generateSession(client_id, password, totp)
             if not data or not data.get("status"):
-                self.is_logged_in = False
+                with self._state_lock:
+                    self.is_logged_in = False
                 raise TradingAppException("LoginError", "Angel One login rejected by broker", 401)
-            self.session_data = data.get("data", {})
-            if not isinstance(self.session_data, dict) or not self.session_data.get("jwtToken"):
-                self.is_logged_in = False
+            session_data = data.get("data", {})
+            if not isinstance(session_data, dict) or not session_data.get("jwtToken"):
+                with self._state_lock:
+                    self.is_logged_in = False
                 raise TradingAppException("LoginError", "Angel One login response missing session token", 502)
-            self.is_logged_in = True
-            self._session_obtained_at = time.monotonic()
-            self._force_fresh_session = False
+            with self._state_lock:
+                self.smart_api = smart_api
+                self.session_data = session_data
+                self.is_logged_in = True
+                self._session_obtained_at = time.monotonic()
+                self._force_fresh_session = False
             app_logger.info("Angel One login successful")
-            return {"status": "success", "message": "Login successful", "client_code": self.session_data.get("clientcode")}
+            return {"status": "success", "message": "Login successful", "client_code": session_data.get("clientcode")}
         except TradingAppException:
             raise
         except Exception as e:
-            self.is_logged_in = False
+            with self._state_lock:
+                self.is_logged_in = False
             sanitized = sanitize_angel_error(e)
             app_logger.error("Angel One login failed: %s", sanitized)
             raise TradingAppException("LoginError", f"Angel One login failed: {sanitized}", 500) from e
 
     def login(self) -> Dict[str, Any]:
         """Login to Angel One and store session tokens server-side."""
-        def _run() -> Dict[str, Any]:
-            with self._state_lock:
-                return self._perform_login_locked()
-
-        return self._admit_or_join_auth("login", _run)
+        return self._admit_or_join_auth("login", self._perform_login_locked)
 
     def refresh_session(self) -> Dict[str, Any]:
         """Refresh session using the server-side refresh token."""
