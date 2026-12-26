@@ -249,6 +249,7 @@ class IVSkewFlipFeedAdapter:
                         "normalized_records_emitted", "normalized_records_delivered",
                         "unmatched_frames", "exchange_mismatch_frames",
                         "missing_exchange_type_frames", "ambiguous_token_frames",
+                        "wrong_group_token_frames", "normalized_owner_inactive_rejections",
                         "missing_token_frames", "invalid_frame_types",
                         "invalid_exchange_type_frames", "missing_callback_routes",
                         "missing_descriptor_records", "normalizer_errors",

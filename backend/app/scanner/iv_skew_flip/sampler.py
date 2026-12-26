@@ -59,8 +59,8 @@ class OptionMetricSample:
     iv_timestamp_ns: int | None = None
     iv_change_since_prev: float | None = None
     iv_interval_seconds: float | None = None
-    # In-memory exact accepted REST response reference; legacy SQL history
-    # intentionally remains unchanged until a sequence-aware migration.
+    # Exact accepted REST response reference. Store and restore it without
+    # inventing a receipt for older rows or authorizing signals from history.
     native_iv_capture_digest: str | None = None
 
     @property
@@ -72,6 +72,7 @@ class IVOneSecondSampler:
     """Retain source-timestamped OI history; local IV calculation is disabled."""
 
     HISTORY_WRITE_BATCH_SIZE = 2048
+    HISTORY_PENDING_MEMORY_TARGET = 50000
     HISTORY_PRUNE_BATCH_SIZE = 4096
     HISTORY_PRUNE_BACKLOG_INTERVAL_NS = 5_000_000_000
 
@@ -130,6 +131,10 @@ class IVOneSecondSampler:
         self._pending_history: dict[tuple[str, int], OptionMetricSample] = {}
         self._history_persistence_dropped_count = 0
         self._last_history_persistence_batch_size = 0
+        self._last_durable_batch_at_ns: int | None = None
+        self._last_durable_batch_rows = 0
+        self._last_durable_batch_destination: str | None = None
+        self._projection_ack_rejections = 0
         self._last_history_prune_ns: int | None = None
         self._history_prune_interval_ns = 60_000_000_000
         self._history_pruned_option_rows = 0
@@ -314,6 +319,9 @@ class IVOneSecondSampler:
 
             def to_sample(row: IVOptionObservation) -> OptionMetricSample:
                 valid_iv = valid_persisted_native_iv(row, now_ns)
+                digest = getattr(row, "native_iv_capture_digest", None)
+                change = getattr(row, "iv_change_since_prev", None)
+                interval = getattr(row, "iv_interval_seconds", None)
                 return OptionMetricSample(
                     token=row.token, underlying=row.underlying, expiry=row.expiry,
                     strike=row.strike, option_type=row.option_type, sampled_at_ns=row.sampled_at_ns,
@@ -325,6 +333,12 @@ class IVOneSecondSampler:
                     bid=row.bid, ask=row.ask, volume=row.volume,
                     iv_source="ANGEL_ONE" if valid_iv else None,
                     iv_timestamp_ns=row.iv_timestamp_ns if valid_iv else None,
+                    native_iv_capture_digest=(digest if valid_iv and isinstance(digest, str)
+                        and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest) else None),
+                    iv_change_since_prev=(float(change) if valid_iv and type(change) in (int, float)
+                        and isfinite(change) else None),
+                    iv_interval_seconds=(float(interval) if valid_iv and type(interval) in (int, float)
+                        and isfinite(interval) and interval > 0 else None),
                 )
 
             latest_by_token = {row.token: to_sample(row) for row in latest_rows}
@@ -761,8 +775,7 @@ class IVOneSecondSampler:
                 # Never silently discard records under backlog pressure.
                 # Production enablement requires bounded durable-spool
                 # integration to avoid unbounded memory growth.
-                max_pending = 50000
-                if len(self._pending_history) > max_pending:
+                if len(self._pending_history) > self.HISTORY_PENDING_MEMORY_TARGET:
                     self._history_persistence_error = (
                         "IV_HISTORY_BACKLOG_ABOVE_MEMORY_TARGET"
                     )
@@ -807,6 +820,13 @@ class IVOneSecondSampler:
                 for contract in active_contracts
             }
             with self._lock:
+                if self.history_session_factory is not None and persistence_batch:
+                    self._last_durable_batch_at_ns = self.clock_ns()
+                    self._last_durable_batch_rows = len(persistence_batch)
+                    self._last_durable_batch_destination = (
+                        "SPOOL_STAGED" if getattr(self, "_durable_history_pipeline", None) is not None
+                        else "SQL_COMMITTED"
+                    )
                 for sample in persistence_batch:
                     key = (sample.token, sample.source_timestamp_ns)
                     if self.history_session_factory is not None:
@@ -824,7 +844,13 @@ class IVOneSecondSampler:
             if projection is not None and self.history_session_factory is not None:
                 persisted_keys = {(sample.token, sample.source_timestamp_ns) for sample in persistence_batch}
                 if projection_keys <= persisted_keys and projection_keys <= set(projection_samples):
-                    self.quote_source.acknowledge_projection(projection[0])
+                    # A retired page must not be reported as acknowledged.
+                    # Older injected adapters return None; the production
+                    # adapter returns an explicit acceptance boolean.
+                    if self.quote_source.acknowledge_projection(projection[0]) is False:
+                        with self._lock:
+                            self._projection_ack_rejections += 1
+                        persistence_error = "IV_PROJECTION_ACK_SUPERSEDED"
                 else:
                     persistence_error = "IV_PROJECTION_INCOMPLETE"
         except Exception as exc:
@@ -1169,6 +1195,14 @@ class IVOneSecondSampler:
             persistence_pending_count = len(self._pending_history)
             persistence_dropped_count = self._history_persistence_dropped_count
             persistence_batch_size = self._last_history_persistence_batch_size
+            persistence_progress = {
+                "last_nonempty_durable_batch_at_ns": self._last_durable_batch_at_ns,
+                "last_nonempty_durable_batch_rows": self._last_durable_batch_rows,
+                "last_nonempty_durable_batch_destination": self._last_durable_batch_destination,
+                "pending_memory_target": self.HISTORY_PENDING_MEMORY_TARGET,
+                "pending_above_memory_target": persistence_pending_count > self.HISTORY_PENDING_MEMORY_TARGET,
+                "projection_ack_rejections": self._projection_ack_rejections,
+            }
             sampler_generation = self._sampler_generation
             history_restore_rows = self._history_restore_rows
             persisted_count = self._history_persisted_count
@@ -1281,6 +1315,7 @@ class IVOneSecondSampler:
             "history_persistence_error": persistence_error,
             "history_persistence_pending_count": persistence_pending_count,
             "history_persistence_batch_size": persistence_batch_size,
+            "history_persistence_progress": persistence_progress,
             "history_persistence_dropped_count": persistence_dropped_count,
             "history_retention": history_retention,
             "five_minute_oi_reference_available": sum(
@@ -1303,6 +1338,7 @@ class IVOneSecondSampler:
                 (x.token, x.underlying, x.expiry, x.strike, x.option_type,
                  x.source_timestamp_ns, x.spot_timestamp_ns, x.spot_price,
                  x.iv_timestamp_ns, x.iv_source, x.iv_input, x.iv,
+                 x.native_iv_capture_digest, x.iv_change_since_prev, x.iv_interval_seconds,
                  x.oi_timestamp_ns, x.oi, x.volume, x.ltp, x.bid, x.ask)
                 for x in self._latest.values()
             )
@@ -1312,8 +1348,11 @@ class IVOneSecondSampler:
         try:
             callback(self)
         except Exception:
-            # Notification is optional. Sampling and periodic evaluation continue.
-            pass
+            # Sampling and periodic evaluation continue; retry this same
+            # evidence next cycle rather than losing a transient wakeup failure.
+            with self._lock:
+                if self._last_notified_signal == signature:
+                    self._last_notified_signal = None
 
     def start(self) -> None:
         with self._lock:

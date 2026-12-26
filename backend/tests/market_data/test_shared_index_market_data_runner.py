@@ -2425,3 +2425,13 @@ def test_dashboard_spot_snapshot_clamps_small_negative_clock_skew(monkeypatch):
     by_sym = {row["underlying"]: row["feed_age_seconds"] for row in snap["records"]}
     assert by_sym["NIFTY"] == 0.0
     assert by_sym["BANKNIFTY"] == -2.0
+
+
+def test_inactive_ingress_owner_explicitly_rejects_without_enqueue(monkeypatch):
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
+    assert runner._ingress_generation is None
+    def forbidden(*args, **kwargs):
+        raise AssertionError("inactive owner must not enqueue")
+    monkeypatch.setattr(runner._event_transport, "enqueue_result", forbidden)
+    assert runner._on_record(object()) is NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED
+    assert runner._callbacks_inflight == 0

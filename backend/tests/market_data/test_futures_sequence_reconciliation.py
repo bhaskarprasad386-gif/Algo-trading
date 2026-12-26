@@ -126,3 +126,42 @@ def test_websocket_connect_accepts_and_preserves_on_control_message(monkeypatch)
     with pytest.raises(TradingAppException):
         ws.connect(exchange_type=2, tokens=["FUT1"], reconnect_attempts=0)
     assert ws.on_control_message is cb
+
+
+def test_next_exchange_day_equal_and_higher_sequences_are_new_baselines():
+    day1 = _ist_ns(2026, 12, 24, 15, 29)
+    day2 = _ist_ns(2026, 12, 28, 9, 15)
+    for first_sequence in (1, 100, 900):
+        tracker = ProviderSequenceTracker()
+        tracker.observe("FUT1", "s1", 98, exchange_timestamp_ns=day1)
+        assert tracker.observe("FUT1", "s1", 100, exchange_timestamp_ns=day1)["status"] == "GAP"
+        assert not tracker.is_nonadvancing_sequence(
+            "FUT1", "s1", first_sequence, exchange_timestamp_ns=day2
+        )
+        baseline = tracker.observe("FUT1", "s1", first_sequence, exchange_timestamp_ns=day2)
+        assert baseline["status"] == "BASELINE"
+        assert baseline["reset_reason"] == "EXCHANGE_SESSION_ROLLOVER"
+        assert baseline["unrecovered_gap"] is False
+        assert tracker.snapshot()["gaps"] == 1  # retain old gap evidence
+        assert tracker.snapshot()["last_gaps_by_instrument"]["FUT1"]["unrecovered"] is True
+        assert tracker.observe("FUT1", "s1", first_sequence, exchange_timestamp_ns=day2)["status"] == "DUPLICATE"
+        assert tracker.observe("FUT1", "s1", 999, exchange_timestamp_ns=day1)["status"] == "OUT_OF_ORDER"
+        assert tracker.observe("FUT1", "s1", first_sequence + 1, exchange_timestamp_ns=day2)["status"] == "CONTIGUOUS"
+
+
+def test_transport_accepts_equal_sequence_on_new_exchange_day():
+    delivered = []
+    transport = SharedIndexEventTransport(handler=lambda evt: delivered.append(evt.record.ltp),
+                                          capacity_per_lane=16)
+    transport.start()
+    try:
+        day1 = _ist_ns(2026, 12, 24, 15, 29)
+        day2 = _ist_ns(2026, 12, 28, 9, 15)
+        for stamp, sequence, price in ((day1, 100, 24000.0), (day2, 100, 24010.0),
+                                       (day2, 101, 24020.0)):
+            assert transport.enqueue_result(_fut_record(
+                stamp, stamp, price, session_id="p:3:2:1", seq=sequence
+            )) is TransportAdmission.ACCEPTED
+    finally:
+        transport.stop()
+    assert delivered == [24000.0, 24010.0, 24020.0]

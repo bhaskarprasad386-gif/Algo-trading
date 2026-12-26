@@ -356,6 +356,9 @@ def test_sampler_persists_source_ticks_and_restores_history_after_restart():
         OptionQuote(
             "NIFTY", "2026-11-12", 21950, "CE", now_ns,
             100.0, 99.5, 100.5, 10000, 250, "durable-ce", oi_timestamp_ns=now_ns,
+            broker_iv=0.14, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns,
+            broker_iv_change_points=0.25, broker_iv_interval_seconds=30.0,
+            native_iv_capture_digest="a" * 64,
         ),
         OptionQuote(
             "NIFTY", "2026-11-12", 22000, "PE", now_ns,
@@ -416,6 +419,10 @@ def test_sampler_persists_source_ticks_and_restores_history_after_restart():
     assert restored["history_samples_by_token"] == {"durable-ce": 1, "durable-iv-only": 1}
     restored_ce = restarted.history_snapshot("durable-ce")[-1]
     assert restored_ce.oi_timestamp_ns == now_ns
+    assert restored_ce.native_iv_capture_digest == "a" * 64
+    assert restored_ce.iv_change_since_prev == 0.25
+    assert restored_ce.iv_interval_seconds == 30.0
+    assert not restarted.signal_snapshot()["live_samples"]
     assert restarted.history_snapshot("durable-iv-only")[-1].oi_timestamp_ns is None
     engine.dispose()
 
@@ -1832,3 +1839,63 @@ def test_empty_retention_probe_avoids_sqlite_writer_lock(tmp_path):
     finally:
         event.remove(engine, "before_cursor_execute", capture)
         engine.dispose()
+
+
+def test_signal_wakeup_tracks_receipt_and_momentum_and_retries_transient_callback():
+    from dataclasses import replace
+    sampler = _sampler(QuoteSource(), lambda: 100)
+    calls = []
+    def wake(owner):
+        calls.append(owner)
+        if len(calls) == 1:
+            raise RuntimeError("transient callback failure")
+    sampler._on_signal_change = wake
+    row = OptionMetricSample(token="ce", underlying="NIFTY", expiry="2026-11-12",
+        strike=21950, option_type="CE", sampled_at_ns=100, source_timestamp_ns=90,
+        spot_timestamp_ns=80, spot_price=21950, oi=100, mark=10, ltp=10, iv=12,
+        iv_input="BROKER_NATIVE", iv_source="ANGEL_ONE", iv_timestamp_ns=90)
+    sampler._latest = {"ce": row}
+    sampler._notify_signal_change()
+    sampler._notify_signal_change()
+    sampler._notify_signal_change()
+    assert len(calls) == 2
+    for changed in (replace(row, native_iv_capture_digest="a" * 64),
+                    replace(row, native_iv_capture_digest="a" * 64, iv_change_since_prev=0.1),
+                    replace(row, native_iv_capture_digest="a" * 64, iv_change_since_prev=0.1,
+                            iv_interval_seconds=30.0)):
+        sampler._latest = {"ce": changed}
+        sampler._notify_signal_change()
+        sampler._notify_signal_change()
+    assert len(calls) == 5
+
+
+def test_superseded_projection_ack_is_visible_without_losing_committed_rows(monkeypatch):
+    from threading import Event
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    source.quotes = (OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns,
+                                 100.0, 99.5, 100.5, 12000, 100, "ce"),)
+    ack = Event()
+    source.projection_batch = lambda: (ack, source.quotes)
+    source.acknowledge_projection = lambda identity: False
+    sampler = IVOneSecondSampler(
+        quote_source=source, spot_provider=lambda: SpotSnapshot(21950, now_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now,
+        history_session_factory=lambda: None,
+    )
+    sampler._history_loaded = True
+    writes = []
+    monkeypatch.setattr(sampler, "_persist_history", lambda items: writes.extend(items) or len(items))
+    monkeypatch.setattr(sampler, "_prune_durable_history", lambda _now: None)
+    status = sampler.sample_once()
+    assert len(writes) == 1
+    assert not ack.is_set()
+    assert status["history_persistence_pending_count"] == 0
+    assert status["history_persistence_error"] == "IV_PROJECTION_ACK_SUPERSEDED"
+    progress = status["history_persistence_progress"]
+    assert progress["last_nonempty_durable_batch_rows"] == 1
+    assert progress["last_nonempty_durable_batch_at_ns"] == now_ns
+    assert progress["last_nonempty_durable_batch_destination"] == "SQL_COMMITTED"
+    assert progress["projection_ack_rejections"] == 1

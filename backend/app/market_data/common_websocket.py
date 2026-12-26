@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, time as datetime_time
+from datetime import datetime
 from math import isfinite
 from threading import Event, Lock, RLock, Thread, current_thread
 import sys
@@ -130,15 +130,16 @@ _INDIA_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
 def _is_regular_trading_window(now: datetime | None = None) -> bool:
-    """Whether NSE's regular weekday session is scheduled by the clock.
+    """Tick silence is actionable only in a verified NSE F&O session.
 
-    Tick silence is evidence of a broken feed only during regular market hours.
-    Outside that window, a healthy WebSocket can legitimately receive no ticks.
-    This is deliberately a clock-window guard, not an exchange-holiday calendar.
+    Use the same holiday/special-session policy as broker-native IV polling.
+    This gate affects silence detection only; actual disconnect and retirement
+    recovery must still work outside market hours.
     """
+    from app.scanner.iv_skew_flip.nse_fno_session import NSEFnoSessionPolicy
+
     current = (now or datetime.now(_INDIA_TIMEZONE)).astimezone(_INDIA_TIMEZONE)
-    local_time = current.timetz().replace(tzinfo=None)
-    return current.weekday() < 5 and datetime_time(9, 15) <= local_time <= datetime_time(15, 30)
+    return NSEFnoSessionPolicy().evaluate(int(current.timestamp() * 1_000_000_000)).is_open
 
 
 class CommonWebSocketManager:
@@ -229,6 +230,8 @@ class CommonWebSocketManager:
         self._normalized_exact_duplicate_rejections = 0
         self._normalized_lane_fenced_rejections = 0
         self._normalized_admission_rejections = 0
+        self._normalized_owner_inactive_rejections = 0
+        self._wrong_group_token_frames = 0
         self._last_delivery_error: str | None = None
         self._normalizer_errors = 0
         self._last_normalizer_error: str | None = None
@@ -434,6 +437,8 @@ class CommonWebSocketManager:
                 outcome = "lane_fenced_rejected"
             elif callback_kind == "normalized" and result is NormalizedCallbackDisposition.ADMISSION_REJECTED:
                 outcome = "admission_rejected"
+            elif callback_kind == "normalized" and result is NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED:
+                outcome = "owner_inactive_rejected"
             return result
         except Exception:
             outcome = "error"
@@ -445,7 +450,7 @@ class CommonWebSocketManager:
                 metrics = by_kind.setdefault(callback_kind, {
                     "attempts": 0, "successes": 0, "errors": 0, "slow": 0,
                     "exact_duplicate_rejections": 0, "lane_fenced_rejections": 0,
-                    "admission_rejections": 0,
+                    "admission_rejections": 0, "owner_inactive_rejections": 0,
                     "duration_total_ns": 0, "duration_max_ns": 0,
                 })
                 metrics["attempts"] += 1
@@ -454,6 +459,7 @@ class CommonWebSocketManager:
                     "duplicate_rejected": "exact_duplicate_rejections",
                     "lane_fenced_rejected": "lane_fenced_rejections",
                     "admission_rejected": "admission_rejections",
+                    "owner_inactive_rejected": "owner_inactive_rejections",
                 }[outcome]
                 metrics[metric_key] += 1
                 metrics["duration_total_ns"] += duration_ns
@@ -2896,8 +2902,9 @@ class CommonWebSocketManager:
                     return
 
             if exchange_type is not None:
-                self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = time.monotonic()
-            if exchange_type is not None:
+                # Explicit broker exchange identity is transport activity,
+                # even when token routing fails. Delivery clocks stay separate.
+                self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = frame_at
                 self._raw_frames_by_instrument[f"{group.mode}:{exchange_type}:{token}"] += 1
             else:
                 self._raw_frames_by_instrument[f"{group.mode}:unknown:{token}"] += 1
@@ -2936,16 +2943,17 @@ class CommonWebSocketManager:
                 if len(exchanges) > 1:
                     self._ambiguous_token_frames += 1
                     matching = ()
-                else:
-                    matching = token_routes
-                    # Even when Angel omits exchange_type, a token that resolves
-                    # to exactly one registered exchange is sufficient to track
-                    # transport activity for that exchange. Do not infer anything
-                    # for ambiguous tokens: their frames cannot prove either
-                    # exchange subscription is alive.
-                    if len(exchanges) == 1:
-                        exchange_type = next(iter(exchanges))
+                elif len(exchanges) == 1:
+                    exchange_type = next(iter(exchanges))
+                    # Global uniqueness does not authorize another shard's
+                    # callback. Require membership in the originating group.
+                    matching = tuple(routes.get((exchange_type, token), ()))
+                    if not matching:
+                        self._wrong_group_token_frames += 1
+                    else:
                         self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = frame_at
+                else:
+                    matching = ()
             if not matching:
                 self._unmatched_frames += 1
             # Registry route membership is set-backed. Normalize callback order
@@ -3149,6 +3157,13 @@ class CommonWebSocketManager:
                             self._normalized_delivery_errors += 1
                             self._delivery_errors += 1
                             self._last_delivery_error = "shared event lane fenced; see event transport recovery diagnostics"
+                        non_delivery = True
+                        break
+                    if result is NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED:
+                        # Lifecycle transition, not a successful enqueue or a
+                        # callback exception. Do not refresh delivery liveness.
+                        with self._lock:
+                            self._normalized_owner_inactive_rejections += 1
                         non_delivery = True
                         break
                     if result is NormalizedCallbackDisposition.ADMISSION_REJECTED:
@@ -3614,6 +3629,30 @@ class CommonWebSocketManager:
             )
         return worker
 
+    def _delivery_progress_locked(self, sockets, now_mono: float) -> dict[str, dict[str, Any]]:
+        """Current-generation progress only; callback success is not durable ACK."""
+        def age(stamp):
+            return max(0.0, now_mono - stamp) if stamp is not None else None
+
+        progress = {}
+        for group in sockets:
+            generation = self._socket_generation.get(group)
+            created = self._socket_created_at.get(group)
+            processed = self._last_raw_frame_at_by_group.get(group)
+            # The recovery watchdog seeds its raw clock at creation; this
+            # is deliberately not evidence that a broker frame arrived.
+            raw = processed if created is not None and processed is not None and processed > created else None
+            ingress = self._async_ingress_by_group.get(group)
+            if ingress is not None and generation is not None and ingress[0] == generation:
+                raw = ingress[1]
+            progress[f"{group.mode}:{group.shard}"] = {
+                "generation": generation,
+                "raw_frame_age_seconds": age(raw),
+                "routed_frame_age_seconds": age(self._last_successful_route_at.get(group)),
+                "callback_delivery_age_seconds": age(self._last_successful_delivery_at.get(group)),
+            }
+        return progress
+
     def health_snapshot(self) -> dict[str, Any]:
         """Return bounded feed health without building per-instrument diagnostic rosters.
 
@@ -3759,6 +3798,7 @@ class CommonWebSocketManager:
                 },
                 "consumers": sorted(set(self._callbacks) | set(self._record_callbacks) | set(self._record_observers)),
                 "socket_health_by_group": socket_health,
+                "socket_delivery_progress_by_group": self._delivery_progress_locked(sockets, now_mono),
                 "async_callback_dispatch": self._async_callback_dispatch,
                 "callback_dispatch_by_group": {
                     f"{group.mode}:{group.shard}": adapter.snapshot()
@@ -3779,6 +3819,8 @@ class CommonWebSocketManager:
                 "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
                 "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
                 "normalized_admission_rejections": self._normalized_admission_rejections,
+                "normalized_owner_inactive_rejections": self._normalized_owner_inactive_rejections,
+                "wrong_group_token_frames": self._wrong_group_token_frames,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
@@ -4016,6 +4058,7 @@ class CommonWebSocketManager:
                     "parity_generation_activation_allowed": False,
                 },
                 "socket_health_by_group": socket_health_by_group,
+                "socket_delivery_progress_by_group": self._delivery_progress_locked(sockets, time.monotonic()),
                 "async_callback_dispatch": self._async_callback_dispatch,
                 "callback_dispatch_by_group": {
                     f"{group.mode}:{group.shard}": adapter.snapshot()
@@ -4044,6 +4087,8 @@ class CommonWebSocketManager:
                 "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
                 "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
                 "normalized_admission_rejections": self._normalized_admission_rejections,
+                "normalized_owner_inactive_rejections": self._normalized_owner_inactive_rejections,
+                "wrong_group_token_frames": self._wrong_group_token_frames,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,

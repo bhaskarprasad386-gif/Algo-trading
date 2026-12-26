@@ -3783,3 +3783,91 @@ def test_futures_shard_3_2_silent_recovery_isolates_spot_shards_and_recovers_fut
             assert manager._sockets[g2] is not s2 and manager._socket_generation[g2] > gen2
     finally:
         manager.close()
+
+
+def test_token_only_frame_cannot_cross_socket_shard_or_refresh_exchange_liveness():
+    registry = InstrumentRegistry()
+    first, second = descriptor("1001"), descriptor("1002")
+    registry.register_many([first, second])
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._max_tokens_per_socket = 1
+    seen = []
+    manager.register_callback("first", lambda message: seen.append("first"))
+    manager.register_callback("second", lambda message: seen.append("second"))
+    try:
+        manager.subscribe("first", [first.key])
+        manager.subscribe("second", [second.key])
+        group = next(g for g, routes in manager._route_index.items() if (1, first.key.token) in routes)
+        sibling = next(g for g, routes in manager._route_index.items() if (1, second.key.token) in routes)
+        assert group != sibling
+        before = manager._last_raw_frame_at_by_exchange_type.get((group, 1))
+        before_delivery = manager._last_successful_delivery_at.get(group)
+        manager._on_data(group, {"token": second.key.token, "ltp": 100})
+        assert manager._last_raw_frame_at_by_exchange_type.get((group, 1)) == before
+        manager._on_data(group, {"token": second.key.token, "exchange_type": 1, "ltp": 100})
+        assert not seen
+        # Explicit exchange identity proves raw transport only, not routing.
+        assert manager._last_raw_frame_at_by_exchange_type.get((group, 1)) is not None
+        assert manager._last_successful_delivery_at.get(group) == before_delivery
+        snapshot = manager.snapshot()
+        assert snapshot["wrong_group_token_frames"] == 1
+        assert snapshot["unmatched_frames"] == 2
+        manager._on_data(sibling, {"token": second.key.token, "ltp": 100})
+        assert seen == ["second"]
+    finally:
+        manager.close()
+
+
+def test_inactive_owner_rejection_does_not_report_success_or_notify_observers():
+    registry = InstrumentRegistry()
+    item = descriptor("inactive-owner-993")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    observed = []
+    try:
+        manager.register_normalized_callback(
+            "consumer", lambda record: NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED
+        )
+        manager.register_normalized_observer("consumer", lambda *args: observed.append(args))
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        before = manager._last_successful_delivery_at.get(group)
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        snapshot = manager.snapshot()
+        assert snapshot["normalized_records_emitted"] == 1
+        assert snapshot["normalized_records_delivered"] == 0
+        assert snapshot["normalized_owner_inactive_rejections"] == 1
+        assert snapshot["delivery_errors"] == 0
+        assert manager._last_successful_delivery_at.get(group) == before
+        assert not observed
+        metrics = snapshot["consumer_callback_metrics"]["consumer"]["normalized"]
+        assert metrics["owner_inactive_rejections"] == 1
+        assert metrics["successes"] == metrics["errors"] == 0
+    finally:
+        manager.close()
+
+
+def test_delivery_progress_does_not_treat_socket_creation_as_a_frame():
+    registry = InstrumentRegistry()
+    item = descriptor("progress-1")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    try:
+        manager.register_normalized_callback("consumer", lambda record: NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED)
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        first = manager.health_snapshot()["socket_delivery_progress_by_group"]["1:0"]
+        assert first["raw_frame_age_seconds"] is None
+        assert first["callback_delivery_age_seconds"] is None
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        for snapshot in (manager.health_snapshot(), manager.snapshot()):
+            rejected = snapshot["socket_delivery_progress_by_group"]["1:0"]
+            assert rejected["generation"] == first["generation"]
+            assert rejected["raw_frame_age_seconds"] is not None
+            assert rejected["routed_frame_age_seconds"] is not None
+            assert rejected["callback_delivery_age_seconds"] is None
+        manager.register_normalized_callback("consumer", lambda record: None)
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        assert manager.health_snapshot()["socket_delivery_progress_by_group"]["1:0"]["callback_delivery_age_seconds"] is not None
+    finally:
+        manager.close()

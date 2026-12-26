@@ -605,10 +605,12 @@ class IVSharedRunnerOptionFeedAdapter:
             return None
         return pending
 
-    def acknowledge_projection(self, identity: Event) -> None:
+    def acknowledge_projection(self, identity: Event) -> bool:
         with self._lock:
-            if self._projection_pending is not None and self._projection_pending[0] is identity:
-                identity.set()
+            if self._projection_pending is None or self._projection_pending[0] is not identity:
+                return False
+            identity.set()
+            return True
 
     def resolved_universe(self):
         with self._lock:

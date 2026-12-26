@@ -22,12 +22,11 @@ def qualify_native_capture(
     policy = session_policy or NSEFnoSessionPolicy()
     flags: list[str] = []
 
-    captured_at_ns = capture.get("captured_at_ns")
-    expected_contracts = capture.get("expected_contracts")
-    values = capture.get("values")
+    captured_at_ns = capture.get("captured_at_ns") if isinstance(capture, dict) else None
+    expected_contracts = capture.get("expected_contracts") if isinstance(capture, dict) else None
+    values = capture.get("values") if isinstance(capture, dict) else None
 
-    if (not isinstance(capture, dict)
-            or type(captured_at_ns) is not int or captured_at_ns <= 0
+    if (type(captured_at_ns) is not int or not 0 < captured_at_ns < 2**63
             or not isinstance(values, list)):
         return {
             "raw_evidence_valid": False,
@@ -45,11 +44,13 @@ def qualify_native_capture(
     else:
         flags.append("OUTSIDE_MARKET_SESSION")
 
-    if isinstance(expected_contracts, int) and len(values) < expected_contracts:
+    if type(expected_contracts) is not int or expected_contracts <= 0 or len(values) != expected_contracts:
         flags.append("PARTIAL_CHAIN")
 
     valid_rows = 0
-    strikes: dict[float, set[str]] = {}
+    strikes: dict[tuple[str, str, float], set[str]] = {}
+    seen_tokens: set[str] = set()
+    invalid_identity = False
     for row in values:
         if not isinstance(row, dict):
             continue
@@ -61,19 +62,34 @@ def qualify_native_capture(
             valid_rows += 1
             strike = row.get("strike")
             opt_type = str(row.get("option_type") or "").upper()
-            if isinstance(strike, (int, float)) and opt_type in {"CE", "PE"}:
-                strikes.setdefault(float(strike), set()).add(opt_type)
+            underlying = row.get("underlying")
+            expiry = row.get("expiry")
+            token = row.get("token")
+            if (type(strike) not in (int, float) or not 0 < strike < float("inf")
+                    or opt_type not in {"CE", "PE"}
+                    or not isinstance(underlying, str) or not underlying
+                    or not isinstance(expiry, str) or not expiry
+                    or not isinstance(token, str) or not token or token in seen_tokens):
+                invalid_identity = True
+                continue
+            seen_tokens.add(token)
+            sides = strikes.setdefault((underlying, expiry, float(strike)), set())
+            if opt_type in sides:
+                invalid_identity = True
+            sides.add(opt_type)
 
     if valid_rows == 0 or valid_rows < len(values):
         flags.append("INVALID_OR_MISSING_IV")
 
-    if any(sides != {"CE", "PE"} for sides in strikes.values()):
+    if invalid_identity or not strikes or any(sides != {"CE", "PE"} for sides in strikes.values()):
         flags.append("CE_PE_PAIR_INCOMPLETE")
 
     if prior_capture is not None:
-        prior_ns = prior_capture.get("captured_at_ns")
-        if type(prior_ns) is int and prior_ns > 0 and captured_at_ns > prior_ns:
-            if not same_ist_session(prior_ns, captured_at_ns):
+        prior_ns = prior_capture.get("captured_at_ns") if isinstance(prior_capture, dict) else None
+        if type(prior_ns) is not int or not 0 < prior_ns < captured_at_ns:
+            flags.append("INVALID_OR_MISSING_IV")
+        else:
+            if not same_ist_session(prior_ns, captured_at_ns) or not policy.evaluate(prior_ns).is_open:
                 flags.append("CROSS_SESSION_GAP")
             interval_s = (captured_at_ns - prior_ns) / 1_000_000_000
             if interval_s > max_interval_seconds:
@@ -116,9 +132,10 @@ def qualify_observation_pair(
     policy = session_policy or NSEFnoSessionPolicy()
     flags: list[str] = ["BROKER_SOURCE_TIME_UNVERIFIED"]
 
-    if (prior_iv is None or current_iv is None
+    if (any(type(iv) not in (int, float) or not 0 < iv <= 500.0
+            for iv in (prior_iv, current_iv))
             or type(prior_ts_ns) is not int or type(current_ts_ns) is not int
-            or prior_ts_ns <= 0 or current_ts_ns <= 0):
+            or not 0 < prior_ts_ns < 2**63 or not 0 < current_ts_ns < 2**63):
         flags.append("INVALID_OR_MISSING_IV")
         return {
             "raw_diff": None,
@@ -141,9 +158,9 @@ def qualify_observation_pair(
 
     cur_session = policy.evaluate(current_ts_ns)
     flags.append("IN_SESSION" if cur_session.is_open else "OUTSIDE_MARKET_SESSION")
-    if not same_ist_session(prior_ts_ns, current_ts_ns):
+    if not same_ist_session(prior_ts_ns, current_ts_ns) or not policy.evaluate(prior_ts_ns).is_open:
         flags.append("CROSS_SESSION_GAP")
-    if interval_seconds > max_interval_seconds:
+    if (current_ts_ns - prior_ts_ns) / 1_000_000_000 > max_interval_seconds:
         flags.append("LONG_IV_INTERVAL")
 
     momentum_qualified = (

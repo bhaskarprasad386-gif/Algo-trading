@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 import heapq
 import re
 import sqlite3
+import stat
 from threading import RLock
 from pathlib import Path
 from typing import Iterable
@@ -191,43 +192,62 @@ class DailyMarketDataShardCatalog:
     @contextmanager
     def read_only_view(self):
         """Yield a transient read-only shard reader that never blocks journal writes."""
-        paths: list[Path] = []
-        if self.base_path.is_file():
-            paths.append(self.base_path)
-        for path in self.shard_paths():
-            if self.base_path.is_file() and path.resolve() == self.base_path.resolve():
-                continue
-            if path.is_file():
-                paths.append(path)
+        # A replay page must not silently omit a shard: advancing a global
+        # consumer cursor past an unreadable older shard loses observations.
+        # Snapshot discovery, including already-owned handles, before opening
+        # transient readers. New shards may appear concurrently; they belong
+        # to subsequent pages. No writer lock is held during SQLite reads.
+        with self._catalog_lock:
+            owned_paths = set(self._catalogs)
+            if self._legacy is not None:
+                owned_paths.add(self.base_path)
+        paths = set(self.shard_paths()) | owned_paths
+        if self.base_path.exists() or self.base_path.is_symlink():
+            paths.add(self.base_path)
         catalogs: list[HistoricalCatalog] = []
-        for path in paths:
-            try:
+        identities: dict[Path, tuple[int, int]] = {}
+
+        def file_identity(path: Path) -> tuple[int, int]:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError(f"REPLAY_SHARD_NOT_REGULAR: {path.name}")
+            return info.st_dev, info.st_ino
+
+        try:
+            for path in sorted(paths):
+                expected = file_identity(path)
                 catalog = HistoricalCatalog(str(path), read_only=True)
-            except sqlite3.OperationalError:
-                continue
-            try:
+                # Register immediately so a schema/identity failure also
+                # closes this connection and all earlier successful opens.
+                catalogs.append(catalog)
                 has_table = catalog._db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_catalog'"
                 ).fetchone()
-            except sqlite3.OperationalError:
-                has_table = None
-            if has_table is None:
-                catalog.close()
-                continue
-            catalogs.append(catalog)
-        reader = DailyMarketDataShardCatalog.__new__(DailyMarketDataShardCatalog)
-        reader._synchronous = self._synchronous
-        reader._shared_replay_receipts = self._shared_replay_receipts
-        reader.base_path = self.base_path
-        reader._catalogs = {Path(c.path): c for c in catalogs}
-        reader._receipt_floors = {}
-        reader._catalog_lock = RLock()
-        reader._instrument_cache = {}
-        reader._instrument_shard_cache = {}
-        reader._legacy = None
-        reader._catalogs_for_read = lambda cats=tuple(catalogs): cats  # type: ignore[method-assign]
-        try:
+                if has_table is None:
+                    raise RuntimeError(f"REPLAY_SHARD_SCHEMA_MISSING: {path.name}")
+                if file_identity(path) != expected:
+                    raise RuntimeError(f"REPLAY_SHARD_REPLACED: {path.name}")
+                identities[path] = expected
+
+            reader = DailyMarketDataShardCatalog.__new__(DailyMarketDataShardCatalog)
+            reader._synchronous = self._synchronous
+            reader._shared_replay_receipts = self._shared_replay_receipts
+            reader.base_path = self.base_path
+            reader._catalogs = {Path(c.path): c for c in catalogs}
+            reader._receipt_floors = {}
+            reader._catalog_lock = RLock()
+            reader._instrument_cache = {}
+            reader._instrument_shard_cache = {}
+            reader._legacy = None
+            reader._catalogs_for_read = lambda cats=tuple(catalogs): cats  # type: ignore[method-assign]
             yield reader
+
+            # The caller materializes a complete page inside this context.
+            # An unlink/replacement during the read invalidates that page
+            # before it can be returned to a durable consumer.
+            for path, expected in identities.items():
+                if file_identity(path) != expected:
+                    raise RuntimeError(f"REPLAY_SHARD_REPLACED: {path.name}")
         finally:
             for catalog in catalogs:
                 try:

@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Run read-only VPS diagnostic
         env:
           VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
@@ -81,3 +84,9 @@ jobs:
           journalctl -u algo-trading.service --since "30 minutes ago" --no-pager 2>/dev/null | grep -Ei "Started|Stopped|Main process|restart|signal" | tail -80 || true
           echo "=== READ_ONLY_DONE ==="
           REMOTE_SCRIPT
+          echo "=== DURABLE_REPLAY_ROSTER_PREFLIGHT_RO ==="
+          # Send the standalone stdlib audit from this workflow checkout;
+          # the VPS need not deploy or restart before it can be inspected.
+          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" \
+            'timeout 20s python3 - --journal-base /opt/Algo-Trading/backend/shared_index_observations.sqlite3' \
+            < backend/scripts/replay_roster_preflight.py || echo "REPLAY_ROSTER_REVIEW_OR_ERROR"

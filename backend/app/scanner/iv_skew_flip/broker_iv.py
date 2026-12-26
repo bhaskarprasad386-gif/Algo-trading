@@ -80,6 +80,7 @@ class AngelOneBrokerIVCache:
         self._last_capture_digest = None
         self._diagnostics_counters: dict[str, int] = {
             "age_rejected": 0,
+            "live_session_rejected": 0,
             "cross_session_comparisons_rejected": 0,
             "excessive_interval_comparisons_rejected": 0,
             "broker_no_data": 0,
@@ -290,7 +291,10 @@ class AngelOneBrokerIVCache:
                     if prior is not None and captured > prior.captured_at_ns:
                         interval_ns = captured - prior.captured_at_ns
                         interval_s = round(interval_ns / 1_000_000_000, 3)
-                        if not same_ist_session(prior.captured_at_ns, captured):
+                        if (not same_ist_session(prior.captured_at_ns, captured)
+                                or (self._session_policy is not None
+                                    and (not self._session_policy.evaluate(prior.captured_at_ns).is_open
+                                         or not self._session_policy.evaluate(captured).is_open))):
                             self._diagnostics_counters["cross_session_comparisons_rejected"] += 1
                             staged[cache_key] = replace(value, change_points=None, interval_seconds=interval_s)
                         elif interval_ns > self.max_momentum_interval_ns:
@@ -328,6 +332,9 @@ class AngelOneBrokerIVCache:
                     "request_in_flight": False,
                     "consecutive_failures": 0 if staged else int(previous_status.get("consecutive_failures", 0)) + 1,
                     "response_rows": len(rows),
+                    "capture_persistence_status": "PENDING" if self._capture_sink is not None else "NOT_CONFIGURED",
+                    "last_durable_capture_at_ns": previous_status.get("last_durable_capture_at_ns"),
+                    "last_durable_capture_digest": previous_status.get("last_durable_capture_digest"),
                     "expected_contracts": len(expected),
                     "fresh_contracts": len(staged),
                     "missing_contracts": len(expected) - len(staged),
@@ -339,6 +346,7 @@ class AngelOneBrokerIVCache:
                 }
                 if self._capture_sink is not None:
                     self._capture_sequence += 1
+                    self._status[stream_id]["capture_attempt_sequence"] = self._capture_sequence
                     # Immutable values from this exact accepted response, not
                     # a later cache snapshot that could mix roster generations.
                     capture = (self._capture_session, self._capture_sequence,
@@ -387,10 +395,12 @@ class AngelOneBrokerIVCache:
             with self._lock:
                 self._capture_failed += 1
                 self._diagnostics_counters["capture_persistence_failures"] += 1
+                self._mark_capture_outcome_locked(capture, None)
             return
         with self._lock:
             self._capture_saved += 1
             self._last_capture_digest = digest
+            self._mark_capture_outcome_locked(capture, digest)
             # Attach only to the exact still-current immutable value, not a
             # newer capture with equal timestamps/prices or a retired token.
             # A sampler reading before durable publication sees no receipt.
@@ -398,6 +408,21 @@ class AngelOneBrokerIVCache:
                 key = (value.underlying, value.expiry, value.strike, value.option_type, value.token)
                 if self._cache.get(key) is value:
                     self._cache[key] = replace(value, capture_digest=digest)
+
+    def _mark_capture_outcome_locked(self, capture, digest: str | None) -> None:
+        # Report receipt health per active chain. A late disk completion
+        # must not change a rotated roster or unrelated response's status.
+        _, sequence, stream_id, generation, universe, _, captured_at_ns, _ = capture
+        status = self._status.get(stream_id)
+        if (self._stop.is_set() or self._roster_generation.get(stream_id) != generation
+                or self._universes.get(stream_id) != universe or status is None
+                or status.get("response_received_ns") != captured_at_ns
+                or status.get("capture_attempt_sequence") != sequence):
+            return
+        status["capture_persistence_status"] = "SAVED" if digest is not None else "FAILED"
+        if digest is not None:
+            status["last_durable_capture_at_ns"] = captured_at_ns
+            status["last_durable_capture_digest"] = digest
 
     def _reserve_next_request(self):
         """Select one due request using its actual monotonic start reservation.
@@ -468,6 +493,28 @@ class AngelOneBrokerIVCache:
                 # A changed roster or stop therefore cannot lose a wakeup.
                 self._scheduler_wakeup.wait(delay)
 
+    @staticmethod
+    def _without_broker_iv(quote: Any) -> Any:
+        """Preserve the WS quote but clear all unverified incoming IV metadata."""
+        fields = {
+            "broker_iv": None,
+            "iv_source": None,
+            "iv_timestamp_ns": None,
+            "broker_iv_change_points": None,
+            "broker_iv_interval_seconds": None,
+            "native_iv_capture_digest": None,
+        }
+        if not any(getattr(quote, field, None) is not None for field in fields):
+            return quote
+        return replace(quote, **fields)
+
+    def _live_session_eligible(self, captured_at_ns: int, now_ns: int, current_session) -> bool:
+        if self._session_policy is None:
+            return True
+        if not current_session.is_open or not same_ist_session(captured_at_ns, now_ns):
+            return False
+        return self._session_policy.evaluate(captured_at_ns).is_open
+
     def enrich(
         self,
         stream_id: str,
@@ -479,6 +526,7 @@ class AngelOneBrokerIVCache:
         from dataclasses import replace
         gate_age = self.enforce_live_max_age if enforce_max_age is None else bool(enforce_max_age)
         now = self.clock_ns() if now_ns is None else now_ns
+        current_session = self._session_policy.evaluate(now) if gate_age and self._session_policy is not None else None
         with self._lock:
             universe = self._universes.get(str(stream_id).upper())
             cache = dict(self._cache)
@@ -499,6 +547,10 @@ class AngelOneBrokerIVCache:
             if gate_age and now - item.captured_at_ns > self.max_age_ns:
                 with self._lock:
                     self._diagnostics_counters["age_rejected"] += 1
+                return None
+            if gate_age and not self._live_session_eligible(item.captured_at_ns, now, current_session):
+                with self._lock:
+                    self._diagnostics_counters["live_session_rejected"] += 1
                 return None
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
@@ -536,12 +588,17 @@ class AngelOneBrokerIVCache:
         if effective_policy not in {LIVE_SIGNAL_POLICY, RESEARCH_POLICY}:
             raise ValueError(f"unsupported IV enrichment policy: {effective_policy}")
         now = self.clock_ns() if now_ns is None else now_ns
+        live = effective_policy == LIVE_SIGNAL_POLICY
+        current_session = self._session_policy.evaluate(now) if live and self._session_policy is not None else None
+        # A caller may pass an already enriched quote. If its cache lookup
+        # fails, the old IV must not bypass live age/session/roster gates.
+        fallback = self._without_broker_iv if live else lambda quote: quote
         key = str(stream_id).strip().upper()
         with self._lock:
             universe = self._universes.get(key)
             cache = dict(self._cache)
         if universe is None:
-            return tuple(quotes)
+            return tuple(fallback(quote) for quote in quotes)
         expected = {
             (str(universe.underlying).upper(), str(universe.expiry), float(contract.strike),
              str(contract.option_type).upper(), str(contract.token))
@@ -549,20 +606,25 @@ class AngelOneBrokerIVCache:
         }
         enriched = []
         stale_rejected = 0
+        session_rejected = 0
         for quote in quotes:
             identity = (quote.underlying.upper(), quote.expiry, float(quote.strike),
                         quote.option_type.upper(), str(quote.token or ""))
             item = cache.get(identity)
             if identity not in expected or item is None:
-                enriched.append(quote)
+                enriched.append(fallback(quote))
                 continue
             age_ns = now - item.captured_at_ns
             if age_ns < 0:
-                enriched.append(quote)
+                enriched.append(fallback(quote))
                 continue
-            if effective_policy == LIVE_SIGNAL_POLICY and age_ns > self.max_age_ns:
+            if live and age_ns > self.max_age_ns:
                 stale_rejected += 1
-                enriched.append(quote)
+                enriched.append(fallback(quote))
+                continue
+            if live and not self._live_session_eligible(item.captured_at_ns, now, current_session):
+                session_rejected += 1
+                enriched.append(fallback(quote))
                 continue
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
@@ -571,9 +633,10 @@ class AngelOneBrokerIVCache:
                 broker_iv_interval_seconds=item.interval_seconds,
                 native_iv_capture_digest=item.capture_digest,
             ))
-        if stale_rejected:
+        if stale_rejected or session_rejected:
             with self._lock:
                 self._diagnostics_counters["age_rejected"] += stale_rejected
+                self._diagnostics_counters["live_session_rejected"] += session_rejected
         return tuple(enriched)
 
     def enrich_research(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...]:
@@ -633,6 +696,16 @@ class AngelOneBrokerIVCache:
             captured_at = status.get("captured_at_ns")
             age_ms = round((now - int(captured_at)) / 1_000_000, 2) if isinstance(captured_at, int) and now >= captured_at else None
             status["fresh_contracts"] = len(fresh_items)
+            # Keep quote-age coverage distinct from actionable live IV and
+            # durable receipt coverage. Closed-market cached values are still
+            # useful for display, but must not imply a live-ready chain.
+            status["live_eligible_contracts"] = sum(
+                self._live_session_eligible(item.captured_at_ns, now, session_decision)
+                for item in fresh_items
+            )
+            status["capture_receipt_contracts"] = sum(
+                item.capture_digest is not None for item in available_items
+            )
             status["available_contracts"] = len(available_items)
             status["missing_contracts"] = max(0, expected - len(available_items))
             status["age_ms"] = age_ms
