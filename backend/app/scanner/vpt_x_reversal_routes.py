@@ -186,7 +186,7 @@ def live():
     # Internal notification transport is not a browser payload. Expose only
     # allowlisted delivery counters; never credentials, recipients or messages.
     result.pop("notification_stream", None)
-    from app.scanner.vptx_telegram import STATUS_PATH
+    from app.scanner.vptx_telegram import STATUS_PATH, ACTIONABLE_QUOTE_MAX_AGE_MS
     try:
         delivery = read_snapshot(STATUS_PATH, max_bytes=4096)
         status = delivery.get("status")
@@ -194,8 +194,15 @@ def live():
             raise ValueError("notification worker unavailable")
         result["telegram"] = {"status": status, "configured": delivery.get("configured") is True,
                               "stream_attached": delivery.get("stream_attached") is True,
-                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts","suppressed_prearm","cancelled_prearm")
+                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts","suppressed_prearm","cancelled_prearm","retired_entries","retired_stale_entries",
+                                       "entry_delivery_max_age_ms","actionable_quote_max_age_ms")
                                  if type(delivery.get(k)) is int and delivery[k] >= 0}}
+        timing = delivery.get("delivery_latency_ms")
+        if isinstance(timing, dict):
+            result["telegram"]["delivery_latency_ms"] = {
+                k: timing[k] for field in ("source_to_ack_ms", "outbox_wait_ms", "attempt_to_ack_ms")
+                for k in ("last_" + field, "max_" + field)
+                if type(timing.get(k)) is int and timing[k] >= 0}
         if delivery.get("alert_policy") == "EARLY_ENTRY_ONLY":
             result["telegram"]["alert_policy"] = "EARLY_ENTRY_ONLY"
     except (OSError, ValueError, TypeError):
@@ -204,6 +211,12 @@ def live():
     result.update(optional_status_context(now))
     worker_ok = fresh(result, now)
     source_ok = fresh({"published_at_ms": result.get("source_published_at_ms")}, now)
+    for item in result["symbols"]:
+        age = item.get("quote_age_ms")
+        item["entry_delivery_ready"] = bool(
+            worker_ok and source_ok and result.get("market_open") is True
+            and item.get("status") == "LIVE" and type(age) in (int,float)
+            and isfinite(age) and 0 <= age <= ACTIONABLE_QUOTE_MAX_AGE_MS)
     return {**result, "served_at_ms": now, "runner_status": "AUTO ON" if worker_ok and source_ok else "CHECK HEARTBEAT",
             "scanner_active": True, "worker_heartbeat_ok": worker_ok, "source_heartbeat_ok": source_ok,
             "order_routing_enabled": False, "owns_broker_websocket": False}

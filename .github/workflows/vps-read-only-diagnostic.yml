@@ -98,7 +98,7 @@ jobs:
             echo "MAIN_PROCESS_NOT_VERIFIABLE"
           fi
           echo "=== SERVICE_WORKING_DIRECTORIES_RO ==="
-          systemctl show algo-trading.service algo-frontend.service -p WorkingDirectory -p MainPID -p ActiveState -p ExecMainStartTimestamp --no-pager 2>/dev/null || true
+          systemctl show algo-trading.service algo-frontend.service algo-vptx.service algo-vptx-telegram.service -p WorkingDirectory -p MainPID -p ActiveState -p ExecMainStartTimestamp --no-pager 2>/dev/null || true
           echo "=== GIT_AND_DISK ==="
           APP_DIR=/opt/Algo-Trading
           if [ -d "$APP_DIR/.git" ]; then
@@ -124,13 +124,15 @@ jobs:
             echo "IV_NATIVE_HISTORY_DIR_CONFIGURED=false"
           fi
           echo "=== DRIVE_BACKUP_STATUS_RO ==="
-          systemctl show algo-drive-snapshot.timer algo-drive-snapshot.service algo-native-iv-history.timer -p LoadState -p ActiveState -p SubState -p Result -p LastTriggerUSec -p NextElapseUSecRealtime --no-pager 2>/dev/null || true
+          systemctl show algo-drive-snapshot.timer algo-drive-snapshot.service algo-drive-retry.timer algo-native-iv-history.timer -p LoadState -p ActiveState -p SubState -p Result -p LastTriggerUSec -p NextElapseUSecRealtime --no-pager 2>/dev/null || true
           ls -lh /var/lib/algo-drive-snapshot/ 2>/dev/null || true
           ls -lh /opt/Algo-Trading/backend/app/market_data/provider_sequence_tracker.py.bak* 2>/dev/null || true
-          echo "=== RECENT_ANGEL_WS_LOGS ==="
-          journalctl -u algo-trading.service --since "30 minutes ago" --no-pager 2>/dev/null | grep -Ei "angel|websocket|dns|name resolution|login|connect" | tail -120 || true
-          echo "=== RECENT_RESTARTS ==="
-          journalctl -u algo-trading.service --since "30 minutes ago" --no-pager 2>/dev/null | grep -Ei "Started|Stopped|Main process|restart|signal" | tail -80 || true
+          echo "=== RECENT_ANGEL_WS_COUNTS_RO ==="
+          # SDK exception bodies may contain credentials. Never print raw journal lines.
+          for term in ConnectTimeoutError LoginError CIRCUIT_OPEN 'WebSocket connection attempt'; do
+            count=$(journalctl -u algo-trading.service --since "30 minutes ago" --no-pager 2>/dev/null | grep -icF "$term" || true)
+            printf '%s=%s\n' "$term" "$count"
+          done
           echo "=== READ_ONLY_DONE ==="
           REMOTE_SCRIPT
           echo "=== DURABLE_REPLAY_ROSTER_PREFLIGHT_RO ==="
@@ -139,3 +141,9 @@ jobs:
           ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" \
             'timeout 20s python3 - --journal-base /opt/Algo-Trading/backend/shared_index_observations.sqlite3' \
             < backend/scripts/replay_roster_preflight.py || echo "REPLAY_ROSTER_REVIEW_OR_ERROR"
+          echo "=== SCANNER_EVIDENCE_RO ==="
+          # Explicit, manually dispatched workflow only; no historical replay,
+          # archive, repair, restart or modification of VPS source data.
+          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" \
+            'timeout 100s nice -n 15 python3 -I - --app-dir /opt/Algo-Trading --journal-base /opt/Algo-Trading/backend/shared_index_observations.sqlite3' \
+            < backend/scripts/scanner_production_preflight.py || echo "SCANNER_EVIDENCE_UNVERIFIED"

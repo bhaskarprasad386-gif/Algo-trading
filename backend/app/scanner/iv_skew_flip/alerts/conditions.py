@@ -171,6 +171,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                          current_spot: float | None = None,
                          current_spot_timestamp_ns: int | None = None,
                          early_futures: dict | None = None,
+                         confirmed_futures: dict | None = None,
+                         require_joint_futures: bool = False,
                          max_iv_age_ns: int | None = None,
                          max_iv_comparison_interval_ns: int | None = None,
                          ce_iv_previous: OptionObservation | None = None,
@@ -200,6 +202,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
             live_ce=live_ce, live_pe=live_pe, live_target=live_target,
             current_spot=current_spot, current_spot_timestamp_ns=current_spot_timestamp_ns,
             early_futures=early_futures,
+            confirmed_futures=confirmed_futures, require_joint_futures=require_joint_futures,
             max_iv_age_ns=max_iv_age_ns,
             max_iv_comparison_interval_ns=max_iv_comparison_interval_ns,
             ce_iv_previous=ce_iv_previous, pe_iv_previous=pe_iv_previous,
@@ -250,6 +253,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     # Each feed is asynchronous. Compare ordered changes from each source;
     # observation age and inter-arrival spacing are diagnostic, not eligibility gates.
     for series in (ce3, pe3, tgt):
+        if len({row.source_timestamp_ns for row in series}) != len(series):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("INSUFFICIENT_DISTINCT_QUOTE_HISTORY",))
         event_keys = [(row.source_timestamp_ns, int(row.oi_timestamp_ns or 0)) for row in series]
         if any(b <= a for a, b in zip(event_keys, event_keys[1:])):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_OBSERVATION_ORDER",))
@@ -268,7 +273,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
             return StrategyEvaluation(AlertState.WATCH, reasons=("STALE_LIVE_IV",))
         live_event = (row.source_timestamp_ns, int(row.oi_timestamp_ns or 0))
         prior_event = (history[-1].source_timestamp_ns, int(history[-1].oi_timestamp_ns or 0))
-        if live_event <= prior_event:
+        if live_event <= prior_event or row.source_timestamp_ns <= history[-1].source_timestamp_ns:
             return StrategyEvaluation(AlertState.WATCH, reasons=("LIVE_OBSERVATION_NOT_ADVANCED",))
     # A quote refresh does not prove that OI itself was refreshed. The target
     # leg must carry a strictly newer broker OI observation than its prior
@@ -362,10 +367,14 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                     "signals_allowed": False, "structure": breakout,
                 })
     # All native IV/volume/structure checks above remain mandatory.
-    # Joint early pressure does not need a refreshed or falling OI reading.
+    # Aligned early pressure OR independently strong combined futures evidence
+    # can authorize the OI-independent lane, but only with actual option trade
+    # progression and spread/counterflow checks. OI-wall logic is separate.
+    joint_futures = next((e for e, label in ((early_futures, "EARLY_PRESSURE"),
+                         (confirmed_futures, "STRONG"))
+                         if e and e.get("label") == label and e.get("direction") == direction), None)
     joint_early = bool(
-        early_futures and early_futures.get("label") == "EARLY_PRESSURE"
-        and early_futures.get("direction") == direction
+        joint_futures
         and all(live.source_timestamp_ns > prior[-1].source_timestamp_ns
                 for live, prior in ((live_ce, ce3), (live_pe, pe3), (live_target, tgt)))
         and _positive(live_target.ltp) and _positive(tgt[-1].ltp)
@@ -387,6 +396,10 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
             return StrategyEvaluation(AlertState.WATCH, reasons=("JOINT_OPPOSITE_OPTION_PARTICIPATION",))
     if _short_joint and not joint_early:
         return StrategyEvaluation(AlertState.WATCH, reasons=("SHORT_JOINT_TRADE_EVIDENCE_MISSING",))
+    if require_joint_futures and not joint_early:
+        return StrategyEvaluation(AlertState.WATCH, reasons=(
+            "FUTURES_CONFIRMATION_REQUIRED" if joint_futures is None
+            else "JOINT_OPTION_TRADE_EVIDENCE_MISSING",))
     if oi_pending and not joint_early:
         # Warning only: require real quote progression, not an OI-only change.
         # No new trade candidate, persistence claim or Telegram outbox row.
@@ -416,7 +429,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         "CE" if direction == "BULLISH" else "PE", AlertState.EARLY_ENTRY, now_ns,
         live_target.spot_price, float(premium_now), iv_jump,
         current_increment/baseline,
-        ("Joint IV/option traded participation and futures early liquidity pressure before confirmed breakout"
+        ("Joint IV/option traded participation and aligned futures evidence before confirmed breakout"
          if joint_early else
          "IV expansion, source-interval normalized volume surge, rising premium and falling OI before confirmed breakout"),
         {
@@ -438,7 +451,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                 "premium_rising": {"previous_ask": premium_prev, "live_ask": premium_now, "passed": premium_now > premium_prev},
                 "oi_falling": {"previous": tgt[-1].oi, "live": live_target.oi,
                     "required": not joint_early,
-                    "passed": (live_target.oi < tgt[-1].oi
+                    "fresh": not oi_pending,
+                    "passed": (not oi_pending and live_target.oi < tgt[-1].oi
                                if live_target.oi is not None and tgt[-1].oi is not None else False)},
                 "iv_provenance": {"actual": [row.iv_input for row in live_rows], "sources": [row.iv_source for row in live_rows], "capture_timestamps_ns": [row.iv_timestamp_ns for row in live_rows], "baseline_capture_timestamps_ns": [ce_previous.iv_timestamp_ns, pe_previous.iv_timestamp_ns], "passed": True},
                 "market_depth": {"required": "positive bid/ask; ask >= bid", "passed": True},
@@ -446,7 +460,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                 "spot_sync": {"threshold_max_points": spot_sync_tolerance_points, "actual_max_points": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)), "passed": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)) <= spot_sync_tolerance_points},
             },
             **({"short_joint_geometry": "OBSERVED_SPOT_BARS_V1"} if _short_joint else {}),
-            **({"joint_early_pressure": early_futures,
+            **({"joint_early_pressure": joint_futures,
+                "joint_futures_confirmation": joint_futures.get("label"),
                 "opposite_option_participation": counterflow,
                 "option_trade_evidence": {"previous_ltp": tgt[-1].ltp,
                     "live_ltp": live_target.ltp, "previous_ask": tgt[-1].ask,

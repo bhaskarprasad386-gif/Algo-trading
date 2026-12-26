@@ -398,10 +398,10 @@ class SharedIndexObservationJournal:
             self._spool_recorder = None
 
         self._retention_stop = Event()
-        mode = os.environ.get("ALGO_JOURNAL_RETENTION", "off")
-        if mode in ("audit", "retire") and not external_replay_enabled:
-            from .journal_retention import start
-            start(self, mode)
+        # Historical archive/retention is manual-only. A stale service
+        # environment must not restart scheduled cloud copy or shard deletion.
+        # Live admission, durable consumer cursors and spool remain unchanged.
+        self._legacy_retention_requested = os.environ.get("ALGO_JOURNAL_RETENTION", "off") in ("audit", "retire")
 
     def _claim_write_mode(self, mode: str) -> None:
         # The asynchronous legacy queue and synchronous callback admission
@@ -1304,6 +1304,8 @@ class SharedIndexObservationJournal:
             "timeframe": self.TIMEFRAME,
             "commit_notifications": commit_notifications,
             "external_replay": external_replay,
+            "retention_policy": {"scheduled": False, "mode": "MANUAL_ONLY",
+                                 "legacy_request_ignored": self._legacy_retention_requested},
             "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
             "repository": self._serialized_repository.stats(),
