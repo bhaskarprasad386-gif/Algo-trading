@@ -1114,6 +1114,9 @@ class IVSkewFlipRuntime:
                 rows = frozenset(
                     (contract_identity(x), x.source_timestamp_ns, x.spot_timestamp_ns,
                      x.spot_price, x.iv_timestamp_ns, x.iv_source, x.iv_input, x.iv,
+                     getattr(x, "native_iv_capture_digest", None),
+                     getattr(x, "iv_change_since_prev", None),
+                     getattr(x, "iv_interval_seconds", None),
                      x.oi_timestamp_ns, x.oi, x.volume, x.ltp, x.bid, x.ask)
                     for x in snapshot.get("live_samples", ())
                 )

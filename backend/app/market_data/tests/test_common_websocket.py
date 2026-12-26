@@ -3801,10 +3801,14 @@ def test_token_only_frame_cannot_cross_socket_shard_or_refresh_exchange_liveness
         sibling = next(g for g, routes in manager._route_index.items() if (1, second.key.token) in routes)
         assert group != sibling
         before = manager._last_raw_frame_at_by_exchange_type.get((group, 1))
+        before_delivery = manager._last_successful_delivery_at.get(group)
         manager._on_data(group, {"token": second.key.token, "ltp": 100})
+        assert manager._last_raw_frame_at_by_exchange_type.get((group, 1)) == before
         manager._on_data(group, {"token": second.key.token, "exchange_type": 1, "ltp": 100})
         assert not seen
-        assert manager._last_raw_frame_at_by_exchange_type.get((group, 1)) == before
+        # Explicit exchange identity proves raw transport only, not routing.
+        assert manager._last_raw_frame_at_by_exchange_type.get((group, 1)) is not None
+        assert manager._last_successful_delivery_at.get(group) == before_delivery
         snapshot = manager.snapshot()
         assert snapshot["wrong_group_token_frames"] == 1
         assert snapshot["unmatched_frames"] == 2

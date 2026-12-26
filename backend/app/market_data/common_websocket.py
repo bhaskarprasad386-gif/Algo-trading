@@ -2902,6 +2902,9 @@ class CommonWebSocketManager:
                     return
 
             if exchange_type is not None:
+                # Explicit broker exchange identity is transport activity,
+                # even when token routing fails. Delivery clocks stay separate.
+                self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = frame_at
                 self._raw_frames_by_instrument[f"{group.mode}:{exchange_type}:{token}"] += 1
             else:
                 self._raw_frames_by_instrument[f"{group.mode}:unknown:{token}"] += 1
@@ -2947,11 +2950,10 @@ class CommonWebSocketManager:
                     matching = tuple(routes.get((exchange_type, token), ()))
                     if not matching:
                         self._wrong_group_token_frames += 1
+                    else:
+                        self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = frame_at
                 else:
                     matching = ()
-            if matching and exchange_type is not None:
-                # Only an owned route proves exchange-subscription activity.
-                self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = frame_at
             if not matching:
                 self._unmatched_frames += 1
             # Registry route membership is set-backed. Normalize callback order

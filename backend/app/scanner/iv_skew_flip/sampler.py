@@ -59,8 +59,8 @@ class OptionMetricSample:
     iv_timestamp_ns: int | None = None
     iv_change_since_prev: float | None = None
     iv_interval_seconds: float | None = None
-    # In-memory exact accepted REST response reference; legacy SQL history
-    # intentionally remains unchanged until a sequence-aware migration.
+    # Exact accepted REST response reference. Store and restore it without
+    # inventing a receipt for older rows or authorizing signals from history.
     native_iv_capture_digest: str | None = None
 
     @property
@@ -314,6 +314,9 @@ class IVOneSecondSampler:
 
             def to_sample(row: IVOptionObservation) -> OptionMetricSample:
                 valid_iv = valid_persisted_native_iv(row, now_ns)
+                digest = getattr(row, "native_iv_capture_digest", None)
+                change = getattr(row, "iv_change_since_prev", None)
+                interval = getattr(row, "iv_interval_seconds", None)
                 return OptionMetricSample(
                     token=row.token, underlying=row.underlying, expiry=row.expiry,
                     strike=row.strike, option_type=row.option_type, sampled_at_ns=row.sampled_at_ns,
@@ -325,6 +328,12 @@ class IVOneSecondSampler:
                     bid=row.bid, ask=row.ask, volume=row.volume,
                     iv_source="ANGEL_ONE" if valid_iv else None,
                     iv_timestamp_ns=row.iv_timestamp_ns if valid_iv else None,
+                    native_iv_capture_digest=(digest if valid_iv and isinstance(digest, str)
+                        and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest) else None),
+                    iv_change_since_prev=(float(change) if valid_iv and type(change) in (int, float)
+                        and isfinite(change) else None),
+                    iv_interval_seconds=(float(interval) if valid_iv and type(interval) in (int, float)
+                        and isfinite(interval) and interval > 0 else None),
                 )
 
             latest_by_token = {row.token: to_sample(row) for row in latest_rows}
@@ -1303,6 +1312,7 @@ class IVOneSecondSampler:
                 (x.token, x.underlying, x.expiry, x.strike, x.option_type,
                  x.source_timestamp_ns, x.spot_timestamp_ns, x.spot_price,
                  x.iv_timestamp_ns, x.iv_source, x.iv_input, x.iv,
+                 x.native_iv_capture_digest, x.iv_change_since_prev, x.iv_interval_seconds,
                  x.oi_timestamp_ns, x.oi, x.volume, x.ltp, x.bid, x.ask)
                 for x in self._latest.values()
             )
@@ -1312,8 +1322,11 @@ class IVOneSecondSampler:
         try:
             callback(self)
         except Exception:
-            # Notification is optional. Sampling and periodic evaluation continue.
-            pass
+            # Sampling and periodic evaluation continue; retry this same
+            # evidence next cycle rather than losing a transient wakeup failure.
+            with self._lock:
+                if self._last_notified_signal == signature:
+                    self._last_notified_signal = None
 
     def start(self) -> None:
         with self._lock:

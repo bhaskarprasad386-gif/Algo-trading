@@ -2320,3 +2320,34 @@ def test_native_iv_sampler_persists_nifty_weekly_and_banknifty_monthly_observati
             for r in rows
         )
     engine.dispose()
+
+
+def test_expedited_native_dedupe_preserves_receipt_and_momentum_changes(monkeypatch):
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.sampler import OptionMetricSample
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed())
+    runtime.shared_runner = object()
+    runtime.research_capture = None
+    calls = []
+    monkeypatch.setattr(runtime._early_entry_alerts, "evaluate",
+                        lambda **kwargs: calls.append(kwargs) or {})
+    now = 1_800_000_000_000_000_000
+    row = OptionMetricSample(token="ce", underlying="NIFTY", expiry="2026-11-12",
+        strike=21950, option_type="CE", sampled_at_ns=now, source_timestamp_ns=now,
+        spot_timestamp_ns=now, spot_price=21950, oi=100, mark=10, ltp=10, iv=12,
+        iv_input="BROKER_NATIVE", iv_source="ANGEL_ONE", iv_timestamp_ns=now)
+    owner = object()
+    def evaluate(value):
+        runtime._evaluate_native_alert(expedited=True, underlying="NIFTY",
+            sampler_snapshot={"status": "LIVE", "live_samples": (value,)},
+            sampler=owner, expiry=row.expiry, now_ns=now, spot=SpotSnapshot(21950, now),
+            futures_context=None)
+    evaluate(row)
+    evaluate(replace(row, sampled_at_ns=now+1))
+    assert len(calls) == 1
+    receipt = replace(row, native_iv_capture_digest="a"*64)
+    evaluate(receipt)
+    evaluate(receipt)
+    evaluate(replace(receipt, iv_change_since_prev=0.1))
+    evaluate(replace(receipt, iv_change_since_prev=0.1, iv_interval_seconds=30.0))
+    assert len(calls) == 4
