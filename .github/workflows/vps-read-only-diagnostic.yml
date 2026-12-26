@@ -76,6 +76,19 @@ jobs:
           echo
           echo "=== RETIRED_SCANNERS ==="
           echo "No retired scanner endpoints are queried."
+          echo "=== RUNTIME_PROCESS_IDENTITY_RO ==="
+          # Process executable, cwd and start-time are observed without restart.
+          pid=$(systemctl show algo-trading.service -p MainPID --value 2>/dev/null || true)
+          if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] && [ -d "/proc/$pid" ]; then
+            printf 'MAIN_PID=%s\n' "$pid"
+            printf 'PROCESS_EXE=%s\n' "$(readlink -f "/proc/$pid/exe" 2>/dev/null || echo UNAVAILABLE)"
+            printf 'PROCESS_CWD=%s\n' "$(readlink -f "/proc/$pid/cwd" 2>/dev/null || echo UNAVAILABLE)"
+            ps -p "$pid" -o lstart=,etime=,stat= 2>/dev/null || true
+          else
+            echo "MAIN_PROCESS_NOT_VERIFIABLE"
+          fi
+          echo "=== SERVICE_WORKING_DIRECTORIES_RO ==="
+          systemctl show algo-trading.service algo-frontend.service -p WorkingDirectory -p MainPID -p ActiveState -p ExecMainStartTimestamp --no-pager 2>/dev/null || true
           echo "=== GIT_AND_DISK ==="
           APP_DIR=/opt/Algo-Trading
           if [ -d "$APP_DIR/.git" ]; then
