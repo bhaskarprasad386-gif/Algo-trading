@@ -124,6 +124,14 @@ def inspect_replay(journal_base: str | Path) -> dict:
     paths = set(base.parent.glob(f"{base.stem}_????_??_??{base.suffix or '.sqlite3'}"))
     if base.exists() or base.is_symlink():
         paths.add(base)
+    if len(paths) > MAX_SHARDS:
+        report["errors"].append("SHARD_INVENTORY_CAPACITY_EXCEEDED")
+    for path in paths:
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                report["errors"].append("NON_REGULAR_SHARD")
+        except OSError:
+            report["errors"].append("UNREADABLE_SHARD")
     report["unregistered_shards"] = sorted(p.name for p in paths if p.name not in known)
 
     try:
