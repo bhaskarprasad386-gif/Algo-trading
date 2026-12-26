@@ -1,4 +1,5 @@
 """Offline tests of the exact workflow shell; no VPS/SSH/broker calls."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -172,6 +173,123 @@ esac
                     self.assertIn("mode=CLOSED_RUNTIME_ABSENT", r.stdout)
         r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(cold), COMMON_JSON="invalid")
         self.assertNotEqual(r.returncode, 0)
+
+    def test_closed_disconnected_runtime_requires_three_consistent_fresh_observations(self):
+        self.fake_command("curl", """
+case "${@: -1}" in
+  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
+  */live-health) printf "%s" "$LIVE_JSON" ;;
+  *) exit 22 ;;
+esac
+""")
+        # Exact lifecycle branch of iv_skew_flip_status when the market is
+        # closed, broker login fails and the IV worker cannot be created.
+        # The three disconnected groups and failed-connect count reproduce
+        # the live-health evidence of failed VPS Deploy run 52019936223.
+        groups = ["3:0", "3:1", "3:2"]
+        ws = {"required_socket_groups": groups, "connected_groups": [],
+              "disconnected_groups": groups, "connect_failures": 3}
+        iv = {"status": "ok", "orders_enabled": False, "runtime": None,
+              "market_open": False, "runner_status": "SHARED_RUNNER_DISCONNECTED",
+              "runner_health": {"status": "SHARED_RUNNER_DISCONNECTED", "worker_alive": False,
+                                "shared_runner_ready": False, "degraded": True},
+              "shared_runner_connected": False, "shared_runner_ready": False,
+              "shared_runner": {"enabled": True, "last_error": None,
+                                "initial_option_bootstrap_done": False,
+                                "lifecycle": {"shared_websocket": ws}}}
+        common = {"status": "success", "owner": "SharedIndexMarketDataRunner",
+                  "live_orders": "OFF", "initialized": True, "feed": deepcopy(ws),
+                  "_snapshot_cache": {"stale": False, "age_seconds": 0.001}}
+        live = {"status": "success", "market_session": "CLOSED", "feed_status": "CLOSED",
+                "live_orders": "OFF", "runtime_feed": {**deepcopy(ws), "initialized": True,
+                                                       "status": "CLOSED"},
+                "_snapshot_cache": {"stale": False, "age_seconds": 0.0}}
+
+        def verify(payloads):
+            return self.shell("verify_orders_off", STATUS_JSON=json.dumps(payloads[0]),
+                              COMMON_JSON=json.dumps(payloads[1]), LIVE_JSON=json.dumps(payloads[2]))
+
+        original = [iv, common, live]
+        r = verify(original)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("mode=CLOSED_RUNTIME_DISCONNECTED", r.stdout)
+        self.assertIn("DEPLOY_FEED_READINESS=DEGRADED_CLOSED_SESSION", r.stdout)
+
+        # Partial outage with matching group evidence also remains distinguishable
+        # from an active, fully connected runner. The IV worker is still absent.
+        partial = deepcopy(original)
+        for feed in (partial[0]["shared_runner"]["lifecycle"]["shared_websocket"],
+                     partial[1]["feed"], partial[2]["runtime_feed"]):
+            feed["connected_groups"] = ["3:0"]
+            feed["disconnected_groups"] = ["3:1", "3:2"]
+        self.assertEqual(verify(partial).returncode, 0)
+
+        # Contradictions, unknown startup errors, stale/malformed evidence and
+        # non-boolean flags are never a reason to weaken the release fence.
+        negative_cases = [
+            (0, ("market_open",), True),
+            (0, ("market_open",), 0),
+            (0, ("orders_enabled",), True),
+            (0, ("orders_enabled",), 0),
+            (0, ("runner_status",), "SHARED_RUNNER_ERROR"),
+            (0, ("runner_health", "status"), "UNKNOWN"),
+            (0, ("runner_health", "worker_alive"), True),
+            (0, ("runner_health", "worker_alive"), 0),
+            (0, ("runner_health", "degraded"), False),
+            (0, ("runner_health", "degraded"), 1),
+            (0, ("runner_health", "shared_runner_ready"), True),
+            (0, ("shared_runner_ready",), True),
+            (0, ("shared_runner_connected",), True),
+            (0, ("runtime",), {"orders_enabled": True}),
+            (0, ("shared_runner", "enabled"), False),
+            (0, ("shared_runner", "last_error"), "unexpected startup error"),
+            (0, ("shared_runner", "initial_option_bootstrap_done"), True),
+            (0, ("shared_runner", "lifecycle", "shared_websocket", "required_socket_groups"), []),
+            (0, ("shared_runner", "lifecycle", "shared_websocket", "connected_groups"), groups),
+            (1, ("owner",), "OTHER"),
+            (1, ("live_orders",), "ON"),
+            (1, ("status",), "error"),
+            (1, ("initialized",), False),
+            (1, ("feed", "required_socket_groups"), ["3:0"]),
+            (1, ("feed", "disconnected_groups"), ["3:0"]),
+            (1, ("feed", "connected_groups"), ["3:0"]),
+            (1, ("feed", "connect_failures"), 0),
+            (1, ("_snapshot_cache", "stale"), True),
+            (1, ("_snapshot_cache", "age_seconds"), 5.01),
+            (1, ("_snapshot_cache", "age_seconds"), True),
+            (2, ("status",), "error"),
+            (2, ("market_session",), "OPEN"),
+            (2, ("feed_status",), "STALE"),
+            (2, ("live_orders",), "ON"),
+            (2, ("runtime_feed", "initialized"), False),
+            (2, ("runtime_feed", "status"), "LIVE"),
+            (2, ("runtime_feed", "connect_failures"), 0),
+            (2, ("runtime_feed", "disconnected_groups"), []),
+            (2, ("_snapshot_cache", "stale"), True),
+            (2, ("_snapshot_cache", "age_seconds"), float("nan")),
+        ]
+        for which, path, value in negative_cases:
+            changed = deepcopy(original)
+            obj = changed[which]
+            for key in path[:-1]:
+                obj = obj[key]
+            obj[path[-1]] = value
+            with self.subTest(which=which, path=path, value=value):
+                r = verify(changed)
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED", r.stderr)
+                self.assertNotIn("ORDERS_OFF_VERIFIED=true", r.stdout)
+                self.assertNotIn("unexpected startup error", r.stderr)
+        for which, key in [(0, "runtime"), (0, "shared_runner"), (1, "feed"),
+                           (1, "_snapshot_cache"), (2, "runtime_feed"), (2, "_snapshot_cache")]:
+            changed = deepcopy(original)
+            del changed[which][key]
+            self.assertNotEqual(verify(changed).returncode, 0)
+        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(iv),
+                       COMMON_JSON=json.dumps(common), LIVE_JSON="not json")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("ORDERS_OFF_VERIFIED=true", r.stdout)
 
     def test_active_runtime_requires_independent_common_feed_off(self):
         self.fake_command("curl", """
