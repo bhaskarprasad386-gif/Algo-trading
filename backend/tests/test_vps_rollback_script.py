@@ -36,7 +36,7 @@ def test_vps_deploy_remote_script_has_valid_shell_syntax():
     )
     assert "rollback_on_failure" in remote
     assert "deploy/rollback-vps.sh" in remote
-    assert remote.count("ROLLBACK_ARMED=true; bash deploy/bootstrap-vps.sh") == 2
+    assert remote.count('ROLLBACK_ARMED=true; bash deploy/bootstrap-vps.sh --expected-sha "$EXPECTED_SHA"') == 2
 
 
 def test_rollback_restores_previous_code_without_deleting_runtime_state(tmp_path):

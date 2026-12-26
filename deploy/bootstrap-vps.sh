@@ -24,6 +24,41 @@ die() { printf '\n[algo-vps] ERROR: %s\n' "$*" >&2; exit 1; }
 
 cd "$APP_DIR"
 
+# BEGIN BOOTSTRAP_RELEASE_GATE
+# The workflow already fetched and approved an exact main commit. In that
+# mode, never contact GitHub again or advance HEAD to a different revision.
+# No-argument standalone bootstrap retains the original fast-forward behavior.
+prepare_checkout() {
+  local expected="" checkout remote dirty
+  if (( $# != 0 )); then
+    if (( $# != 2 )) || [[ "$1" != "--expected-sha" || ! "$2" =~ ^[0-9a-f]{40}$ ]]; then
+      die "BOOTSTRAP_ABORTED_INVALID_APPROVAL: use --expected-sha FULL_SHA"
+    fi
+    expected="$2"
+  fi
+
+  log "Checking repository state"
+  dirty="$(git status --porcelain --untracked-files=no)" || die "Cannot verify tracked repository state."
+  [[ -z "$dirty" ]] || die "Working tree or index has uncommitted changes; refusing to continue."
+
+  if [[ -n "$expected" ]]; then
+    checkout="$(git rev-parse --verify 'HEAD^{commit}')" || die "BOOTSTRAP_ABORTED_CHECKOUT_UNVERIFIED"
+    remote="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')" || die "BOOTSTRAP_ABORTED_FETCHED_REF_UNVERIFIED"
+    if [[ "$checkout" != "$expected" || "$remote" != "$expected" ]]; then
+      die "BOOTSTRAP_ABORTED_SHA_MISMATCH expected=$expected checkout=$checkout fetched_main=$remote"
+    fi
+    log "BOOTSTRAP_VERIFIED_LOCAL_SHA=$expected (no second Git fetch or merge)"
+  else
+    log "Syncing main from GitHub (standalone bootstrap)"
+    git fetch origin main
+    git merge --ff-only origin/main
+  fi
+}
+# END BOOTSTRAP_RELEASE_GATE
+
+# Validate approval and checkout BEFORE any systemd, package or file mutation.
+prepare_checkout "$@"
+
 log "Removing retired independent IV master recovery timer and credential"
 systemctl disable --now algo-trading-master-recovery.timer 2>/dev/null || true
 systemctl stop algo-trading-master-recovery.service 2>/dev/null || true
@@ -33,14 +68,6 @@ rm -f /etc/algo-trading/master-recovery.env
 rmdir /etc/algo-trading 2>/dev/null || true
 systemctl daemon-reload
 systemctl reset-failed algo-trading-master-recovery.service 2>/dev/null || true
-
-log "Checking repository state"
-git diff --quiet || die "Working tree has uncommitted changes; refusing to overwrite them."
-git diff --cached --quiet || die "Index has staged changes; refusing to continue."
-
-log "Syncing main from GitHub"
-git fetch origin main
-git merge --ff-only origin/main
 
 log "Installing OS prerequisites"
 export DEBIAN_FRONTEND=noninteractive
