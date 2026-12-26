@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from app.backtesting.nse_2026_holidays import (
     NSE_EQUITY_TRADING_HOLIDAYS_2026, NSE_FNO_TRADING_HOLIDAYS_2026,
 )
-from app.core.live_exchange_calendar import exchange_is_open
+from app.core.live_exchange_calendar import nfo_scanner_is_open
 from app.models.iv_session_notice import IVSessionNotice
 from ..iv_provenance import valid_native_iv
 from .notifications import delivery_outcome, retry_delay_ns
@@ -33,7 +33,7 @@ TERMINAL = frozenset(("SENT", "FAILED", "UNCERTAIN"))
 
 def session_window(now: datetime) -> tuple[str, int, int] | None:
     """Normal exchange session; holidays/weekends cannot produce a LIVE notice."""
-    if (now.tzinfo is None or not exchange_is_open("NFO", now)
+    if (now.tzinfo is None or not nfo_scanner_is_open(now)
             or now.astimezone(IST).date() in (NSE_EQUITY_TRADING_HOLIDAYS_2026 | NSE_FNO_TRADING_HOLIDAYS_2026)
             or now.astimezone(IST).time() >= time(15, 30)):
         return None

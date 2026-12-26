@@ -63,7 +63,7 @@ def _session_expiry_reason(event, now_ns):
     Runtime opt-in preserves compatibility for explicit offline replay fixtures.
     """
     from .store import AlertCooldownStore
-    from app.core.live_exchange_calendar import exchange_is_open
+    from app.core.live_exchange_calendar import nfo_scanner_is_open
     try:
         ist = ZoneInfo("Asia/Kolkata")
         local = datetime.fromtimestamp(now_ns / 1e9, ist)
@@ -80,7 +80,7 @@ def _session_expiry_reason(event, now_ns):
         return "INVALID_EXPIRY_FORMAT"
     if expiry < today:
         return "OPTION_EXPIRY_PASSED"
-    if not exchange_is_open("NFO", local) or (local.hour, local.minute) >= (15, 30):
+    if not nfo_scanner_is_open(local) or (local.hour, local.minute) >= (15, 30):
         return "MARKET_SESSION_CLOSED"
     # Current option/spot market observations must belong to the alert's
     # session. Historical baselines and delayed OI are intentionally exempt.

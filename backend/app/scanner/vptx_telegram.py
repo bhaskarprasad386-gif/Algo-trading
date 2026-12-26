@@ -20,7 +20,7 @@ from urllib import error, request
 from zoneinfo import ZoneInfo
 
 from app.scanner.vptx_live_mailbox import RESULT_PATH, SOURCE, fresh, read_snapshot, write_snapshot
-from app.core.live_exchange_calendar import exchange_is_open
+from app.core.live_exchange_calendar import nfo_scanner_is_open
 
 STATUS_PATH = Path("/run/algo-vptx-telegram/status.json")
 DB_PATH = Path("/var/lib/algo-vptx-telegram/outbox.sqlite3")
@@ -95,7 +95,7 @@ def premarket_session(now):
         return None
     if not clock_time(9, 0) <= local.time() < clock_time(9, 15):
         return None
-    if not exchange_is_open("NFO", local.replace(hour=9, minute=15, second=0, microsecond=0)):
+    if not nfo_scanner_is_open(local.replace(hour=9, minute=15, second=0, microsecond=0)):
         return None
     return local.date().isoformat()
 
@@ -131,8 +131,9 @@ def health_message(now, *, allow_warnings=False):
 
 
 class Outbox:
-    def __init__(self, path, *, allow_warnings=False, enforce_entry_identity=True):
+    def __init__(self, path, *, allow_warnings=False, enforce_entry_identity=False):
         self.allow_warnings = allow_warnings
+        # Shared transport also serves Positioning; VPT-X production explicitly enables its own identity policy.
         self.enforce_entry_identity = enforce_entry_identity
         self.db = sqlite3.connect(path, timeout=1)
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -323,7 +324,7 @@ class Outbox:
                     and datetime.fromtimestamp(e["observed_at_ms"]/1000, IST).date() == local.date()
                     for e in members):
                 return "RETIRE"
-            if not exchange_is_open("NFO", local) or local.time() >= clock_time(15, 30):
+            if not nfo_scanner_is_open(local) or local.time() >= clock_time(15, 30):
                 return "RETIRE"
         except (TypeError, ValueError, KeyError, AttributeError, OverflowError, OSError):
             return "RETIRE"

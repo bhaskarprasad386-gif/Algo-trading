@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 import unittest
 
-from app.core.live_exchange_calendar import exchange_is_open
+from app.core.live_exchange_calendar import exchange_is_open, nfo_scanner_is_open
 from app.scanner.iv_skew_flip.alerts.aggregation import SourceMinuteAggregator
 from app.scanner.iv_skew_flip.alerts.conditions import evaluate_strategy_a
 from app.scanner.iv_skew_flip.alerts.models import OptionObservation, SpotBar
@@ -56,6 +56,31 @@ class ScannerAuditRegressions(unittest.TestCase):
         bar = a.spot_bars(now_ns=NOW+61*NS)[0]
         self.assertEqual((bar.open, bar.high, bar.low, bar.close), (99,110,99,101))
 
+    def test_corrected_oi_representative_uses_remaining_actual_capture(self):
+        a = SourceMinuteAggregator()
+        stamp = NOW-20*NS
+        first = obs("CE", stamp, 18, 100, oi_stamp=stamp)
+        later = obs("CE", stamp+NS, 18, 120, oi_stamp=stamp)
+        a.ingest_observations([first, later], None, now_ns=NOW)
+        def tail():
+            return a.option_tail("CE", before=(NOW,NOW), now_ns=NOW, limit=3, oi_only=True)
+        self.assertEqual(tail(), (first,))
+        a.ingest_observations([replace(first, oi=None)], None, now_ns=NOW)
+        self.assertEqual(tail(), (later,))
+        a.ingest_observations([replace(later, oi=None)], None, now_ns=NOW)
+        self.assertEqual(tail(), ())
+
+    def test_option_history_does_not_modify_authoritative_spot_journal(self):
+        row = replace(obs("CE", NOW-NS, 18, 100), spot_timestamp_ns=NOW-NS, spot_price=999)
+        a = SourceMinuteAggregator()
+        sampler = SimpleNamespace(history_snapshot=lambda token: [row],
+            spot_history_snapshot=lambda **kwargs: [(NOW-30*NS, 100)])
+        a.restore_sampler_history(sampler,("CE",),now_ns=NOW)
+        self.assertEqual(a.spot_bars(now_ns=NOW)[0].close, 100)
+        row = replace(row, spot_timestamp_ns=NOW+NS, source_timestamp_ns=NOW+NS)
+        a.restore_sampler_history(sampler,("CE",),now_ns=NOW+2*NS,restore_spot=False)
+        self.assertNotIn(NOW+NS, a._spot_events)
+
     def test_restored_spot_context_is_asof_not_sample_time(self):
         delayed = replace(obs("CE",NOW-20*NS,18,100),spot_timestamp_ns=NOW,spot_price=110)
         sampler = SimpleNamespace(history_snapshot=lambda token: [delayed],
@@ -91,9 +116,10 @@ class ScannerAuditRegressions(unittest.TestCase):
     def test_calendar_is_exchange_specific(self):
         normal = datetime(2027,1,4,10,tzinfo=IST)
         holiday = datetime(2027,1,26,10,tzinfo=IST)
-        self.assertTrue(exchange_is_open("NFO",normal))
+        self.assertFalse(exchange_is_open("NFO",normal))
+        self.assertTrue(nfo_scanner_is_open(normal))
         self.assertTrue(market_open(int(normal.timestamp()*1000)))
-        self.assertFalse(exchange_is_open("NFO",holiday))
+        self.assertFalse(nfo_scanner_is_open(holiday))
         self.assertFalse(exchange_is_open("BFO",normal))
         self.assertFalse(exchange_is_open("MCX",normal))
         self.assertFalse(exchange_is_open("NFO",datetime(2028,1,3,10,tzinfo=IST)))

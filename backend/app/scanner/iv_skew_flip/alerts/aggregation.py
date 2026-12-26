@@ -35,7 +35,7 @@ class SourceMinuteAggregator:
         self.retention_ns = retention_minutes * NS_PER_MINUTE
         self._options: dict[str, dict[tuple[int, int], OptionObservation]] = defaultdict(dict)
         self._option_keys: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        self._oi_rows: dict[str, dict[int, OptionObservation]] = defaultdict(dict)
+        self._oi_rows: dict[str, dict[int, list[tuple[int, int]]]] = defaultdict(dict)
         self._oi_keys: dict[str, list[int]] = defaultdict(list)
         # A native capture has an independent clock; quote/OI revisions must
         # never erase its prior distinct measurement.
@@ -75,19 +75,26 @@ class SourceMinuteAggregator:
                     keys.append(event_key)
                 else:
                     insort_right(keys, event_key)
-            # Keep one actual observation per OI source update. The earliest
-            # accepted quote for a capture is its causal representative; do
-            # not overwrite its spot/premium with later quote observations.
+            # Index actual quote keys for each distinct OI capture. A
+            # replacement or expiry removes its former membership, so a
+            # corrected quote cannot leave phantom OI in the sparse tail.
             oi_stamp = row.oi_timestamp_ns
-            if (row.oi is not None and type(oi_stamp) is int
-                    and cutoff <= oi_stamp <= now_ns):
+            previous = rows.get(event_key)
+            old_valid = previous is not None and previous.oi is not None
+            new_valid = (row.oi is not None and type(oi_stamp) is int
+                         and 0 < oi_stamp and cutoff <= oi_stamp <= now_ns)
+            if old_valid and not new_valid:
+                self._remove_oi_key(row.token, event_key)
+            if new_valid:
                 captures = self._oi_rows[row.token]
-                previous = captures.get(oi_stamp)
-                if previous is None:
+                group = captures.get(oi_stamp)
+                if group is None:
                     insort_right(self._oi_keys[row.token], oi_stamp)
-                    captures[oi_stamp] = row
-                elif row.source_timestamp_ns < previous.source_timestamp_ns:
-                    captures[oi_stamp] = row
+                    captures[oi_stamp] = [event_key]
+                else:
+                    idx = bisect_left(group, event_key)
+                    if idx == len(group) or group[idx] != event_key:
+                        group.insert(idx, event_key)
             rows[event_key] = row
             capture = row.iv_timestamp_ns
             if (row.iv_input == "BROKER_NATIVE" and row.iv_source == "ANGEL_ONE"
@@ -137,6 +144,26 @@ class SourceMinuteAggregator:
                 return row
         return None
 
+    def _remove_oi_key(self, token: str, event_key: tuple[int, int]) -> None:
+        captures = self._oi_rows.get(token)
+        if not captures:
+            return
+        stamp = event_key[1]
+        group = captures.get(stamp)
+        if not group:
+            return
+        idx = bisect_left(group, event_key)
+        if idx == len(group) or group[idx] != event_key:
+            return
+        group.pop(idx)
+        if not group:
+            del captures[stamp]
+            keys = self._oi_keys[token]
+            keys.pop(bisect_left(keys, stamp))
+            if not keys:
+                del self._oi_keys[token]
+                del self._oi_rows[token]
+
     def _prune(self, cutoff: int) -> None:
         # Source keys are sorted even for delayed ticks. Remove only the
         # expired prefix instead of rebuilding every contract's history each second.
@@ -145,6 +172,7 @@ class SourceMinuteAggregator:
             if expired:
                 rows = self._options[token]
                 for key in keys[:expired]:
+                    self._remove_oi_key(token, key)
                     del rows[key]
                 del keys[:expired]
             if not keys:
@@ -201,11 +229,12 @@ class SourceMinuteAggregator:
         # Raw samples retain their original independent source clocks; when
         # no dedicated journal exists, their spot fields are spot observations,
         # not proof that the quote occurred at that spot price.
-        for row in rows:
-            stamp = int(getattr(row, "spot_timestamp_ns", 0) or 0)
-            price = float(getattr(row, "spot_price", 0) or 0)
-            if now_ns - self.retention_ns <= stamp <= now_ns and stamp > 0 and price > 0:
-                spot_events.setdefault(stamp, price)
+        if restore_spot and not spot_events:
+            for row in rows:
+                stamp = int(getattr(row, "spot_timestamp_ns", 0) or 0)
+                price = float(getattr(row, "spot_price", 0) or 0)
+                if now_ns - self.retention_ns <= stamp <= now_ns and stamp > 0 and price > 0:
+                    spot_events.setdefault(stamp, price)
         for stamp, price in sorted(spot_events.items()):
             spot = type("SpotEvent", (), {"timestamp_ns": stamp, "price": price})()
             self._ingest_spot(spot, now_ns=now_ns)
@@ -247,15 +276,19 @@ class SourceMinuteAggregator:
             return ()
         if oi_only:
             keys = self._oi_keys.get(str(token), ())
-            rows = self._oi_rows.get(str(token), {})
+            captures = self._oi_rows.get(str(token), {})
+            rows = self._options.get(str(token), {})
             result = []
             for idx in range(bisect_right(keys, now_ns) - 1, -1, -1):
-                row = rows[keys[idx]]
-                key = (row.source_timestamp_ns, int(row.oi_timestamp_ns or 0))
-                if key < before and row.source_timestamp_ns <= now_ns and (predicate is None or predicate(row)):
-                    result.append(row)
-                    if len(result) == limit:
+                for key in captures[keys[idx]]:
+                    if key >= before or key[0] > now_ns:
                         break
+                    row = rows[key]
+                    if predicate is None or predicate(row):
+                        result.append(row)
+                        break
+                if len(result) == limit:
+                    break
             return tuple(reversed(result))
         keys = self._option_keys.get(str(token), ())
         rows = self._options.get(str(token), {})

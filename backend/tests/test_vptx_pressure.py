@@ -84,6 +84,7 @@ def test_old_unclassified_tape_does_not_gate_valid_local_entry(direction, sign):
     assert item["status"] == "ARMED"
     prices += [prices[-1]+sign*i for i in (.4,.8,1.2)]
     f, now = old_bad_frame(prices)
+    f["published_at_ms"] = now+180_000
     entered = scanner.step(f, now+180_000)
     assert state(entered)["layers"]["flow_toxicity"]["classified_volume_ratio"] < .6
     assert v_candidate(entered, direction)["status"] == "TRIGGERED"
@@ -156,6 +157,7 @@ def test_first_qualified_opposing_trade_can_enter_on_first_pivot_break(direction
     f, now = replay_frame(prices+[prices[-1]+sign*.6])
     ticks = f["tapes"]["NIFTY"]["future"]
     ticks[-1]["volume"] = ticks[-2]["volume"] + 200
+    f["published_at_ms"] = now+180_000
     entry = v_candidate(scanner.step(f, now+180_000), direction)
     assert entry["status"] == "TRIGGERED"
     assert entry["entry_price"] == ticks[-1]["price"]

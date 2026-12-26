@@ -49,6 +49,7 @@ def test_corrupt_symbol_does_not_advance_either_cursor_and_recovers_early_entry(
     assert state(out)["arrival_recovery"]["index"]["last_ordinal"] == len(IMPULSE)
     assert state(out, "BANKNIFTY")["futures_price"] == 60100
     assert out["runtime_health"]["symbol_faults"] == {"NIFTY": 1, "BANKNIFTY": 0}
+    final["published_at_ms"] = stamp+180000
     recovered = live.step(final, stamp+180000)
     expected = reference.step(final, stamp+180000)
     assert state(recovered)["candidates"] == state(expected)["candidates"]
@@ -74,6 +75,7 @@ def test_atomic_read_and_write_fault_preserve_causal_state(tmp_path, monkeypatch
     assert state(degraded)["futures_price"] == IMPULSE[-1]
     assert degraded["runtime_health"]["input_faults"] == 1
     f, stamp = ring_frame(IMPULSE+[IMPULSE[-1]+x for x in (.4, .8, 1.2)])
+    f["published_at_ms"] = stamp+180000
     write_snapshot(feed, f)
     def failed(*args, **kwargs):
         raise OSError("simulated temporary disk error")
@@ -126,10 +128,12 @@ def test_worker_process_kill_and_relaunch_uses_new_stream_without_retro_alerts(t
     feed, result = tmp_path/"feed.json", tmp_path/"result.json"
     f, now = ring_frame(IMPULSE)
     write_snapshot(feed, f)
-    code = ("from pathlib import Path; from app.scanner.vptx_live_worker import run; "
-            "import sys; run(Path(sys.argv[1]), Path(sys.argv[2]))")
+    code = ("from pathlib import Path; from app.scanner import vptx_live_worker as worker; "
+            "import sys; from types import SimpleNamespace; "
+            "worker.time = SimpleNamespace(**{**vars(worker.time), 'time_ns': lambda: (int(sys.argv[3])+20000)*1000000}); "
+            "worker.run(Path(sys.argv[1]), Path(sys.argv[2]))")
     def launch():
-        return subprocess.Popen([sys.executable, "-c", code, str(feed), str(result)],
+        return subprocess.Popen([sys.executable, "-c", code, str(feed), str(result), str(NOW)],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     def wait_for(predicate):
         deadline = time.monotonic()+8

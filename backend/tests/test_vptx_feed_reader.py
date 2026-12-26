@@ -98,6 +98,7 @@ def test_idle_alert_parity_delayed_ticks_and_generation_fence(direction):
     compare(first, now+181000)
     assert fast.last_step_idle
     final, now = ring_frame(base + [base[-1]+direction*x for x in (.4,.8,1.2)])
+    final["published_at_ms"] = now+600000
     out = compare(final, now+600000)
     assert not fast.last_step_idle
     assert any(e["status"] == "TRIGGERED" for e in out["notification_stream"]["events"])

@@ -46,6 +46,7 @@ def test_real_mirrored_engine_transitions_and_first_touch(sign, continuation, ou
         # Old source observation is still processed. Research latency reports
         # the delay and doesn't create a time-based acceptance gate.
         now += 180000
+        f["published_at_ms"] = now
         assert semantic_result(shadow.step(f, now)) == semantic_result(live.step(f, now))
     report = shadow.study.report()
     direction = "BUY" if sign == 1 else "SELL"
@@ -70,6 +71,7 @@ def test_single_multi_tick_frame_counts_intermediate_alerts_not_just_final_candi
     first, now = ring_frame(seq[0])
     shadow.step(first, now)
     last, now = ring_frame(seq[-1])
+    last["published_at_ms"] = now+600000
     out = shadow.step(last, now+600000)
     c = cohort(shadow.study.report())
     assert c["alerts"] == {"ARMED":1,"PAIRED_ENTRY":1,"TRIGGERED":1}
