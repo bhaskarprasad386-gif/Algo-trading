@@ -1867,3 +1867,35 @@ def test_signal_wakeup_tracks_receipt_and_momentum_and_retries_transient_callbac
         sampler._notify_signal_change()
         sampler._notify_signal_change()
     assert len(calls) == 5
+
+
+def test_superseded_projection_ack_is_visible_without_losing_committed_rows(monkeypatch):
+    from threading import Event
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    source.quotes = (OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns,
+                                 100.0, 99.5, 100.5, 12000, 100, "ce"),)
+    ack = Event()
+    source.projection_batch = lambda: (ack, source.quotes)
+    source.acknowledge_projection = lambda identity: False
+    sampler = IVOneSecondSampler(
+        quote_source=source, spot_provider=lambda: SpotSnapshot(21950, now_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now,
+        history_session_factory=lambda: None,
+    )
+    sampler._history_loaded = True
+    writes = []
+    monkeypatch.setattr(sampler, "_persist_history", lambda items: writes.extend(items) or len(items))
+    monkeypatch.setattr(sampler, "_prune_durable_history", lambda _now: None)
+    status = sampler.sample_once()
+    assert len(writes) == 1
+    assert not ack.is_set()
+    assert status["history_persistence_pending_count"] == 0
+    assert status["history_persistence_error"] == "IV_PROJECTION_ACK_SUPERSEDED"
+    progress = status["history_persistence_progress"]
+    assert progress["last_nonempty_durable_batch_rows"] == 1
+    assert progress["last_nonempty_durable_batch_at_ns"] == now_ns
+    assert progress["last_nonempty_durable_batch_destination"] == "SQL_COMMITTED"
+    assert progress["projection_ack_rejections"] == 1

@@ -3629,6 +3629,30 @@ class CommonWebSocketManager:
             )
         return worker
 
+    def _delivery_progress_locked(self, sockets, now_mono: float) -> dict[str, dict[str, Any]]:
+        """Current-generation progress only; callback success is not durable ACK."""
+        def age(stamp):
+            return max(0.0, now_mono - stamp) if stamp is not None else None
+
+        progress = {}
+        for group in sockets:
+            generation = self._socket_generation.get(group)
+            created = self._socket_created_at.get(group)
+            processed = self._last_raw_frame_at_by_group.get(group)
+            # The recovery watchdog seeds its raw clock at creation; this
+            # is deliberately not evidence that a broker frame arrived.
+            raw = processed if created is not None and processed is not None and processed > created else None
+            ingress = self._async_ingress_by_group.get(group)
+            if ingress is not None and generation is not None and ingress[0] == generation:
+                raw = ingress[1]
+            progress[f"{group.mode}:{group.shard}"] = {
+                "generation": generation,
+                "raw_frame_age_seconds": age(raw),
+                "routed_frame_age_seconds": age(self._last_successful_route_at.get(group)),
+                "callback_delivery_age_seconds": age(self._last_successful_delivery_at.get(group)),
+            }
+        return progress
+
     def health_snapshot(self) -> dict[str, Any]:
         """Return bounded feed health without building per-instrument diagnostic rosters.
 
@@ -3774,6 +3798,7 @@ class CommonWebSocketManager:
                 },
                 "consumers": sorted(set(self._callbacks) | set(self._record_callbacks) | set(self._record_observers)),
                 "socket_health_by_group": socket_health,
+                "socket_delivery_progress_by_group": self._delivery_progress_locked(sockets, now_mono),
                 "async_callback_dispatch": self._async_callback_dispatch,
                 "callback_dispatch_by_group": {
                     f"{group.mode}:{group.shard}": adapter.snapshot()
@@ -4033,6 +4058,7 @@ class CommonWebSocketManager:
                     "parity_generation_activation_allowed": False,
                 },
                 "socket_health_by_group": socket_health_by_group,
+                "socket_delivery_progress_by_group": self._delivery_progress_locked(sockets, time.monotonic()),
                 "async_callback_dispatch": self._async_callback_dispatch,
                 "callback_dispatch_by_group": {
                     f"{group.mode}:{group.shard}": adapter.snapshot()

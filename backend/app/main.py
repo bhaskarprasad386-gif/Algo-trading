@@ -673,7 +673,8 @@ def dashboard_operations():
         "broker_session_accounting", "subscription_counts_by_group", "subscription_consumers_by_group",
         "last_connect_failure", "last_socket_failure", "retired_transport_count",
         "broker_cooldown_remaining_seconds", "failure_recovery_groups", "transport_close_timed_out_groups",
-        "socket_health_by_group", "max_socket_sessions", "delivery_errors", "normalizer_errors",
+        "socket_health_by_group", "socket_delivery_progress_by_group",
+        "max_socket_sessions", "delivery_errors", "normalizer_errors",
         "runtime_started_at", "ticks_received", "consumers",
     ) if key in common}}
     shared["event_transport"] = {"lanes": {

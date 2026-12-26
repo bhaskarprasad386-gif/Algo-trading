@@ -56,3 +56,17 @@ test("aggregate socket health accounts for assignments, missing groups and sessi
   assert.equal(commonSocketStatus({...healthy,connected_groups:[]}),"DISCONNECTED");
   assert.equal(commonSocketStatus({...healthy,required_socket_group_count:null}),"UNKNOWN");
 });
+
+
+import { socketDeliveryHealth } from "../lib/dashboard-health.ts";
+test("socket connection does not imply current generation callback delivery", () => {
+  const active = {generation:2,raw_frame_age_seconds:1,routed_frame_age_seconds:2,callback_delivery_age_seconds:3};
+  assert.equal(socketDeliveryHealth("OPEN",active,0),"CALLBACK DELIVERY ACTIVE");
+  assert.equal(socketDeliveryHealth("OPEN",{...active,callback_delivery_age_seconds:20000},0),"ROUTED • NO DELIVERY");
+  assert.equal(socketDeliveryHealth("OPEN",{...active,routed_frame_age_seconds:null,callback_delivery_age_seconds:null},0),"RAW ONLY • NO ROUTING");
+  assert.equal(socketDeliveryHealth("OPEN",{generation:3,raw_frame_age_seconds:null},0),"WAITING FOR FIRST FRAME");
+  assert.equal(socketDeliveryHealth("OPEN",active,30),"RAW FRAME SILENCE");
+  assert.equal(socketDeliveryHealth("CLOSED",active,1),"MARKET CLOSED • IDLE");
+  assert.equal(socketDeliveryHealth("UNKNOWN",active,0),"DELIVERY UNKNOWN");
+  assert.equal(socketDeliveryHealth("OPEN",null,0),"DELIVERY UNKNOWN");
+});

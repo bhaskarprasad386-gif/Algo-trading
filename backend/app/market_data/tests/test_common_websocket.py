@@ -3845,3 +3845,29 @@ def test_inactive_owner_rejection_does_not_report_success_or_notify_observers():
         assert metrics["successes"] == metrics["errors"] == 0
     finally:
         manager.close()
+
+
+def test_delivery_progress_does_not_treat_socket_creation_as_a_frame():
+    registry = InstrumentRegistry()
+    item = descriptor("progress-1")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    try:
+        manager.register_normalized_callback("consumer", lambda record: NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED)
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        first = manager.health_snapshot()["socket_delivery_progress_by_group"]["1:0"]
+        assert first["raw_frame_age_seconds"] is None
+        assert first["callback_delivery_age_seconds"] is None
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        for snapshot in (manager.health_snapshot(), manager.snapshot()):
+            rejected = snapshot["socket_delivery_progress_by_group"]["1:0"]
+            assert rejected["generation"] == first["generation"]
+            assert rejected["raw_frame_age_seconds"] is not None
+            assert rejected["routed_frame_age_seconds"] is not None
+            assert rejected["callback_delivery_age_seconds"] is None
+        manager.register_normalized_callback("consumer", lambda record: None)
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        assert manager.health_snapshot()["socket_delivery_progress_by_group"]["1:0"]["callback_delivery_age_seconds"] is not None
+    finally:
+        manager.close()

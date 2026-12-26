@@ -79,3 +79,24 @@ export function commonSocketStatus(feed: any): string {
       ["missing_socket_groups","disconnected_groups","failure_recovery_groups","transport_close_timed_out_groups"].every(k => Array.isArray(feed[k]) && feed[k].length === 0)) return "CONNECTED";
   return connected.size > 0 ? "DEGRADED" : "DISCONNECTED";
 }
+
+
+// Diagnostic only: callback delivery means a consumer accepted the frame,
+// not that SQLite committed it or that the exchange source timestamp is fresh.
+export function socketDeliveryHealth(session: Session, progress: any, sampleAgeSeconds: number | null, threshold = 30): string {
+  if (session === "UNKNOWN" || sampleAgeSeconds == null || validNumber(sampleAgeSeconds) == null) return "DELIVERY UNKNOWN";
+  if (session === "CLOSED") return "MARKET CLOSED • IDLE";
+  if (!progress || validNumber(progress.generation) == null) return "DELIVERY UNKNOWN";
+  const adjust = (value: unknown) => {
+    const age = validNumber(value);
+    return age == null ? null : age + sampleAgeSeconds;
+  };
+  const raw = adjust(progress.raw_frame_age_seconds);
+  const routed = adjust(progress.routed_frame_age_seconds);
+  const delivered = adjust(progress.callback_delivery_age_seconds);
+  if (raw == null) return "WAITING FOR FIRST FRAME";
+  if (raw > threshold) return "RAW FRAME SILENCE";
+  if (routed == null || routed > threshold) return "RAW ONLY • NO ROUTING";
+  if (delivered == null || delivered > threshold) return "ROUTED • NO DELIVERY";
+  return "CALLBACK DELIVERY ACTIVE";
+}
