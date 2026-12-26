@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -14,6 +15,15 @@ WORKFLOW = (ROOT / ".github/workflows/vps-deploy.yml").read_text()
 HELPERS = textwrap.dedent(
     WORKFLOW.split("# BEGIN EXACT_RELEASE_GUARD\n", 1)[1]
     .split("# END EXACT_RELEASE_GUARD", 1)[0]
+)
+
+BOOTSTRAP = (ROOT / "deploy/bootstrap-vps.sh").read_text()
+BOOTSTRAP_GATE = BOOTSTRAP.split("# BEGIN BOOTSTRAP_RELEASE_GATE\n", 1)[1].split(
+    "# END BOOTSTRAP_RELEASE_GATE", 1
+)[0]
+FETCH_HELPER = textwrap.dedent(
+    WORKFLOW.split("# BEGIN GIT_FETCH_RETRY_HELPER\n", 1)[1]
+    .split("# END GIT_FETCH_RETRY_HELPER", 1)[0]
 )
 
 
@@ -61,6 +71,114 @@ class ReleaseGuardTests(unittest.TestCase):
         path = self.bin / name
         path.write_text("#!/usr/bin/env bash\n" + body + "\n")
         path.chmod(0o755)
+
+    def bootstrap_gate(self, *args):
+        # Run the actual preparation helper in a disposable real Git checkout;
+        # no OS provisioning, systemd, network or production state.
+        return subprocess.run(
+            ["bash", "-c", "set -Eeuo pipefail\n"
+             "log() { printf '%s\\n' \"$*\"; }\n"
+             "die() { printf '%s\\n' \"$*\" >&2; exit 1; }\n"
+             + BOOTSTRAP_GATE + '\nprepare_checkout "$@"', "bootstrap", *args],
+            cwd=self.repo, env=self.env, capture_output=True, text=True,
+        )
+
+    def test_verified_bootstrap_never_fetches_or_merges_and_preserves_untracked(self):
+        self.git("merge", "--ff-only", self.expected)
+        state = self.repo / "private.db"
+        state.write_text("preserve")
+        commands = self.root / "unexpected-git"
+        real_git = shutil.which("git")
+        self.fake_command("git", f"""
+case "$1" in
+  fetch|pull|merge) printf "%s\\n" "$1" >> '{commands}'; exit 99 ;;
+  *) exec '{real_git}' "$@" ;;
+esac
+""")
+        r = self.bootstrap_gate("--expected-sha", self.expected)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("BOOTSTRAP_VERIFIED_LOCAL_SHA=" + self.expected, r.stdout)
+        self.assertFalse(commands.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.expected)
+        self.assertEqual(state.read_text(), "preserve")
+
+    def test_verified_bootstrap_rejects_wrong_checkout_moved_ref_and_dirty_state(self):
+        r = self.bootstrap_gate("--expected-sha", self.expected)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BOOTSTRAP_ABORTED_SHA_MISMATCH", r.stderr)
+        self.git("merge", "--ff-only", self.expected)
+        self.git("update-ref", "refs/remotes/origin/main", self.previous)
+        r = self.bootstrap_gate("--expected-sha", self.expected)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BOOTSTRAP_ABORTED_SHA_MISMATCH", r.stderr)
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        r = self.bootstrap_gate("--expected-sha", self.expected)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BOOTSTRAP_ABORTED_FETCHED_REF_UNVERIFIED", r.stderr)
+        self.git("update-ref", "refs/remotes/origin/main", self.expected)
+        (self.repo / "code.py").write_text("dirty")
+        self.assertNotEqual(self.bootstrap_gate("--expected-sha", self.expected).returncode, 0)
+        self.git("add", "code.py")
+        self.assertNotEqual(self.bootstrap_gate("--expected-sha", self.expected).returncode, 0)
+        self.assertEqual((self.repo / "code.py").read_text(), "dirty")
+
+    def test_bootstrap_invalid_arguments_fail_without_fetch(self):
+        self.fake_command("git", "exit 98")
+        for args in [("--expected-sha",), ("--expected-sha", "abcdef"),
+                     ("--bad", self.expected), ("--expected-sha", self.expected, "extra")]:
+            with self.subTest(args=args):
+                r = self.bootstrap_gate(*args)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("BOOTSTRAP_ABORTED_INVALID_APPROVAL", r.stderr)
+
+    def test_standalone_bootstrap_retains_fetch_and_fast_forward(self):
+        real_git = shutil.which("git")
+        commands = self.root / "fetch"
+        self.fake_command("git", f"""
+if [[ "$1" == "fetch" ]]; then
+  printf "%s\\n" "$*" >> '{commands}'
+  exit 0
+fi
+exec '{real_git}' "$@"
+""")
+        r = self.bootstrap_gate()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(commands.read_text().strip(), "fetch origin main")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.expected)
+
+    def test_bootstrap_gate_precedes_mutation_and_all_workflow_calls_are_pinned(self):
+        pos = BOOTSTRAP.index('prepare_checkout "$@"')
+        for action in ("systemctl disable --now", "rm -f /etc/", "apt_with_lock_retry apt-get",
+                       "systemctl restart"):
+            self.assertLess(pos, BOOTSTRAP.index(action))
+        self.assertEqual(WORKFLOW.count('bash deploy/bootstrap-vps.sh --expected-sha "$EXPECTED_SHA"'), 2)
+        self.assertEqual(WORKFLOW.count("git fetch origin main"), 1)
+        self.assertNotIn("bash deploy/bootstrap-vps.sh;", WORKFLOW)
+
+    def test_initial_fetch_retries_dns_then_succeeds_or_exhausts_without_checkout(self):
+        count_file = self.root / "attempts"
+        self.fake_command("sleep", "exit 0")
+        self.fake_command("timeout", f"""
+printf 'attempt\\n' >> '{count_file}'
+count="$(wc -l < '{count_file}')"
+if [[ "$RP_MODE" == "recover" && "$count" == 2 ]]; then exit 0; fi
+if [[ "$RP_MODE" == "auth" ]]; then echo 'Authentication failed' >&2; exit 128; fi
+echo 'fatal: Could not resolve host: github.com' >&2
+exit 128
+""")
+        for mode, expected_attempts, success in [("recover", 2, True), ("dns", 3, False), ("auth", 1, False)]:
+            with self.subTest(mode=mode):
+                count_file.unlink(missing_ok=True)
+                r = self.shell(FETCH_HELPER + "\ngit_fetch_with_retry || exit 1\nprintf 'REACHED_CHECKOUT\\n'",
+                               RP_MODE=mode)
+                self.assertEqual(r.returncode == 0, success, r.stderr)
+                self.assertEqual(len(count_file.read_text().splitlines()), expected_attempts)
+                self.assertEqual("REACHED_CHECKOUT" in r.stdout, success)
+                self.assertIn("reason=non_retryable" if mode == "auth" else "reason=transient_dns", r.stderr)
+                self.assertEqual(self.git("rev-parse", "HEAD"), self.previous)
+                self.assertEqual(self.marker.read_text(), self.previous + "\n")
+        self.assertIn("DEPLOY_ABORTED_GIT_FETCH_FAILED", self.shell(
+            FETCH_HELPER + "\ngit_fetch_with_retry", RP_MODE="dns").stderr)
 
     def test_exact_fetched_target_accepts_ancestor_checkout_and_untracked_runtime_files(self):
         (self.repo / "private.db").write_text("preserve")
