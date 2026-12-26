@@ -2,16 +2,21 @@
 set -Eeuo pipefail
 
 APP_DIR="/opt/Algo-Trading"
-# Verified from the active algo-frontend.service override on the VPS.
-LIVE_DIR="/opt/algo-frontend/frontend-v756/frontend"
 SERVICE="algo-frontend.service"
 TARGET_SHA="${1:?usage: deploy-frontend-vps.sh <commit-sha>}"
 [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid target SHA" >&2; exit 2; }
-[[ -d "$APP_DIR/.git" && -d "$LIVE_DIR" ]] || { echo "VPS app checkout or live frontend directory missing" >&2; exit 1; }
+[[ -d "$APP_DIR/.git" ]] || { echo "VPS app checkout missing" >&2; exit 1; }
 [[ "$(git -C "$APP_DIR" rev-parse HEAD)" == "$TARGET_SHA" ]] || { echo "Checkout SHA does not match requested deploy SHA" >&2; exit 1; }
 [[ "$(systemctl show "$SERVICE" -p LoadState --value)" == "loaded" ]] || { echo "$SERVICE is not installed; refusing to invent a service" >&2; exit 1; }
 WORKING_DIR="$(systemctl show "$SERVICE" -p WorkingDirectory --value)"
-[[ "$WORKING_DIR" == "$LIVE_DIR" ]] || { echo "Unexpected frontend WorkingDirectory: $WORKING_DIR" >&2; exit 1; }
+[[ -n "$WORKING_DIR" && -d "$WORKING_DIR" ]] || { echo "Frontend WorkingDirectory missing" >&2; exit 1; }
+LIVE_DIR="$(realpath -e -- "$WORKING_DIR")"
+# Accept the installed release directory, not a stale hardcoded version.
+# Refuse arbitrary service directories or a source checkout as a runtime.
+[[ "$LIVE_DIR" == /opt/algo-frontend/*/frontend && "$LIVE_DIR" != "$APP_DIR/frontend" ]] || {
+  echo "Unsafe frontend WorkingDirectory: $LIVE_DIR" >&2; exit 1;
+}
+[[ -f "$LIVE_DIR/package.json" ]] || { echo "Frontend runtime package.json missing" >&2; exit 1; }
 command -v node >/dev/null && command -v npm >/dev/null
 command -v curl >/dev/null && command -v flock >/dev/null
 
