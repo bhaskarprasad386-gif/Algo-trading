@@ -246,7 +246,7 @@ def test_websocket_connect_sanitizes_last_error(monkeypatch):
     auth.ensure_session_fresh = fail_auth
     ws = MarketDataWebSocket(auth=auth, auto_reconnect=False)
     with pytest.raises(TradingAppException) as exc_info:
-        ws.connect(["99926000"], exchange_type=1, mode=3, reconnect_attempts=0)
+        ws.connect(tokens=["99926000"], exchange_type=1, mode=3, reconnect_attempts=0)
 
     assert "SECRET_CLIENT" not in str(exc_info.value.message)
     assert "SECRET_PW" not in str(exc_info.value.message)
@@ -264,7 +264,7 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
         key=InstrumentKey("NSE", "NSE", "99926000"),
         symbol="NIFTY",
         underlying="NIFTY",
-        instrument_type=InstrumentType.INDEX,
+        instrument_type="index",
         exchange="NSE",
         segment="NSE",
         lot_size=1,
@@ -274,7 +274,7 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
         key=InstrumentKey("NSE", "NSE", "99926009"),
         symbol="BANKNIFTY",
         underlying="BANKNIFTY",
-        instrument_type=InstrumentType.INDEX,
+        instrument_type="index",
         exchange="NSE",
         segment="NSE",
         lot_size=1,
@@ -284,7 +284,7 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
         key=InstrumentKey("NFO", "NFO", "58872"),
         symbol="NIFTYFUT",
         underlying="NIFTY",
-        instrument_type=InstrumentType.FUTURE,
+        instrument_type="future",
         exchange="NFO",
         segment="NFO",
         lot_size=75,
