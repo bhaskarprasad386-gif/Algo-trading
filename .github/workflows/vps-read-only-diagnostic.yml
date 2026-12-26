@@ -47,16 +47,26 @@ jobs:
               result["dns"] = "OK"
               result["dns_ms"] = round((time.monotonic() - start) * 1000)
               result["address_families"] = sorted({str(a[0]) for a in addresses})
-              address = addresses[0][4]
-              with socket.socket(addresses[0][0], socket.SOCK_STREAM) as sock:
-                  sock.settimeout(5)
-                  start = time.monotonic()
-                  sock.connect(address)
-                  result["tcp443"] = "OK"
-                  result["tcp_ms"] = round((time.monotonic() - start) * 1000)
-                  with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as tls:
-                      result["tls"] = "OK"
-                      result["tls_version"] = tls.version()
+              # Try both address families; one broken IPv6 route must not
+              # incorrectly classify an otherwise reachable IPv4 endpoint.
+              failures = []
+              for family, kind, proto, _, address in addresses[:8]:
+                  try:
+                      with socket.socket(family, kind, proto) as sock:
+                          sock.settimeout(3)
+                          start = time.monotonic()
+                          sock.connect(address)
+                          result["tcp443"] = "OK"
+                          result["tcp_ms"] = round((time.monotonic() - start) * 1000)
+                          result["connected_family"] = "IPv6" if family == socket.AF_INET6 else "IPv4"
+                          with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as tls:
+                              result["tls"] = "OK"
+                              result["tls_version"] = tls.version()
+                          break
+                  except (OSError, ssl.SSLError) as exc:
+                      failures.append(type(exc).__name__)
+              if result["tls"] != "OK":
+                  result["attempt_error_types"] = failures
           except (OSError, ssl.SSLError) as exc:
               result["error_type"] = type(exc).__name__
           print(json.dumps(result, sort_keys=True))
