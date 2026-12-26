@@ -1,4 +1,4 @@
-"""Opt-in after-hours handoff. Only the journal owner can finalize a closed shard."""
+"""Explicit manual after-hours handoff. Only the journal owner can finalize a closed shard."""
 import datetime as dt
 import fcntl
 import json
@@ -9,7 +9,6 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing, contextmanager
-from threading import Thread
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -132,20 +131,10 @@ def run(journal, mode):
 
 
 def start(journal, mode):
-    if journal._journal_base != BASE / "shared_index_observations.sqlite3":
-        LOG.warning("RETENTION_SKIPPED unexpected journal base")
-        return
-    stop = journal._retention_stop
+    """Compatibility entry point: scheduled handoff is intentionally disabled.
 
-    def loop():
-        while not stop.is_set():
-            now = dt.datetime.now(IST)
-            slots = [now.replace(hour=h, minute=30, second=0, microsecond=0) for h in (18, 21)]
-            target = next((slot for slot in slots if slot > now), slots[0] + dt.timedelta(days=1))
-            if stop.wait((target - now).total_seconds()):
-                return
-            try:
-                run(journal, mode)
-            except Exception:
-                LOG.exception("RETENTION_HELD")
-    Thread(target=loop, name="journal-retention", daemon=True).start()
+    Explicit operator-directed maintenance may use run() under the existing
+    owner, time, identity and verification guards. Never spawn a timer/thread.
+    """
+    LOG.warning("RETENTION_AUTOMATION_DISABLED_MANUAL_ONLY")
+    return False

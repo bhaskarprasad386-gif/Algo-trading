@@ -296,6 +296,7 @@ class IVSkewFlipRuntime:
         self._early_entry_alerts = IVEarlyEntryAlertEngine(
             AlertCooldownStore(SessionLocal, cooldown_seconds=600), ai_shadow_lane=ai_shadow_lane,
             frame_capture=research_capture,
+            require_combined_futures=True,
             max_iv_age_ns=getattr(broker_iv_cache, "max_age_ns", None),
             max_iv_comparison_interval_ns=getattr(broker_iv_cache, "max_momentum_interval_ns", None))
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal, enforce_session_identity=shared_runner is not None)

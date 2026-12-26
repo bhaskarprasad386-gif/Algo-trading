@@ -357,3 +357,40 @@ def test_malformed_oi_is_not_promoted_to_missing_oi_warning():
             ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
             live_ce=live, live_pe=pe[-1], live_target=live)
         assert result.candidate is None and result.pressure_warning is None
+
+
+def test_distinct_quote_history_cannot_be_manufactured_by_oi_changes():
+    now, bars, ce, pe = setup()
+    only_two_quotes = [ce[0], replace(ce[0], oi_timestamp_ns=ce[0].oi_timestamp_ns+1),
+                       replace(ce[0], oi_timestamp_ns=ce[0].oi_timestamp_ns+2), ce[3]]
+    result = evaluate_strategy_a(now_ns=now, expiry=ce[-1].expiry, bars=bars,
+        ce=ce[-3:-1], pe=pe[:-1], target=only_two_quotes, direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1])
+    assert result.reasons == ("INSUFFICIENT_DISTINCT_QUOTE_HISTORY",)
+
+
+def test_strict_live_combined_native_iv_with_missing_oi_and_two_futures_lanes():
+    now, bars, ce, pe = setup()
+    def native(row):
+        return replace(row, iv_input="BROKER_NATIVE", iv_source="ANGEL_ONE",
+                       iv_timestamp_ns=row.source_timestamp_ns, oi=None, oi_timestamp_ns=None)
+    ce, pe = list(map(native, ce)), list(map(native, pe))
+    # Native change is from its independent prior capture, so go beyond
+    # both the 0.18-point threshold and the previous ask.
+    ce[-1] = replace(ce[-1], iv=10.6)
+    kwargs = dict(now_ns=now, expiry=ce[-1].expiry, bars=bars,
+        ce=ce[-3:-1], pe=pe[:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1],
+        require_joint_futures=True)
+    assert evaluate_strategy_a(**kwargs).reasons == ("FUTURES_CONFIRMATION_REQUIRED",)
+    for evidence in ({"early_futures": {"label":"EARLY_PRESSURE", "direction":"BULLISH"}},
+                     {"confirmed_futures": {"label":"STRONG", "direction":"BULLISH"}}):
+        result = evaluate_strategy_a(**kwargs, **evidence)
+        assert result.state == AlertState.EARLY_ENTRY, result.reasons
+        assert result.candidate.metadata["checks"]["oi_falling"]["required"] is False
+        assert result.candidate.metadata["checks"]["oi_falling"]["fresh"] is False
+    opposed = {"label":"STRONG", "direction":"BEARISH"}
+    assert evaluate_strategy_a(**kwargs, confirmed_futures=opposed).candidate is None
+    untraded = replace(ce[-1], ltp=ce[-2].ltp)
+    assert evaluate_strategy_a(**{**kwargs,"live_ce":untraded,"live_target":untraded},
+        confirmed_futures={"label":"STRONG","direction":"BULLISH"}).candidate is None
