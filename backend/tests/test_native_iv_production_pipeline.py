@@ -427,3 +427,126 @@ def test_live_broker_iv_rejects_premarket_comparison_when_session_policy_configu
     cache._fetch("NIFTY_WEEKLY", u, generation=1)
     current = cache.enrich_available("NIFTY_WEEKLY", _quotes(u, clock[0]), now_ns=clock[0])
     assert next(q for q in current if q.option_type == "CE").broker_iv_change_points == pytest.approx(0.5)
+
+
+def test_live_enrichment_does_not_passthrough_previously_attached_invalid_iv():
+    from dataclasses import replace
+
+    t = _ts_ist(2026, 12, 24, 10, 0)
+    u = _universe()
+
+    class Client:
+        def option_greeks(self, _u, _e):
+            return {"data": _greek_rows(u)}
+
+    cache = AngelOneBrokerIVCache(client=Client(), clock_ns=lambda: t, enforce_live_max_age=True)
+    cache.set_universe("NIFTY_WEEKLY", u)
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    # A prior adapter may already have set all IV fields. None of those
+    # fields can survive a failed authoritative live cache lookup.
+    enriched = tuple(replace(q, broker_iv=0.15, iv_source="ANGEL_ONE",
+                             iv_timestamp_ns=t, broker_iv_change_points=1.0,
+                             broker_iv_interval_seconds=30.0,
+                             native_iv_capture_digest="a" * 64)
+                     for q in _quotes(u, t))
+
+    def assert_cleared(result):
+        assert all(q.broker_iv is None and q.iv_source is None and q.iv_timestamp_ns is None
+                   and q.broker_iv_change_points is None and q.broker_iv_interval_seconds is None
+                   and q.native_iv_capture_digest is None for q in result)
+        assert all(q.ltp == 100.0 and q.oi == 1000 and q.volume == 500 for q in result)
+
+    assert_cleared(cache.enrich_available("NIFTY_WEEKLY", enriched, now_ns=t + 91 * NS))
+    assert_cleared(cache.enrich_available("NIFTY_WEEKLY", enriched, now_ns=t - NS))
+    assert_cleared(cache.enrich_available("MISSING_STREAM", enriched, now_ns=t))
+    wrong = tuple(replace(q, token="retired-" + q.token) for q in enriched)
+    assert_cleared(cache.enrich_available("NIFTY_WEEKLY", wrong, now_ns=t))
+    assert all(q.broker_iv is not None for q in cache.enrich_available(
+        "NIFTY_WEEKLY", enriched, now_ns=t + NS))
+    # Existing offline research semantics are unchanged.
+    assert all(q.broker_iv is not None for q in cache.enrich_research(
+        "NIFTY_WEEKLY", enriched, now_ns=t + 91 * NS))
+
+
+def test_live_iv_cache_session_gate_and_receipt_coverage():
+    opening = _ts_ist(2026, 12, 24, 9, 15)
+    closing = _ts_ist(2026, 12, 24, 15, 30)
+    clock = [opening - 10 * NS]
+    u = _universe()
+
+    class Client:
+        def option_greeks(self, _u, _e):
+            return {"data": _greek_rows(u)}
+
+    cache = AngelOneBrokerIVCache(
+        client=Client(), clock_ns=lambda: clock[0], session_policy=NSEFnoSessionPolicy(),
+        enforce_live_max_age=True, capture_sink=lambda *args: "a" * 64,
+    )
+    cache.set_universe("NIFTY_WEEKLY", u)
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    clock[0] = opening + 10 * NS
+    quotes = _quotes(u, clock[0])
+    assert cache.enrich("NIFTY_WEEKLY", quotes) is None
+    assert all(q.broker_iv is None for q in cache.enrich_available("NIFTY_WEEKLY", quotes))
+    assert all(q.broker_iv is not None for q in cache.enrich_research("NIFTY_WEEKLY", quotes))
+    chain = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert chain["fresh_contracts"] == 2
+    assert chain["live_eligible_contracts"] == 0
+    assert chain["capture_receipt_contracts"] == 2
+
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    assert all(q.broker_iv is not None for q in cache.enrich_available("NIFTY_WEEKLY", quotes))
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["live_eligible_contracts"] == 2
+
+    clock[0] = closing - 10 * NS
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    clock[0] = closing
+    quotes = _quotes(u, clock[0])
+    assert cache.enrich("NIFTY_WEEKLY", quotes) is None
+    assert all(q.broker_iv is None for q in cache.enrich_available("NIFTY_WEEKLY", quotes))
+    chain = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert chain["fresh_contracts"] == 2
+    assert chain["live_eligible_contracts"] == 0
+    assert chain["capture_receipt_contracts"] == 2
+    assert cache.snapshot()["diagnostics"]["live_session_rejected"] >= 6
+
+
+def test_new_capture_failure_is_visible_per_chain_without_blocking_live_iv():
+    clock = [_ts_ist(2026, 12, 24, 10, 0)]
+    u = _universe()
+    iv_values = iter([14.0, 15.0])
+    attempts = []
+
+    class Client:
+        def option_greeks(self, _u, _e):
+            return {"data": _greek_rows(u, ce_iv=next(iv_values))}
+
+    def capture_sink(*capture):
+        attempts.append(capture[6])
+        if len(attempts) > 1:
+            raise OSError("disk reserve reached")
+        return "a" * 64
+
+    cache = AngelOneBrokerIVCache(
+        client=Client(), clock_ns=lambda: clock[0], session_policy=NSEFnoSessionPolicy(),
+        enforce_live_max_age=True, capture_sink=capture_sink,
+    )
+    cache.set_universe("NIFTY_WEEKLY", u)
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    chain = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    first = clock[0]
+    assert chain["capture_persistence_status"] == "SAVED"
+    assert chain["last_durable_capture_at_ns"] == first
+    assert chain["capture_receipt_contracts"] == 2
+
+    clock[0] += 30 * NS
+    cache._fetch("NIFTY_WEEKLY", u, generation=1)
+    chain = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert chain["capture_persistence_status"] == "FAILED"
+    assert chain["last_durable_capture_at_ns"] == first
+    assert chain["last_durable_capture_digest"] == "a" * 64
+    assert chain["capture_receipt_contracts"] == 0
+    assert chain["live_eligible_contracts"] == 2
+    quotes = cache.enrich_available("NIFTY_WEEKLY", _quotes(u, clock[0]))
+    assert all(q.broker_iv is not None and q.native_iv_capture_digest is None for q in quotes)
+    assert len(attempts) == 2
