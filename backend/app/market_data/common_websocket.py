@@ -19,6 +19,7 @@ import traceback
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from app.core.config import settings
 from app.core.contention_telemetry import InstrumentedRLock
 
 from .contracts import InstrumentKey, NormalizedCallbackDisposition
