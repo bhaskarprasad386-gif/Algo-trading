@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     angel_totp_secret: str = ""
     # Refresh Angel authentication before a long-running WebSocket can reuse an expired session.
     ANGEL_SESSION_REFRESH_INTERVAL_SECONDS: float = 21600.0
+    # Bounded Angel One authentication circuit breaker and closed-market pacing.
+    ANGEL_AUTH_CIRCUIT_BASE_COOLDOWN_SECONDS: float = 30.0
+    ANGEL_AUTH_CIRCUIT_MAX_COOLDOWN_SECONDS: float = 900.0
+    ANGEL_AUTH_CLOSED_MARKET_BASE_COOLDOWN_SECONDS: float = 300.0
+    ANGEL_AUTH_CLOSED_MARKET_MAX_COOLDOWN_SECONDS: float = 1800.0
+    ANGEL_CLOSED_MARKET_RECOVERY_INTERVAL_SECONDS: float = 300.0
 
     # Live Model IV is an independent, read-only signal lane. Request it by
     # default, but no IPC is opened until a dedicated non-root service UID is

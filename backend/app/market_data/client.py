@@ -4,7 +4,7 @@ import math
 import time
 from typing import Any, Callable, Dict, Optional, TypeVar
 
-from app.algo.auth import AngelOneAuth
+from app.algo.auth import AngelOneAuth, sanitize_angel_error
 from app.core.exceptions import TradingAppException
 from app.core.logger import app_logger
 from app.market_data.rest_circuit import RestCircuit, network_failure, shared_market_rest_circuit
@@ -55,7 +55,7 @@ class MarketDataClient:
                 delay = self.retry_backoff_seconds * (2**attempt)
                 app_logger.warning(
                     f"{operation} transient failure; retry {attempt + 1}/{self.max_retries} "
-                    f"after {delay:g}s: {exc}"
+                    f"after {delay:g}s: {sanitize_angel_error(exc)}"
                 )
                 if delay:
                     time.sleep(delay)

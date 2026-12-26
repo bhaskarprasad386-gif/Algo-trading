@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 import websocket as websocket_client
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
-from app.algo.auth import AngelOneAuth
+from app.algo.auth import AngelOneAuth, sanitize_angel_error
 from app.core.config import settings
 from app.core.exceptions import TradingAppException
 from app.core.logger import app_logger
@@ -855,7 +855,7 @@ class MarketDataWebSocket:
                         self._connecting = False
                         self._error_count += 1
                         self._consecutive_failures += 1
-                        self._last_error = str(exc)
+                        self._last_error = sanitize_angel_error(exc)
                 if stale_attempt:
                     if sdk_socket is not None:
                         _close_sdk_connection_bounded(
@@ -890,12 +890,12 @@ class MarketDataWebSocket:
                     # Do not create another socket while the previous transport
                     # may still own a broker session.
                     break
-                app_logger.error(f"WebSocket connection attempt {attempt + 1} failed: {exc}")
+                app_logger.error(f"WebSocket connection attempt {attempt + 1} failed: {sanitize_angel_error(exc)}")
                 if attempt < reconnect_attempts:
                     time.sleep(reconnect_delay_seconds * (attempt + 1))
         if isinstance(last_error, TradingAppException):
             raise last_error
-        raise TradingAppException("WebSocketConnectionError", str(last_error), 502)
+        raise TradingAppException("WebSocketConnectionError", sanitize_angel_error(last_error), 502)
 
     def subscribe_groups(self, groups: dict[int, list[str]], mode: Optional[int] = None) -> None:
         """Add exchange/token groups to the shared Angel session."""
