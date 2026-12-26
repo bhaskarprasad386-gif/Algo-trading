@@ -431,5 +431,6 @@ def test_armed_revalidation_tracks_forward_retest_and_freezes_entry(direction):
 
 
 def test_vptx_market_open_fails_closed_for_unverified_year():
-    unverified = int(datetime(2027, 1, 4, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp() * 1000)
+    unverified = int(datetime(2028, 1, 3, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp() * 1000)
     assert market_open(unverified) is False
+

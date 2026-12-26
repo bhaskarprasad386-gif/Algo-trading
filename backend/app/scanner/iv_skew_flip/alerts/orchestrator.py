@@ -296,6 +296,8 @@ class IVEarlyEntryAlertEngine:
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
                     current_spot=live_spot_price, current_spot_timestamp_ns=live_spot_stamp,
                     early_futures=early_futures,
+                    ce_iv_previous=aggregator.previous_iv_capture(live_ce, now_ns=now_ns),
+                    pe_iv_previous=aggregator.previous_iv_capture(live_pe, now_ns=now_ns),
                     max_iv_age_ns=self._max_iv_age_ns,
                     max_iv_comparison_interval_ns=self._max_iv_comparison_interval_ns,
                 )
@@ -562,3 +564,4 @@ class IVEarlyEntryAlertEngine:
 
 
 __all__ = ["IVEarlyEntryAlertEngine"]
+

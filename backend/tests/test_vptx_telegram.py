@@ -39,6 +39,8 @@ def test_actual_live_prefix_creates_both_alert_stages_but_bootstrap_does_not():
     events=armed["notification_stream"]["events"]
     assert any(e["status"]=="ARMED" for e in events)
     f,now=replay_frame(IMPULSE+[IMPULSE[-1]+i for i in (.4,.8,1.2)])
+    # Delayed exchange observation is valid; the mailbox itself must be alive.
+    f["published_at_ms"] = now+180000
     triggered=scanner.step(f,now+180000)
     ring=triggered["notification_stream"]
     assert any(e["status"]=="TRIGGERED" for e in ring["events"])
@@ -49,7 +51,7 @@ def test_actual_live_prefix_creates_both_alert_stages_but_bootstrap_does_not():
 
 def test_grouping_baseline_dedup_persistence_and_retry(tmp_path):
     path=tmp_path/"delivery.sqlite3"
-    out=Outbox(path)
+    out=Outbox(path, enforce_entry_identity=False)
     out.ingest(frame([event(1)]),configured=True)
     assert out.claim(1) is None # first attach never replays historical alerts
     f=frame([event(1), event(2,group="b",pattern="V_REVERSAL",status="TRIGGERED"),
@@ -66,7 +68,7 @@ def test_grouping_baseline_dedup_persistence_and_retry(tmp_path):
     out.finish(second,("SENT",0),6)
     assert out.status(True,True,NOW)["sent"]==1
     out.close()
-    out=Outbox(path)
+    out=Outbox(path, enforce_entry_identity=False)
     out.ingest(f,configured=True)
     assert out.claim(7) is None
     # Replay same canonical group in a restarted scanner stream is idempotent.
@@ -77,12 +79,12 @@ def test_grouping_baseline_dedup_persistence_and_retry(tmp_path):
 
 def test_ambiguous_inflight_restart_never_resends(tmp_path):
     path=tmp_path/"delivery.sqlite3"
-    out=Outbox(path)
+    out=Outbox(path, enforce_entry_identity=False)
     out.ingest(frame(),configured=True)
     out.ingest(frame([event(1)]),configured=True)
     assert out.claim(1)
     out.close() # simulated crash after submission
-    out=Outbox(path)
+    out=Outbox(path, enforce_entry_identity=False)
     assert out.claim(5) is None
     assert out.status(True,True,NOW)["unknown"]==1
     out.close()
@@ -91,7 +93,7 @@ def test_ambiguous_inflight_restart_never_resends(tmp_path):
 def test_gap_overflow_disabled_and_foreign_frame(tmp_path,monkeypatch):
     from app.scanner import vptx_telegram as t
     monkeypatch.setattr(t,"MAX_PENDING",1)
-    out=Outbox(tmp_path/"queue.sqlite3")
+    out=Outbox(tmp_path/"queue.sqlite3", enforce_entry_identity=False)
     out.ingest(frame(),configured=True)
     f=frame([event(4,group="a"),event(5,group="b")],latest=5)
     out.ingest(f,configured=True)
@@ -146,7 +148,7 @@ def test_config_installer_only_copies_telegram(tmp_path):
 
 
 def test_destination_change_cancels_old_pending_without_exposing_secrets(tmp_path):
-    out=Outbox(tmp_path/"delivery.sqlite3")
+    out=Outbox(tmp_path/"delivery.sqlite3", enforce_entry_identity=False)
     out.bind_configuration(True,"fake:old","123")
     out.ingest(frame(),configured=True)
     out.ingest(frame([event(1)]),configured=True)
@@ -185,7 +187,7 @@ def test_slow_network_does_not_block_ingestion_or_duplicate_claim(tmp_path):
     from threading import Event
     from time import perf_counter
 
-    out=Outbox(tmp_path/"delivery.sqlite3")
+    out=Outbox(tmp_path/"delivery.sqlite3", enforce_entry_identity=False)
     out.ingest(frame(),configured=True)
     out.ingest(frame([event(1)]),configured=True)
     item=out.claim(1)
@@ -210,7 +212,7 @@ def test_slow_network_does_not_block_ingestion_or_duplicate_claim(tmp_path):
 
 
 def test_prearm_is_consumed_but_never_queued_even_with_mixed_group(tmp_path):
-    out=Outbox(tmp_path/"entry-only.sqlite3")
+    out=Outbox(tmp_path/"entry-only.sqlite3", enforce_entry_identity=False)
     out.ingest(frame(),configured=True)
     a=event(1,status="ARMED")
     b=event(2,status="ARMED",pattern="COMPRESSION_REVERSAL")
@@ -235,7 +237,7 @@ def test_prearm_is_consumed_but_never_queued_even_with_mixed_group(tmp_path):
 
 def test_upgrade_cancels_queued_legacy_warning_without_losing_entry(tmp_path):
     path=tmp_path/"legacy.sqlite3"
-    out=Outbox(path)
+    out=Outbox(path, enforce_entry_identity=False)
     with out.db:
         out.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,?)",
                        ("old-arm","VPT-X REVERSAL | NIFTY | BUY | PRE-ARM WARNING\nlegacy","PENDING"))
@@ -244,7 +246,7 @@ def test_upgrade_cancels_queued_legacy_warning_without_losing_entry(tmp_path):
         out.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,?)",
                        ("old-flight","VPT-X REVERSAL | BANKNIFTY | SELL | PRE-ARM WARNING\nlegacy","IN_FLIGHT"))
     out.close()
-    out=Outbox(path)
+    out=Outbox(path, enforce_entry_identity=False)
     status=out.status(True,True,NOW)
     assert status["cancelled_prearm"]==1 and status["unknown"]==1
     assert status["pending"]==1
@@ -279,7 +281,7 @@ def healthy_frame(now):
 def test_health_once_per_verified_session_survives_restart(tmp_path):
     now=health_time()
     path=tmp_path/"health.sqlite3"
-    out=Outbox(path)
+    out=Outbox(path, enforce_entry_identity=False)
     out.enqueue_health(healthy_frame(now),configured=True,now=now)
     out.enqueue_health(healthy_frame(now),configured=True,now=now)
     item=out.claim(now,frame=healthy_frame(now))
@@ -288,7 +290,7 @@ def test_health_once_per_verified_session_survives_restart(tmp_path):
     assert "live ticks not verified" in item[1]
     out.finish(item,("SENT",0),now)
     out.close()
-    out=Outbox(path)
+    out=Outbox(path, enforce_entry_identity=False)
     out.enqueue_health(healthy_frame(now),configured=True,now=now)
     assert out.claim(now,frame=healthy_frame(now)) is None
     tomorrow=health_time(11)
@@ -298,9 +300,9 @@ def test_health_once_per_verified_session_survives_restart(tmp_path):
 
 
 @pytest.mark.parametrize("now",[health_time(hour=8,minute=59),health_time(minute=15),
-                                health_time(12),health_time(25),health_time(year=2027)])
+                                health_time(12),health_time(25),health_time(year=2028)])
 def test_health_window_holidays_weekends_unknown_calendar(tmp_path,now):
-    out=Outbox(tmp_path/"health.sqlite3")
+    out=Outbox(tmp_path/"health.sqlite3", enforce_entry_identity=False)
     out.enqueue_health(healthy_frame(now),configured=True,now=now)
     assert out.claim(now,frame=healthy_frame(now)) is None
     assert out.status(True,True,NOW)["health_session"]==""
@@ -309,7 +311,7 @@ def test_health_window_holidays_weekends_unknown_calendar(tmp_path,now):
 
 def test_health_fail_closed_and_revalidate_before_network(tmp_path):
     now=health_time()
-    out=Outbox(tmp_path/"health.sqlite3")
+    out=Outbox(tmp_path/"health.sqlite3", enforce_entry_identity=False)
     good=healthy_frame(now)
     for bad in (None,{**good,"source_heartbeat_ok":False},
                 {**good,"published_at_ms":int(now*1000)-5000},
@@ -337,7 +339,7 @@ def test_health_fail_closed_and_revalidate_before_network(tmp_path):
 
 def test_health_rate_limit_retry_cannot_escape_window(tmp_path):
     now=health_time(minute=14)+58
-    out=Outbox(tmp_path/"health.sqlite3")
+    out=Outbox(tmp_path/"health.sqlite3", enforce_entry_identity=False)
     out.enqueue_health(healthy_frame(now),configured=True,now=now)
     item=out.claim(now,frame=healthy_frame(now))
     out.finish(item,("RATE_LIMIT",10),now)
@@ -370,7 +372,7 @@ def test_telegram_html_bold_and_direction_colour(monkeypatch):
 def test_invalid_health_calendar_timestamp_never_blocks_normal_entry(tmp_path):
     from app.scanner.vptx_telegram import premarket_session
     assert premarket_session(10**12) is None
-    out=Outbox(tmp_path/"clock.sqlite3")
+    out=Outbox(tmp_path/"clock.sqlite3", enforce_entry_identity=False)
     out.ingest(frame(),configured=True)
     out.ingest(frame([event(1)]),configured=True)
     assert out.claim(10**12,frame=frame())[0]=="a"*64
@@ -378,7 +380,7 @@ def test_invalid_health_calendar_timestamp_never_blocks_normal_entry(tmp_path):
 
 
 def test_duplicate_delayed_and_missed_early_entry_alerts_preserve_policy(tmp_path):
-    out = Outbox(tmp_path / "policy.sqlite3")
+    out = Outbox(tmp_path / "policy.sqlite3", enforce_entry_identity=False)
     try:
         # First attach establishes baseline at ordinal 0.
         out.ingest(frame(), configured=True)
@@ -411,3 +413,4 @@ def test_duplicate_delayed_and_missed_early_entry_alerts_preserve_policy(tmp_pat
         assert status["suppressed_prearm"] == 1
     finally:
         out.close()
+

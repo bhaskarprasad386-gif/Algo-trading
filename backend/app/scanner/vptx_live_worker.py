@@ -101,11 +101,13 @@ def same_epoch_suffix(rows, now_ms=None, *, quote=False):
     """
     if not rows:
         return []
-    latest = rows[-1]
-    epoch = (latest.get("key"), latest.get("session"))
+    latest = next((row for row in reversed(rows) if valid_latest(row)), None)
+    if latest is None:
+        return []
+    epoch = (latest.get("key"), latest.get("session"), source_day(timestamp(latest)))
     unique = {}
     for row in rows[-MAX_PAIRS:]:
-        if (row.get("key"), row.get("session")) == epoch and valid_latest(row):
+        if valid_latest(row) and (row.get("key"), row.get("session"), source_day(timestamp(row))) == epoch:
             unique[observation_key(row)] = row
     return [unique[key] for key in sorted(unique)]
 
@@ -246,6 +248,7 @@ class LiveScanner:
         self.publication_failures = 0
         self.input_status = "AWAITING_FRAME"
         self.last_step_idle = False
+        self._entry_frame_authorized = False
 
     def reset(self, symbol, reason="SYMBOL_RESET"):
         self.futures_pressure.pop(symbol, None)
@@ -511,6 +514,39 @@ class LiveScanner:
                                          "ordinal": self.notification_sequence,
                                          "group_id": sha256(identity.encode()).hexdigest()})
 
+    def _arbitrate_entries(self, symbol, candidates, prior_states):
+        """Prevent contradictory live entries without a wall-clock cooldown."""
+        prior_ids = {c["signal_id"] for c in prior_states.values()}
+        new = [c for c in candidates if c["status"] == "TRIGGERED"
+               and c["signal_id"] not in prior_ids]
+        active = {c["direction"] for c in candidates
+                  if c["status"] in {"TRIGGERED", "EXPANSION"} and c["signal_id"] in prior_ids}
+        # EXPANSION gets a new lifecycle ID, but is still the existing episode.
+        active.update(c["direction"] for c in candidates if c["status"] == "EXPANSION")
+        directions = {c["direction"] for c in new}
+        for c in new:
+            opposite = "SELL" if c["direction"] == "BUY" else "BUY"
+            if opposite not in active and opposite not in directions:
+                continue
+            suppressed_id = c["signal_id"]
+            key = (c["pattern"], c["direction"])
+            prior = prior_states.get(key)
+            if prior is not None and prior["status"] == "ARMED":
+                # The frozen anchor has not invalidated in _lifecycle.
+                c.update({k: prior[k] for k in ("status", "stage", "signal_id", "anchor",
+                          "entry_at_ms", "entry_price", "entry_pressure", "started_ms", "armed_at_ms")})
+            else:
+                c.update(status="WATCH", stage="WATCH", anchor=None, armed_at_ms=None,
+                         entry_at_ms=None, entry_price=None, entry_pressure=None,
+                         signal_id=suppressed_id + ":CONFLICT")
+            c.update(trigger_ready=False, lifecycle_reason="OPPOSING_ENTRY_STRUCTURE_ACTIVE",
+                     entry_blockers=["OPPOSING_ENTRY_STRUCTURE_ACTIVE"])
+            self.states[symbol][key] = c
+            history = self.recent_alerts.get(symbol)
+            if history is not None:
+                self.recent_alerts[symbol] = deque((e for e in history if e["signal_id"] != suppressed_id),
+                                                   maxlen=MAX_RECENT_ALERTS)
+
     def _notify_transitions(self, symbol, candidates, prior_ids, now_ms, stamp, event_key):
         """Arbitrate only outgoing warnings; never change causal entry state.
 
@@ -587,7 +623,7 @@ class LiveScanner:
             return result
         # Only identity/rollover boundaries reset setup; spot is contextual
         # evidence, not a clock-alignment gate on futures calculations.
-        epoch = (frame["generation"], fut[-1].get("key"), fut[-1].get("session"))
+        epoch = (frame["generation"], fut[-1].get("key"), fut[-1].get("session"), source_day(timestamp(fut[-1])))
         bridge_seed = None
         if self.epoch.get(symbol) != epoch:
             old = self.epoch.get(symbol)
@@ -606,7 +642,7 @@ class LiveScanner:
         # A spot rollover is independent of the futures pattern lifecycle.
         if spot and old_spot_map:
             old_row = old_spot.rows[-1]
-            if (old_row.get("key"), old_row.get("session")) != (spot[-1].get("key"), spot[-1].get("session")):
+            if (old_row.get("key"), old_row.get("session"), source_day(timestamp(old_row))) != (spot[-1].get("key"), spot[-1].get("session"), source_day(timestamp(spot[-1]))):
                 old_spot = None
                 old_spot_map = {}
         added_fut = [r for k, r in current.items() if k not in old_fut_map or old_fut_map[k] != r]
@@ -616,7 +652,12 @@ class LiveScanner:
         for kind, target in (("future", added_fut), ("index", added_spot)):
             arrivals = self.arrival_events.get((symbol, kind))
             if arrivals is not None and not initial:
-                target[:] = [r for r in arrivals if valid_latest(r)]
+                # A late prior-day arrival is retained upstream, not allowed
+                # to bridge today's reversal lifecycle.
+                reference = fut[-1] if kind == "future" else (spot[-1] if spot else None)
+                target[:] = [r for r in arrivals if reference is not None and valid_latest(r)
+                             and (r.get("key"), r.get("session"), source_day(timestamp(r))) ==
+                             (reference.get("key"), reference.get("session"), source_day(timestamp(reference)))]
         self.observations[symbol] += len(added_fut) + len(added_spot)
         if self.advanced_entry:
             spot_arrivals = self.arrival_events.get((symbol,"index"))
@@ -775,6 +816,9 @@ class LiveScanner:
         # Whole-tape classified volume is diagnostic only. Directional setup
         # and entry gates use the actual local slow/fast/micro evidence.
         evidence = quote_valid(last)
+        entry_authorized = (self._entry_frame_authorized and stamp <= now_ms
+                            and source_day(stamp) == source_day(now_ms)
+                            and market_open(stamp))
         candidates = []
         features = {}
         advanced = None
@@ -800,7 +844,8 @@ class LiveScanner:
             if not self.defer_projection:
                 features = self._features(fut, spot, ticks, coverage)
             event_key = str(observation_key(last))
-            prior_ids = {c["signal_id"] for c in self.states.get(symbol, {}).values()}
+            prior_states = dict(self.states.get(symbol, {}))
+            prior_ids = {c["signal_id"] for c in prior_states.values()}
             raw_candidates = self._entry_candidates(ticks)
             if advanced is not None and notify and evidence:
                 daily = self.advanced_daily.get(symbol)
@@ -817,8 +862,10 @@ class LiveScanner:
                                if self.futures_intelligence and notify and transition else True)
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
                                   event_key=event_key, transition=transition,
-                                  entry_evidence=evidence and pressure_ok, notify=False))
-            if notify and transition:
+                                  entry_evidence=evidence and pressure_ok and (entry_authorized or not notify), notify=False))
+            if transition:
+                self._arbitrate_entries(symbol, candidates, prior_states)
+            if notify and transition and entry_authorized:
                 # Cross-market evidence is captured only at actual new entry,
                 # never retroactively from subsequent spot arrivals.
                 entries = [c for c in candidates if c["status"] == "TRIGGERED"
@@ -908,6 +955,7 @@ class LiveScanner:
                    and frame["version"] == 1 and frame.get("source") == SOURCE
                    and isinstance(frame.get("generation"), str) and bool(frame["generation"])
                    and type(frame.get("enabled")) is bool)
+        self._entry_frame_authorized = bool(trusted and frame["enabled"] and fresh(frame, now_ms) and market_open(now_ms))
         if not trusted:
             self.input_faults += 1
             self.input_status = "READ_FAILED" if frame is None else "INVALID_FRAME"
@@ -1143,3 +1191,4 @@ def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
 
 if __name__ == "__main__":
     run()
+

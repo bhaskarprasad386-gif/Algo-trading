@@ -1,6 +1,7 @@
 """Consolidated regression tests for the Angel One Native IV production pipeline."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, time
 from hashlib import sha256
 import json
@@ -192,7 +193,7 @@ def test_final_signal_boundary_enforces_freshness_and_same_session_momentum():
     live_ce_fresh = _obs("CE", day2, 14.8, 500, iv_ts=day2)
     res_cross = evaluate_strategy_a(
         now_ns=day2, expiry="2026-12-31", bars=bars,
-        ce=(ce_overnight[0], ce_hist[-1]), pe=pe_hist, target=ce_hist, direction="BULLISH",
+        ce=(ce_overnight[0], replace(ce_hist[-1], iv_timestamp_ns=day1)), pe=pe_hist, target=ce_hist, direction="BULLISH",
         live_ce=live_ce_fresh, live_pe=live_pe_fresh, live_target=live_ce_fresh,
         max_iv_age_ns=90 * NS,
     )
@@ -550,3 +551,4 @@ def test_new_capture_failure_is_visible_per_chain_without_blocking_live_iv():
     quotes = cache.enrich_available("NIFTY_WEEKLY", _quotes(u, clock[0]))
     assert all(q.broker_iv is not None and q.native_iv_capture_digest is None for q in quotes)
     assert len(attempts) == 2
+

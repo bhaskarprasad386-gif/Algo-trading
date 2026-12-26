@@ -63,7 +63,15 @@ class CandleContext:
         bucket = source_ms // BAR_MS
         if self.bucket is not None and bucket < self.bucket:
             raise ValueError("context requires forward source order")
-        if self.bucket is not None and bucket != self.bucket:
+        if self.bucket is not None and bucket > self.bucket + 1:
+            # Missing minute buckets are unknown, not contiguous closes.
+            # Keep raw stream processing; re-warm this optional indicator lane.
+            self.closes.clear()
+            self.widths.clear()
+            self.seed.clear()
+            self.avg = None
+            self.memory.clear()
+        elif self.bucket is not None and bucket != self.bucket:
             self._commit()
         self.bucket, self.close = bucket, price
         avg = self._next_rsi(price)
@@ -102,4 +110,5 @@ class CandleContext:
         return {"rsi":rsi,"bb_width":bbw,"baseline":baseline,
                 "elevated":elevated,"expanding":expanding,
                 "ready":rsi is not None and baseline is not None}
+
 
