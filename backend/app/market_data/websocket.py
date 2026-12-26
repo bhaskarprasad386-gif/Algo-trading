@@ -809,7 +809,13 @@ class MarketDataWebSocket:
                 with self._lock:
                     # close() or a newer connect() may have superseded this
                     # attempt while authentication/socket construction ran.
-                    if self._stopping:
+                    if self._stopping or (
+                        _expected_lifecycle_generation is not None
+                        and self._lifecycle_generation != _expected_lifecycle_generation
+                    ):
+                        # Authentication may complete after a newer lifecycle
+                        # has replaced this reconnect attempt. Never publish
+                        # its socket as the current transport.
                         return
                     self.websocket = sdk_socket
                     self._transport_thread = None
