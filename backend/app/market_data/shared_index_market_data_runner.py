@@ -857,7 +857,7 @@ class SharedIndexMarketDataRunner:
         with self._ingress_condition:
             generation = self._ingress_generation
             if generation is None:
-                return
+                return NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED
             self._callbacks_inflight += 1
         try:
             # The event transport preserves one FIFO per instrument while

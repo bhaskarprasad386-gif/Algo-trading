@@ -490,6 +490,7 @@ class IVSpotFeedAdapter:
                     "raw_frames_received", "ticks_received", "ticks_by_exchange_type",
                     "unmatched_frames", "exchange_mismatch_frames",
                     "missing_exchange_type_frames", "ambiguous_token_frames",
+                    "wrong_group_token_frames", "normalized_owner_inactive_rejections",
                     "normalized_records_emitted", "normalized_records_delivered",
                     "normalizer_errors", "last_normalizer_error",
                     "delivery_errors", "normalized_delivery_errors",

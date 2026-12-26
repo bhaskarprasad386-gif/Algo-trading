@@ -230,6 +230,8 @@ class CommonWebSocketManager:
         self._normalized_exact_duplicate_rejections = 0
         self._normalized_lane_fenced_rejections = 0
         self._normalized_admission_rejections = 0
+        self._normalized_owner_inactive_rejections = 0
+        self._wrong_group_token_frames = 0
         self._last_delivery_error: str | None = None
         self._normalizer_errors = 0
         self._last_normalizer_error: str | None = None
@@ -435,6 +437,8 @@ class CommonWebSocketManager:
                 outcome = "lane_fenced_rejected"
             elif callback_kind == "normalized" and result is NormalizedCallbackDisposition.ADMISSION_REJECTED:
                 outcome = "admission_rejected"
+            elif callback_kind == "normalized" and result is NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED:
+                outcome = "owner_inactive_rejected"
             return result
         except Exception:
             outcome = "error"
@@ -446,7 +450,7 @@ class CommonWebSocketManager:
                 metrics = by_kind.setdefault(callback_kind, {
                     "attempts": 0, "successes": 0, "errors": 0, "slow": 0,
                     "exact_duplicate_rejections": 0, "lane_fenced_rejections": 0,
-                    "admission_rejections": 0,
+                    "admission_rejections": 0, "owner_inactive_rejections": 0,
                     "duration_total_ns": 0, "duration_max_ns": 0,
                 })
                 metrics["attempts"] += 1
@@ -455,6 +459,7 @@ class CommonWebSocketManager:
                     "duplicate_rejected": "exact_duplicate_rejections",
                     "lane_fenced_rejected": "lane_fenced_rejections",
                     "admission_rejected": "admission_rejections",
+                    "owner_inactive_rejected": "owner_inactive_rejections",
                 }[outcome]
                 metrics[metric_key] += 1
                 metrics["duration_total_ns"] += duration_ns
@@ -2897,8 +2902,6 @@ class CommonWebSocketManager:
                     return
 
             if exchange_type is not None:
-                self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = time.monotonic()
-            if exchange_type is not None:
                 self._raw_frames_by_instrument[f"{group.mode}:{exchange_type}:{token}"] += 1
             else:
                 self._raw_frames_by_instrument[f"{group.mode}:unknown:{token}"] += 1
@@ -2937,16 +2940,18 @@ class CommonWebSocketManager:
                 if len(exchanges) > 1:
                     self._ambiguous_token_frames += 1
                     matching = ()
+                elif len(exchanges) == 1:
+                    exchange_type = next(iter(exchanges))
+                    # Global uniqueness does not authorize another shard's
+                    # callback. Require membership in the originating group.
+                    matching = tuple(routes.get((exchange_type, token), ()))
+                    if not matching:
+                        self._wrong_group_token_frames += 1
                 else:
-                    matching = token_routes
-                    # Even when Angel omits exchange_type, a token that resolves
-                    # to exactly one registered exchange is sufficient to track
-                    # transport activity for that exchange. Do not infer anything
-                    # for ambiguous tokens: their frames cannot prove either
-                    # exchange subscription is alive.
-                    if len(exchanges) == 1:
-                        exchange_type = next(iter(exchanges))
-                        self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = frame_at
+                    matching = ()
+            if matching and exchange_type is not None:
+                # Only an owned route proves exchange-subscription activity.
+                self._last_raw_frame_at_by_exchange_type[(group, exchange_type)] = frame_at
             if not matching:
                 self._unmatched_frames += 1
             # Registry route membership is set-backed. Normalize callback order
@@ -3150,6 +3155,13 @@ class CommonWebSocketManager:
                             self._normalized_delivery_errors += 1
                             self._delivery_errors += 1
                             self._last_delivery_error = "shared event lane fenced; see event transport recovery diagnostics"
+                        non_delivery = True
+                        break
+                    if result is NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED:
+                        # Lifecycle transition, not a successful enqueue or a
+                        # callback exception. Do not refresh delivery liveness.
+                        with self._lock:
+                            self._normalized_owner_inactive_rejections += 1
                         non_delivery = True
                         break
                     if result is NormalizedCallbackDisposition.ADMISSION_REJECTED:
@@ -3780,6 +3792,8 @@ class CommonWebSocketManager:
                 "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
                 "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
                 "normalized_admission_rejections": self._normalized_admission_rejections,
+                "normalized_owner_inactive_rejections": self._normalized_owner_inactive_rejections,
+                "wrong_group_token_frames": self._wrong_group_token_frames,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
@@ -4045,6 +4059,8 @@ class CommonWebSocketManager:
                 "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
                 "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
                 "normalized_admission_rejections": self._normalized_admission_rejections,
+                "normalized_owner_inactive_rejections": self._normalized_owner_inactive_rejections,
+                "wrong_group_token_frames": self._wrong_group_token_frames,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,

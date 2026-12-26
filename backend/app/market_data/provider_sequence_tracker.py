@@ -76,7 +76,7 @@ class ProviderSequenceTracker:
             if exchange_day is not None and last_day is not None:
                 if exchange_day < last_day:
                     return True
-                if exchange_day > last_day and sequence < previous:
+                if exchange_day > last_day:
                     return False
             return sequence <= previous
 
@@ -147,7 +147,7 @@ class ProviderSequenceTracker:
                         reason="LATE_PREVIOUS_SESSION_PACKET",
                         unrecovered_gap=self._unrecovered_gap_sessions.get(key) == session,
                     )
-                if exchange_day > last_day and sequence < previous:
+                if exchange_day > last_day:
                     self._metrics["session_resets"] += 1
                     self._unrecovered_gap_sessions.pop(key, None)
                     self._last[identity] = sequence
