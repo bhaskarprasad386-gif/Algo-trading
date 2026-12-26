@@ -152,24 +152,98 @@ jobs:
             printf '%s\n' "$previous"
           }
           verify_orders_off() {
-            # The status endpoint explicitly returns runtime=null during cold
-            # startup. Never infer safety from a missing runtime or HTTP alone.
-            # Both running and stopped workers require a second,
-            # independent existing read-only common-feed OFF confirmation.
-            local classification
-            if ! classification="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/scanner/iv-skew-flip/status |
-                 python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(1) if not (isinstance(d,dict) and d.get("status")=="ok" and d.get("orders_enabled") is False and "runtime" in d) else None; r=d["runtime"]; h=d.get("runner_health"); state=d.get("runner_status"); cold=(r is None and d.get("market_open") is False and state in ("STARTING_SHARED_RUNNER","WAITING_FOR_OPTION_BOOTSTRAP","SHARED_RUNNER_CONNECTING","STARTING_IV_RUNTIME") and isinstance(h,dict) and h.get("status")==state and h.get("worker_alive") is False and h.get("degraded") is False); print("ACTIVE_RUNTIME" if isinstance(r,dict) and r.get("orders_enabled") is False else "CLOSED_RUNTIME_ABSENT" if cold else "UNVERIFIED")' 2>/dev/null)"; then
-              classification="UNVERIFIED"
-            fi
-            if [[ "$classification" == "CLOSED_RUNTIME_ABSENT" || "$classification" == "ACTIVE_RUNTIME" ]]; then
-              if ! curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/market-data/common-feed-health |
-                   python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d,dict) and d.get("status")=="success" and d.get("owner")=="SharedIndexMarketDataRunner" and d.get("live_orders")=="OFF" else 1)' 2>/dev/null; then
-                classification="UNVERIFIED"
-              fi
-            fi
-            if [[ "$classification" != "ACTIVE_RUNTIME" && "$classification" != "CLOSED_RUNTIME_ABSENT" ]]; then
-              printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED\n' >&2
+            # Order safety is independent of data readiness. A closed-session
+            # absent IV runtime may be healthy-cold OR demonstrably disconnected.
+            # Never infer OFF from HTTP status, market closure or a missing worker alone.
+            local iv_status common_status live_status classification
+            if ! iv_status="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/scanner/iv-skew-flip/status)"; then
+              printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=IV_STATUS_HTTP\n' >&2
               return 1
+            fi
+            if ! classification="$(printf '%s' "$iv_status" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          if not (isinstance(d, dict) and d.get("status") == "ok" and d.get("orders_enabled") is False and "runtime" in d):
+              sys.exit(1)
+          runtime, health, state = d["runtime"], d.get("runner_health"), d.get("runner_status")
+          if isinstance(runtime, dict) and runtime.get("orders_enabled") is False:
+              print("ACTIVE_RUNTIME")
+          elif (runtime is None and d.get("market_open") is False
+                and isinstance(health, dict) and health.get("status") == state
+                and health.get("worker_alive") is False):
+              if state in ("STARTING_SHARED_RUNNER", "WAITING_FOR_OPTION_BOOTSTRAP", "SHARED_RUNNER_CONNECTING", "STARTING_IV_RUNTIME") and health.get("degraded") is False:
+                  print("CLOSED_RUNTIME_ABSENT")
+              elif state == "SHARED_RUNNER_DISCONNECTED" and health.get("degraded") is True and health.get("shared_runner_ready") is False:
+                  print("CLOSED_RUNTIME_DISCONNECTED")
+              else:
+                  sys.exit(1)
+          else:
+              sys.exit(1)
+          ' 2>/dev/null)"; then
+              printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=IV_STATUS_CONTRACT\n' >&2
+              return 1
+            fi
+            if ! common_status="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/market-data/common-feed-health)" ||
+               ! printf '%s' "$common_status" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d,dict) and d.get("status")=="success" and d.get("owner")=="SharedIndexMarketDataRunner" and d.get("live_orders")=="OFF" else 1)' 2>/dev/null; then
+              printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=COMMON_FEED_OFF_CONTRACT\n' >&2
+              return 1
+            fi
+            if [[ "$classification" == "CLOSED_RUNTIME_DISCONNECTED" ]]; then
+              # Require live-health to independently confirm market closure,
+              # OFF and matching socket evidence. A stale/error snapshot or
+              # unknown startup failure MUST NOT qualify for this mode.
+              if ! live_status="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/market-data/live-health)" ||
+                 ! printf '%s\0%s\0%s' "$iv_status" "$common_status" "$live_status" | python3 -c '
+          import json, math, sys
+
+          def require(value):
+              if not value:
+                  sys.exit(1)
+
+          def fresh(payload):
+              meta = payload.get("_snapshot_cache")
+              if not isinstance(meta, dict) or meta.get("stale") is not False:
+                  return False
+              age = meta.get("age_seconds")
+              return type(age) in (int, float) and math.isfinite(age) and 0 <= age <= 5
+
+          def groups(payload, key):
+              values = payload.get(key)
+              require(isinstance(values, list) and all(isinstance(x, str) and x for x in values))
+              require(len(set(values)) == len(values))
+              return set(values)
+
+          iv, common, live = map(json.loads, sys.stdin.buffer.read().split(b"\0"))
+          require(isinstance(live, dict) and live.get("status") == "success"
+                  and live.get("market_session") == "CLOSED" and live.get("feed_status") == "CLOSED"
+                  and live.get("live_orders") == "OFF" and fresh(live) and fresh(common))
+          shared = iv.get("shared_runner")
+          require(isinstance(shared, dict) and shared.get("enabled") is True
+                  and "last_error" in shared and shared["last_error"] is None
+                  and shared.get("initial_option_bootstrap_done") is False
+                  and iv.get("shared_runner_connected") is False and iv.get("shared_runner_ready") is False)
+          ws = shared.get("lifecycle", {}).get("shared_websocket")
+          cf = common.get("feed")
+          lf = live.get("runtime_feed")
+          require(all(isinstance(x, dict) for x in (ws, cf, lf))
+                  and common.get("initialized") is True and lf.get("initialized") is True
+                  and lf.get("status") == "CLOSED")
+          required = groups(ws, "required_socket_groups")
+          require(bool(required) and required == groups(cf, "required_socket_groups"))
+          connected = groups(ws, "connected_groups")
+          disconnected = groups(ws, "disconnected_groups")
+          missing = required - connected
+          require(bool(missing) and missing <= disconnected and not (connected & disconnected))
+          for feed in (cf, lf):
+              require(groups(feed, "connected_groups") == connected
+                      and groups(feed, "disconnected_groups") == disconnected)
+              failures = feed.get("connect_failures")
+              require(type(failures) is int and failures > 0)
+          ' 2>/dev/null; then
+                printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=CLOSED_DISCONNECT_EVIDENCE\n' >&2
+                return 1
+              fi
+              printf 'DEPLOY_FEED_READINESS=DEGRADED_CLOSED_SESSION; orders OFF independently verified\n'
             fi
             printf 'ORDERS_OFF_VERIFIED=true mode=%s\n' "$classification"
           }
