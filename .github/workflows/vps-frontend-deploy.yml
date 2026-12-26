@@ -11,6 +11,10 @@ on:
         options:
           - "NO"
           - "YES_DEPLOY_TO_VPS"
+      expected_sha:
+        description: "Exact approved 40-character main SHA"
+        required: true
+        type: string
 
 concurrency:
   # Share the lock with the existing backend deploy workflow.
@@ -28,8 +32,13 @@ jobs:
           VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
+          APPROVED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" || ! "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ || "$GITHUB_SHA" != "$APPROVED_SHA" ]]; then
+            echo "FRONTEND_DEPLOY_ABORTED_APPROVAL_SHA_OR_REF_MISMATCH" >&2
+            exit 1
+          fi
           # NSE/FAOP/77356: non-expiring F&O trades until 15:45 IST from 2026-12-07.
           IST_HHMM="$(TZ=Asia/Kolkata date +%H%M)"
           IST_HHMM_NUM=$((10#$IST_HHMM))
@@ -47,12 +56,18 @@ jobs:
           ssh-keyscan -T 10 -H "$VPS_HOST" > /tmp/vps_known_hosts 2>/dev/null
           test -s /tmp/vps_known_hosts
           SSH_OPTS=(-i /tmp/vps_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=10 -o KexAlgorithms=curve25519-sha256 -o UserKnownHostsFile=/tmp/vps_known_hosts -o StrictHostKeyChecking=yes)
-          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" "bash -s" <<'REMOTE'
+          # The approved SHA is intentionally expanded locally and validated above.
+          # shellcheck disable=SC2029
+          ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" "bash -s -- $APPROVED_SHA" <<'REMOTE'
           set -Eeuo pipefail
+          TARGET_SHA="$1"
           APP_DIR=/opt/Algo-Trading
           cd "$APP_DIR"
           git fetch origin main
-          git merge --ff-only origin/main
-          TARGET_SHA="$(git rev-parse HEAD)"
+          [[ "$(git rev-parse origin/main)" == "$TARGET_SHA" ]] || { echo "FRONTEND_MAIN_MOVED" >&2; exit 1; }
+          [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "FRONTEND_DIRTY_CHECKOUT" >&2; exit 1; }
+          git merge-base --is-ancestor HEAD "$TARGET_SHA" || { echo "FRONTEND_DIVERGED_CHECKOUT" >&2; exit 1; }
+          git merge --ff-only "$TARGET_SHA"
+          [[ "$(git rev-parse HEAD)" == "$TARGET_SHA" ]] || exit 1
           bash deploy/deploy-frontend-vps.sh "$TARGET_SHA"
           REMOTE

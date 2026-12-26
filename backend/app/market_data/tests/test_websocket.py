@@ -968,3 +968,26 @@ def test_subscribe_unsubscribe_and_unsubscribe_groups_use_wire_correlation_id(mo
         assert corr_id.isalnum()
         assert corr_id == client._wire_correlation_id
     client.close()
+
+
+def test_superseded_reconnect_does_not_publish_socket_after_slow_auth(monkeypatch):
+    """A newer lifecycle can supersede a reconnect during socket construction."""
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    old_generation = client._lifecycle_generation
+    stale_socket = FakeSocket()
+
+    def slow_auth_build():
+        # Simulate an explicit replacement while broker authentication was pending.
+        with client._lock:
+            client._lifecycle_generation += 1
+        return stale_socket
+
+    monkeypatch.setattr(client, "_build_socket", slow_auth_build)
+    client.connect(
+        subscriptions={1: ["101"]},
+        reconnect_attempts=0,
+        _expected_lifecycle_generation=old_generation,
+    )
+    assert client.websocket is None
+    assert client.connected is False
+    assert stale_socket.subscriptions == []

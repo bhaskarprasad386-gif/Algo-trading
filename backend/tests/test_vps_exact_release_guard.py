@@ -105,7 +105,13 @@ class ReleaseGuardTests(unittest.TestCase):
         self.assertNotEqual(self.shell(command).returncode, 0)
 
     def test_orders_off_requires_boolean_false_at_both_levels(self):
-        self.fake_command("curl", 'printf "%s" "$STATUS_JSON"')
+        self.fake_command("curl", """
+case "${@: -1}" in
+  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
+  *) exit 22 ;;
+esac
+""")
         for payload, success in [
             ({"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": False}}, True),
             ({"status": "ok", "orders_enabled": True, "runtime": {"orders_enabled": False}}, False),
@@ -117,7 +123,7 @@ class ReleaseGuardTests(unittest.TestCase):
         ]:
             with self.subTest(payload=payload):
                 encoded = json.dumps(payload)
-                r = self.shell("verify_orders_off", STATUS_JSON=encoded)
+                r = self.shell("verify_orders_off", STATUS_JSON=encoded, COMMON_JSON=json.dumps({"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}))
                 self.assertEqual(r.returncode == 0, success)
                 self.assertNotIn(encoded, r.stdout + r.stderr)
         self.assertNotEqual(self.shell("verify_orders_off", STATUS_JSON="not json").returncode, 0)
@@ -167,17 +173,36 @@ esac
         r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(cold), COMMON_JSON="invalid")
         self.assertNotEqual(r.returncode, 0)
 
-    def test_active_runtime_does_not_query_cold_start_fallback(self):
+    def test_active_runtime_requires_independent_common_feed_off(self):
         self.fake_command("curl", """
 case "${@: -1}" in
   */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
   *) exit 22 ;;
 esac
 """)
-        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(
-            {"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": False}}))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("mode=ACTIVE_RUNTIME", r.stdout)
+        active = {"status": "ok", "orders_enabled": False,
+                  "runtime": {"orders_enabled": False}}
+        common = {"status": "success", "owner": "SharedIndexMarketDataRunner",
+                  "live_orders": "OFF"}
+        for payload, corroboration, success in [
+            (active, common, True),
+            (active, {**common, "live_orders": "ON"}, False),
+            (active, {**common, "owner": "OTHER"}, False),
+            (active, {**common, "status": "error"}, False),
+            ({**active, "orders_enabled": True}, common, False),
+            ({**active, "runtime": {"orders_enabled": True}}, common, False),
+            (active, {}, False),
+        ]:
+            with self.subTest(payload=payload, corroboration=corroboration):
+                r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(payload),
+                               COMMON_JSON=json.dumps(corroboration))
+                self.assertEqual(r.returncode == 0, success, r.stdout + r.stderr)
+                if success:
+                    self.assertIn("mode=ACTIVE_RUNTIME", r.stdout)
+        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(active),
+                       COMMON_JSON="invalid")
+        self.assertNotEqual(r.returncode, 0)
 
     def test_service_identity_requires_active_positive_pid_and_start(self):
         self.fake_command("systemctl", 'printf "%s\\n" "$SERVICE_STATE"')
@@ -245,12 +270,19 @@ esac
         start = WORKFLOW.index('          verify_approved_target "$EXPECTED_SHA" || exit 1')
         stop = WORKFLOW.index('          if ! git merge --ff-only "$EXPECTED_SHA"', start)
         preflight = textwrap.dedent(WORKFLOW[start:stop])
-        self.fake_command("curl", 'printf "%s" "$STATUS_JSON"')
+        self.fake_command("curl", """
+case "${@: -1}" in
+  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
+  *) exit 22 ;;
+esac
+""")
         self.fake_command("systemctl", "printf 'ActiveState=active\\nMainPID=123\\nExecMainStartTimestampMonotonic=1000\\n'")
         self.fake_command("date", 'case "$1" in +%H%M) echo 1200;; +%u) echo 2;; *) exit 1;; esac')
         env = dict(EXPECTED_SHA=self.expected, DEPLOYED_SHA_FILE=str(self.marker),
                    STATUS_JSON=json.dumps({"status": "ok", "orders_enabled": False,
-                                           "runtime": {"orders_enabled": False}}))
+                                           "runtime": {"orders_enabled": False}}),
+                    COMMON_JSON=json.dumps({"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}))
         command = preflight + '\nprintf "REACHED_CHECKOUT\\n"'
         r = self.shell(command, FORCE_RESTART="false", **env)
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -51,6 +51,7 @@ def inspect_replay(journal_base: str | Path) -> dict:
         "snapshot_atomic_across_stores": False,
     }
     known = set()
+    consumer_names = set()
     try:
         with closing(_open_readonly(ledger)) as db:
             if _table(db, "arrival_sequence"):
@@ -123,6 +124,14 @@ def inspect_replay(journal_base: str | Path) -> dict:
     paths = set(base.parent.glob(f"{base.stem}_????_??_??{base.suffix or '.sqlite3'}"))
     if base.exists() or base.is_symlink():
         paths.add(base)
+    if len(paths) > MAX_SHARDS:
+        report["errors"].append("SHARD_INVENTORY_CAPACITY_EXCEEDED")
+    for path in paths:
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                report["errors"].append("NON_REGULAR_SHARD")
+        except OSError:
+            report["errors"].append("UNREADABLE_SHARD")
     report["unregistered_shards"] = sorted(p.name for p in paths if p.name not in known)
 
     try:
@@ -135,6 +144,13 @@ def inspect_replay(journal_base: str | Path) -> dict:
                 report["errors"].append("CONSUMER_CAPACITY_EXCEEDED")
             for name, cursor, updated in rows[:MAX_CONSUMERS]:
                 reserved = report["reserved_sequence"]
+                if (not isinstance(name, str) or not name or name in consumer_names
+                        or type(cursor) is not int or cursor < 0
+                        or type(updated) is not int or updated < 0):
+                    report["errors"].append("INVALID_CONSUMER_CHECKPOINT")
+                if type(reserved) is int and type(cursor) is int and cursor > reserved:
+                    report["errors"].append("CHECKPOINT_AHEAD_OF_RESERVED_SEQUENCE")
+                consumer_names.add(name)
                 report["consumers"].append({
                     "name": name, "checkpoint_sequence": cursor, "updated_at_ns": updated,
                     "reserved_sequence_lag": max(0, reserved - cursor)
@@ -142,6 +158,11 @@ def inspect_replay(journal_base: str | Path) -> dict:
                 })
     except (OSError, sqlite3.Error, ValueError) as exc:
         report["errors"].append("CHECKPOINT_" + type(exc).__name__)
+
+    if report["reserved_sequence"] is None:
+        report["errors"].append("RESERVED_SEQUENCE_UNAVAILABLE")
+    elif type(report["reserved_sequence"]) is not int or report["reserved_sequence"] < 0:
+        report["errors"].append("INVALID_RESERVED_SEQUENCE")
 
     if (report["errors"] or report["roster_state"] in {"POISONED", "INVALID", "UNKNOWN"}
             or any(s["identity"] != "MATCH" for s in report["shards"])):
