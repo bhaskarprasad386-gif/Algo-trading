@@ -58,8 +58,12 @@ class HistoricalCatalog:
             from pathlib import Path
             uri = f"{Path(path).resolve().as_uri()}?mode=ro"
             self._db = sqlite3.connect(uri, uri=True, check_same_thread=False)
-            self._db.execute("PRAGMA busy_timeout=5000")
-            self._db.execute("PRAGMA query_only=ON")
+            try:
+                self._db.execute("PRAGMA busy_timeout=5000")
+                self._db.execute("PRAGMA query_only=ON")
+            except BaseException:
+                self._db.close()
+                raise
             self.shared_replay_proof_floor = None
             return
         self._db = sqlite3.connect(path, check_same_thread=False)
