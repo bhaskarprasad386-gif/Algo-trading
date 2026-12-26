@@ -270,12 +270,19 @@ esac
         start = WORKFLOW.index('          verify_approved_target "$EXPECTED_SHA" || exit 1')
         stop = WORKFLOW.index('          if ! git merge --ff-only "$EXPECTED_SHA"', start)
         preflight = textwrap.dedent(WORKFLOW[start:stop])
-        self.fake_command("curl", 'printf "%s" "$STATUS_JSON"')
+        self.fake_command("curl", """
+case "${@: -1}" in
+  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
+  *) exit 22 ;;
+esac
+""")
         self.fake_command("systemctl", "printf 'ActiveState=active\\nMainPID=123\\nExecMainStartTimestampMonotonic=1000\\n'")
         self.fake_command("date", 'case "$1" in +%H%M) echo 1200;; +%u) echo 2;; *) exit 1;; esac')
         env = dict(EXPECTED_SHA=self.expected, DEPLOYED_SHA_FILE=str(self.marker),
                    STATUS_JSON=json.dumps({"status": "ok", "orders_enabled": False,
-                                           "runtime": {"orders_enabled": False}}))
+                                           "runtime": {"orders_enabled": False}}),
+                    COMMON_JSON=json.dumps({"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}))
         command = preflight + '\nprintf "REACHED_CHECKOUT\\n"'
         r = self.shell(command, FORCE_RESTART="false", **env)
         self.assertEqual(r.returncode, 0, r.stderr)
