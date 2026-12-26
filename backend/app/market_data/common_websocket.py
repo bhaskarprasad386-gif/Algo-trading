@@ -129,6 +129,14 @@ def connect_with_shared_broker_admission(
 _INDIA_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
+def _nse_session_decision(now: datetime | None = None):
+    """Evaluate NSE F&O session state using the authoritative holiday/special-session policy."""
+    from app.scanner.iv_skew_flip.nse_fno_session import NSEFnoSessionPolicy
+
+    current = (now or datetime.now(_INDIA_TIMEZONE)).astimezone(_INDIA_TIMEZONE)
+    return NSEFnoSessionPolicy().evaluate(int(current.timestamp() * 1_000_000_000))
+
+
 def _is_regular_trading_window(now: datetime | None = None) -> bool:
     """Tick silence is actionable only in a verified NSE F&O session.
 
@@ -136,10 +144,25 @@ def _is_regular_trading_window(now: datetime | None = None) -> bool:
     This gate affects silence detection only; actual disconnect and retirement
     recovery must still work outside market hours.
     """
-    from app.scanner.iv_skew_flip.nse_fno_session import NSEFnoSessionPolicy
+    return _nse_session_decision(now).is_open
 
-    current = (now or datetime.now(_INDIA_TIMEZONE)).astimezone(_INDIA_TIMEZONE)
-    return NSEFnoSessionPolicy().evaluate(int(current.timestamp() * 1_000_000_000)).is_open
+
+def _safe_connect_error_text(exc: Any) -> str:
+    """Sanitize broker/SDK/auth exceptions while preserving benign local test messages."""
+    from app.algo.auth import sanitize_angel_error
+    from app.core.exceptions import TradingAppException
+
+    text = str(exc or "")
+    lowered = text.lower()
+    if (
+        isinstance(exc, TradingAppException)
+        and exc.error_type in {"LoginError", "AngelAuthCircuitOpen", "WebSocketAuthError", "WebSocketConnectionError"}
+    ) or any(
+        marker in lowered
+        for marker in ("loginbypassword", "generatetoken", "totp", "password", "clientcode", "x-privatekey", "jwttoken", "feedtoken")
+    ):
+        return sanitize_angel_error(exc)
+    return text
 
 
 class CommonWebSocketManager:
@@ -313,6 +336,9 @@ class CommonWebSocketManager:
         self._recovery_thread: Thread | None = None
         self._closed = False
         self._recovery_interval_seconds = 5.0
+        self._closed_market_recovery_interval_seconds = float(
+            getattr(settings, "ANGEL_CLOSED_MARKET_RECOVERY_INTERVAL_SECONDS", 300.0)
+        )
         self._connect_failures = 0
         self._last_connect_failure = None
         self._socket_failure_events = 0
@@ -993,6 +1019,7 @@ class CommonWebSocketManager:
                 )
 
             reconcile_errors: list[Exception] = []
+            probe_attempted = False
             for group, pairs in desired_tokens.items():
                 socket = existing.get(group)
                 if socket is None:
@@ -1084,11 +1111,24 @@ class CommonWebSocketManager:
                         # deadline waiting for a known broker-wide rate limit.
                         if self._group_reconnect.enabled and self._broker_cooldown_remaining() > 0.0:
                             continue
+                        # During a multi-shard outage (0 connected sockets and prior
+                        # connect failures), admit only a single lightweight recovery
+                        # probe per pass rather than hammering auth/broker with all
+                        # missing groups simultaneously.
+                        probe_only = (
+                            self._group_reconnect.enabled
+                            and len(self._sockets) == 0
+                            and self._connect_failures > 0
+                        )
+                        if probe_only and probe_attempted:
+                            continue
                         occupied_sessions = self._broker_session_occupancy_locked()
                         if occupied_sessions >= self._max_sockets:
                             continue
                         if self._closed:
                             return
+                    if probe_only:
+                        probe_attempted = True
                     try:
                         socket = self._create_socket()
                     except Exception as exc:
@@ -1148,10 +1188,13 @@ class CommonWebSocketManager:
                         # Keep the subscription intent; the recovery supervisor retries
                         # the failed shard once its old transport has closed.
                         reconcile_errors.append(exc)
+                        safe_err = _safe_connect_error_text(exc)
                         app_logger.warning(
                             "Common feed shard connect failed; continuing other required shards group=%s error=%s: %s",
-                            f"{group.mode}:{group.shard}", type(exc).__name__, exc,
+                            f"{group.mode}:{group.shard}", type(exc).__name__, safe_err,
                         )
+                        if getattr(exc, "error_type", None) == "AngelAuthCircuitOpen":
+                            break
                 else:
                     # Keep the old acknowledged token set while the broker is
                     # cooling down. Updating it here would lose the pending
@@ -1430,11 +1473,12 @@ class CommonWebSocketManager:
                         self._last_successful_delivery_at.pop(group, None)
                         self._retire_callback_adapter_locked(group)
                         self._socket_generation.pop(group, None)
+                        safe_error = _safe_connect_error_text(exc)
                         self._connect_failures += 1
                         self._last_connect_failure = {
                             "group": f"{group.mode}:{group.shard}",
                             "error_type": type(exc).__name__,
-                            "error": str(exc),
+                            "error": safe_error,
                             "failed_at_ns": time.time_ns(),
                             "subscriptions": len(pairs),
                         }
@@ -1442,7 +1486,7 @@ class CommonWebSocketManager:
                     runtime_diagnostics.record(
                         component="Common Market Feed",
                         error_type=type(exc).__name__,
-                        message=str(exc),
+                        message=safe_error,
                         context={
                             "event": "socket_connect",
                             "group": f"{group.mode}:{group.shard}",
@@ -1451,7 +1495,7 @@ class CommonWebSocketManager:
                     )
                     app_logger.warning(
                         "Common feed socket connect failed group=%s error=%s: %s",
-                        group, type(exc).__name__, exc,
+                        group, type(exc).__name__, safe_error,
                     )
                 if is_current:
                     def _resume_after_connect_failure(failed_group=group, failed_generation=generation):
@@ -2221,11 +2265,22 @@ class CommonWebSocketManager:
                     and retry_delay <= max(0.1, float(self._recovery_interval_seconds))
                     and bool(self._ready_late_operation_reconciles_locked())
                 )
-            wait_for = (
-                min(retry_delay, 0.1)
-                if has_urgent_integrity_fault or has_urgent_socket_failure or has_ready_late_operation
-                else retry_delay
-            )
+                has_unconnected_intent = bool(self.registry.subscriptions()) and not self._sockets
+            if has_urgent_integrity_fault or has_urgent_socket_failure or has_ready_late_operation:
+                wait_for = min(retry_delay, 0.1)
+            else:
+                wait_for = retry_delay
+                if has_unconnected_intent and self._group_reconnect.enabled:
+                    try:
+                        session_decision = _nse_session_decision()
+                    except Exception:
+                        session_decision = None
+                    if session_decision is not None and not session_decision.is_open:
+                        closed_wait = max(wait_for, float(self._closed_market_recovery_interval_seconds))
+                        if session_decision.next_open_ns is not None:
+                            until_open = max(1.0, (session_decision.next_open_ns - time.time_ns()) / 1_000_000_000 + 1.0)
+                            closed_wait = min(closed_wait, until_open)
+                        wait_for = closed_wait
             self._recovery_wakeup.wait(wait_for)
             if self._recovery_stop.is_set():
                 return
@@ -2326,26 +2381,29 @@ class CommonWebSocketManager:
                         for group, sequence in late_operations_to_ack.items():
                             if ready_after.get(group) == sequence:
                                 self._late_operation_reconcile_pending.pop(group, None)
-                retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 with self._lock:
-                    self._recovery_backoff_current_seconds = retry_delay
-                    self._recovery_backoff_resets += 1
+                    should_reset = bool(self._sockets) or not self.registry.subscriptions()
+                    if should_reset:
+                        retry_delay = max(0.1, float(self._recovery_interval_seconds))
+                        self._recovery_backoff_current_seconds = retry_delay
+                        self._recovery_backoff_resets += 1
             except Exception as exc:
+                safe_error = _safe_connect_error_text(exc)
                 with self._lock:
                     if self._closed:
                         return
                     self._recovery_backoff_errors += 1
                     retry_delay = min(retry_delay * 2.0, retry_delay_cap)
                     self._recovery_backoff_current_seconds = retry_delay
-                    self._recovery_backoff_last_error = f"{type(exc).__name__}: {exc}"[:240]
+                    self._recovery_backoff_last_error = f"{type(exc).__name__}: {safe_error}"[:240]
                 runtime_diagnostics.record(
                     component="Common Market Feed",
                     error_type=type(exc).__name__,
-                    message=str(exc),
+                    message=safe_error,
                     context={"event": "automatic_recovery", "retry_delay_seconds": retry_delay},
                 )
                 app_logger.warning(
-                    "Common feed automatic recovery failed; retrying in %.1fs: %s", retry_delay, exc
+                    "Common feed automatic recovery failed; retrying in %.1fs: %s", retry_delay, safe_error
                 )
 
     def recover_disconnected(
