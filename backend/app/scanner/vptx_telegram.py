@@ -28,6 +28,9 @@ MAX_PENDING = 256
 MAX_TERMINAL = 2048
 MAX_STREAM = 128
 MAX_ATTEMPTS = 4
+# Notification expiry only. Never reject, truncate, or retime market data.
+ENTRY_DELIVERY_MAX_AGE_MS = 60_000
+ACTIONABLE_QUOTE_MAX_AGE_MS = 60_000
 IST = ZoneInfo("Asia/Kolkata")
 SYMBOLS = {"NIFTY", "BANKNIFTY"}
 PATTERNS = {"SWING_EXHAUSTION", "COMPRESSION_REVERSAL", "V_REVERSAL"}
@@ -324,6 +327,9 @@ class Outbox:
                     and datetime.fromtimestamp(e["observed_at_ms"]/1000, IST).date() == local.date()
                     for e in members):
                 return "RETIRE"
+            if any(now_ms - e["source_at_ms"] > ENTRY_DELIVERY_MAX_AGE_MS for e in members):
+                self._increment("retired_stale_entries")
+                return "RETIRE"
             if not nfo_scanner_is_open(local) or local.time() >= clock_time(15, 30):
                 return "RETIRE"
         except (TypeError, ValueError, KeyError, AttributeError, OverflowError, OSError):
@@ -348,6 +354,13 @@ class Outbox:
                      if isinstance(row, dict) and row.get("underlying") == symbol), None)
         if not isinstance(view, dict) or view.get("status") != "LIVE":
             return "HOLD"
+        # A fresh mailbox can be republished indefinitely without a new
+        # symbol quote. Account for the time elapsed since its publication.
+        quote_age = view.get("quote_age_ms")
+        if (type(quote_age) not in (int, float) or not isfinite(quote_age)
+                or quote_age < 0
+                or quote_age + (now_ms - frame["published_at_ms"]) > ACTIONABLE_QUOTE_MAX_AGE_MS):
+            return "HOLD"
         candidates = view.get("candidates", ())
         if not isinstance(candidates, (list, tuple)):
             return "HOLD"
@@ -355,14 +368,16 @@ class Outbox:
             matching = next((c for c in candidates if isinstance(c, dict)
                              and c.get("signal_id") == e["signal_id"]), None)
             if matching is None or matching.get("status") != "TRIGGERED":
-                continue
+                return "RETIRE"
             price = matching.get("last_price")
             side = 1 if e["direction"] == "BUY" else -1
-            if (type(price) in (int, float) and isfinite(price)
+            if not (type(price) in (int, float) and isfinite(price)
                     and side * (price - e["invalidation_price"]) > 0
                     and side * (e["entry_limit"] - price) >= 0):
-                return "SEND"
-        return "RETIRE"
+                return "RETIRE"
+        # The persisted message contains every group member. Do not send an
+        # invalid reversal just because another member remains actionable.
+        return "SEND"
 
     def claim(self, now, *, frame=None):
         if now < float(self._get("pause_until")):
@@ -426,12 +441,14 @@ class Outbox:
                 "configured": configured, "published_at_ms": now_ms, "pending": pending,
                 "alert_policy": "WARNING_AND_EARLY_ENTRY" if self.allow_warnings else "EARLY_ENTRY_ONLY",
                 "warnings_queued": int(self._get("warnings_queued")), "warnings_sent": int(self._get("warnings_sent")),
+                "entry_delivery_max_age_ms": ENTRY_DELIVERY_MAX_AGE_MS,
+                "actionable_quote_max_age_ms": ACTIONABLE_QUOTE_MAX_AGE_MS,
                 "delivery_latency_ms": {k: int(self._get(k)) if self._get(k,"") else None
                     for field in ("source_to_ack_ms","outbox_wait_ms","attempt_to_ack_ms")
                     for k in ("last_"+field,"max_"+field)},
                 "health_session": self._get("health_session", ""),
                 "stream_attached": bool(self._get("stream", "")), "last_ordinal": int(self._get("ordinal")),
-                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm", "health_cancelled", "retired_entries")}}
+                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm", "health_cancelled", "retired_entries", "retired_stale_entries")}}
 
 
 def send_message(token, chat_id, message, *, parse_mode=None):

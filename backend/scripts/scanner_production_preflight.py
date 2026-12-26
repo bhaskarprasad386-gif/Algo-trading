@@ -1,0 +1,336 @@
+"""Bounded, read-only scanner evidence. No login, replay, backup or writes.
+
+Native capture receipts and committed journal watermarks are independent of
+scanner decision coverage. Neither an inventory match nor a healthy worker
+authorizes cleanup, advances a checkpoint, or proves alert accuracy.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from contextlib import closing
+from datetime import datetime, timedelta
+from hashlib import sha256
+import json
+from math import isfinite
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import time
+from urllib.request import urlopen
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+SCOPES = {"NIFTY_WEEKLY": ("NIFTY", "WEEKLY", 26), "BANKNIFTY_MONTHLY": ("BANKNIFTY", "MONTHLY", 22)}
+MAX_RECEIPTS = 20_000
+MAX_BYTES = 128 * 1024 * 1024
+RECEIPT_MAX_BYTES = 64 * 1024
+STREAM = "shared-index-runner"
+INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
+MAX_INSTRUMENTS = 128
+
+
+def allow(obj, keys):
+    if not isinstance(obj, dict):
+        return {}
+    return {k: obj[k] for k in keys if k in obj
+            and (obj[k] is None or type(obj[k]) in (bool, int) or (type(obj[k]) is float and isfinite(obj[k])) or
+                 (isinstance(obj[k], str) and re.fullmatch(r"[A-Za-z0-9_ /:-]{1,100}", obj[k])))}
+
+
+def api(path):
+    try:
+        with urlopen("http://127.0.0.1:8000" + path, timeout=5) as response:
+            raw = response.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError("response too large")
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError, TimeoutError):
+        return {}
+
+
+def nested(obj, key, depth=0):
+    if not isinstance(obj, dict) or depth > 8:
+        return None
+    val = obj.get(key)
+    if isinstance(val, dict):
+        return val
+    for child in obj.values():
+        if isinstance(child, dict):
+            found = nested(child, key, depth+1)
+            if found is not None:
+                return found
+    return None
+
+
+def live_status():
+    iv = api("/api/v1/scanner/iv-skew-flip/status")
+    vpt = api("/api/v1/scanner/vpt-x/live")
+    common = api("/api/v1/market-data/common-feed-health")
+    chains = iv.get("option_chains", {})
+    alerts = iv.get("early_entry_alerts_by_underlying", {})
+    if not isinstance(chains, dict):
+        chains = {}
+    if not isinstance(alerts, dict):
+        alerts = {}
+    out = {
+        "iv": {"endpoint_available": bool(iv),
+               **allow(iv, ("status", "orders_enabled", "last_evaluation_ns", "telegram_configured")),
+               "telegram": allow(iv.get("telegram_delivery"), ("status", "worker_alive", "last_attempt_ns")),
+               "chains": {}, "alerts": {}},
+        "vptx": {"endpoint_available": bool(vpt),
+                 **allow(vpt, ("runner_status", "market_open", "worker_heartbeat_ok", "source_heartbeat_ok",
+                              "order_routing_enabled", "advanced_entry_enabled", "futures_intelligence_enabled",
+                              "processing_ms", "owns_broker_websocket")),
+                 "symbols": [], "telegram": {}},
+        "retention_policy": allow(nested(common,"retention_policy"), ("scheduled","mode","legacy_request_ignored")),
+        "external_replay": allow(nested(common, "external_replay"),
+                                 ("enabled", "roster_valid", "manifest_fenced", "registered_shards",
+                                  "committed_sequence", "runtime_storage_fault")),
+    }
+    iv_tg = iv.get("telegram_delivery", {})
+    if isinstance(iv_tg, dict):
+        out["iv"]["telegram"]["delivery_timing"] = allow(iv_tg.get("delivery_timing"),
+            ("claim_to_dispatch_ms","http_attempt_duration_ms","observation_to_dispatch_ms","observation_to_response_ms"))
+    for stream in SCOPES:
+        chain = chains.get(stream, {})
+        if not isinstance(chain, dict):
+            continue
+        out["iv"]["chains"][stream] = {
+            **allow(chain, ("enabled", "status", "universe_tokens")),
+            "sampler": allow(chain.get("sampler"), ("status", "sampled_at_ns", "sample_count", "iv_live_count",
+                "oi_live_count", "oi_missing_count", "history_persistence", "history_persisted_count",
+                "history_persistence_pending_count", "history_persistence_dropped_count")),
+            "consumer": allow(chain.get("durable_consumer_recovery"),
+                              ("status", "attempts", "recovered", "retry_in_ms", "retry_delay_seconds")),
+        }
+        feed=chain.get("option_feed", {})
+        if isinstance(feed, dict):
+            out["iv"]["chains"][stream]["durable_feed"] = allow(feed.get("durable_consumer"),
+                ("status", "checkpoint_sequence", "reserved_sequence_lag", "projection_pending_records"))
+    for symbol in ("NIFTY", "BANKNIFTY"):
+        alert = alerts.get(symbol, {})
+        if isinstance(alert, dict):
+            d = alert.get("evaluation_diagnostics", {})
+            out["iv"]["alerts"][symbol] = {
+                **allow(alert, ("state", "evaluated_at_ns", "signals_allowed")),
+                "diagnostics": allow(d, ("combined_futures_required", "spot_timestamp_conflicts",
+                                         "matched_pairs", "active_option_samples", "publication_block")),
+            }
+    for view in vpt.get("symbols", []) if isinstance(vpt.get("symbols"), list) else []:
+        if isinstance(view, dict) and view.get("underlying") in ("NIFTY", "BANKNIFTY"):
+            out["vptx"]["symbols"].append({
+                **allow(view, ("underlying", "status", "quote_age_ms", "spot_age_ms", "tick_count", "feed_connected", "entry_delivery_ready")),
+                "advanced_context": allow(view.get("advanced_context"),
+                                          ("status", "completed_candles_retained", "rsi", "bb_width",
+                                           "expanding", "elevated", "recovery_status")),
+            })
+    tg = vpt.get("telegram", {})
+    out["vptx"]["telegram"] = allow(tg, ("status", "configured", "stream_attached", "alert_policy", "pending",
+                                         "sent", "missed", "overflow", "rejected", "unknown",
+                                         "retired_entries", "retired_stale_entries"))
+    if isinstance(tg, dict):
+        out["vptx"]["telegram"]["delivery_latency_ms"] = allow(
+            tg.get("delivery_latency_ms"), tuple(f"{prefix}_{field}_ms"
+                for prefix in ("last", "max")
+                for field in ("source_to_ack", "outbox_wait", "attempt_to_ack")))
+    return out
+
+
+def read_receipt(path, day):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= RECEIPT_MAX_BYTES:
+            raise ValueError("invalid receipt size")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(RECEIPT_MAX_BYTES+1)
+    finally:
+        os.close(fd)
+    if len(raw) > RECEIPT_MAX_BYTES or sha256(raw).hexdigest() != path.stem:
+        raise ValueError("receipt digest mismatch")
+    data = json.loads(raw)
+    stream = data["stream"]
+    symbol, expiry_type, maximum = SCOPES[stream]
+    stamp = data["captured_at_ns"]
+    if (type(stamp) is not int or stamp <= 0 or datetime.fromtimestamp(stamp / 1e9, IST).date() != day
+            or data.get("version") != 1 or data.get("source") != "ANGEL_ONE_OPTION_GREEKS"
+            or data.get("scope") != "ACCEPTED_REST_RESPONSE_NOT_WS_PAIRING"
+            or data.get("iv_unit") != "DECIMAL" or data.get("orders_enabled") is not False
+            or data.get("authorizes_signals") is not False):
+        raise ValueError("receipt provenance")
+    universe = data["universe"]
+    if universe["underlying"] != symbol or universe["expiry_type"] != expiry_type:
+        raise ValueError("receipt universe")
+    def ident(row):
+        return (row["token"], row["expiry"], row["strike"], row["option_type"])
+    expected = {ident(row) for row in universe["contracts"]}
+    values = data["values"]
+    actual = {ident(row) for row in values}
+    if (not 0 < len(expected) <= maximum or len(expected) != len(universe["contracts"])
+            or len(actual) != len(values) or not actual <= expected
+            or len(expected) != data["expected_contracts"] or len(actual) != data["available_contracts"]
+            or any(r.get("underlying") != symbol or r.get("captured_at_ns") != stamp
+                   or r.get("source") != "ANGEL_ONE" or type(r.get("value")) not in (int,float)
+                   or not isfinite(r["value"]) or not 0 < r["value"] <= 5 for r in values)):
+        raise ValueError("receipt contract coverage")
+    return stream, stamp, expected, actual, len(raw)
+
+
+def native_history(root, days, *, seconds=35):
+    if not root or not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        return {"status": "UNAVAILABLE"}
+    deadline = time.monotonic() + seconds
+    report = {"status": "OBSERVED_RECEIPTS_ONLY", "days": {}, "scanned": 0, "invalid": 0, "bytes": 0}
+    for day in days:
+        folder = root / day.isoformat()
+        summary = {s: {"captures": 0, "complete_roster_captures": 0, "partial_captures": 0,
+                       "expected_rows": 0, "available_rows": 0, "missing_rows": 0, "incomplete_roster_captures": 0,
+                       "first_capture_ns": None, "last_capture_ns": None, "max_observed_gap_seconds": None}
+                   for s in SCOPES}
+        report["days"][day.isoformat()] = {"streams": summary, "invalid": 0, "status": "NO_DIRECTORY"}
+        day_report = report["days"][day.isoformat()]
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        stamps = defaultdict(list)
+        try:
+            for path in folder.iterdir():
+                if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+                    continue
+                if (report["scanned"] >= MAX_RECEIPTS or report["bytes"] + RECEIPT_MAX_BYTES > MAX_BYTES
+                        or time.monotonic() >= deadline):
+                    report["status"] = "BOUNDED_PARTIAL"
+                    day_report["status"] = "BOUNDED_PARTIAL"
+                    break
+                report["scanned"] += 1
+                try:
+                    # Charge malformed receipts as well, before opening them.
+                    report["bytes"] += min(RECEIPT_MAX_BYTES, path.lstat().st_size)
+                    stream, stamp, expected, actual, _ = read_receipt(path, day)
+                    x = summary[stream]
+                    x["captures"] += 1
+                    x["incomplete_roster_captures"] += int(len(expected) != SCOPES[stream][2])
+                    complete = len(actual) == len(expected) == SCOPES[stream][2]
+                    x["complete_roster_captures" if complete else "partial_captures"] += 1
+                    x["expected_rows"] += len(expected)
+                    x["available_rows"] += len(actual)
+                    x["missing_rows"] += len(expected - actual)
+                    stamps[stream].append(stamp)
+                except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                    report["invalid"] += 1
+                    day_report["invalid"] += 1
+                # Keep this off-market, bounded audit low priority; no writes.
+            else:
+                day_report["status"] = "OBSERVED_RECEIPTS_ONLY"
+        except OSError:
+            day_report["status"] = "UNREADABLE"
+        for stream, observed in stamps.items():
+            ordered = sorted(observed)
+            summary[stream].update(first_capture_ns=ordered[0], last_capture_ns=ordered[-1],
+                                   max_observed_gap_seconds=max((b-a for a,b in zip(ordered,ordered[1:])), default=0)/1e9)
+        if report["status"] == "BOUNDED_PARTIAL":
+            break
+    return report
+
+
+def committed_bounds(path, deadline):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("not a regular shard")
+    con = sqlite3.connect(path.absolute().as_uri()+"?mode=ro", uri=True, timeout=1)
+    try:
+        con.execute("PRAGMA query_only=ON")
+        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        con.execute("BEGIN")
+        # Seek each instrument using the existing coverage index. No table
+        # scan, COUNT(*) over tick history, quick_check or WAL checkpoint.
+        previous = ""
+        first, last, count = None, None, 0
+        while count < MAX_INSTRUMENTS:
+            if time.monotonic() > deadline:
+                raise TimeoutError("shard evidence deadline")
+            row = con.execute(f"SELECT instrument FROM data_catalog INDEXED BY {INDEX} "
+                              "WHERE source=? AND instrument>? ORDER BY instrument LIMIT 1",
+                              (STREAM, previous)).fetchone()
+            if not row:
+                break
+            previous = row[0]
+            if not isinstance(previous, str):
+                raise ValueError("invalid instrument")
+            count += 1
+            lo = con.execute(f"SELECT sequence FROM data_catalog INDEXED BY {INDEX} "
+                             "WHERE source=? AND instrument=? AND timeframe='tick' AND sequence IS NOT NULL "
+                             "ORDER BY sequence ASC LIMIT 1", (STREAM, previous)).fetchone()
+            hi = con.execute(f"SELECT sequence FROM data_catalog INDEXED BY {INDEX} "
+                             "WHERE source=? AND instrument=? AND timeframe='tick' AND sequence IS NOT NULL "
+                             "ORDER BY sequence DESC LIMIT 1", (STREAM, previous)).fetchone()
+            if lo and hi:
+                first = lo[0] if first is None else min(first,lo[0])
+                last = hi[0] if last is None else max(last,hi[0])
+        else:
+            raise ValueError("instrument capacity")
+        return {"status": "INDEXED_BOUNDS", "min_sequence": first, "max_sequence": last, "instruments": count}
+    finally:
+        con.close()
+
+
+def journal_bounds(base, days):
+    result = {"status": "RECENT_SHARDS_ONLY", "shards": {}, "cleanup_authorized": False,
+              "snapshot_atomic_across_stores": False, "sequence_distance_is_not_tick_count": True}
+    deadline = time.monotonic()+10
+    for day in days:
+        path = base.with_name(f"{base.stem}_{day:%Y_%m_%d}{base.suffix}")
+        try:
+            result["shards"][day.isoformat()] = committed_bounds(path, deadline)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            result["shards"][day.isoformat()] = {"status": "UNVERIFIED", "error_type": type(exc).__name__}
+    maxima = [s["max_sequence"] for s in result["shards"].values() if s.get("max_sequence") is not None]
+    observed_max = max(maxima, default=None)
+    result["observed_committed_max_sequence"] = observed_max
+    checkpoint = Path(str(base)+".consumer-checkpoints.sqlite3")
+    result["iv_checkpoints"] = {}
+    try:
+        if not stat.S_ISREG(checkpoint.lstat().st_mode):
+            raise ValueError("checkpoint not regular")
+        with closing(sqlite3.connect(checkpoint.absolute().as_uri()+"?mode=ro", uri=True, timeout=1)) as con:
+            con.execute("PRAGMA query_only=ON")
+            for name, sequence, updated in con.execute(
+                "SELECT consumer_name,sequence,updated_at_ns FROM shared_index_consumer_checkpoints "
+                "WHERE consumer_name IN (?,?)", ("iv-skew-flip-banknifty_monthly", "iv-skew-flip-nifty_weekly")):
+                result["iv_checkpoints"][name] = {"sequence": sequence, "updated_at_ns": updated,
+                    "distance_to_observed_committed_max": max(0,observed_max-sequence)
+                    if observed_max is not None and type(sequence) is int else None}
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        result["checkpoint_error_type"] = type(exc).__name__
+    return result
+
+
+def history_root(env_file):
+    root = None
+    try:
+        with env_file.open() as f:
+            for line in f:
+                if line.startswith("IV_NATIVE_HISTORY_DIR="):
+                    root = Path(line.partition("=")[2].strip().strip("'\""))
+    except OSError:
+        pass
+    return root
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--app-dir", type=Path, required=True)
+    parser.add_argument("--journal-base", type=Path, required=True)
+    parser.add_argument("--days", type=int, default=5, choices=range(1,8))
+    args = parser.parse_args()
+    today = datetime.now(IST).date()
+    days = [today-timedelta(days=i) for i in range(args.days)]
+    print(json.dumps({"live": live_status(), "committed_bounds": journal_bounds(args.journal_base, days),
+                      "native_history": native_history(history_root(args.app_dir/"backend/.env"), days),
+                      "writes": False, "cleanup_authorized": False}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

@@ -187,14 +187,14 @@ class ScannerAuditRegressions(unittest.TestCase):
             return dict(version=1, source=SOURCE, scanner_only=True, order_routing_enabled=False,
                         market_open=market, source_heartbeat_ok=True, published_at_ms=ms,
                         source_published_at_ms=ms,
-                        symbols=[dict(underlying="NIFTY",status="LIVE",candidates=[
+                        symbols=[dict(underlying="NIFTY",status="LIVE",quote_age_ms=2000,candidates=[
                             dict(signal_id="s1",status=current,last_price=101)])],
                         notification_stream=dict(id="a"*32,last_ordinal=len(events),events=events))
         event = dict(ordinal=1,group_id="b"*64,signal_id="s1",underlying="NIFTY",
                      pattern="V_REVERSAL",direction="BUY",status="TRIGGERED",
                      source_at_ms=MS,observed_at_ms=MS,reference_price=101,
                      micro_pivot=100,invalidation_price=95,entry_limit=105)
-        for mode in ("valid","invalid","stale","next_session"):
+        for mode in ("valid","invalid","stale","stale_quote","old_signal","next_session"):
             out=Outbox(":memory:",enforce_entry_identity=True)
             try:
                 out.ingest(frame([]),configured=True)
@@ -205,10 +205,17 @@ class ScannerAuditRegressions(unittest.TestCase):
                     view=frame([event],current="INVALIDATED")
                 elif mode=="stale":
                     view["source_heartbeat_ok"]=False
+                elif mode=="stale_quote":
+                    view["symbols"][0]["quote_age_ms"]=45*60*1000
+                elif mode=="old_signal":
+                    now+=45*60
+                    view=frame([event],ms=int(now*1000))
                 elif mode=="next_session":
                     now+=4*86400
                 item=out.claim(now,frame=view)
                 self.assertEqual(item is not None,mode=="valid",mode)
+                if mode=="old_signal":
+                    self.assertEqual(out.status(True, True, int(now*1000))["retired_stale_entries"],1)
             finally:
                 out.close()
 

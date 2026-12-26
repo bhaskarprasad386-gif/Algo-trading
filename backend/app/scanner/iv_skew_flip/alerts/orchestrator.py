@@ -13,7 +13,7 @@ from .market_structure import directional_context, market_structure
 from .strike_participation import adjacent_strike_evidence, strike_migration_evidence
 from ..iv_provenance import valid_native_iv
 from ..futures_context import (directional_alignment, unavailable_context,
-                               combined_alert_decision, combined_directional_evidence)
+                               combined_alert_decision, combined_directional_evidence, classify_directional_evidence)
 
 
 def _unambiguous_current_samples(samples, underlying, expiry):
@@ -83,8 +83,10 @@ class IVEarlyEntryAlertEngine:
     def __init__(self, store: Any, *, retention_minutes: int = 390,
                  frame_capture=None, research_observer=None, ai_shadow_lane=None,
                  max_iv_age_ns: int | None = None,
-                 max_iv_comparison_interval_ns: int | None = None) -> None:
+                 max_iv_comparison_interval_ns: int | None = None,
+                 require_combined_futures: bool = False) -> None:
         self.store = store
+        self._require_combined_futures = require_combined_futures
         self._max_iv_age_ns = max_iv_age_ns
         self._max_iv_comparison_interval_ns = max_iv_comparison_interval_ns
         # Injection only, disabled in normal production construction.
@@ -160,7 +162,8 @@ class IVEarlyEntryAlertEngine:
         # a new lifecycle event on every sampler refresh.
         previous_spot_stamp = self._last_spot_invalidation_ns.get(underlying, 0)
         if (0 < live_spot_stamp <= now_ns and live_spot_stamp > previous_spot_stamp
-                and live_spot_price > 0):
+                and live_spot_price > 0
+                and not aggregator.conflicts_with_spot(live_spot_stamp, live_spot_price)):
             invalidated_count = self.store.invalidate_breached_oi_walls(
                 spot=live_spot_price, observed_at_ns=live_spot_stamp,
                 underlying=underlying,
@@ -238,6 +241,7 @@ class IVEarlyEntryAlertEngine:
         # can change even when the option source timestamp is unchanged.
         live_rows = {token: option_observation(row) for token, row in current.items()}
         aggregator.ingest_observations(live_rows.values(), spot, now_ns=now_ns)
+        spot_conflict = aggregator.conflicts_with_spot(live_spot_stamp, live_spot_price)
         bars = aggregator.spot_bars(now_ns=now_ns)
         window = session_window(now)
         structure = market_structure(bars, window=window, now_ns=now_ns,
@@ -256,6 +260,7 @@ class IVEarlyEntryAlertEngine:
         token_rows = {
             token: aggregator.option_tail(
                 token, before=before_keys[token], now_ns=now_ns, limit=4,
+                distinct_quotes=True,
                 predicate=lambda row, identity=identities[token]: contract_identity(row) == identity,
             ) for token in current
         }
@@ -272,6 +277,10 @@ class IVEarlyEntryAlertEngine:
         early_futures = combined_directional_evidence(
             futures_shadow, underlying=underlying, now_ns=now_ns,
             spot_price=live_spot_price, spot_stamp=live_spot_stamp, early_only=True)
+        confirmed_futures = (combined_directional_evidence(
+            futures_shadow, underlying=underlying, now_ns=now_ns,
+            spot_price=live_spot_price, spot_stamp=live_spot_stamp)
+            if self._require_combined_futures else None)
         candidates: list[Any] = []
         reasons: list[str] = []
         reason_counts = {"IV_VOLUME_MOMENTUM": Counter(), "OI_WALL_REJECTION": Counter()}
@@ -296,6 +305,8 @@ class IVEarlyEntryAlertEngine:
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
                     current_spot=live_spot_price, current_spot_timestamp_ns=live_spot_stamp,
                     early_futures=early_futures,
+                    confirmed_futures=confirmed_futures,
+                    require_joint_futures=self._require_combined_futures,
                     ce_iv_previous=aggregator.previous_iv_capture(live_ce, now_ns=now_ns),
                     pe_iv_previous=aggregator.previous_iv_capture(live_pe, now_ns=now_ns),
                     max_iv_age_ns=self._max_iv_age_ns,
@@ -392,6 +403,11 @@ class IVEarlyEntryAlertEngine:
         candidates, publication_block = _publication_candidates(
             candidates, now=now, now_ns=now_ns, spot_price=live_spot_price,
         )
+        if spot_conflict:
+            # Preserve raw source observations and diagnostics, but never
+            # publish a decision using different prices for the same event.
+            publication_block = "AMBIGUOUS_SPOT_SOURCE_TIMESTAMP"
+            candidates = []
         if publication_block:
             reasons.append(publication_block)
         # Keep the exact observed geometry with any admitted signal so future
@@ -400,22 +416,40 @@ class IVEarlyEntryAlertEngine:
                        for direction in ("BULLISH", "BEARISH")}
         futures_directional = {
             direction: {**directional_alignment(futures_shadow, direction),
-                        "combined_decision": combined_alert_decision(
-                            futures_shadow, underlying=underlying, now_ns=now_ns,
-                            spot_price=live_spot_price, spot_stamp=live_spot_stamp,
-                            direction=direction)}
+                        "combined_decision": (classify_directional_evidence(confirmed_futures, direction)
+                            if confirmed_futures is not None else combined_alert_decision(
+                                futures_shadow, underlying=underlying, now_ns=now_ns,
+                                spot_price=live_spot_price, spot_stamp=live_spot_stamp,
+                                direction=direction))}
             for direction in ("BULLISH", "BEARISH")}
         # A genuine simultaneous native CE/PE conflict remains a conflict.
         # Futures cannot choose a winner or independently authorize an alert.
-        # Block a single-direction candidate only on strong opposing consensus,
-        # before any cooldown, episode claim or Telegram outbox mutation.
+        # Production requires positive direction evidence, not merely the
+        # absence of opposition. Research callers retain their explicit legacy
+        # policy. No persistence or Telegram mutation before this gate.
         directions = {candidate.direction for candidate in candidates}
         if len(directions) == 1:
             direction = next(iter(directions))
-            if futures_directional[direction]["combined_decision"]["blocks_alert"]:
+            combined = futures_directional[direction]["combined_decision"]
+            early_aligned = (early_futures.get("label") == "EARLY_PRESSURE"
+                             and early_futures.get("direction") == direction)
+            early_opposed = (early_futures.get("label") == "EARLY_PRESSURE"
+                             and early_futures.get("direction") != direction)
+            if combined["blocks_alert"] or (self._require_combined_futures and early_opposed):
                 publication_block = "FUTURES_DIRECTION_CONFLICT"
                 reasons.append(publication_block)
                 candidates = []
+            elif self._require_combined_futures:
+                # A short early-pressure lane requires its own sampled trade
+                # corroboration. A wall entry needs independently strong
+                # futures confirmation; OI remains fundamental to wall setups.
+                candidates = [c for c in candidates if
+                              combined["label"] == "ALIGNED" or
+                              (early_aligned and c.strategy == "IV_VOLUME_MOMENTUM"
+                               and c.metadata.get("joint_futures_confirmation") == "EARLY_PRESSURE")]
+                if not candidates:
+                    publication_block = "FUTURES_CONFIRMATION_REQUIRED"
+                    reasons.append(publication_block)
         candidates = [replace(candidate, metadata={**candidate.metadata,
                        "futures_positioning_shadow": futures_shadow,
                        "futures_directional_alignment": futures_directional[candidate.direction],
@@ -496,6 +530,8 @@ class IVEarlyEntryAlertEngine:
             "reason_counts": {name: dict(counts) for name, counts in reason_counts.items()},
             "evaluation_diagnostics": {
                 "status": "EVALUATED", "publication_block": publication_block,
+                "combined_futures_required": self._require_combined_futures,
+                "spot_timestamp_conflicts": aggregator.spot_timestamp_conflicts,
                 "spot_range_points": (max(b.high for b in bars[-15:]) - min(b.low for b in bars[-15:])) if bars else None,
                 "max_consolidation_points": max_consolidation_points,
                 "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts)},

@@ -8,6 +8,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right, insort_right
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from math import isfinite
 from typing import Any, Callable, Iterable
 
 from .data_adapter import contract_identity, option_observation
@@ -44,6 +45,7 @@ class SourceMinuteAggregator:
         self._spots: dict[int, _SpotBucket] = {}
         self._spot_events: dict[int, float] = {}
         self._spot_keys: list[int] = []
+        self.spot_timestamp_conflicts = 0
         self._last_spot_source_ns = 0
         self._completed_bars_minute: int | None = None
         self._completed_bars: tuple[SpotBar, ...] = ()
@@ -112,11 +114,17 @@ class SourceMinuteAggregator:
             return
         stamp = int(getattr(spot, "timestamp_ns", 0) or 0)
         price = float(getattr(spot, "price", 0) or 0)
-        if not (0 < stamp <= now_ns and stamp >= now_ns - self.retention_ns and price > 0):
+        if not (0 < stamp <= now_ns and stamp >= now_ns - self.retention_ns and isfinite(price) and price > 0):
             return
-        if stamp not in self._spot_events:
-            insort_right(self._spot_keys, stamp)
-            self._spot_events[stamp] = price
+        # The decision journal has one canonical price per source timestamp.
+        # Do not allow an ambiguous same-time revision to change only OHLC.
+        # The upstream raw recorder retains its own full event identities.
+        if stamp in self._spot_events:
+            if self._spot_events[stamp] != price:
+                self.spot_timestamp_conflicts += 1
+            return
+        insort_right(self._spot_keys, stamp)
+        self._spot_events[stamp] = price
         minute = self._minute(stamp)
         current = self._spots.get(minute)
         if current is None:
@@ -131,6 +139,9 @@ class SourceMinuteAggregator:
         if self._completed_bars_minute is not None and minute < self._completed_bars_minute:
             self._completed_bars_minute = None
         self._last_spot_source_ns = max(self._last_spot_source_ns, stamp)
+
+    def conflicts_with_spot(self, stamp: int, price: float) -> bool:
+        return stamp in self._spot_events and self._spot_events[stamp] != price
 
     def previous_iv_capture(self, live: OptionObservation, *, now_ns: int) -> OptionObservation | None:
         """Latest distinct native capture prior to this capture, same contract."""
@@ -270,10 +281,13 @@ class SourceMinuteAggregator:
         self, token: str, *, before: tuple[int, int], now_ns: int, limit: int,
         predicate: Callable[[OptionObservation], bool] | None = None,
         oi_only: bool = False,
+        distinct_quotes: bool = False,
     ) -> tuple[OptionObservation, ...]:
         """Read only the latest required prior events, retaining full history for replay."""
         if limit <= 0:
             return ()
+        if oi_only and distinct_quotes:
+            raise ValueError("select either OI captures or distinct quotes")
         if oi_only:
             keys = self._oi_keys.get(str(token), ())
             captures = self._oi_rows.get(str(token), {})
@@ -294,10 +308,19 @@ class SourceMinuteAggregator:
         rows = self._options.get(str(token), {})
         end = min(bisect_left(keys, before), bisect_right(keys, (now_ns, float("inf"))))
         result = []
+        seen_quotes = set()
+        # For momentum, skip every revision of the current quote, then
+        # select the latest valid event for each distinct exchange quote.
+        if distinct_quotes:
+            end = min(end, bisect_left(keys, (before[0], float("-inf"))))
         for idx in range(end - 1, -1, -1):
             row = rows[keys[idx]]
+            if distinct_quotes and row.source_timestamp_ns in seen_quotes:
+                continue
             if predicate is None or predicate(row):
                 result.append(row)
+                if distinct_quotes:
+                    seen_quotes.add(row.source_timestamp_ns)
                 if len(result) == limit:
                     break
         return tuple(reversed(result))

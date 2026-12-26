@@ -62,6 +62,10 @@ def test_repeated_spot_source_timestamp_does_not_change_bar():
     agg.ingest([], Spot(25100, base+1), now_ns=base+20_000_000_000)
     # Still a partial bucket; no completed bar can be emitted.
     assert agg.spot_bars(now_ns=base+30_000_000_000) == ()
+    bar = agg.spot_bars(now_ns=base+NS_PER_MINUTE)[0]
+    assert (bar.open, bar.high, bar.low, bar.close) == (25000,)*4
+    assert agg.spot_timestamp_conflicts == 1
+    assert agg.conflicts_with_spot(base+1, 25100)
 
 
 def test_distinct_option_changes_in_same_minute_are_both_preserved():
@@ -292,3 +296,17 @@ def test_pre_normalized_observations_are_reused_without_losing_same_key_updates(
     agg.ingest_observations((updated,), None, now_ns=base+1)
     assert agg.option_history("123", now_ns=base+1)==(updated,)
     assert agg.option_history("123", now_ns=base+1)[0] is updated
+
+
+def test_distinct_momentum_tail_retains_oi_revisions_without_counting_them():
+    a = SourceMinuteAggregator()
+    base = 1_800_000_000_000_000_000
+    samples = [Sample(source_timestamp_ns=base+i, sampled_at_ns=base+100,
+                      spot_timestamp_ns=base+i, oi_timestamp_ns=base+10+i*4+j)
+               for i in range(5) for j in range(3)]
+    a.ingest(samples, None, now_ns=base+100)
+    assert len(a.option_history("123", now_ns=base+100)) == 15
+    tail = a.option_tail("123", before=(base+4,base+100), now_ns=base+100,
+                         limit=4, distinct_quotes=True)
+    assert [x.source_timestamp_ns for x in tail] == [base+i for i in range(4)]
+    assert [x.oi_timestamp_ns for x in tail] == [base+12+i*4 for i in range(4)]

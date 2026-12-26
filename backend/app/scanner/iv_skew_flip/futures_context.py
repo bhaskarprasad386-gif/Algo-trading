@@ -355,7 +355,8 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
     Positive confirmation/veto requires directional price participation, book
     persistence, reasonable spreads and aligned basis. Changed OI gives
     positioning context; missing/unchanged OI never forces a wait.
-    Ambiguous/missing data and mixed evidence defer to native IV conditions.
+    Ambiguous/missing data and mixed evidence cannot positively confirm a
+    production joint alert; legacy observation/research callers may defer.
     This function cannot create an alert or resolve competing native signals.
     """
     result = {"policy": COMBINED_POLICY, "label": "UNAVAILABLE", "direction": None}
@@ -497,5 +498,10 @@ def combined_directional_evidence(context, *, underlying, now_ns, spot_price, sp
 def combined_alert_decision(context, *, underlying, now_ns, spot_price, spot_stamp, direction):
     evidence = combined_directional_evidence(context, underlying=underlying, now_ns=now_ns,
                                              spot_price=spot_price, spot_stamp=spot_stamp)
+    return classify_directional_evidence(evidence, direction)
+
+
+def classify_directional_evidence(evidence, direction):
+    """Classify one already computed immutable futures evidence for a side."""
     label = ("ALIGNED" if evidence["direction"] == direction else "OPPOSED") if evidence["label"] == "STRONG" else evidence["label"]
     return {**evidence, "label": label, "blocks_alert": label == "OPPOSED"}

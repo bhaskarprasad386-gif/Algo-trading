@@ -56,6 +56,23 @@ class RetentionTests(unittest.TestCase):
         with patch.object(job,'prepare',hook or self.local), patch.object(prepare.r,'REMOTE',str(self.base/'cloud')), patch.object(subprocess,'Popen',local_cmd):
             job.run(self.j,mode)
 
+    def test_legacy_retention_environment_does_not_start_scheduler(self):
+        for mode in ("audit", "retire"):
+            with tempfile.TemporaryDirectory() as other, patch.dict(os.environ, {"ALGO_JOURNAL_RETENTION":mode}), patch.object(job, "start") as schedule:
+                journal = SharedIndexObservationJournal(str(Path(other)/"shared_index_observations.sqlite3"))
+                try:
+                    schedule.assert_not_called()
+                    self.assertEqual(journal.snapshot()["retention_policy"],
+                                     {"scheduled":False,"mode":"MANUAL_ONLY","legacy_request_ignored":True})
+                finally:
+                    journal.close()
+
+    def test_legacy_scheduler_entry_point_never_runs_handoff(self):
+        with patch.object(job,"run") as run:
+            self.assertFalse(job.start(self.j,"audit"))
+            self.assertFalse(job.start(self.j,"retire"))
+            run.assert_not_called()
+
     def test_audit(self):
         self.run_job('audit')
         self.assertEqual(self.catalog.count(),2)
