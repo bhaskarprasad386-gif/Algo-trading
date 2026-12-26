@@ -134,7 +134,10 @@ if [[ "$healthy" -ne 1 ]]; then
   exit 1
 fi
 
-printf '%s\\n' "$TARGET_SHA" > "$MARKER_FILE"
+MARKER_TMP="$(mktemp "${MARKER_FILE}.tmp.XXXXXX")"
+printf '%s\n' "$TARGET_SHA" > "$MARKER_TMP"
+chmod 0644 "$MARKER_TMP"
+mv -f -- "$MARKER_TMP" "$MARKER_FILE"
 echo "FRONTEND_DEPLOY_STATUS=SUCCEEDED"
 echo "FRONTEND_DEPLOY_SHA=$TARGET_SHA"
 echo "FRONTEND_ROOT_HTTP=200"
