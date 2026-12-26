@@ -306,8 +306,11 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
             self.on_open = None
             self.health = {"connected": False, "connecting": False, "stopping": False}
 
-        def connect(self, groups, **kwargs):
-            connect_calls.append(sorted(groups.keys()))
+        def connect(self, tokens=None, exchange_type=None, groups=None, **kwargs):
+            if groups is not None:
+                connect_calls.append(sorted(groups.keys()))
+            else:
+                connect_calls.append([(exchange_type, tuple(tokens or ()))])
             if fail_connect[0]:
                 raise TradingAppException("AngelAuthCircuitOpen", "Angel One authentication circuit open", 503)
             self.connected = True
@@ -324,9 +327,9 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
     try:
         # Initial subscribe fails on first shard and breaks on AngelAuthCircuitOpen
         with pytest.raises(TradingAppException):
-            manager.subscribe("shared-index-market-data:spot", [nifty_spot.key, banknifty_spot.key])
+            manager.subscribe("shared-index-market-data:spot", [nifty_spot.key, banknifty_spot.key], mode=3)
         with pytest.raises(TradingAppException):
-            manager.subscribe("shared-index-market-data:futures", [nifty_fut.key])
+            manager.subscribe("shared-index-market-data:futures", [nifty_fut.key], mode=3)
 
         connect_calls.clear()
         # Simulate outage recovery pass while 0 sockets are connected & _connect_failures > 0:
