@@ -2146,7 +2146,7 @@ def test_append_after_empty_tail_check_is_drained_next_pass(tmp_path, monkeypatc
     finally:
         recorder.close()
 
-@pytest.mark.parametrize("pressure", ["pending", "in_flight", "flushing"])
+@pytest.mark.parametrize("pressure", ["pending", "in_flight", "flushing", "recent_durable"])
 def test_time_checkpoint_yields_to_append_only_within_bounded_window(monkeypatch, pressure):
     from threading import RLock
     import app.market_data.shared_index_spool_recorder as module
@@ -2161,6 +2161,7 @@ def test_time_checkpoint_yields_to_append_only_within_bounded_window(monkeypatch
     recorder._append_pending = [object()] if pressure == "pending" else []
     recorder._append_in_flight = int(pressure == "in_flight")
     recorder._append_flushing = pressure == "flushing"
+    recorder._last_durable_append_at = 10.249 if pressure == "recent_durable" else None
     recorder._metrics = {"checkpoint_append_pressure_deferrals": 0}
     persisted = []
     monkeypatch.setattr(recorder, "_persist_checkpoint", persisted.append)
@@ -2173,6 +2174,8 @@ def test_time_checkpoint_yields_to_append_only_within_bounded_window(monkeypatch
 
     # Persistent pressure cannot move the absolute deadline.
     clock[0] = 10.276
+    if pressure == "recent_durable":
+        recorder._last_durable_append_at = 10.275
     recorder._flush_checkpoint_if_due()
     assert persisted == [123]
 
@@ -2194,6 +2197,7 @@ def test_time_checkpoint_yields_to_append_only_within_bounded_window(monkeypatch
     recorder._append_pending = []
     recorder._append_in_flight = 0
     recorder._append_flushing = False
+    recorder._last_durable_append_at = None
     recorder._flush_checkpoint_if_due()
     assert persisted == [123, 123, 123, 123, 123]
 
@@ -2278,3 +2282,29 @@ def test_exclusive_legacy_deferral_preserves_checkpoint_across_restart(tmp_path,
         assert replayed == []
     finally:
         reopened.close()
+
+
+def test_background_collection_adapts_only_during_recent_ingress(monkeypatch):
+    import app.market_data.shared_index_spool_recorder as module
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._batch_size = recorder.DEFAULT_COMMIT_BATCH_SIZE
+    recorder._batch_wait_seconds = recorder.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+    recorder._append_pending = []
+    recorder._append_in_flight = 0
+    recorder._append_flushing = False
+    recorder._last_durable_append_at = None
+    clock = [20.0]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    assert recorder._effective_commit_wait_locked() == .012
+    recorder._last_durable_append_at = 19.99
+    assert recorder._effective_commit_wait_locked() == .024
+    clock[0] = 20.02
+    assert recorder._effective_commit_wait_locked() == .012
+    recorder._append_in_flight = 1
+    assert recorder._effective_commit_wait_locked() == .024
+    for configured in (0, .001, .05):
+        recorder._batch_wait_seconds = configured
+        assert recorder._effective_commit_wait_locked() == configured
+    recorder._batch_wait_seconds = .012
+    recorder._batch_size = 8
+    assert recorder._effective_commit_wait_locked() == .012

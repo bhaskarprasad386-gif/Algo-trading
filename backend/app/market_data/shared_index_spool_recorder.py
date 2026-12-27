@@ -88,6 +88,7 @@ class SharedIndexSpoolRecorder:
     # Background SQLite/checkpoint coalescing; not the callback fsync window.
     DEFAULT_COMMIT_BATCH_SIZE = 128
     DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012
+    ACTIVE_COMMIT_BATCH_WAIT_SECONDS = 0.024
     # Production recovery watermark cadence. Committed frames remain in
     # the fsynced spool until the existing crash-safe compaction protocol.
     PRODUCTION_CHECKPOINT_INTERVAL_SECONDS = 0.25
@@ -179,6 +180,7 @@ class SharedIndexSpoolRecorder:
         self._append_queue_high_watermark = 0
         self._append_queue_overflows = 0
         self._append_flushing = False
+        self._last_durable_append_at: float | None = None
         self._append_thread: Thread | None = None
         self._append_batch_wait_seconds = float(append_batch_wait_seconds)
         self._append_pressure_active = False
@@ -235,6 +237,7 @@ class SharedIndexSpoolRecorder:
             "replay_read_total_ns": 0, "replay_read_max_ns": 0,
             "replay_read_cpu_total_ns": 0, "replay_read_cpu_max_ns": 0,
             "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
+            "commit_active_collection_batches": 0,
             "commit_empty_tail_read_skips": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "sqlite_commit_cpu_total_ns": 0, "sqlite_commit_cpu_max_ns": 0,
@@ -338,6 +341,23 @@ class SharedIndexSpoolRecorder:
             self._metrics["checkpoint_sync_max_ns"] = max(
                 self._metrics["checkpoint_sync_max_ns"], elapsed)
 
+    def _append_recently_active_locked(self) -> bool:
+        """Do not mistake a brief inter-group gap for idle durable ingress."""
+        if self._append_pending or self._append_in_flight or self._append_flushing:
+            return True
+        last = self._last_durable_append_at
+        return last is not None and 0 <= monotonic() - last < self.CHECKPOINT_APPEND_YIELD_SECONDS
+
+    def _effective_commit_wait_locked(self) -> float:
+        # Background journal collection only. The spool has already been
+        # fsynced, and live callbacks do not wait for this SQLite transaction.
+        # Keep caller-specified non-default windows and the frame cap intact.
+        if (self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
+                and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+                and self._append_recently_active_locked()):
+            return self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS
+        return self._batch_wait_seconds
+
     def _checkpoint_due_at_locked(self) -> float | None:
         """Bound time-only checkpoint deferral during active durable admission."""
         dirty_since = self._checkpoint_dirty_since
@@ -348,7 +368,7 @@ class SharedIndexSpoolRecorder:
         interval = self._checkpoint_interval_seconds
         nominal = dirty_since + interval
         if (interval > 0 and not self._stop.is_set() and
-                (self._append_pending or self._append_in_flight or self._append_flushing)):
+                self._append_recently_active_locked()):
             return nominal + min(interval, self.CHECKPOINT_APPEND_YIELD_SECONDS)
         return nominal
 
@@ -593,6 +613,7 @@ class SharedIndexSpoolRecorder:
                 self._metrics["append_fsync_total_ns"] += append_duration
                 self._metrics["append_fsync_max_ns"] = max(self._metrics["append_fsync_max_ns"], append_duration)
             if durable:
+                self._last_durable_append_at = monotonic()
                 self._metrics["spool_appended"] += count
                 self._metrics["spool_append_batches"] += 1
                 self._metrics["max_spool_append_batch_size"] = max(self._metrics["max_spool_append_batch_size"], count)
@@ -925,6 +946,7 @@ class SharedIndexSpoolRecorder:
                     self._metrics["append_fsync_max_ns"], append_duration_ns
                 )
                 self._observe_append_pressure_locked(append_duration_ns)
+                self._last_durable_append_at = monotonic()
                 self._append_in_flight -= len(batch)
                 self._append_active_requests = []
                 self._metrics["spool_appended"] += len(batch)
@@ -1108,12 +1130,14 @@ class SharedIndexSpoolRecorder:
                     # still flushes at its original deadline without new ticks.
                     self._wake.wait(self._idle_checkpoint_timeout())
                     continue
-                if (len(frames) < self._batch_size and self._batch_wait_seconds > 0
+                with self._lock:
+                    collection_wait = self._effective_commit_wait_locked()
+                if (len(frames) < self._batch_size and collection_wait > 0
                         and not self._stop.is_set()):
                     # The append wake event is usually already set and would
                     # immediately end the collection window. Only retirement
                     # interrupts this bounded window; no callback waits for it.
-                    self._stop.wait(self._batch_wait_seconds)
+                    self._stop.wait(collection_wait)
                     # Read just the new suffix; never decode existing frames twice.
                     end = frames[-1][1]
                     # The frame boundary has already been verified by replay.
@@ -1128,6 +1152,8 @@ class SharedIndexSpoolRecorder:
                     )
                     frames.extend(tail)
                     with self._lock:
+                        self._metrics["commit_active_collection_batches"] += int(
+                            collection_wait > self._batch_wait_seconds)
                         self._metrics["commit_coalesced_batches"] += 1
                         self._metrics["commit_coalesced_frames"] += len(tail)
                         self._metrics["commit_empty_tail_read_skips"] += int(skip)
