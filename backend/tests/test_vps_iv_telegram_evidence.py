@@ -3,10 +3,11 @@ import json
 import textwrap
 from pathlib import Path
 
-WORKFLOW = (Path(__file__).resolve().parents[2] / ".github/workflows/vps-health-probe.yml").read_text()
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = (ROOT / "deploy/vps-health-probe.sh").read_text() + (ROOT / ".github/workflows/vps-health-probe.yml").read_text()
 SOURCE = textwrap.dedent(WORKFLOW[
-    WORKFLOW.index("          def iv_telegram_evidence("):
-    WORKFLOW.index('          print("IV_TELEGRAM_EVIDENCE=')
+    WORKFLOW.index("def iv_telegram_evidence("):
+    WORKFLOW.index('print("IV_TELEGRAM_EVIDENCE=')
 ])
 ns = {}
 exec(compile(SOURCE, "vps-health-probe:iv_telegram_evidence", "exec"), ns)

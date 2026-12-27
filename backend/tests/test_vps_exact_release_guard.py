@@ -635,7 +635,7 @@ esac
         self.git("commit", "-qm", "approved remote script")
         sha = self.git("rev-parse", "HEAD")
         self.fake_command("ssh-keygen", "printf 'fake-key\\n'")
-        self.fake_command("ssh-keyscan", "printf 'fake-host-key\\n'")
+        self.fake_command("ssh-keyscan", "exit 99")
         self.fake_command("timeout", 'shift; exec "$@"')
         transcript = self.root / "ssh-calls"
         received = self.root / "received-script"
@@ -652,7 +652,12 @@ fi
         env = dict(HOME=str(home), GITHUB_REF="refs/heads/main",
                    APPROVED_SHA=sha, GITHUB_SHA=sha, FORCE_RESTART="false",
                    GITHUB_RUN_ID="123", VPS_KEY_B64="dGVzdA==",
-                   VPS_HOST="dummy.invalid", VPS_USER="test")
+                   VPS_HOST="dummy.invalid", VPS_USER="test",
+                   VPS_KNOWN_HOSTS="dummy.invalid ssh-ed25519 fixture-key")
+        missing_pin = self.shell(runner, **{**env, "VPS_KNOWN_HOSTS": ""}, PRECHECK_OK="yes")
+        self.assertNotEqual(missing_pin.returncode, 0)
+        self.assertFalse(transcript.exists())
+        self.assertFalse(received.exists())
         failed = self.shell(runner, **env, PRECHECK_OK="no")
         self.assertNotEqual(failed.returncode, 0)
         self.assertFalse(received.exists())

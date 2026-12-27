@@ -5,7 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 
-IP = "82.41.67.22"
+IP = "109.122.43.73"
 KNOWN_TIMERS = {
     "algo-ip-cert-renew.timer", "certbot-ip-renew.timer",
     "certbot-renew.timer", "certbot.timer", "snap.certbot.renew.timer",

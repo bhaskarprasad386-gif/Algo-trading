@@ -168,7 +168,10 @@ def main():
             elif summary.get("error") in ("DOWNLOAD_LIMIT_EXCEEDED", "DRIVE_TIMEOUT",
                                           "DRIVE_TEMPORARY_ERROR"):
                 code = 75
-            elif any(summary.get(k) for k in ("PARTIAL","UNAVAILABLE","REVIEW","missing",
+            elif summary.get("error"):
+                # New/unknown failure codes must never certify success.
+                code = 1
+            elif any(summary.get(k) for k in ("PARTIAL","UNAVAILABLE","REVIEW","missing","unassigned",
                                              "coverage_warnings","review","pending")):
                 code = 2
             elif (summary.get("PENDING") or summary.get("deferred")

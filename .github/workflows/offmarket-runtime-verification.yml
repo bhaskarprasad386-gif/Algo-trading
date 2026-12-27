@@ -30,6 +30,7 @@ jobs:
         env:
           VPS_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
         shell: bash
         run: |
@@ -40,31 +41,14 @@ jobs:
           printf '%s' "$VPS_KEY" | base64 --decode > /tmp/vps_key
           chmod 600 /tmp/vps_key
           mkdir -p ~/.ssh
-          keyscan_ok=0
-          keyscan_stdout=$(mktemp)
-          keyscan_stderr=$(mktemp)
-          for attempt in 1 2 3; do
-            if timeout 10 ssh-keyscan -T 8 -H "$VPS_HOST" > "$keyscan_stdout" 2>"$keyscan_stderr"; then
-              if [[ -s "$keyscan_stdout" ]]; then
-                cat "$keyscan_stdout" >> ~/.ssh/known_hosts
-                keyscan_ok=1
-                break
-              fi
-              keyscan_status=0
-            else
-              keyscan_status=$?
-            fi
-            printf 'SSH_KEYSCAN_ATTEMPT_FAILED=%s EXIT_CODE=%s STDOUT_BYTES=%s STDERR_BYTES=%s\n' "$attempt" "$keyscan_status" "$(wc -c < "$keyscan_stdout")" "$(wc -c < "$keyscan_stderr")" >&2
-            if [[ ! -s "$keyscan_stderr" ]]; then
-              printf 'SSH_KEYSCAN_NO_STDERR=true\n' >&2
-            fi
-            sleep 3
-          done
-          rm -f "$keyscan_stdout" "$keyscan_stderr"
-          if [[ "$keyscan_ok" -ne 1 ]]; then
-            printf 'SSH_KEYSCAN_FAILED: no host key received after 3 attempts; remote verification not started\n' >&2
-            exit 1
-          fi
+          : "${VPS_KNOWN_HOSTS:?Verified host key required}"
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh-keygen -F "$VPS_HOST" -f ~/.ssh/known_hosts >/dev/null || exit 1
+          printf '%s\n' "Host *" "  StrictHostKeyChecking yes" "  GlobalKnownHostsFile /dev/null" "  UpdateHostKeys no" > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          echo "SSH_PINNED_HOST_KEY_READY"
 
           REMOTE_SCRIPT=$(cat <<'REMOTE'
           set -euo pipefail

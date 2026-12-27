@@ -21,6 +21,7 @@ jobs:
           VPS_KEY_B64: ${{ secrets.VPS_SSH_KEY }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           test -n "$VPS_KEY_B64"
@@ -30,9 +31,12 @@ jobs:
           chmod 600 /tmp/vps_key
           SSH_KNOWN_HOSTS=/tmp/vps_known_hosts
           : > "$SSH_KNOWN_HOSTS"
-          ssh-keyscan -T 10 -H "$VPS_HOST" > "$SSH_KNOWN_HOSTS"
+          : "${VPS_KNOWN_HOSTS:?Verified host key required}"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$SSH_KNOWN_HOSTS"
+          chmod 600 "$SSH_KNOWN_HOSTS"
+          ssh-keygen -F "$VPS_HOST" -f "$SSH_KNOWN_HOSTS" >/dev/null
           test -s "$SSH_KNOWN_HOSTS"
-          SSH_OPTS=(-i /tmp/vps_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=10 -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o StrictHostKeyChecking=yes)
+          SSH_OPTS=(-i /tmp/vps_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=10 -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no)
           echo "=== SSH_PRECHECK ==="
           set +e
           ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" 'printf "SSH_OK\\n"'

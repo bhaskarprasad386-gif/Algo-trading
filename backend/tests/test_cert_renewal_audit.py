@@ -21,7 +21,7 @@ class CertificateSchedulerAuditTests(unittest.TestCase):
                          ["certbot.service", "other-acme.service"])
 
     def test_direct_certbot_ip_renewal_scope(self):
-        result = audit.summarize_execstart("argv[]=/usr/bin/certbot renew --cert-name 82.41.67.22 --deploy-hook reload-nginx.sh --no-directory-hooks")
+        result = audit.summarize_execstart("argv[]=/usr/bin/certbot renew --cert-name 109.122.43.73 --deploy-hook reload-nginx.sh --no-directory-hooks")
         self.assertEqual(result["certificate_scope"], "PRODUCTION_IP")
         self.assertTrue(result["nginx_reload_mentioned"])
         self.assertTrue(result["directory_hooks_disabled"])

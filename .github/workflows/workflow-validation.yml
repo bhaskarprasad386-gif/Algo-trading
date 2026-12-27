@@ -9,6 +9,8 @@ on:
       - ".github/workflows/vps-deploy.yml"
       - ".github/workflows/vps-frontend-deploy.yml"
       - "deploy/vps-remote-deploy.sh"
+      - ".github/workflows/vps-health-probe.yml"
+      - "deploy/vps-health-probe.sh"
 
 permissions:
   contents: read
@@ -32,7 +34,7 @@ jobs:
           # GitHub's expression parser rejects strings over 21,000 characters.
           # The entire workflow is kept below 18 KB so every inline run block
           # stays safely within the limit even when its contents grow.
-          for filename in ("vps-deploy.yml", "vps-frontend-deploy.yml"):
+          for filename in ("vps-deploy.yml", "vps-frontend-deploy.yml", "vps-health-probe.yml"):
               path = Path(".github/workflows") / filename
               size = len(path.read_bytes())
               if size >= 18000:
@@ -40,3 +42,4 @@ jobs:
               print(f"{path}: {size} bytes within budget")
           PY_CHECK
           bash -n deploy/vps-remote-deploy.sh
+          bash -n deploy/vps-health-probe.sh

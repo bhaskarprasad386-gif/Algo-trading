@@ -10,7 +10,7 @@ import struct
 import sys
 import time
 
-HOST = "82.41.67.22"
+HOST = "109.122.43.73"
 PAGE = "iv-skew-flip"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME = 8 * 1024 * 1024
