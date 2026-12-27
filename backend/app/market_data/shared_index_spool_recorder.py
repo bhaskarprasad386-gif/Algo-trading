@@ -22,11 +22,40 @@ from app.market_data.contracts import (
 )
 from .shared_index_durable_spool import SharedIndexDurableSpool, SpoolFullError
 from .shared_index_segmented_spool import SharedIndexSegmentedSpool
+from .shared_index_event_transport import PRODUCTION_PARTITION_COUNTS
 
 
 def _append_collector_needs_wake(previous: int, current: int, target: int) -> bool:
     """Wake only on an empty-to-nonempty or ready-threshold transition."""
     return previous == 0 or previous < target <= current
+
+
+def _synchronous_lane_group_ready(keys) -> bool:
+    """Flush a full synchronous lane instead of waiting for unavailable keys.
+
+    Shared index has two spot and two futures keys; the options worker pool
+    has a fixed production parallelism. A synchronous worker cannot offer
+    another observation until its current durable receipt settles. This only
+    changes grouping, never FIFO order, capacity or the durability contract.
+    """
+    unique = {"index": set(), "future": set(), "option": set()}
+    for kind, exchange, segment, token in keys:
+        if kind not in unique:
+            return False
+        unique[kind].add((exchange, segment, token))
+    return (len(unique["index"]) >= 2 and len(unique["future"]) >= 2
+            or len(unique["option"]) >= PRODUCTION_PARTITION_COUNTS["options"])
+
+
+def _embedded_append_ready(pending: list[dict[str, Any]], target: int) -> bool:
+    if len(pending) >= target:
+        return True
+    if len(pending) < 4:
+        return False
+    return _synchronous_lane_group_ready(
+        (row.get("instrument_type"), row.get("exchange"), row.get("segment"), row.get("token"))
+        for request in pending for row in (request["record_payload"],)
+    )
 
 
 class SpoolRecorderError(RuntimeError):
@@ -445,8 +474,10 @@ class SharedIndexSpoolRecorder:
                 raise
             # The sole collector waits for work or its oldest request's
             # fixed deadline. Subthreshold arrivals cannot change that deadline.
-            if _append_collector_needs_wake(previous_pending, len(self._append_pending),
-                                            self._append_ready_target):
+            if (_append_collector_needs_wake(previous_pending, len(self._append_pending),
+                                             self._append_ready_target)
+                    or (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
+                        and _embedded_append_ready(self._append_pending, self._append_ready_target))):
                 self._append_condition.notify_all()
 
         for request in requests:
@@ -758,6 +789,8 @@ class SharedIndexSpoolRecorder:
                 )
                 while (
                     len(self._append_pending) < self._append_ready_target
+                    and not (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
+                             and _embedded_append_ready(self._append_pending, self._append_ready_target))
                     and self._failed_error is None
                     and not self._closing
                     and self._append_batch_wait_seconds > 0

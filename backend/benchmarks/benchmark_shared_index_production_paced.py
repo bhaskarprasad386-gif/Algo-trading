@@ -931,6 +931,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             assert wait_for(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER_STALL", 2)
             initial = transport.snapshot()["lanes"]
             start = monotonic() + .05
+            pressure_before = host_pressure_evidence()
 
             def produce(lane, count):
                 try:
@@ -973,7 +974,27 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                        lanes[lane]["local_delivery_loss_events"] == 0
                        for lane in targets), lanes
             healthy_p99 = {lane: percentile(latencies[lane], .99) for lane in targets}
-            assert all(value <= p99_budget_ms for value in healthy_p99.values()), healthy_p99
+            if any(value > p99_budget_ms for value in healthy_p99.values()):
+                # A lane-local failure does not explain correlated healthy-lane
+                # tail latency. Preserve the hard gate and emit bounded recorder
+                # and host evidence for the exact failing run.
+                recorder = journal.recorder_snapshot()
+                evidence = {
+                    "result": "FAIL", "scenario": "STALLED_OPTIONS_LANE_RECOVERY",
+                    "healthy_p99_ms": healthy_p99, "p99_budget_ms": p99_budget_ms,
+                    "healthy_expected": expected, "healthy_delivered": expected,
+                    "durable_committed": recorder.get("sqlite_committed"),
+                    "recorder_io": {key: recorder.get(key) for key in (
+                        "append_fsync_count", "append_fsync_max_ns", "append_ack_max_ns",
+                        "sqlite_commit_max_ns", "checkpoint_sync_max_ns")},
+                    "healthy_lanes": {lane: {key: lanes[lane].get(key) for key in (
+                        "status", "lane_generation", "local_delivery_loss_events",
+                        "queue_high_watermark", "max_queue_lag_ns")} for lane in targets},
+                    "host_pressure": {"scope": "LINUX_HOST_WIDE_NOT_CAUSAL_ATTRIBUTION",
+                                      "before": pressure_before, "after": host_pressure_evidence()},
+                }
+                print("LANE_FAULT_LATENCY_FAILURE_EVIDENCE=" + json.dumps(evidence, sort_keys=True), flush=True)
+                raise AssertionError(healthy_p99)
             return {
                 "result": "PASS", "scenario": "STALLED_OPTIONS_LANE_RECOVERY",
                 "healthy_tick_rate": rate, "duration_seconds": seconds,

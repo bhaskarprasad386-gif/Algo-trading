@@ -21,7 +21,7 @@ from typing import Any
 from .contracts import MarketDataRecord
 from .shared_index_admission_continuation import AdmissionTicket, notify_admission_wakeups
 from .shared_index_spool_recorder import (
-    SharedIndexSpoolRecorder, SpoolBackpressureError, SpoolRecorderError, _append_collector_needs_wake,
+    SharedIndexSpoolRecorder, SpoolBackpressureError, SpoolRecorderError, _append_collector_needs_wake, _synchronous_lane_group_ready,
 )
 
 MAX_BATCH = 64
@@ -30,28 +30,57 @@ STATUS_INTERVAL = .2
 # A single collection window per oldest request, not a second child-side
 # wait. Budget one extra millisecond to amortize expensive durable fsyncs.
 IPC_APPEND_COLLECTION_SECONDS = .002
+# Match the embedded recorder's bounded group-commit policy. Only a prior
+# successfully acknowledged exchange can adjust collection for the next group.
+IPC_PRESSURED_COLLECTION_SECONDS = SharedIndexSpoolRecorder.PRESSURED_APPEND_BATCH_WAIT_SECONDS
+IPC_PRESSURE_ENTER_NS = SharedIndexSpoolRecorder.APPEND_PRESSURE_ENTER_NS
+IPC_PRESSURE_EXIT_NS = SharedIndexSpoolRecorder.APPEND_PRESSURE_EXIT_NS
+IPC_PRESSURE_EXIT_GROUPS = SharedIndexSpoolRecorder.APPEND_PRESSURE_EXIT_GROUPS
 
 
-def _ipc_collection_deadline(oldest):
+class _IPCCollectionPressure:
+    def __init__(self):
+        self.active = False
+        self.fast_groups = 0
+
+    @property
+    def window(self):
+        return IPC_PRESSURED_COLLECTION_SECONDS if self.active else IPC_APPEND_COLLECTION_SECONDS
+
+    def observe(self, elapsed_ns):
+        if elapsed_ns >= IPC_PRESSURE_ENTER_NS:
+            self.active = True
+            self.fast_groups = 0
+        elif self.active:
+            if elapsed_ns <= IPC_PRESSURE_EXIT_NS:
+                self.fast_groups += 1
+                if self.fast_groups >= IPC_PRESSURE_EXIT_GROUPS:
+                    self.active = False
+                    self.fast_groups = 0
+            else:
+                self.fast_groups = 0
+
+
+def _ipc_collection_deadline(oldest, window=IPC_APPEND_COLLECTION_SECONDS):
     """Original absolute collection cap; not a receipt deadline extension."""
-    return min(oldest["enqueued_ns"] / 1e9 + IPC_APPEND_COLLECTION_SECONDS,
+    return min(oldest["enqueued_ns"] / 1e9 + window,
                oldest["deadline"])
 
 
-def _ipc_dispatch_deadline(oldest):
+def _ipc_dispatch_deadline(oldest, window=IPC_APPEND_COLLECTION_SECONDS):
     # Optional collection stops earlier when the receipt budget is small.
-    return min(_ipc_collection_deadline(oldest),
-               oldest["deadline"] - IPC_APPEND_COLLECTION_SECONDS)
+    return min(_ipc_collection_deadline(oldest, window),
+               oldest["deadline"] - window)
 
 
-def _ipc_collection_exit(pending_records, target, closing, now, oldest):
+def _ipc_collection_exit(pending_records, target, closing, now, oldest, window=IPC_APPEND_COLLECTION_SECONDS):
     if closing:
         return "closing"
     if pending_records >= target:
         return "ready"
-    if now >= oldest["deadline"] - IPC_APPEND_COLLECTION_SECONDS:
+    if now >= oldest["deadline"] - window:
         return "deadline_headroom"
-    if now >= oldest["enqueued_ns"] / 1e9 + IPC_APPEND_COLLECTION_SECONDS:
+    if now >= oldest["enqueued_ns"] / 1e9 + window:
         return "window_elapsed"
     return None
 
@@ -195,6 +224,7 @@ class SharedIndexRecorderProcess:
         }
         self._capacity = ipc_capacity
         self._ready_group_target = min(SharedIndexSpoolRecorder.APPEND_READY_GROUP_SIZE, ipc_capacity)
+        self._collection_pressure = _IPCCollectionPressure()
         self._ack_timeout = float(ack_timeout_seconds)
         self._startup_timeout = float(startup_timeout_seconds)
         self._checkpoint_delay_ms = float(checkpoint_delay_ms)
@@ -238,6 +268,8 @@ class SharedIndexRecorderProcess:
             "ipc_collection_exit_window_elapsed": 0,
             "ipc_group_capacity_unused_records": 0,
             "ipc_group_boundary_limited_batches": 0,
+            "ipc_pressured_collection_batches": 0,
+            "ipc_pressured_collection_records": 0,
         }
         for phase in ("queue_wait", "send", "receive", "receipt_resolution", "receipt_notification",
                       "collection_wait", "post_ack_status_wait", "idle_status_exchange"):
@@ -391,6 +423,22 @@ class SharedIndexRecorderProcess:
             raise SpoolRecorderError(str(payload))
         return response, payload, sent - started, received - sent, cpu_sent - cpu_started, cpu_received - cpu_sent
 
+    def _effective_ready_target_locked(self):
+        # Continuation/microbatch callers can still offer more keys without
+        # waiting for a receipt. They retain the regular 16-record target.
+        count = self._pending_records
+        if count < 4 or count >= self._ready_group_target:
+            return self._ready_group_target
+        if not all(item.get("synchronous") for item in self._pending):
+            return self._ready_group_target
+        if _synchronous_lane_group_ready(
+            (record.instrument_type.value, record.instrument.exchange,
+             record.instrument.segment, record.instrument.token)
+            for item in self._pending for record in item["records"]
+        ):
+            return count
+        return self._ready_group_target
+
     def _claim_ipc_batch_locked(self):
         """Claim a FIFO prefix of whole submission groups under the ACK lock.
 
@@ -448,18 +496,20 @@ class SharedIndexRecorderProcess:
                     if self._failed:
                         return
                     if self._pending:
-                        # Collect at most 2ms from the oldest enqueue, leaving
+                        # Collect at most 2ms normally or 4ms after slow
+                        # durable exchanges, anchored to the oldest enqueue, leaving
                         # dispatch headroom before its existing ACK deadline.
                         # The ready threshold releases immediately; an aged
                         # backlog never re-waits.
                         # The child does not add a second collection window.
                         oldest = self._pending[0]
-                        deadline = _ipc_dispatch_deadline(oldest)
-                        if self._pending_records < self._ready_group_target and not self._closing and not self._failed:
+                        window = self._collection_pressure.window
+                        deadline = _ipc_dispatch_deadline(oldest, window)
+                        if self._pending_records < self._effective_ready_target_locked() and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
                             if remaining > 0:
                                 collect_started, collect_cpu = monotonic_ns(), thread_time_ns()
-                                while remaining > 0 and self._pending_records < self._ready_group_target and not self._closing and not self._failed:
+                                while remaining > 0 and self._pending_records < self._effective_ready_target_locked() and not self._closing and not self._failed:
                                     self._condition.wait(remaining)
                                     remaining = deadline - monotonic()
                                 self._observe_ipc_locked("collection_wait", monotonic_ns() - collect_started,
@@ -472,8 +522,8 @@ class SharedIndexRecorderProcess:
                         # Never split a submitted group across IPC/fsync ACKs.
                         # A group counts by records, not request objects.
                         exit_reason = _ipc_collection_exit(
-                            self._pending_records, self._ready_group_target,
-                            self._closing, monotonic(), oldest)
+                            self._pending_records, self._effective_ready_target_locked(),
+                            self._closing, monotonic(), oldest, window)
                         # A successful collection ends on one of these bounded
                         # predicates. Fail closed if a future scheduler change
                         # accidentally bypasses them.
@@ -481,6 +531,9 @@ class SharedIndexRecorderProcess:
                             raise RuntimeError("recorder collector exited before readiness")
                         self._metrics[f"ipc_collection_exit_{exit_reason}"] += 1
                         batch, data = self._claim_ipc_batch_locked()
+                        if self._collection_pressure.active:
+                            self._metrics["ipc_pressured_collection_batches"] += 1
+                            self._metrics["ipc_pressured_collection_records"] += len(data)
                         command = "append"
                     else:
                         command = "close" if self._closing else "status"
@@ -506,6 +559,10 @@ class SharedIndexRecorderProcess:
                                     or len(result) != 2 or type(result[0]) is not int or result[0] != len(data)
                                     or (status_pending and result[1] is not None)):
                                 raise RuntimeError("incomplete durable recorder ACK")
+                            # Wall exchange time includes durable fsync and
+                            # scheduling/IPC contention, not causal disk attribution.
+                            # Do not modify any outstanding receipt deadline.
+                            self._collection_pressure.observe(send_ns + receive_ns)
                             self._metrics["ipc_acked"] += len(data)
                             self._metrics["ipc_batches"] += 1
                             self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
@@ -593,6 +650,7 @@ class SharedIndexRecorderProcess:
             self._pipe = parent
             self._process = process
             self._generation += 1
+            self._collection_pressure = _IPCCollectionPressure()
         try:
             process.start()
         except BaseException:
@@ -642,6 +700,9 @@ class SharedIndexRecorderProcess:
         return self.submit_batch_admission((record,))
 
     def submit_batch_admission(self, records: tuple[MarketDataRecord, ...]) -> AdmissionTicket:
+        return self._submit_batch_admission(records, synchronous=False)
+
+    def _submit_batch_admission(self, records: tuple[MarketDataRecord, ...], *, synchronous: bool) -> AdmissionTicket:
         """Reserve an entire FIFO group atomically, with one terminal receipt.
 
         The existing IPC capacity and frame bounds are in records. A group is
@@ -662,7 +723,7 @@ class SharedIndexRecorderProcess:
                 raise SpoolBackpressureError("bounded recorder IPC queue full")
             previous_pending = self._pending_records
             self._pending.append({"records": records, "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
-                                  "enqueued_ns": monotonic_ns()})
+                                  "enqueued_ns": monotonic_ns(), "synchronous": synchronous})
             self._pending_records += count
             self._metrics["ipc_admitted"] += count
             self._metrics["ipc_submission_groups"] += 1
@@ -671,15 +732,16 @@ class SharedIndexRecorderProcess:
                 self._metrics["ipc_queue_highwater"], self._pending_records + self._active_records)
             # Wake an idle owner or a collector reaching readiness. Further
             # submissions into an already-ready backlog need no notification.
-            if _append_collector_needs_wake(previous_pending, self._pending_records,
-                                            self._ready_group_target):
+            if (_append_collector_needs_wake(previous_pending, self._pending_records,
+                                             self._ready_group_target)
+                    or self._effective_ready_target_locked() < self._ready_group_target):
                 self._condition.notify()
         return ticket
 
     def admit_with_sequence(self, record: MarketDataRecord) -> tuple[bool, None]:
         # Compatibility API for synchronous callers. The independent watchdog
         # guarantees termination without relying on these waiting callers.
-        ticket = self.submit_admission(record)
+        ticket = self._submit_batch_admission((record,), synchronous=True)
         try:
             return ticket.result(timeout=self._ack_timeout)
         except TimeoutError:
@@ -760,6 +822,8 @@ class SharedIndexRecorderProcess:
             "process_generation": self._generation,
             "ipc_pending": self._pending_records, "ipc_in_flight": self._active_records,
             "ipc_capacity": self._capacity,
+            "ipc_append_pressure_active": self._collection_pressure.active,
+            "ipc_append_collection_window_ms": self._collection_pressure.window * 1000,
             "ipc_available_capacity": self._capacity - self._pending_records - self._active_records,
             "ipc_oldest_outstanding_age_ms": (round(max(0, now_ns - oldest["enqueued_ns"]) / 1e6, 3)
                                                if oldest is not None else None),

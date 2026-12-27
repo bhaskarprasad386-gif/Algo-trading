@@ -54,3 +54,73 @@ def test_failed_fsync_is_observable_but_never_publishes_new_extent(tmp_path, mon
         assert spool.published_durable_bytes() == before
         assert spool.snapshot()["fsync_count"] == 2
         assert [payload["n"] for _, payload in spool.replay()] == [1]
+
+
+def test_ipc_pressure_adapts_only_next_group_and_preserves_headroom():
+    from app.market_data.shared_index_recorder_process import (
+        _IPCCollectionPressure, _ipc_collection_exit, _ipc_dispatch_deadline,
+        IPC_PRESSURE_ENTER_NS, IPC_PRESSURE_EXIT_NS, IPC_PRESSURE_EXIT_GROUPS,
+    )
+    policy = _IPCCollectionPressure()
+    oldest = {"enqueued_ns": 10_000_000_000, "deadline": 10.100}
+    assert policy.window == .002
+    policy.observe(IPC_PRESSURE_ENTER_NS)
+    assert policy.active and policy.window == .004
+    assert _ipc_dispatch_deadline(oldest, policy.window) == pytest.approx(10.004)
+    assert _ipc_collection_exit(1, 16, False, 10.003, oldest, policy.window) is None
+    assert _ipc_collection_exit(16, 16, False, 10.001, oldest, policy.window) == "ready"
+    assert _ipc_collection_exit(1, 16, False, 10.005, oldest, policy.window) == "window_elapsed"
+    tight = {"enqueued_ns": 10_000_000_000, "deadline": 10.003}
+    assert _ipc_dispatch_deadline(tight, policy.window) < 10
+    assert _ipc_collection_exit(1, 16, False, 10., tight, policy.window) == "deadline_headroom"
+    for _ in range(IPC_PRESSURE_EXIT_GROUPS - 1):
+        policy.observe(IPC_PRESSURE_EXIT_NS)
+        assert policy.active
+    policy.observe(IPC_PRESSURE_EXIT_NS + 1)
+    assert policy.fast_groups == 0
+    for _ in range(IPC_PRESSURE_EXIT_GROUPS):
+        policy.observe(IPC_PRESSURE_EXIT_NS)
+    assert not policy.active and policy.window == .002
+    assert oldest["deadline"] == 10.100
+
+
+def test_embedded_core_key_group_does_not_wait_for_unavailable_option_lane():
+    from app.market_data.shared_index_spool_recorder import _embedded_append_ready
+    def row(kind, token):
+        return {"record_payload": {"instrument_type": kind, "exchange": "NSE",
+                                   "segment": kind, "token": token}}
+    core = [row("index", "a"), row("index", "b"), row("future", "c"), row("future", "d")]
+    assert _embedded_append_ready(core, 16)
+    assert not _embedded_append_ready(core[:3], 16)
+    assert not _embedded_append_ready([*core[:3], core[2]], 16)
+    assert not _embedded_append_ready([*core[:3], row("option", "d")], 16)
+    assert not _embedded_append_ready([row("option", str(i)) for i in range(11)], 16)
+    assert _embedded_append_ready([row("option", str(i)) for i in range(12)], 16)
+    assert not _embedded_append_ready([row("option", "same") for _ in range(12)], 16)
+    assert _embedded_append_ready([row("option", str(i)) for i in range(16)], 16)
+
+
+def test_ipc_ready_target_only_shortens_synchronous_full_lane(tmp_path):
+    from app.market_data.shared_index_recorder_process import SharedIndexRecorderProcess
+    from benchmarks.benchmark_shared_index_production_paced import record
+    proxy = SharedIndexRecorderProcess(str(tmp_path / "journal.sqlite3"),
+                                       spool_path=str(tmp_path / "journal.spool"))
+    try:
+        with proxy._condition:
+            for i in range(12):
+                proxy._pending.append({"records": (record("options", i),), "synchronous": True})
+            proxy._pending_records = 12
+            assert proxy._effective_ready_target_locked() == 12
+            proxy._pending[0]["synchronous"] = False
+            assert proxy._effective_ready_target_locked() == 16
+            proxy._pending.clear()
+            proxy._pending_records = 0
+            for lane in ("spot", "futures"):
+                for i in range(2):
+                    proxy._pending.append({"records": (record(lane, i),), "synchronous": True})
+            proxy._pending_records = 4
+            assert proxy._effective_ready_target_locked() == 4
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
