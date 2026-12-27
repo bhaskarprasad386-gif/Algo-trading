@@ -1260,3 +1260,64 @@ def test_transport_diagnostic_materialization_does_not_hold_ingress_lock(monkeyp
         if writer.ident is not None:
             writer.join(3)
         assert transport.stop(timeout=3)
+
+
+
+def test_out_of_order_diagnostic_is_bounded_and_does_not_expose_session_identity():
+    session = "private-broker-session:3:2:1"
+    transport = SharedIndexEventTransport(
+        lambda event: None, capacity_per_lane=16, partitions_per_lane=2,
+    )
+    transport.start()
+    try:
+        first = _record("FUT-SEQ", InstrumentType.FUTURE, 100, session=session)
+        older = _record("FUT-SEQ", InstrumentType.FUTURE, 97, session=session)
+        assert transport.enqueue_result(first) is TransportAdmission.ACCEPTED
+        assert transport.enqueue_result(older) is TransportAdmission.REJECTED
+        lane = transport.snapshot()["lanes"]["futures"]
+        assert lane["last_out_of_order_sequence"]["previous"] == 100
+        assert lane["last_out_of_order_sequence"]["current"] == 97
+        assert lane["last_out_of_order_sequence"]["exchange_time_order"] == "UNVERIFIABLE"
+        assert lane["provider_sequence_out_of_order_rejected"] == 1
+        assert lane["last_error"] is None
+        assert session not in str(lane)
+        assert "FUT-SEQ" not in str(lane)
+        assert transport.enqueue_result(
+            _record("FUT-SEQ", InstrumentType.FUTURE, 101, session=session)
+        ) is TransportAdmission.ACCEPTED
+    finally:
+        assert transport.stop(timeout=2.0)
+
+
+
+@pytest.mark.parametrize(
+    ("current_timestamp", "expected_order"),
+    [(2_000_000, "NEWER"), (1_000_000, "SAME"), (500_000, "OLDER")],
+)
+def test_rejected_sequence_diagnostic_compares_exchange_time_without_admitting(
+    current_timestamp, expected_order,
+):
+    transport = SharedIndexEventTransport(
+        lambda event: None, capacity_per_lane=16, partitions_per_lane=2,
+    )
+    transport.start()
+    try:
+        first = replace(
+            _record("FUT-TIME", InstrumentType.FUTURE, 100),
+            exchange_timestamp_ns=1_000_000,
+        )
+        older_sequence = replace(
+            _record("FUT-TIME", InstrumentType.FUTURE, 99),
+            exchange_timestamp_ns=current_timestamp,
+        )
+        assert transport.enqueue_result(first) is TransportAdmission.ACCEPTED
+        assert transport.enqueue_result(older_sequence) is TransportAdmission.REJECTED
+        diagnostic = transport.snapshot()["lanes"]["futures"]["last_out_of_order_sequence"]
+        assert diagnostic["exchange_time_order"] == expected_order
+        assert transport.snapshot()["lanes"]["futures"]["out_of_order_exchange_time_counts"][expected_order] == 1
+        assert sum(transport.snapshot()["lanes"]["futures"]["out_of_order_exchange_time_counts"].values()) == 1
+        assert diagnostic["previous_exchange_timestamp_ns"] == 1_000_000
+        assert diagnostic["current_exchange_timestamp_ns"] == current_timestamp
+        assert transport.snapshot()["lanes"]["futures"]["accepted"] == 1
+    finally:
+        assert transport.stop(timeout=2.0)
