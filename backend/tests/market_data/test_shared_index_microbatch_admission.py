@@ -7,7 +7,7 @@ from time import monotonic, sleep, time_ns
 
 import pytest
 
-from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_admission_continuation import AdmissionTicket, DeferredBatchAdmission
 from app.market_data.shared_index_event_transport import SharedIndexEventTransport
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
@@ -28,6 +28,7 @@ def _record(key, seq, *, stamp=None, session="process:3:0:1", kind=InstrumentTyp
         time_ns() - 600_000_000_000 if stamp is None else stamp,
         ltp=100 + seq, underlying="NIFTY", volume=seq, oi=seq,
         provider_session_id=session, provider_sequence_number=seq,
+        **({"strike": 24000, "option_type": OptionType.CALL} if kind == InstrumentType.OPTION else {}),
     )
 
 
@@ -59,7 +60,7 @@ def test_private_preflight_matches_sequential_state_with_eviction_and_delayed_co
     # changing session, eviction, very delayed frames and invalid timestamps.
     for group_index in range(100):
         group = []
-        for i in range(rng.randint(1, 8)):
+        for i in range(rng.randint(1, 16)):
             seq = rng.randint(1, 12)
             record = _record("PARITY", seq, stamp=old + rng.randint(-3, 14))
             if rng.randrange(3) == 0:
@@ -130,7 +131,7 @@ def test_retired_and_capacity_preflight_no_durable_submission_and_ack_revalidati
         admission.resume_one(1, None)
 
 
-def _pipeline(*, callback=None, stall=15., limit=4):
+def _pipeline(*, callback=None, stall=15., limit=4, futures_limit=None):
     groups = defaultdict(list)
     seen, observations = [], []
 
@@ -162,7 +163,7 @@ def _pipeline(*, callback=None, stall=15., limit=4):
     transport = SharedIndexEventTransport(
         _forbidden, capacity_per_lane=32, partitions_per_lane=1, keyed_dispatch=True,
         continuation_limits={"spot": 1, "options": 2, "futures": 2},
-        batch_handler=handle, microbatch_limits={"spot": limit, "options": limit, "futures": limit},
+        batch_handler=handle, microbatch_limits={"spot": limit, "options": limit, "futures": futures_limit or limit},
         handler_stall_seconds=stall,
         on_sequence_observation=lambda key, _session, seq, *_: observations.append((key.token, seq)),
     )
@@ -337,3 +338,46 @@ def test_common_coarse_timestamp_advancing_sequence_never_copies_history(monkeyp
     result.ticket._resolve()
     assert all(result.resume_one(i, None) for i in range(8))
     assert state.snapshot()["accepted_ticks"] == 8
+
+
+@pytest.mark.parametrize("lane,kind", [("futures", InstrumentType.FUTURE), ("options", InstrumentType.OPTION)])
+def test_backlog_drains_larger_fifo_prefix_without_waiting_or_early_ack(lane, kind):
+    from app.market_data.shared_index_event_transport import PRODUCTION_MICROBATCH_LIMITS
+    state, transport, groups, seen, observed = _pipeline(
+        limit=PRODUCTION_MICROBATCH_LIMITS["options"],
+        futures_limit=PRODUCTION_MICROBATCH_LIMITS["futures"])
+    limit = PRODUCTION_MICROBATCH_LIMITS[lane]
+    transport.start()
+    try:
+        stamp = time_ns() - 100_000_000_000
+        assert transport.enqueue(_record("A", 1, stamp=stamp+1, kind=kind))
+        _wait(lambda: groups["A"])
+        for seq in range(2, 32):
+            assert transport.enqueue(_record("A", seq, stamp=stamp+seq, kind=kind))
+        assert not seen and len(groups["A"]) == 1
+        groups["A"][0][1]._resolve()
+        for index, start in enumerate(range(2, 32, limit), start=1):
+            expected = list(range(start, min(32, start + limit)))
+            _wait(lambda: len(groups["A"]) > index)
+            records, ticket = groups["A"][index]
+            assert [r.provider_sequence_number for r in records] == expected
+            assert all(seq < expected[0] for _, seq in observed)
+            ticket._resolve()
+        _wait(lambda: len(observed) == 31)
+        assert [seq for _, seq in observed] == list(range(1, 32))
+        assert state.snapshot()["durable_admitted_ticks"] == 31
+        assert transport.snapshot()["lanes"][lane]["microbatch_max_size"] == limit
+    finally:
+        _cleanup(transport, groups)
+
+
+def test_state_and_transport_reject_oversized_microbatches():
+    state = SharedIndexMarketDataState(admit=_forbidden, submit_admission=_forbidden, submit_batch_admission=_forbidden)
+    with pytest.raises(ValueError, match="1..16"):
+        state.begin_batch(tuple(_record("A", i) for i in range(1, 18)))
+    with pytest.raises(ValueError, match="1..8"):
+        state.begin_batch(tuple(_record("A", i, kind=InstrumentType.OPTION) for i in range(1, 10)))
+    with pytest.raises(ValueError, match="futures: 2 and 16"):
+        SharedIndexEventTransport(_forbidden, keyed_dispatch=True,
+            continuation_limits={"spot":4,"options":4,"futures":4},
+            batch_handler=_forbidden, microbatch_limits={"spot":8,"options":8,"futures":17})

@@ -20,7 +20,10 @@ from types import MappingProxyType
 from typing import Any, Callable
 
 from .contracts import MarketDataRecord
-from .shared_index_admission_continuation import AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission
+from .shared_index_admission_continuation import (
+    AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission,
+    MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE,
+)
 from .provider_sequence_tracker import ProviderSequenceTracker
 
 
@@ -32,7 +35,12 @@ PRODUCTION_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 12, "futur
 # Fixed bounded outstanding keys in continuation mode; worker counts stay 4/12/4.
 PRODUCTION_CONTINUATION_LIMITS = MappingProxyType({"spot": 4, "options": 64, "futures": 4})
 # No collection delay: take only the already queued FIFO prefix, per key.
-PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({"spot": 8, "options": 4, "futures": 8})
+# A slow receipt can leave >8 ticks queued on either futures key; the
+# next claim drains a larger prefix rather than requiring another round trip.
+# Options likewise drain a queued prefix of up to eight, not a timed batch.
+PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({
+    "spot": 8, "options": 8, "futures": MAX_FUTURES_MICROBATCH_SIZE,
+})
 # Give ACK reconciliation a head start without starving eligible new claims.
 # Measured in work items (each bounded by the existing microbatch limit).
 _COMPLETION_BURST = 4
@@ -407,9 +415,11 @@ class SharedIndexEventTransport:
         if microbatch_limits is not None and (
             not callable(batch_handler) or self._continuation_limits is None
             or not isinstance(microbatch_limits, Mapping) or set(microbatch_limits) != set(LANES)
-            or any(type(limit) is not int or not 2 <= limit <= 8 for limit in microbatch_limits.values())
+            or any(type(limit) is not int or not 2 <= limit <= (
+                MAX_FUTURES_MICROBATCH_SIZE if lane == "futures" else MAX_OTHER_MICROBATCH_SIZE
+            ) for lane, limit in microbatch_limits.items())
         ):
-            raise ValueError("microbatch requires continuation mode and lane limits between 2 and 8")
+            raise ValueError("microbatch requires continuation mode and lane limits between 2 and 8 (futures: 2 and 16)")
         self._batch_handler = batch_handler
         self._microbatch_limits = dict(microbatch_limits) if microbatch_limits is not None else None
         group_limits = self._microbatch_limits or dict.fromkeys(LANES, 1)

@@ -5,6 +5,11 @@ from threading import Event, Lock
 from dataclasses import dataclass
 from typing import Any, Callable
 
+# Futures has few high-rate keys; a bounded larger same-key prefix can
+# amortize one durable receipt over a backlog without another collection wait.
+MAX_FUTURES_MICROBATCH_SIZE = 16
+MAX_OTHER_MICROBATCH_SIZE = 8
+
 
 @dataclass(frozen=True)
 class AdmissionWakeup:
