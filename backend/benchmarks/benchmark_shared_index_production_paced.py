@@ -21,7 +21,7 @@ from time import monotonic, monotonic_ns, sleep, time_ns
 
 from benchmarks.shared_index_queue_delay_evidence import queue_delay_evidence
 from benchmarks.shared_index_http_pressure import (
-    COUNTER_COUNT, INGRESS_OFFSET, api_pressure_client, freeze_ingress, serve_pressure_app,
+    COUNTER_COUNT, INGRESS_OFFSET, SERVER_CPU_NS, CLIENT_CPU_NS, api_pressure_client, freeze_ingress, serve_pressure_app,
 )
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
@@ -519,9 +519,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     api_client.start()
                     if not api_ready.wait(30) or not api_client.is_alive():
                         raise RuntimeError("projection API pressure client did not start")
+                    if not wait_for(lambda: api_counters[SERVER_CPU_NS] > 0
+                                    and api_counters[CLIENT_CPU_NS] > 0, 5):
+                        raise RuntimeError("projection process CPU evidence not initialized")
                 start = monotonic() + .1
                 if api_pressure:
-                    api_window_start.value = start
+                    with api_counters.get_lock():
+                        api_cpu_start = (api_counters[SERVER_CPU_NS], api_counters[CLIENT_CPU_NS])
+                        api_window_start.value = start
             pressure_before = host_pressure_evidence()
             for thread in threads:
                 thread.start()
@@ -537,10 +542,32 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             # durable/replay catch-up. Drain time must never inflate the rate.
             api_ingress_counts = None
             api_ingress_elapsed = None
+            api_cpu_evidence = None
             if api_pressure:
                 if not api_worker.is_alive() or not api_client.is_alive():
                     raise RuntimeError("projection HTTP server/client exited during ingress")
-                api_ingress_counts, api_ingress_elapsed = freeze_ingress(api_counters, api_window_start)
+                with api_counters.get_lock():
+                    api_ingress_counts, api_ingress_elapsed = freeze_ingress(api_counters, api_window_start)
+                    api_cpu_end = (api_counters[SERVER_CPU_NS], api_counters[CLIENT_CPU_NS])
+                affinity_count = None
+                if hasattr(os, "sched_getaffinity"):
+                    expected_affinity = os.sched_getaffinity(0)
+                    if (os.sched_getaffinity(api_worker.pid) != expected_affinity
+                            or os.sched_getaffinity(api_client.pid) != expected_affinity):
+                        raise RuntimeError("projection HTTP fixture escaped benchmark CPU affinity")
+                    affinity_count = len(expected_affinity)
+                api_cpu_evidence = {
+                    "scope": "SAMPLED_PROCESS_CPU_NOT_CAUSAL_ATTRIBUTION",
+                    "client_implementation": "stdlib-persistent-http1",
+                    "server_cpu_core_fraction": round(max(0, api_cpu_end[0] - api_cpu_start[0]) / (1e9 * api_ingress_elapsed), 4),
+                    "client_cpu_core_fraction": round(max(0, api_cpu_end[1] - api_cpu_start[1]) / (1e9 * api_ingress_elapsed), 4),
+                    "server_affinity_count": affinity_count,
+                    "client_affinity_count": affinity_count,
+                    "successful_requests": api_ingress_counts[0],
+                    "complete_roster_responses": api_ingress_counts[1],
+                    "unavailable_responses": api_ingress_counts[2],
+                    "liveness_success": api_ingress_counts[3],
+                }
             pressure_after = host_pressure_evidence()
             pacing = {lane: producer_pacing_evidence(producer_pacing[lane], seconds / count)
                       for lane, count in targets.items() if count}
@@ -557,6 +584,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "expected": expected, "accepted": sum(accepted.values()), "rejected": rejected_total,
                     "state_ticks": state.snapshot()["accepted_ticks"],
                     "producer_pacing": pacing, "host_pressure": host_pressure,
+                    "api_pressure_evidence": api_cpu_evidence,
                     "durable_committed_at_observation": recorder_status.get("sqlite_committed"),
                     "recorder_process": recorder_process, "continuation_admission": continuation_admission,
                     "microbatch_admission": microbatch_admission, "segmented_spool": segmented_spool,
@@ -749,6 +777,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                         "budget_timeouts_during_ingress": api_ingress_counts[5],
                         "producer_pacing": pacing,
                         "host_pressure": host_pressure, "lanes": report["lanes"],
+                        "api_pressure_evidence": api_cpu_evidence,
                     }, sort_keys=True), flush=True)
                     raise AssertionError("insufficient API pressure")
                 report["api_pressure"] = {"processes": 1,
@@ -766,7 +795,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                           "cpu_budget_wait_timeouts": budget_timeouts,
                                           "refresh_deferrals": refresh_deferrals,
                                           "transport": "loopback HTTP, independent spawned server and load client",
-                                          "client_processes": 1}
+                                          "client_processes": 1,
+                                          "process_cpu_evidence": api_cpu_evidence}
                 if api_min_cpu_fraction is not None:
                     report["api_pressure"].update({"adaptive_min_fraction": api_min_cpu_fraction,
                         "effective_fraction_bps": effective, "pressure_samples": samples,
