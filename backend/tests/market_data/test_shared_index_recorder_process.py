@@ -1000,3 +1000,34 @@ def test_pressure_ready_target_bounded_for_async_and_sync_receipts(tmp_path, cap
             proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+def test_pressure_collection_shortens_for_late_core_receipt(tmp_path):
+    """A core arrival must shorten, never restart, an options collection window."""
+    from dataclasses import replace
+    from app.market_data.contracts import OptionType
+    from app.market_data.shared_index_recorder_process import _ipc_dispatch_deadline
+    proxy = _new(tmp_path)
+    try:
+        option = replace(_record(1), instrument_type=InstrumentType.OPTION,
+                         strike=24000, option_type=OptionType.CALL)
+        future = replace(_record(2), instrument_type=InstrumentType.FUTURE)
+        older = {"records": (option,), "enqueued_ns": 10_000_000_000,
+                 "deadline": 10.100, "synchronous": False}
+        with proxy._receipt_guard():
+            proxy._collection_pressure.observe(5_000_000)
+            proxy._pending.append(older)
+            proxy._pending_records = 1
+            window = proxy._effective_collection_window_locked()
+            assert window == .008
+            original = _ipc_dispatch_deadline(older, window)
+            proxy._pending.append({"records": (future,), "synchronous": False})
+            proxy._pending_records = 2
+            window = proxy._effective_collection_window_locked()
+            assert window == .002
+            assert _ipc_dispatch_deadline(older, window) < original
+            assert older["deadline"] == 10.100
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()

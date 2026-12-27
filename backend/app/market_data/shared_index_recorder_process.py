@@ -18,7 +18,7 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic, monotonic_ns, sleep, thread_time_ns
 from typing import Any
 
-from .contracts import MarketDataRecord
+from .contracts import InstrumentType, MarketDataRecord
 from .shared_index_admission_continuation import AdmissionTicket, notify_admission_wakeups
 from .shared_index_spool_recorder import (
     SharedIndexSpoolRecorder, SpoolBackpressureError, SpoolRecorderError, _append_collector_needs_wake, _synchronous_lane_group_ready,
@@ -424,6 +424,21 @@ class SharedIndexRecorderProcess:
             raise SpoolRecorderError(str(payload))
         return response, payload, sent - started, received - sent, cpu_sent - cpu_started, cpu_received - cpu_sent
 
+    @staticmethod
+    def _has_core_records(records):
+        return any(record.instrument_type in (InstrumentType.INDEX, InstrumentType.FUTURE)
+                   for record in records)
+
+    def _effective_collection_window_locked(self):
+        # A nonblocking continuation still holds a per-key claim until ACK.
+        # At 100 ticks/s per futures key, an 8ms wait plus IPC/fsync overhead
+        # can exceed the interarrival period even on healthy storage. Never
+        # apply the longer options-only collection window to a core receipt.
+        if self._collection_pressure.active and any(
+                self._has_core_records(item["records"]) for item in self._pending):
+            return IPC_APPEND_COLLECTION_SECONDS
+        return self._collection_pressure.window
+
     def _effective_ready_target_locked(self):
         # Synchronous callers cannot supply further per-key work while
         # waiting for the prior receipt. Keep their existing ready target and
@@ -515,7 +530,7 @@ class SharedIndexRecorderProcess:
                         # backlog never re-waits.
                         # The child does not add a second collection window.
                         oldest = self._pending[0]
-                        window = self._collection_pressure.window
+                        window = self._effective_collection_window_locked()
                         deadline = _ipc_dispatch_deadline(oldest, window)
                         if self._pending_records < self._effective_ready_target_locked() and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
@@ -523,6 +538,11 @@ class SharedIndexRecorderProcess:
                                 collect_started, collect_cpu = monotonic_ns(), thread_time_ns()
                                 while remaining > 0 and self._pending_records < self._effective_ready_target_locked() and not self._closing and not self._failed:
                                     self._condition.wait(remaining)
+                                    # A newly queued core record may shorten
+                                    # the oldest group's collection budget;
+                                    # never extend it or its receipt deadline.
+                                    window = min(window, self._effective_collection_window_locked())
+                                    deadline = min(deadline, _ipc_dispatch_deadline(oldest, window))
                                     remaining = deadline - monotonic()
                                 self._observe_ipc_locked("collection_wait", monotonic_ns() - collect_started,
                                                          cpu_ns=thread_time_ns() - collect_cpu)
@@ -747,7 +767,8 @@ class SharedIndexRecorderProcess:
             effective_target = self._effective_ready_target_locked()
             if (_append_collector_needs_wake(previous_pending, self._pending_records,
                                              effective_target)
-                    or effective_target < self._ready_group_target):
+                    or effective_target < self._ready_group_target
+                    or (self._collection_pressure.active and self._has_core_records(records))):
                 self._condition.notify()
         return ticket
 
@@ -837,6 +858,7 @@ class SharedIndexRecorderProcess:
             "ipc_capacity": self._capacity,
             "ipc_append_pressure_active": self._collection_pressure.active,
             "ipc_append_collection_window_ms": self._collection_pressure.window * 1000,
+            "ipc_effective_collection_window_ms": self._effective_collection_window_locked() * 1000,
             "ipc_available_capacity": self._capacity - self._pending_records - self._active_records,
             "ipc_oldest_outstanding_age_ms": (round(max(0, now_ns - oldest["enqueued_ns"]) / 1e6, 3)
                                                if oldest is not None else None),
