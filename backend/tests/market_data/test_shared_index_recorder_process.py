@@ -973,3 +973,30 @@ def test_recorder_status_age_distinguishes_ack_and_validated_status(tmp_path, mo
         # No child was spawned; avoid manufacturing a live deadline.
         proxy._last_reply = 0.
         proxy.close()
+
+
+@pytest.mark.parametrize("capacity", [5, 16, 24, 4096])
+def test_pressure_ready_target_bounded_for_async_and_sync_receipts(tmp_path, capacity):
+    """A pressured continuation can fill a larger group, but synchronous
+    callers still flush on completion-dependent lane readiness."""
+    from app.market_data.shared_index_spool_recorder import _append_collector_needs_wake
+    proxy = _new(tmp_path, ipc_capacity=capacity)
+    try:
+        base = min(16, capacity)
+        pressured = min(32, capacity)
+        with proxy._receipt_guard():
+            proxy._pending.append({"synchronous": False, "records": (_record(1),)})
+            proxy._pending_records = 1
+            assert proxy._effective_ready_target_locked() == base
+            proxy._collection_pressure.observe(5_000_000)
+            assert proxy._effective_ready_target_locked() == pressured
+            assert _append_collector_needs_wake(pressured - 1, pressured, pressured)
+            proxy._pending.clear()
+            proxy._pending_records = 0
+            proxy._pending.append({"synchronous": True, "records": (_record(2),)})
+            proxy._pending_records = 1
+            assert proxy._effective_ready_target_locked() == base
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()

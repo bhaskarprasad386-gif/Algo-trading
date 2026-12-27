@@ -28,7 +28,7 @@ MAX_BATCH = 64
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 STATUS_INTERVAL = .2
 # A single collection window per oldest request, not a second child-side
-# wait. Budget one extra millisecond to amortize expensive durable fsyncs.
+# wait. The pressured collector coalesces more records to amortize fsyncs.
 IPC_APPEND_COLLECTION_SECONDS = .002
 # Match the embedded recorder's bounded group-commit policy. Only a prior
 # successfully acknowledged exchange can adjust collection for the next group.
@@ -36,6 +36,7 @@ IPC_PRESSURED_COLLECTION_SECONDS = SharedIndexSpoolRecorder.PRESSURED_APPEND_BAT
 IPC_PRESSURE_ENTER_NS = SharedIndexSpoolRecorder.APPEND_PRESSURE_ENTER_NS
 IPC_PRESSURE_EXIT_NS = SharedIndexSpoolRecorder.APPEND_PRESSURE_EXIT_NS
 IPC_PRESSURE_EXIT_GROUPS = SharedIndexSpoolRecorder.APPEND_PRESSURE_EXIT_GROUPS
+IPC_PRESSURED_READY_RECORDS = 32
 
 
 class _IPCCollectionPressure:
@@ -424,20 +425,31 @@ class SharedIndexRecorderProcess:
         return response, payload, sent - started, received - sent, cpu_sent - cpu_started, cpu_received - cpu_sent
 
     def _effective_ready_target_locked(self):
-        # Continuation/microbatch callers can still offer more keys without
-        # waiting for a receipt. They retain the regular 16-record target.
+        # Synchronous callers cannot supply further per-key work while
+        # waiting for the prior receipt. Keep their existing ready target and
+        # early core/options release. Continuations, in contrast, can offer
+        # more independent keys: under pressure coalesce up to 32 records
+        # (never beyond the existing 64-record frame or IPC queue capacity).
         count = self._pending_records
-        if count < 4 or count >= self._ready_group_target:
-            return self._ready_group_target
-        if not all(item.get("synchronous") for item in self._pending):
-            return self._ready_group_target
+        base = self._ready_group_target
+        pressured_target = min(IPC_PRESSURED_READY_RECORDS, self._capacity, MAX_BATCH)
+        if not self._collection_pressure.active and count >= base:
+            return base
+        # Once the larger target is already met, no need to scan a backlog.
+        if self._collection_pressure.active and count >= pressured_target:
+            return pressured_target
+        synchronous = all(item.get("synchronous") for item in self._pending)
+        if not synchronous:
+            return max(base, pressured_target) if self._collection_pressure.active else base
+        if count < 4 or count >= base:
+            return base
         if _synchronous_lane_group_ready(
             (record.instrument_type.value, record.instrument.exchange,
              record.instrument.segment, record.instrument.token)
             for item in self._pending for record in item["records"]
         ):
             return count
-        return self._ready_group_target
+        return base
 
     def _claim_ipc_batch_locked(self):
         """Claim a FIFO prefix of whole submission groups under the ACK lock.
@@ -496,7 +508,7 @@ class SharedIndexRecorderProcess:
                     if self._failed:
                         return
                     if self._pending:
-                        # Collect at most 2ms normally or 4ms after slow
+                        # Collect at most 2ms normally or 8ms after slow
                         # durable exchanges, anchored to the oldest enqueue, leaving
                         # dispatch headroom before its existing ACK deadline.
                         # The ready threshold releases immediately; an aged
@@ -732,9 +744,10 @@ class SharedIndexRecorderProcess:
                 self._metrics["ipc_queue_highwater"], self._pending_records + self._active_records)
             # Wake an idle owner or a collector reaching readiness. Further
             # submissions into an already-ready backlog need no notification.
+            effective_target = self._effective_ready_target_locked()
             if (_append_collector_needs_wake(previous_pending, self._pending_records,
-                                             self._ready_group_target)
-                    or self._effective_ready_target_locked() < self._ready_group_target):
+                                             effective_target)
+                    or effective_target < self._ready_group_target):
                 self._condition.notify()
         return ticket
 

@@ -65,11 +65,11 @@ def test_ipc_pressure_adapts_only_next_group_and_preserves_headroom():
     oldest = {"enqueued_ns": 10_000_000_000, "deadline": 10.100}
     assert policy.window == .002
     policy.observe(IPC_PRESSURE_ENTER_NS)
-    assert policy.active and policy.window == .004
-    assert _ipc_dispatch_deadline(oldest, policy.window) == pytest.approx(10.004)
+    assert policy.active and policy.window == .008
+    assert _ipc_dispatch_deadline(oldest, policy.window) == pytest.approx(10.008)
     assert _ipc_collection_exit(1, 16, False, 10.003, oldest, policy.window) is None
     assert _ipc_collection_exit(16, 16, False, 10.001, oldest, policy.window) == "ready"
-    assert _ipc_collection_exit(1, 16, False, 10.005, oldest, policy.window) == "window_elapsed"
+    assert _ipc_collection_exit(1, 16, False, 10.009, oldest, policy.window) == "window_elapsed"
     tight = {"enqueued_ns": 10_000_000_000, "deadline": 10.003}
     assert _ipc_dispatch_deadline(tight, policy.window) < 10
     assert _ipc_collection_exit(1, 16, False, 10., tight, policy.window) == "deadline_headroom"

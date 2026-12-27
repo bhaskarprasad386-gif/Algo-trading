@@ -2208,14 +2208,14 @@ def test_embedded_append_pressure_window_is_bounded_and_recovers():
     recorder._append_pressure_fast_groups = 0
     assert recorder._effective_append_wait_locked() == .002
     recorder._observe_append_pressure_locked(5_000_000)
-    assert recorder._effective_append_wait_locked() == .004
+    assert recorder._effective_append_wait_locked() == .008
     for _ in range(3):
         recorder._observe_append_pressure_locked(1_000_000)
-    assert recorder._effective_append_wait_locked() == .004
+    assert recorder._effective_append_wait_locked() == .008
     recorder._observe_append_pressure_locked(3_000_000)
     for _ in range(3):
         recorder._observe_append_pressure_locked(500_000)
-    assert recorder._effective_append_wait_locked() == .004
+    assert recorder._effective_append_wait_locked() == .008
     recorder._observe_append_pressure_locked(500_000)
     assert recorder._effective_append_wait_locked() == .002
 

@@ -74,14 +74,14 @@ class SharedIndexSpoolRecorder:
     # never defer at the smaller of 64 MiB or half the configured cap.
     COMPACTION_PRESSURE_BYTES = 64 * 1024 * 1024
     RECEIVE_IDENTITY_BLOCK_SIZE = 2048
-    # Bounded group-commit tuning: one additional millisecond of default
-    # collection can amortize fsyncs at paced ingress. This is not an ACK
+    # Bounded group-commit tuning: after a slow durable exchange, an
+    # 8ms collection cap amortizes fsyncs at paced ingress. This is not an ACK
     # deadline extension. The oldest request owns the fixed deadline, ready
     # groups flush immediately, and the 64-record hard bound is unchanged.
     # Exclusive IPC owners bypass this collector entirely.
     APPEND_READY_GROUP_SIZE = 16
     DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.002
-    PRESSURED_APPEND_BATCH_WAIT_SECONDS = 0.004
+    PRESSURED_APPEND_BATCH_WAIT_SECONDS = 0.008
     APPEND_PRESSURE_ENTER_NS = 5_000_000
     APPEND_PRESSURE_EXIT_NS = 1_000_000
     APPEND_PRESSURE_EXIT_GROUPS = 4
