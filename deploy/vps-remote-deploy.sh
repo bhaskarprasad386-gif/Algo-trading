@@ -68,10 +68,93 @@ read_rollback_target() {
   fi
   printf '%s\n' "$previous"
 }
+# The two feed endpoints expose cached policy flags. Only a fresh, successful
+# OFF response can corroborate IV runtime evidence. A normal stale-while-
+# refresh response may be retried; an explicit ON or malformed response cannot.
+read_fresh_off_snapshot() {
+  local endpoint="$1" snapshot attempt result
+  for attempt in 1 2 3; do
+    snapshot="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 "http://127.0.0.1:8000/api/v1/market-data/$endpoint")" || return 1
+    if printf '%s' "$snapshot" | python3 -c '
+import json, math, sys
+d = json.load(sys.stdin)
+if not (isinstance(d, dict) and d.get("status") == "success" and d.get("live_orders") == "OFF"):
+    sys.exit(1)
+if sys.argv[1] == "common-feed-health" and d.get("owner") != "SharedIndexMarketDataRunner":
+    sys.exit(1)
+if sys.argv[1] == "live-health" and d.get("market_session") not in ("OPEN", "CLOSED"):
+    sys.exit(1)
+meta = d.get("_snapshot_cache")
+if not isinstance(meta, dict):
+    sys.exit(1)
+age, stale = meta.get("age_seconds"), meta.get("stale")
+if type(age) not in (int, float) or not math.isfinite(age) or age < 0 or type(stale) is not bool:
+    sys.exit(1)
+sys.exit(2 if stale or age > 5 else 0)
+' "$endpoint" 2>/dev/null; then
+      printf '%s' "$snapshot"
+      return 0
+    else
+      result=$?
+    fi
+    [[ "$result" == 2 && "$attempt" -lt 3 ]] || return 1
+    printf 'DEPLOY_OFF_SNAPSHOT_REFRESH endpoint=%s attempt=%s/3\n' "$endpoint" "$attempt" >&2
+    sleep 2
+  done
+  return 1
+}
+
+report_feed_readiness() {
+  # Diagnostic ONLY: observations can change between sequential requests.
+  # A weekend cold start can have no connected sockets AND zero failures.
+  # Do not interpret connectivity (positive or negative) as order permission.
+  local common_status="$1" live_status="$2"
+  if ! printf '%s\0%s' "$common_status" "$live_status" | python3 -c '
+import json, sys
+common, live = map(json.loads, sys.stdin.buffer.read().split(b"\0"))
+cf, lf = common.get("feed"), live.get("runtime_feed")
+session, status = live.get("market_session"), live.get("feed_status")
+
+def group_set(data, key):
+    values = data.get(key)
+    if not isinstance(values, list) or not all(isinstance(x, str) and x for x in values):
+        raise ValueError("invalid group list")
+    if len(values) != len(set(values)):
+        raise ValueError("duplicate groups")
+    return set(values)
+
+if not isinstance(cf, dict) or not isinstance(lf, dict) or lf.get("status") != status:
+    sys.exit(1)
+required = group_set(cf, "required_socket_groups") if "required_socket_groups" in cf else set()
+connected = group_set(cf, "connected_groups")
+disconnected = group_set(cf, "disconnected_groups")
+live_connected = group_set(lf, "connected_groups")
+live_disconnected = group_set(lf, "disconnected_groups")
+if connected & disconnected or live_connected & live_disconnected:
+    sys.exit(1)
+initialized = common.get("initialized") is True and lf.get("initialized") is True
+missing = required - (connected & live_connected)
+if session == "CLOSED" and status == "CLOSED":
+    if disconnected or live_disconnected:
+        mode = "CLOSED_SESSION_DISCONNECTED"
+    else:
+        mode = "CLOSED_SESSION_IDLE"
+elif session == "OPEN" and status in ("LIVE", "STALE", "NO_DATA"):
+    mode = ("OPEN_LIVE" if status == "LIVE" and initialized and required and not missing
+            and not disconnected and not live_disconnected else "OPEN_DEGRADED")
+else:
+    sys.exit(1)
+print("DEPLOY_FEED_READINESS=" + mode)
+' 2>/dev/null; then
+    printf 'DEPLOY_FEED_READINESS=UNKNOWN\n'
+  fi
+}
+
 verify_orders_off() {
-  # Order safety is independent of data readiness. A closed-session
-  # absent IV runtime may be healthy-cold OR demonstrably disconnected.
-  # Never infer OFF from HTTP status, market closure or a missing worker alone.
+  # Verify the actual IV runtime policy when present. An absent runtime is
+  # accepted only in a known, non-running closed-session lifecycle state.
+  # The corroborating policy flags are mandatory, but socket topology, retry
+  # counts, option bootstrap and tick freshness belong to feed diagnostics.
   local iv_status common_status live_status classification
   if ! iv_status="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/scanner/iv-skew-flip/status)"; then
     printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=IV_STATUS_HTTP\n' >&2
@@ -100,69 +183,21 @@ else:
     printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=IV_STATUS_CONTRACT\n' >&2
     return 1
   fi
-  if ! common_status="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/market-data/common-feed-health)" ||
-     ! printf '%s' "$common_status" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d,dict) and d.get("status")=="success" and d.get("owner")=="SharedIndexMarketDataRunner" and d.get("live_orders")=="OFF" else 1)' 2>/dev/null; then
+  if ! common_status="$(read_fresh_off_snapshot common-feed-health)"; then
     printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=COMMON_FEED_OFF_CONTRACT\n' >&2
     return 1
   fi
-  if [[ "$classification" == "CLOSED_RUNTIME_DISCONNECTED" ]]; then
-    # Require live-health to independently confirm market closure,
-    # OFF and matching socket evidence. A stale/error snapshot or
-    # unknown startup failure MUST NOT qualify for this mode.
-    if ! live_status="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/market-data/live-health)" ||
-       ! printf '%s\0%s\0%s' "$iv_status" "$common_status" "$live_status" | python3 -c '
-import json, math, sys
-
-def require(value):
-    if not value:
-        sys.exit(1)
-
-def fresh(payload):
-    meta = payload.get("_snapshot_cache")
-    if not isinstance(meta, dict) or meta.get("stale") is not False:
-        return False
-    age = meta.get("age_seconds")
-    return type(age) in (int, float) and math.isfinite(age) and 0 <= age <= 5
-
-def groups(payload, key):
-    values = payload.get(key)
-    require(isinstance(values, list) and all(isinstance(x, str) and x for x in values))
-    require(len(set(values)) == len(values))
-    return set(values)
-
-iv, common, live = map(json.loads, sys.stdin.buffer.read().split(b"\0"))
-require(isinstance(live, dict) and live.get("status") == "success"
-        and live.get("market_session") == "CLOSED" and live.get("feed_status") == "CLOSED"
-        and live.get("live_orders") == "OFF" and fresh(live) and fresh(common))
-shared = iv.get("shared_runner")
-require(isinstance(shared, dict) and shared.get("enabled") is True
-        and "last_error" in shared and shared["last_error"] is None
-        and shared.get("initial_option_bootstrap_done") is False
-        and iv.get("shared_runner_connected") is False and iv.get("shared_runner_ready") is False)
-ws = shared.get("lifecycle", {}).get("shared_websocket")
-cf = common.get("feed")
-lf = live.get("runtime_feed")
-require(all(isinstance(x, dict) for x in (ws, cf, lf))
-        and common.get("initialized") is True and lf.get("initialized") is True
-        and lf.get("status") == "CLOSED")
-required = groups(ws, "required_socket_groups")
-require(bool(required) and required == groups(cf, "required_socket_groups"))
-connected = groups(ws, "connected_groups")
-disconnected = groups(ws, "disconnected_groups")
-missing = required - connected
-require(bool(missing) and missing <= disconnected and not (connected & disconnected))
-for feed in (cf, lf):
-    require(groups(feed, "connected_groups") == connected
-            and groups(feed, "disconnected_groups") == disconnected)
-    failures = feed.get("connect_failures")
-    require(type(failures) is int and failures > 0)
-' 2>/dev/null; then
-      printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=CLOSED_DISCONNECT_EVIDENCE\n' >&2
-      return 1
-    fi
-    printf 'DEPLOY_FEED_READINESS=DEGRADED_CLOSED_SESSION; orders OFF independently verified\n'
+  if ! live_status="$(read_fresh_off_snapshot live-health)"; then
+    printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=LIVE_HEALTH_OFF_CONTRACT\n' >&2
+    return 1
+  fi
+  if [[ "$classification" != "ACTIVE_RUNTIME" ]] &&
+     ! printf '%s' "$live_status" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("market_session") == "CLOSED" else 1)' 2>/dev/null; then
+    printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED reason=CLOSED_SESSION_NOT_CONFIRMED\n' >&2
+    return 1
   fi
   printf 'ORDERS_OFF_VERIFIED=true mode=%s\n' "$classification"
+  report_feed_readiness "$common_status" "$live_status"
 }
 read_service_identity() {
   local raw active="" pid="" start="" key value

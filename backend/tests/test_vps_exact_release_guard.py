@@ -223,222 +223,265 @@ exit 128
         self.marker.symlink_to(self.repo / "code.py")
         self.assertNotEqual(self.shell(command).returncode, 0)
 
-    def test_orders_off_requires_boolean_false_at_both_levels(self):
+    @staticmethod
+    def common_off():
+        return {"status": "success", "owner": "SharedIndexMarketDataRunner",
+                "live_orders": "OFF", "initialized": True,
+                "feed": {"required_socket_groups": ["3:0", "3:1", "3:2"],
+                         "connected_groups": [], "disconnected_groups": ["3:0", "3:1", "3:2"],
+                         "connect_failures": 0},
+                "_snapshot_cache": {"stale": False, "age_seconds": 0.001}}
+
+    @staticmethod
+    def live_off():
+        return {"status": "success", "market_session": "CLOSED", "feed_status": "CLOSED",
+                "live_orders": "OFF",
+                "runtime_feed": {"initialized": True, "status": "CLOSED",
+                                 "ticks_received": 0, "connected_groups": [],
+                                 "disconnected_groups": ["3:0", "3:1", "3:2"],
+                                 "connect_failures": 0},
+                "_snapshot_cache": {"stale": False, "age_seconds": 0.0}}
+
+    @staticmethod
+    def disconnected_iv():
+        return {"status": "ok", "orders_enabled": False, "runtime": None,
+                "market_open": False, "runner_status": "SHARED_RUNNER_DISCONNECTED",
+                "runner_health": {"status": "SHARED_RUNNER_DISCONNECTED", "worker_alive": False,
+                                  "shared_runner_ready": False, "degraded": True},
+                "shared_runner_connected": False, "shared_runner_ready": False,
+                "shared_runner": {"enabled": True, "last_error": None,
+                                  "initial_option_bootstrap_done": False,
+                                  "lifecycle": {"shared_websocket": {
+                                      "required_socket_groups": ["3:0", "3:1", "3:2"],
+                                      "connected_groups": [], "disconnected_groups": ["3:0", "3:1", "3:2"],
+                                      "connect_failures": 0}}}}
+
+    def fake_order_status_endpoints(self):
+        self.fake_command("sleep", 'exit 0')
         self.fake_command("curl", """
 case "${@: -1}" in
-  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
-  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
+  */iv-skew-flip/status) [[ "${FAIL_ENDPOINT:-}" != "iv" ]] || exit 22; printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) [[ "${FAIL_ENDPOINT:-}" != "common" ]] || exit 22; printf "%s" "$COMMON_JSON" ;;
+  */live-health) [[ "${FAIL_ENDPOINT:-}" != "live" ]] || exit 22; printf "%s" "$LIVE_JSON" ;;
   *) exit 22 ;;
 esac
 """)
+
+    def order_check(self, iv, common=None, live=None, **env):
+        def encode(value):
+            return value if isinstance(value, str) else json.dumps(value)
+        return self.shell("verify_orders_off", STATUS_JSON=encode(iv),
+                          COMMON_JSON=encode(self.common_off() if common is None else common),
+                          LIVE_JSON=encode(self.live_off() if live is None else live), **env)
+
+    def test_orders_off_requires_boolean_false_at_both_levels(self):
+        self.fake_order_status_endpoints()
         for payload, success in [
             ({"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": False}}, True),
             ({"status": "ok", "orders_enabled": True, "runtime": {"orders_enabled": False}}, False),
             ({"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": True}}, False),
             ({"status": "ok", "orders_enabled": 0, "runtime": {"orders_enabled": False}}, False),
+            ({"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": 0}}, False),
             ({"status": "ok", "orders_enabled": False, "runtime": {}}, False),
             ({"status": "failed", "orders_enabled": False, "runtime": {"orders_enabled": False}}, False),
-            ([], False),
+            ([], False), ("not json", False),
         ]:
             with self.subTest(payload=payload):
-                encoded = json.dumps(payload)
-                r = self.shell("verify_orders_off", STATUS_JSON=encoded, COMMON_JSON=json.dumps({"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}))
-                self.assertEqual(r.returncode == 0, success)
-                self.assertNotIn(encoded, r.stdout + r.stderr)
-        self.assertNotEqual(self.shell("verify_orders_off", STATUS_JSON="not json").returncode, 0)
-        self.fake_command("curl", 'exit 22')
-        self.assertNotEqual(self.shell("verify_orders_off").returncode, 0)
+                r = self.order_check(payload)
+                self.assertEqual(r.returncode == 0, success, r.stdout + r.stderr)
+                if not success:
+                    self.assertNotIn("ORDERS_OFF_VERIFIED=true", r.stdout)
 
-    def test_closed_cold_runtime_requires_independent_common_feed_off(self):
-        self.fake_command("curl", """
-case "${@: -1}" in
-  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
-  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
-  *) exit 22 ;;
-esac
-""")
+    def test_closed_cold_runtime_requires_consistent_closed_session(self):
+        self.fake_order_status_endpoints()
         cold = {"status": "ok", "orders_enabled": False, "runtime": None,
                 "market_open": False, "runner_status": "STARTING_SHARED_RUNNER",
                 "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False, "degraded": False}}
-        common = {"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}
-        for payload, corroboration, success in [
-            (cold, common, True),
-            ({**cold, "market_open": True}, common, False),
-            ({**cold, "market_open": 0}, common, False),
-            ({**cold, "orders_enabled": True}, common, False),
-            ({**cold, "orders_enabled": 0}, common, False),
-            ({**cold, "runner_status": "UNKNOWN"}, common, False),
-            ({**cold, "runner_status": "SHARED_RUNNER_ERROR",
-              "runner_health": {"status": "SHARED_RUNNER_ERROR", "worker_alive": False, "degraded": True}}, common, False),
-            ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False, "degraded": True}}, common, False),
-            ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False}}, common, False),
-            ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": True}}, common, False),
-            ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": 0}}, common, False),
-            ({**cold, "runtime": {"orders_enabled": True}}, common, False),
-            ({**cold, "runtime": {}}, common, False),
-            ({key: value for key, value in cold.items() if key != "runtime"}, common, False),
-            (cold, {**common, "live_orders": "ON"}, False),
-            (cold, {**common, "owner": "UNKNOWN"}, False),
-            (cold, {**common, "status": "error"}, False),
-            (cold, {}, False),
+        for state in ("STARTING_SHARED_RUNNER", "WAITING_FOR_OPTION_BOOTSTRAP", "SHARED_RUNNER_CONNECTING", "STARTING_IV_RUNTIME"):
+            with self.subTest(state=state):
+                payload = {**cold, "runner_status": state, "runner_health": {**cold["runner_health"], "status": state}}
+                r = self.order_check(payload)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("mode=CLOSED_RUNTIME_ABSENT", r.stdout)
+        for payload in [
+            {**cold, "market_open": True}, {**cold, "market_open": 0},
+            {**cold, "orders_enabled": True}, {**cold, "orders_enabled": 0},
+            {**cold, "runner_status": "UNKNOWN"},
+            {**cold, "runner_status": "SHARED_RUNNER_ERROR",
+             "runner_health": {"status": "SHARED_RUNNER_ERROR", "worker_alive": False, "degraded": True}},
+            {**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False, "degraded": True}},
+            {**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False}},
+            {**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": True}},
+            {**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": 0}},
+            {**cold, "runtime": {"orders_enabled": True}}, {**cold, "runtime": {}},
+            {key: value for key, value in cold.items() if key != "runtime"},
         ]:
-            with self.subTest(payload=payload, corroboration=corroboration):
-                r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(payload),
-                               COMMON_JSON=json.dumps(corroboration))
-                self.assertEqual(r.returncode == 0, success, r.stdout + r.stderr)
-                self.assertNotIn(json.dumps(payload), r.stdout + r.stderr)
-                if success:
-                    self.assertIn("mode=CLOSED_RUNTIME_ABSENT", r.stdout)
-        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(cold), COMMON_JSON="invalid")
+            with self.subTest(payload=payload):
+                r = self.order_check(payload)
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertNotIn("ORDERS_OFF_VERIFIED=true", r.stdout)
+        r = self.order_check(cold, live={**self.live_off(), "market_session": "OPEN"})
+        self.assertIn("reason=CLOSED_SESSION_NOT_CONFIRMED", r.stderr)
         self.assertNotEqual(r.returncode, 0)
 
-    def test_closed_disconnected_runtime_requires_three_consistent_fresh_observations(self):
-        self.fake_command("curl", """
-case "${@: -1}" in
-  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
-  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
-  */live-health) printf "%s" "$LIVE_JSON" ;;
-  *) exit 22 ;;
-esac
-""")
-        # Exact lifecycle branch of iv_skew_flip_status when the market is
-        # closed, broker login fails and the IV worker cannot be created.
-        # The three disconnected groups and failed-connect count reproduce
-        # the live-health evidence of failed VPS Deploy run 52019936223.
-        groups = ["3:0", "3:1", "3:2"]
-        ws = {"required_socket_groups": groups, "connected_groups": [],
-              "disconnected_groups": groups, "connect_failures": 3}
-        iv = {"status": "ok", "orders_enabled": False, "runtime": None,
-              "market_open": False, "runner_status": "SHARED_RUNNER_DISCONNECTED",
-              "runner_health": {"status": "SHARED_RUNNER_DISCONNECTED", "worker_alive": False,
-                                "shared_runner_ready": False, "degraded": True},
-              "shared_runner_connected": False, "shared_runner_ready": False,
-              "shared_runner": {"enabled": True, "last_error": None,
-                                "initial_option_bootstrap_done": False,
-                                "lifecycle": {"shared_websocket": ws}}}
-        common = {"status": "success", "owner": "SharedIndexMarketDataRunner",
-                  "live_orders": "OFF", "initialized": True, "feed": deepcopy(ws),
-                  "_snapshot_cache": {"stale": False, "age_seconds": 0.001}}
-        live = {"status": "success", "market_session": "CLOSED", "feed_status": "CLOSED",
-                "live_orders": "OFF", "runtime_feed": {**deepcopy(ws), "initialized": True,
-                                                       "status": "CLOSED"},
-                "_snapshot_cache": {"stale": False, "age_seconds": 0.0}}
+    def test_regression_sunday_cold_restart_zero_failures_or_broker_outage(self):
+        self.fake_order_status_endpoints()
+        iv, common, live = self.disconnected_iv(), self.common_off(), self.live_off()
+        # Run 52029583698: initialized, all 3 groups disconnected and
+        # ticks_received/connect_failures/recovery_attempts all zero.
+        live["runtime_feed"]["recovery_attempts"] = 0
+        for failures in (0, 3, 515):
+            for connected in ([], ["3:0"]):
+                with self.subTest(failures=failures, connected=connected):
+                    payloads = deepcopy((iv, common, live))
+                    disconnected = [g for g in ["3:0", "3:1", "3:2"] if g not in connected]
+                    for feed in (payloads[0]["shared_runner"]["lifecycle"]["shared_websocket"],
+                                 payloads[1]["feed"], payloads[2]["runtime_feed"]):
+                        feed.update(connect_failures=failures, connected_groups=connected, disconnected_groups=disconnected)
+                    r = self.order_check(*payloads)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("ORDERS_OFF_VERIFIED=true mode=CLOSED_RUNTIME_DISCONNECTED", r.stdout)
+                    self.assertIn("DEPLOY_FEED_READINESS=CLOSED_SESSION_DISCONNECTED", r.stdout)
 
-        def verify(payloads):
-            return self.shell("verify_orders_off", STATUS_JSON=json.dumps(payloads[0]),
-                              COMMON_JSON=json.dumps(payloads[1]), LIVE_JSON=json.dumps(payloads[2]))
-
-        original = [iv, common, live]
-        r = verify(original)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("mode=CLOSED_RUNTIME_DISCONNECTED", r.stdout)
-        self.assertIn("DEPLOY_FEED_READINESS=DEGRADED_CLOSED_SESSION", r.stdout)
-
-        # Partial outage with matching group evidence also remains distinguishable
-        # from an active, fully connected runner. The IV worker is still absent.
-        partial = deepcopy(original)
-        for feed in (partial[0]["shared_runner"]["lifecycle"]["shared_websocket"],
-                     partial[1]["feed"], partial[2]["runtime_feed"]):
-            feed["connected_groups"] = ["3:0"]
-            feed["disconnected_groups"] = ["3:1", "3:2"]
-        self.assertEqual(verify(partial).returncode, 0)
-
-        # Contradictions, unknown startup errors, stale/malformed evidence and
-        # non-boolean flags are never a reason to weaken the release fence.
-        negative_cases = [
-            (0, ("market_open",), True),
-            (0, ("market_open",), 0),
-            (0, ("orders_enabled",), True),
-            (0, ("orders_enabled",), 0),
-            (0, ("runner_status",), "SHARED_RUNNER_ERROR"),
-            (0, ("runner_health", "status"), "UNKNOWN"),
-            (0, ("runner_health", "worker_alive"), True),
-            (0, ("runner_health", "worker_alive"), 0),
-            (0, ("runner_health", "degraded"), False),
-            (0, ("runner_health", "degraded"), 1),
-            (0, ("runner_health", "shared_runner_ready"), True),
-            (0, ("shared_runner_ready",), True),
-            (0, ("shared_runner_connected",), True),
-            (0, ("runtime",), {"orders_enabled": True}),
-            (0, ("shared_runner", "enabled"), False),
-            (0, ("shared_runner", "last_error"), "unexpected startup error"),
+    def test_feed_telemetry_is_not_order_permission(self):
+        self.fake_order_status_endpoints()
+        iv, common, live = self.disconnected_iv(), self.common_off(), self.live_off()
+        # Non-atomic generations, missing counter, previously bootstrapped
+        # runner, or broken diagnostic payload cannot turn OFF into ON.
+        cases = [
             (0, ("shared_runner", "initial_option_bootstrap_done"), True),
-            (0, ("shared_runner", "lifecycle", "shared_websocket", "required_socket_groups"), []),
-            (0, ("shared_runner", "lifecycle", "shared_websocket", "connected_groups"), groups),
-            (1, ("owner",), "OTHER"),
-            (1, ("live_orders",), "ON"),
-            (1, ("status",), "error"),
-            (1, ("initialized",), False),
-            (1, ("feed", "required_socket_groups"), ["3:0"]),
-            (1, ("feed", "disconnected_groups"), ["3:0"]),
+            (0, ("shared_runner_connected",), True),
+            (0, ("shared_runner_ready",), True),
             (1, ("feed", "connected_groups"), ["3:0"]),
-            (1, ("feed", "connect_failures"), 0),
-            (1, ("_snapshot_cache", "stale"), True),
-            (1, ("_snapshot_cache", "age_seconds"), 5.01),
-            (1, ("_snapshot_cache", "age_seconds"), True),
-            (2, ("status",), "error"),
-            (2, ("market_session",), "OPEN"),
-            (2, ("feed_status",), "STALE"),
-            (2, ("live_orders",), "ON"),
-            (2, ("runtime_feed", "initialized"), False),
-            (2, ("runtime_feed", "status"), "LIVE"),
-            (2, ("runtime_feed", "connect_failures"), 0),
+            (1, ("feed", "required_socket_groups"), []),
+            (1, ("feed", "connect_failures"), None),
+            (1, ("initialized",), False),
             (2, ("runtime_feed", "disconnected_groups"), []),
-            (2, ("_snapshot_cache", "stale"), True),
-            (2, ("_snapshot_cache", "age_seconds"), float("nan")),
+            (2, ("runtime_feed", "connect_failures"), 999),
+            (2, ("runtime_feed", "initialized"), False),
+            (2, ("feed_status",), "STALE"),
+            (2, ("runtime_feed",), None),
         ]
-        for which, path, value in negative_cases:
-            changed = deepcopy(original)
+        for which, path, value in cases:
+            changed = deepcopy((iv, common, live))
             obj = changed[which]
             for key in path[:-1]:
                 obj = obj[key]
             obj[path[-1]] = value
-            with self.subTest(which=which, path=path, value=value):
-                r = verify(changed)
-                self.assertNotEqual(r.returncode, 0, r.stdout)
-                self.assertIn("DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED", r.stderr)
-                self.assertNotIn("ORDERS_OFF_VERIFIED=true", r.stdout)
-                self.assertNotIn("unexpected startup error", r.stderr)
-        for which, key in [(0, "runtime"), (0, "shared_runner"), (1, "feed"),
-                           (1, "_snapshot_cache"), (2, "runtime_feed"), (2, "_snapshot_cache")]:
-            changed = deepcopy(original)
-            del changed[which][key]
-            self.assertNotEqual(verify(changed).returncode, 0)
-        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(iv),
-                       COMMON_JSON=json.dumps(common), LIVE_JSON="not json")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertNotIn("ORDERS_OFF_VERIFIED=true", r.stdout)
+            with self.subTest(path=path, value=value):
+                r = self.order_check(*changed)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("ORDERS_OFF_VERIFIED=true", r.stdout)
+                self.assertIn("DEPLOY_FEED_READINESS=", r.stdout)
+                self.assertNotIn("DEPLOY_FEED_READINESS=OPEN_LIVE", r.stdout)
 
-    def test_active_runtime_requires_independent_common_feed_off(self):
-        self.fake_command("curl", """
-case "${@: -1}" in
+    def test_all_modes_fail_closed_on_order_conflict_invalid_or_stale_snapshot(self):
+        self.fake_order_status_endpoints()
+        active = {"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": False}}
+        cold = {"status": "ok", "orders_enabled": False, "runtime": None, "market_open": False,
+                "runner_status": "STARTING_SHARED_RUNNER",
+                "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False, "degraded": False}}
+        cases = [
+            (1, ("owner",), "OTHER"), (1, ("live_orders",), "ON"),
+            (1, ("live_orders",), False), (1, ("status",), "error"),
+            (1, ("_snapshot_cache", "stale"), True),
+            (1, ("_snapshot_cache", "age_seconds"), 5.01),
+            (1, ("_snapshot_cache", "age_seconds"), True),
+            (2, ("status",), "error"), (2, ("market_session",), "UNKNOWN"),
+            (2, ("live_orders",), "ON"), (2, ("live_orders",), False),
+            (2, ("_snapshot_cache", "stale"), True),
+            (2, ("_snapshot_cache", "age_seconds"), float("nan")),
+            (2, ("_snapshot_cache", "age_seconds"), -1),
+        ]
+        for iv in (active, cold, self.disconnected_iv()):
+            original = (iv, self.common_off(), self.live_off())
+            for which, path, value in cases:
+                changed = deepcopy(original)
+                obj = changed[which]
+                for key in path[:-1]:
+                    obj = obj[key]
+                obj[path[-1]] = value
+                with self.subTest(mode=iv.get("runner_status", "active"), path=path, value=value):
+                    r = self.order_check(*changed)
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertIn("DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED", r.stderr)
+                    self.assertNotIn("ORDERS_OFF_VERIFIED=true", r.stdout)
+            for which, key in [(1, "live_orders"), (1, "_snapshot_cache"), (2, "live_orders"), (2, "_snapshot_cache")]:
+                changed = deepcopy(original)
+                del changed[which][key]
+                self.assertNotEqual(self.order_check(*changed).returncode, 0)
+            for endpoint in ("iv", "common", "live"):
+                self.assertNotEqual(self.order_check(*original, FAIL_ENDPOINT=endpoint).returncode, 0)
+            self.assertNotEqual(self.order_check(iv, "invalid").returncode, 0)
+            self.assertNotEqual(self.order_check(iv, live="not json").returncode, 0)
+
+    def test_disconnected_iv_still_requires_known_nonrunning_state(self):
+        self.fake_order_status_endpoints()
+        invalid = [
+            (("market_open",), True), (("market_open",), 0),
+            (("orders_enabled",), True), (("orders_enabled",), 0),
+            (("runner_status",), "SHARED_RUNNER_ERROR"),
+            (("runner_health", "status"), "UNKNOWN"),
+            (("runner_health", "worker_alive"), True),
+            (("runner_health", "worker_alive"), 0),
+            (("runner_health", "degraded"), False),
+            (("runner_health", "degraded"), 1),
+            (("runner_health", "shared_runner_ready"), True),
+            (("runtime",), {"orders_enabled": True}),
+        ]
+        for path, value in invalid:
+            iv = self.disconnected_iv()
+            obj = iv
+            for key in path[:-1]:
+                obj = obj[key]
+            obj[path[-1]] = value
+            with self.subTest(path=path, value=value):
+                r = self.order_check(iv)
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertNotIn("ORDERS_OFF_VERIFIED=true", r.stdout)
+
+    def test_active_runtime_reports_market_open_degraded_separately(self):
+        self.fake_order_status_endpoints()
+        active = {"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": False}}
+        common, live = self.common_off(), self.live_off()
+        live.update(market_session="OPEN", feed_status="NO_DATA")
+        live["runtime_feed"]["status"] = "NO_DATA"
+        r = self.order_check(active, common, live)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("mode=ACTIVE_RUNTIME", r.stdout)
+        self.assertIn("DEPLOY_FEED_READINESS=OPEN_DEGRADED", r.stdout)
+        live["feed_status"] = live["runtime_feed"]["status"] = "LIVE"
+        for feed in (common["feed"], live["runtime_feed"]):
+            feed.update(connected_groups=["3:0", "3:1", "3:2"], disconnected_groups=[])
+        r = self.order_check(active, common, live)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("DEPLOY_FEED_READINESS=OPEN_LIVE", r.stdout)
+
+    def test_stale_cache_can_refresh_but_explicit_on_is_never_retried(self):
+        self.fake_order_status_endpoints()
+        count = self.root / "common-attempts"
+        self.fake_command("curl", f"""
+case "${{@: -1}}" in
   */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
-  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
+  */common-feed-health)
+    printf 'read\\n' >> '{count}'
+    if [[ "$(wc -l < '{count}')" == 1 ]]; then printf "%s" "$FIRST_COMMON"
+    else printf "%s" "$COMMON_JSON"; fi ;;
+  */live-health) printf "%s" "$LIVE_JSON" ;;
   *) exit 22 ;;
 esac
 """)
-        active = {"status": "ok", "orders_enabled": False,
-                  "runtime": {"orders_enabled": False}}
-        common = {"status": "success", "owner": "SharedIndexMarketDataRunner",
-                  "live_orders": "OFF"}
-        for payload, corroboration, success in [
-            (active, common, True),
-            (active, {**common, "live_orders": "ON"}, False),
-            (active, {**common, "owner": "OTHER"}, False),
-            (active, {**common, "status": "error"}, False),
-            ({**active, "orders_enabled": True}, common, False),
-            ({**active, "runtime": {"orders_enabled": True}}, common, False),
-            (active, {}, False),
-        ]:
-            with self.subTest(payload=payload, corroboration=corroboration):
-                r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(payload),
-                               COMMON_JSON=json.dumps(corroboration))
-                self.assertEqual(r.returncode == 0, success, r.stdout + r.stderr)
-                if success:
-                    self.assertIn("mode=ACTIVE_RUNTIME", r.stdout)
-        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(active),
-                       COMMON_JSON="invalid")
+        stale = self.common_off()
+        stale["_snapshot_cache"].update(stale=True, age_seconds=6)
+        r = self.order_check(self.disconnected_iv(), FIRST_COMMON=json.dumps(stale))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(count.read_text().splitlines()), 2)
+        self.assertIn("DEPLOY_OFF_SNAPSHOT_REFRESH", r.stderr)
+        count.unlink()
+        stale["live_orders"] = "ON"
+        r = self.order_check(self.disconnected_iv(), FIRST_COMMON=json.dumps(stale))
         self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(count.read_text().splitlines()), 1)
 
     def test_service_identity_requires_active_positive_pid_and_start(self):
         self.fake_command("systemctl", 'printf "%s\\n" "$SERVICE_STATE"')
@@ -506,19 +549,13 @@ esac
         start = REMOTE.index('verify_approved_target "$EXPECTED_SHA" || exit 1')
         stop = REMOTE.index('if ! git merge --ff-only "$EXPECTED_SHA"', start)
         preflight = textwrap.dedent(REMOTE[start:stop])
-        self.fake_command("curl", """
-case "${@: -1}" in
-  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
-  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
-  *) exit 22 ;;
-esac
-""")
+        self.fake_order_status_endpoints()
         self.fake_command("systemctl", "printf 'ActiveState=active\\nMainPID=123\\nExecMainStartTimestampMonotonic=1000\\n'")
         self.fake_command("date", 'case "$1" in +%H%M) echo 1200;; +%u) echo 2;; *) exit 1;; esac')
         env = dict(EXPECTED_SHA=self.expected, DEPLOYED_SHA_FILE=str(self.marker),
                    STATUS_JSON=json.dumps({"status": "ok", "orders_enabled": False,
                                            "runtime": {"orders_enabled": False}}),
-                    COMMON_JSON=json.dumps({"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}))
+                    COMMON_JSON=json.dumps(self.common_off()), LIVE_JSON=json.dumps(self.live_off()))
         command = preflight + '\nprintf "REACHED_CHECKOUT\\n"'
         r = self.shell(command, FORCE_RESTART="false", **env)
         self.assertEqual(r.returncode, 0, r.stderr)
