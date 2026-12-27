@@ -8,6 +8,7 @@ on:
       - ".github/workflows/workflow-validation.yml"
       - ".github/workflows/vps-deploy.yml"
       - ".github/workflows/vps-frontend-deploy.yml"
+      - "deploy/vps-remote-deploy.sh"
 
 permissions:
   contents: read
@@ -23,3 +24,19 @@ jobs:
         uses: rhysd/actionlint@v1.7.7
         with:
           args: .github/workflows/dual-broker-bootstrap-ci.yml .github/workflows/workflow-validation.yml .github/workflows/vps-deploy.yml .github/workflows/vps-frontend-deploy.yml
+      - name: Enforce VPS workflow size budget and remote shell syntax
+        run: |
+          python3 - <<'PY_CHECK'
+          from pathlib import Path
+
+          # GitHub's expression parser rejects strings over 21,000 characters.
+          # The entire workflow is kept below 18 KB so every inline run block
+          # stays safely within the limit even when its contents grow.
+          for filename in ("vps-deploy.yml", "vps-frontend-deploy.yml"):
+              path = Path(".github/workflows") / filename
+              size = len(path.read_bytes())
+              if size >= 18000:
+                  raise SystemExit(f"{path}: {size} bytes exceeds deployment YAML budget")
+              print(f"{path}: {size} bytes within budget")
+          PY_CHECK
+          bash -n deploy/vps-remote-deploy.sh

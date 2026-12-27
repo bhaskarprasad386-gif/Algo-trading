@@ -3,7 +3,6 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
@@ -12,8 +11,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github/workflows/vps-deploy.yml").read_text()
+REMOTE = (ROOT / "deploy/vps-remote-deploy.sh").read_text()
 HELPERS = textwrap.dedent(
-    WORKFLOW.split("# BEGIN EXACT_RELEASE_GUARD\n", 1)[1]
+    REMOTE.split("# BEGIN EXACT_RELEASE_GUARD\n", 1)[1]
     .split("# END EXACT_RELEASE_GUARD", 1)[0]
 )
 
@@ -22,7 +22,7 @@ BOOTSTRAP_GATE = BOOTSTRAP.split("# BEGIN BOOTSTRAP_RELEASE_GATE\n", 1)[1].split
     "# END BOOTSTRAP_RELEASE_GATE", 1
 )[0]
 FETCH_HELPER = textwrap.dedent(
-    WORKFLOW.split("# BEGIN GIT_FETCH_RETRY_HELPER\n", 1)[1]
+    REMOTE.split("# BEGIN GIT_FETCH_RETRY_HELPER\n", 1)[1]
     .split("# END GIT_FETCH_RETRY_HELPER", 1)[0]
 )
 
@@ -151,9 +151,9 @@ exec '{real_git}' "$@"
         for action in ("systemctl disable --now", "rm -f /etc/", "apt_with_lock_retry apt-get",
                        "systemctl restart"):
             self.assertLess(pos, BOOTSTRAP.index(action))
-        self.assertEqual(WORKFLOW.count('bash deploy/bootstrap-vps.sh --expected-sha "$EXPECTED_SHA"'), 2)
-        self.assertEqual(WORKFLOW.count("git fetch origin main"), 1)
-        self.assertNotIn("bash deploy/bootstrap-vps.sh;", WORKFLOW)
+        self.assertEqual(REMOTE.count('bash deploy/bootstrap-vps.sh --expected-sha "$EXPECTED_SHA"'), 2)
+        self.assertEqual(REMOTE.count("git fetch origin main"), 1)
+        self.assertNotIn("bash deploy/bootstrap-vps.sh;", REMOTE)
 
     def test_initial_fetch_retries_dns_then_succeeds_or_exhausts_without_checkout(self):
         count_file = self.root / "attempts"
@@ -483,29 +483,29 @@ esac
         dispatch = WORKFLOW.index("DEPLOY_ABORTED_APPROVAL_SHA_OR_REF_MISMATCH")
         ssh = WORKFLOW.index("ssh-keygen")
         self.assertLess(dispatch, ssh)
-        fetch = WORKFLOW.index("git_fetch_with_retry || exit 1")
-        preflight = WORKFLOW.index('verify_approved_target "$EXPECTED_SHA" || exit 1')
-        pre_orders = WORKFLOW.index("verify_orders_off || exit 1", preflight)
-        defer = WORKFLOW.index("DEPLOY_DEFERRED_MARKET_HOURS=IST_")
-        merge = WORKFLOW.index('git merge --ff-only "$EXPECTED_SHA"')
+        fetch = REMOTE.index("git_fetch_with_retry || exit 1")
+        preflight = REMOTE.index('verify_approved_target "$EXPECTED_SHA" || exit 1')
+        pre_orders = REMOTE.index("verify_orders_off || exit 1", preflight)
+        defer = REMOTE.index("DEPLOY_DEFERRED_MARKET_HOURS=IST_")
+        merge = REMOTE.index('git merge --ff-only "$EXPECTED_SHA"')
         self.assertLess(fetch, preflight)
         self.assertLess(preflight, pre_orders)
         self.assertLess(pre_orders, defer)
         self.assertLess(defer, merge)
-        live_health = WORKFLOW.index("VPS_LIVE_DATA_HEALTH_GATE_FAILED")
-        post_orders = WORKFLOW.index("verify_orders_off || exit 1", live_health)
-        publish = WORKFLOW.index('publish_runtime_marker "$DEPLOYED_SHA_FILE"')
+        live_health = REMOTE.index("VPS_LIVE_DATA_HEALTH_GATE_FAILED")
+        post_orders = REMOTE.index("verify_orders_off || exit 1", live_health)
+        publish = REMOTE.index('publish_runtime_marker "$DEPLOYED_SHA_FILE"')
         self.assertLess(live_health, post_orders)
         self.assertLess(post_orders, publish)
-        self.assertIn('if [[ "$RUNTIME_RESTARTED" == "true" ]]; then', WORKFLOW[live_health:publish])
-        self.assertNotIn('git merge --ff-only origin/main', WORKFLOW)
-        self.assertNotIn('e6753af8bc9d9ff3684896780758bb069d99f1f9', WORKFLOW)
+        self.assertIn('if [[ "$RUNTIME_RESTARTED" == "true" ]]; then', REMOTE[live_health:publish])
+        self.assertNotIn('git merge --ff-only origin/main', REMOTE)
+        self.assertNotIn('e6753af8bc9d9ff3684896780758bb069d99f1f9', REMOTE)
         self.assertIn("'$APPROVED_SHA'", WORKFLOW)
 
     def test_market_hours_deferral_leaves_checkout_marker_and_runtime_untouched(self):
-        start = WORKFLOW.index('          verify_approved_target "$EXPECTED_SHA" || exit 1')
-        stop = WORKFLOW.index('          if ! git merge --ff-only "$EXPECTED_SHA"', start)
-        preflight = textwrap.dedent(WORKFLOW[start:stop])
+        start = REMOTE.index('verify_approved_target "$EXPECTED_SHA" || exit 1')
+        stop = REMOTE.index('if ! git merge --ff-only "$EXPECTED_SHA"', start)
+        preflight = textwrap.dedent(REMOTE[start:stop])
         self.fake_command("curl", """
 case "${@: -1}" in
   */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
@@ -531,9 +531,9 @@ esac
         self.assertIn("REACHED_CHECKOUT", r.stdout)
 
     def test_no_restart_never_publishes_new_marker(self):
-        start = WORKFLOW.index('if [[ "$RUNTIME_RESTARTED" == "true" ]]; then')
-        stop = WORKFLOW.index('; printf "\\n"; printf "COMMON_FEED_HEALTH', start)
-        publication = WORKFLOW[start:stop]
+        start = REMOTE.index('if [[ "$RUNTIME_RESTARTED" == "true" ]]; then')
+        stop = REMOTE.index('; printf "\\n"; printf "COMMON_FEED_HEALTH', start)
+        publication = REMOTE[start:stop]
         self.git("merge", "--ff-only", self.expected)
         r = self.shell(publication, RUNTIME_RESTARTED="false",
                        TARGET_DEPLOY_COMMIT=self.expected,
@@ -545,7 +545,7 @@ esac
 
     def test_dispatch_approval_guard_rejects_nonmain_or_different_sha(self):
         start = WORKFLOW.index('          if [[ "$GITHUB_REF"')
-        stop = WORKFLOW.index("          printf '%s' \"$VPS_KEY_B64\"", start)
+        stop = WORKFLOW.index("          # Pin the streamed script", start)
         guard = textwrap.dedent(WORKFLOW[start:stop])
         for ref, approved, workflow_sha, success in [
             ("refs/heads/main", self.expected, self.expected, True),
@@ -557,13 +557,89 @@ esac
             self.assertEqual(r.returncode == 0, success)
 
     def test_remote_script_syntax_and_yaml_contract(self):
-        m = re.search(r"cat > /tmp/vps_remote_deploy.sh <<'REMOTE_SCRIPT'\n(.*?)\n\s+REMOTE_SCRIPT\n", WORKFLOW, re.DOTALL)
-        self.assertIsNotNone(m)
-        script = re.sub(r"\$\{\{.*?\}\}", "1", textwrap.dedent(m.group(1)))
-        r = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        result = subprocess.run(["bash", "-n"], input=REMOTE, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("expected_sha:", WORKFLOW)
         self.assertIn("${{ inputs.expected_sha }}", WORKFLOW)
+        self.assertNotIn("${{", REMOTE)
+        self.assertIn("ref: ${{ github.sha }}", WORKFLOW)
+        self.assertIn("persist-credentials: false", WORKFLOW)
+        self.assertIn("github.event_name == 'workflow_dispatch'", WORKFLOW)
+        self.assertIn(" < deploy/vps-remote-deploy.sh", WORKFLOW)
+        self.assertIn("'$GITHUB_RUN_ID'", WORKFLOW)
+        self.assertNotIn("<<'REMOTE_SCRIPT'", WORKFLOW)
+        self.assertLess(len(WORKFLOW.encode("utf-8")), 18000)
+
+    def test_runner_verifies_checked_out_sha_and_arguments_before_secrets(self):
+        start = WORKFLOW.index('          if [[ "$(git rev-parse --verify HEAD)"')
+        stop = WORKFLOW.index("          bash -n deploy/vps-remote-deploy.sh", start)
+        gate = textwrap.dedent(WORKFLOW[start:stop])
+        self.assertLess(start, WORKFLOW.index("          printf '%s' \"$VPS_KEY_B64\""))
+        for sha, run_id, force, success in [
+            (self.previous, "42", "false", True),
+            (self.expected, "42", "false", False),
+            (self.previous, "not-a-run", "false", False),
+            (self.previous, "42", "invalid", False),
+        ]:
+            result = self.shell(gate, APPROVED_SHA=sha, GITHUB_RUN_ID=run_id, FORCE_RESTART=force)
+            self.assertEqual(result.returncode == 0, success)
+
+    def test_runner_streams_exact_remote_script_after_successful_ssh_preflight(self):
+        # Execute the real YAML shell with fake SSH/key commands and only
+        # disposable local paths. No sockets, credentials or VPS writes.
+        runner = textwrap.dedent(WORKFLOW.split("        run: |\n", 1)[1])
+        tmp_dir = self.root / "runner-tmp"
+        tmp_dir.mkdir()
+        runner = runner.replace("/tmp/vps_", str(tmp_dir / "vps_"))
+        remote_file = self.repo / "deploy/vps-remote-deploy.sh"
+        remote_file.parent.mkdir()
+        remote_file.write_text(REMOTE)
+        self.git("add", ".")
+        self.git("commit", "-qm", "approved remote script")
+        sha = self.git("rev-parse", "HEAD")
+        self.fake_command("ssh-keygen", "printf 'fake-key\\n'")
+        self.fake_command("ssh-keyscan", "printf 'fake-host-key\\n'")
+        self.fake_command("timeout", 'shift; exec "$@"')
+        transcript = self.root / "ssh-calls"
+        received = self.root / "received-script"
+        self.fake_command("ssh", f"""
+printf '%s\\n' "${{@: -1}}" >> '{transcript}'
+if [[ "${{@: -1}}" == "echo SSH_AUTH_PREFLIGHT_OK" ]]; then
+    [[ "$PRECHECK_OK" == yes ]]
+else
+    cat > '{received}'
+fi
+""")
+        home = self.root / "home"
+        home.mkdir()
+        env = dict(HOME=str(home), GITHUB_REF="refs/heads/main",
+                   APPROVED_SHA=sha, GITHUB_SHA=sha, FORCE_RESTART="false",
+                   GITHUB_RUN_ID="123", VPS_KEY_B64="dGVzdA==",
+                   VPS_HOST="dummy.invalid", VPS_USER="test")
+        failed = self.shell(runner, **env, PRECHECK_OK="no")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(received.exists())
+        self.assertEqual(transcript.read_text().splitlines(), ["echo SSH_AUTH_PREFLIGHT_OK"])
+        transcript.unlink()
+        passed = self.shell(runner, **env, PRECHECK_OK="yes")
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertEqual(received.read_text(), REMOTE)
+        self.assertEqual(transcript.read_text().splitlines(),
+                         ["echo SSH_AUTH_PREFLIGHT_OK", f"bash -s -- 'false' '{sha}' '123'"])
+
+    def test_remote_invalid_arguments_fail_before_any_vps_mutation(self):
+        for force, sha, run_id in [
+            ("false", self.previous, ""),
+            ("false", self.previous, "../bad"),
+            ("false", "invalid", "42"),
+            ("invalid", self.previous, "42"),
+        ]:
+            result = subprocess.run(["bash", "-s", "--", force, sha, run_id], input=REMOTE,
+                                    cwd=self.repo, env=self.env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("DEPLOY_ABORTED_REMOTE_APPROVAL_INVALID", result.stderr)
+            self.assertNotIn("REMOTE_DEPLOY_SCRIPT_STARTED", result.stdout)
+            self.assertEqual(self.git("rev-parse", "HEAD"), self.previous)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,7 @@ def test_box_spread_has_no_production_runtime_or_feed_owner():
         ".github/workflows/offmarket-runtime-verification.yml",
         ".github/workflows/vps-health-probe.yml",
         ".github/workflows/vps-deploy.yml",
+        "deploy/vps-remote-deploy.sh",
         ".github/workflows/vps-read-only-diagnostic.yml",
         ".github/workflows/vps-readonly-diagnostic.yml",
     ):

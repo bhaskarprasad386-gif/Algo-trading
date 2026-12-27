@@ -46,7 +46,7 @@ exit 0
         self.assertIn("HEALTH=FAIL after 3 attempts",r.stderr)
         self.assertEqual(self.count.read_text().strip(),"3")
     def test_workflow_gates_health_and_live_data(self):
-        content=(self.root/".github/workflows/vps-deploy.yml").read_text(encoding="utf-8")
+        content=(self.root/"deploy/vps-remote-deploy.sh").read_text(encoding="utf-8")
         for url,label in (("http://127.0.0.1:8000/health","HEALTH"),("http://127.0.0.1:8000/api/v1/market-data/live-health","LIVE_DATA_HEALTH")):
             needle='if ! bash "$APP_DIR/deploy/vps-health-gate.sh" "'+url+'" "'+label+'" 12 8 2; then'
             self.assertIn(needle,content)
