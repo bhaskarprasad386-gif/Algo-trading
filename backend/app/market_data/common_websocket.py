@@ -94,13 +94,19 @@ def shared_broker_cooldown_remaining() -> float:
 
 def apply_shared_broker_cooldown(reason: Any, seconds: float = 60.0) -> bool:
     global _SHARED_BROKER_COOLDOWN_UNTIL
+    from app.algo.auth import classify_angel_error
+    # A local circuit-open rejection can carry the *previous* broker 429
+    # category. It is not another broker response and cannot extend the 429.
     text = str(reason).strip().lower()
+    if (classify_angel_error(reason) == "AUTH_CIRCUIT_OPEN"
+            or "auth_circuit_open" in text or "authentication circuit open" in text):
+        return False
     if not any(term in text for term in ("429", "connection limit exceeded", "too many connections", "maximum connection")):
         return False
     with _SHARED_BROKER_COOLDOWN_STATE_LOCK:
         _SHARED_BROKER_COOLDOWN_UNTIL = max(_SHARED_BROKER_COOLDOWN_UNTIL, time.monotonic() + max(0.0, seconds))
         remaining = max(0.0, _SHARED_BROKER_COOLDOWN_UNTIL - time.monotonic())
-    app_logger.warning("Angel shared connection-limit cooldown activated for %.1fs reason=%s", remaining, reason)
+    app_logger.warning("Angel shared connection-limit cooldown activated for %.1fs category=BROKER_RATE_LIMIT_429", remaining)
     return True
 
 
@@ -186,9 +192,11 @@ class CommonWebSocketManager:
         *,
         async_callback_dispatch: bool = False,
         callback_dispatch_capacity: int = 2048,
+        auth_cooldown_provider: Callable[[], float] | None = None,
     ) -> None:
         self.registry = registry or InstrumentRegistry()
         self._socket_factory = socket_factory
+        self._auth_cooldown_provider = auth_cooldown_provider
         if not isinstance(async_callback_dispatch, bool):
             raise TypeError("async_callback_dispatch must be a bool")
         if isinstance(callback_dispatch_capacity, bool) or not isinstance(callback_dispatch_capacity, int) or callback_dispatch_capacity < 1:
@@ -341,6 +349,7 @@ class CommonWebSocketManager:
             getattr(settings, "ANGEL_CLOSED_MARKET_RECOVERY_INTERVAL_SECONDS", 300.0)
         )
         self._connect_failures = 0
+        self._auth_connect_deferred = 0
         self._last_connect_failure = None
         self._socket_failure_events = 0
         self._last_socket_failure = None
@@ -1112,6 +1121,9 @@ class CommonWebSocketManager:
                         # deadline waiting for a known broker-wide rate limit.
                         if self._group_reconnect.enabled and self._broker_cooldown_remaining() > 0.0:
                             continue
+                        if self._auth_connect_cooldown_remaining() > 0.0:
+                            self._auth_connect_deferred += 1
+                            continue
                         # During a multi-shard outage (0 connected sockets and prior
                         # connect failures), admit only a single lightweight recovery
                         # probe per pass rather than hammering auth/broker with all
@@ -1251,6 +1263,19 @@ class CommonWebSocketManager:
 
     def _broker_cooldown_remaining(self) -> float:
         return shared_broker_cooldown_remaining()
+
+    def _auth_connect_cooldown_remaining(self) -> float:
+        if not self._group_reconnect.enabled:
+            return 0.0
+        # The production owner explicitly binds its auth instance because
+        # its factory is a closure, not the MarketDataWebSocket class.
+        if self._auth_cooldown_provider is not None:
+            return self._auth_cooldown_provider()
+        if self._socket_factory is MarketDataWebSocket:
+            from app.algo.auth import AngelOneAuth
+            return AngelOneAuth.shared_connect_cooldown_remaining()
+        # Custom factories can own unrelated/injected credentials.
+        return 0.0
 
     def _pending_connect_timeout_locked(self, group: SocketGroup, generation: int | None) -> float:
         base_timeout = max(1.0, float(self._connect_timeout_seconds))
@@ -1447,9 +1472,13 @@ class CommonWebSocketManager:
                         return
             except Exception as exc:
                 failure["exception"] = exc
-                # Surface failed handshakes even when the SDK raises before
-                # delivering its on_error/on_close callback.
-                self._notify_transport_observers("ERROR", group, generation, time.monotonic_ns())
+                from app.algo.auth import classify_angel_error
+                auth_deferred = isinstance(socket, MarketDataWebSocket) and classify_angel_error(exc) == "AUTH_CIRCUIT_OPEN"
+                # A queued worker may have lost admission to a different
+                # shard's newly opened circuit. Retire it normally, but do
+                # not present a suppressed local call as a failed handshake.
+                if not auth_deferred:
+                    self._notify_transport_observers("ERROR", group, generation, time.monotonic_ns())
                 # Keep this exception path non-blocking: _start_socket_connect
                 # waits briefly for immediate failures, so waiting here for the
                 # reconcile lock would hide the original broker error from its
@@ -1462,7 +1491,8 @@ class CommonWebSocketManager:
                         and self._socket_generation.get(group) == generation
                     )
                     if is_current:
-                        self._group_reconnect.failed(group, generation, time.monotonic(), "CONNECT_FAILURE")
+                        if not auth_deferred:
+                            self._group_reconnect.failed(group, generation, time.monotonic(), "CONNECT_FAILURE")
                         self._failure_recovery_groups.add(group)
                         self._failure_recovery_generation_by_group[group] = generation
                         self._sockets.pop(group, None)
@@ -1475,15 +1505,18 @@ class CommonWebSocketManager:
                         self._retire_callback_adapter_locked(group)
                         self._socket_generation.pop(group, None)
                         safe_error = _safe_connect_error_text(exc)
-                        self._connect_failures += 1
-                        self._last_connect_failure = {
-                            "group": f"{group.mode}:{group.shard}",
-                            "error_type": type(exc).__name__,
-                            "error": safe_error,
-                            "failed_at_ns": time.time_ns(),
-                            "subscriptions": len(pairs),
-                        }
-                if is_current:
+                        if auth_deferred:
+                            self._auth_connect_deferred += 1
+                        else:
+                            self._connect_failures += 1
+                            self._last_connect_failure = {
+                                "group": f"{group.mode}:{group.shard}",
+                                "error_type": type(exc).__name__,
+                                "error": safe_error,
+                                "failed_at_ns": time.time_ns(),
+                                "subscriptions": len(pairs),
+                            }
+                if is_current and not auth_deferred:
                     runtime_diagnostics.record(
                         component="Common Market Feed",
                         error_type=type(exc).__name__,
@@ -1950,6 +1983,7 @@ class CommonWebSocketManager:
             or self._has_retired_transport_for_group_locked(group)
             or self._has_callback_retirement_for_group_locked(group)
             or self._group_reconnect.remaining(group, now) > 0
+            or (group not in self._sockets and self._auth_connect_cooldown_remaining() > 0.0)
         )
 
     def _ready_late_operation_reconciles_locked(self) -> dict[SocketGroup, int]:
@@ -2282,6 +2316,15 @@ class CommonWebSocketManager:
                             until_open = max(1.0, (session_decision.next_open_ns - time.time_ns()) / 1_000_000_000 + 1.0)
                             closed_wait = min(closed_wait, until_open)
                         wait_for = closed_wait
+                    # When auth is already OPEN, reconcile only when its
+                    # deadline/session boundary permits a probe. No long sleep
+                    # under the shared admission lock, no new placeholders.
+                    auth_wait = self._auth_connect_cooldown_remaining()
+                    if auth_wait > 0:
+                        # Never extend supervisor sleep: retirement/cleanup
+                        # phases still need their ordinary cadence. The
+                        # missing-group admission fence prevents socket churn.
+                        wait_for = max(0.1, min(wait_for, auth_wait))
             self._recovery_wakeup.wait(wait_for)
             if self._recovery_stop.is_set():
                 return
@@ -3928,6 +3971,8 @@ class CommonWebSocketManager:
                     for exchange_type, received_at in self._last_exchange_tick_received_at.items()
                 },
                 "connect_failures": self._connect_failures,
+                "auth_connect_deferred": self._auth_connect_deferred,
+                "auth_connect_cooldown_remaining_seconds": round(self._auth_connect_cooldown_remaining(), 3),
                 "broker_cooldown_remaining_seconds": self._broker_cooldown_remaining(),
                 "last_connect_failure": dict(self._last_connect_failure) if self._last_connect_failure else None,
                 "socket_failure_events": self._socket_failure_events,
@@ -4230,6 +4275,8 @@ class CommonWebSocketManager:
                     if not bool(getattr(socket, "connected", False))
                 ],
                 "connect_failures": self._connect_failures,
+                "auth_connect_deferred": self._auth_connect_deferred,
+                "auth_connect_cooldown_remaining_seconds": round(self._auth_connect_cooldown_remaining(), 3),
                 "broker_cooldown_remaining_seconds": self._broker_cooldown_remaining(),
                 "last_connect_failure": dict(self._last_connect_failure) if self._last_connect_failure else None,
                 "socket_failure_events": self._socket_failure_events,

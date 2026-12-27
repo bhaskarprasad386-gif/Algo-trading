@@ -158,7 +158,6 @@ def live():
     """
     from app.scanner.vptx_live_mailbox import RESULT_PATH, SOURCE, fresh, read_snapshot
 
-    now = _now_ms()
     try:
         result = read_snapshot(RESULT_PATH)
         if (result.get("version") != 1 or result.get("source") != SOURCE
@@ -176,22 +175,25 @@ def live():
                 or generation != result.get("generation")):
             raise ValueError("expired or invalid worker heartbeat")
     except (OSError, ValueError, TypeError, KeyError):
-        return unavailable_live(now)
-    # Age is telemetry, never a gate on accepted data or signal lifecycle.
-    elapsed = max(0, now - result["published_at_ms"])
-    for item in result["symbols"]:
-        for key in ("quote_age_ms", "spot_age_ms"):
-            age = item.get(key)
-            item[key] = age + elapsed if type(age) in (int, float) and isfinite(age) else None
+        return unavailable_live()
     # Internal notification transport is not a browser payload. Expose only
     # allowlisted delivery counters; never credentials, recipients or messages.
     result.pop("notification_stream", None)
     from app.scanner.vptx_telegram import STATUS_PATH, ACTIONABLE_QUOTE_MAX_AGE_MS
     try:
         delivery = read_snapshot(STATUS_PATH, max_bytes=4096)
+    except (OSError, ValueError, TypeError):
+        delivery = None
+    # Both atomic snapshots must be read before sampling the clock. A new
+    # heartbeat published during the preceding read is not a future heartbeat.
+    # Keep the strict freshness window and reject genuinely future timestamps.
+    now = _now_ms()
+    try:
+        if delivery is None:
+            raise ValueError("notification snapshot unreadable")
         status = delivery.get("status")
         if status not in {"READY", "WAITING_CONFIG", "DISABLED"} or not fresh(delivery, now):
-            raise ValueError("notification worker unavailable")
+            raise ValueError("notification snapshot invalid or stale")
         result["telegram"] = {"status": status, "configured": delivery.get("configured") is True,
                               "stream_attached": delivery.get("stream_attached") is True,
                               **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts","suppressed_prearm","cancelled_prearm","retired_entries","retired_stale_entries",
@@ -206,7 +208,15 @@ def live():
         if delivery.get("alert_policy") == "EARLY_ENTRY_ONLY":
             result["telegram"]["alert_policy"] = "EARLY_ENTRY_ONLY"
     except (OSError, ValueError, TypeError):
-        result["telegram"] = {"status": "UNAVAILABLE", "configured": False}
+        result["telegram"] = {"status": "UNAVAILABLE", "configured": False,
+                              "configuration_known": False,
+                              "reason": "STATUS_UNREADABLE" if delivery is None else "STATUS_INVALID_OR_STALE"}
+    # Age is telemetry, never a gate on accepted data or signal lifecycle.
+    elapsed = max(0, now - result["published_at_ms"])
+    for item in result["symbols"]:
+        for key in ("quote_age_ms", "spot_age_ms"):
+            age = item.get(key)
+            item[key] = age + elapsed if type(age) in (int, float) and isfinite(age) else None
     from app.scanner.common_daily_context import optional_status_context
     result.update(optional_status_context(now))
     worker_ok = fresh(result, now)

@@ -70,16 +70,27 @@ def live_status():
     iv = api("/api/v1/scanner/iv-skew-flip/status")
     vpt = api("/api/v1/scanner/vpt-x/live")
     common = api("/api/v1/market-data/common-feed-health")
-    chains = iv.get("option_chains", {})
-    alerts = iv.get("early_entry_alerts_by_underlying", {})
+    # The API envelope reports HTTP/application status even when the live
+    # runtime is absent. Only the nested runtime contains scanner evidence.
+    runtime = iv.get("runtime")
+    runtime_present = isinstance(runtime, dict)
+    runtime = runtime if runtime_present else {}
+    chains = runtime.get("option_chains", {})
+    alerts = runtime.get("early_entry_alerts_by_underlying", {})
     if not isinstance(chains, dict):
         chains = {}
     if not isinstance(alerts, dict):
         alerts = {}
     out = {
         "iv": {"endpoint_available": bool(iv),
-               **allow(iv, ("status", "orders_enabled", "last_evaluation_ns", "telegram_configured")),
-               "telegram": allow(iv.get("telegram_delivery"), ("status", "worker_alive", "last_attempt_ns")),
+               **allow(iv, ("status", "orders_enabled", "desired_state", "runner_status",
+                            "market_open", "shared_runner_connected", "shared_runner_ready")),
+               "runtime_present": runtime_present,
+               "runtime_status": allow(runtime, ("status",)).get("status"),
+               "runtime_orders_enabled": allow(runtime, ("orders_enabled",)).get("orders_enabled"),
+               **allow(runtime, ("last_evaluation_ns", "telegram_configured")),
+               "runner_health": allow(iv.get("runner_health"), ("status", "worker_alive", "shared_runner_ready", "degraded")),
+               "telegram": allow(runtime.get("telegram_delivery"), ("status", "worker_alive", "last_attempt_ns")),
                "chains": {}, "alerts": {}},
         "vptx": {"endpoint_available": bool(vpt),
                  **allow(vpt, ("runner_status", "market_open", "worker_heartbeat_ok", "source_heartbeat_ok",
@@ -91,12 +102,12 @@ def live_status():
                                  ("enabled", "roster_valid", "manifest_fenced", "registered_shards",
                                   "committed_sequence", "runtime_storage_fault")),
     }
-    iv_tg = iv.get("telegram_delivery", {})
+    iv_tg = runtime.get("telegram_delivery")
     if isinstance(iv_tg, dict):
         out["iv"]["telegram"]["delivery_timing"] = allow(iv_tg.get("delivery_timing"),
             ("claim_to_dispatch_ms","http_attempt_duration_ms","observation_to_dispatch_ms","observation_to_response_ms"))
     for stream in SCOPES:
-        chain = chains.get(stream, {})
+        chain = chains.get(stream)
         if not isinstance(chain, dict):
             continue
         out["iv"]["chains"][stream] = {
@@ -112,7 +123,7 @@ def live_status():
             out["iv"]["chains"][stream]["durable_feed"] = allow(feed.get("durable_consumer"),
                 ("status", "checkpoint_sequence", "reserved_sequence_lag", "projection_pending_records"))
     for symbol in ("NIFTY", "BANKNIFTY"):
-        alert = alerts.get(symbol, {})
+        alert = alerts.get(symbol)
         if isinstance(alert, dict):
             d = alert.get("evaluation_diagnostics", {})
             out["iv"]["alerts"][symbol] = {
@@ -129,7 +140,7 @@ def live_status():
                                            "expanding", "elevated", "recovery_status")),
             })
     tg = vpt.get("telegram", {})
-    out["vptx"]["telegram"] = allow(tg, ("status", "configured", "stream_attached", "alert_policy", "pending",
+    out["vptx"]["telegram"] = allow(tg, ("status", "configured", "configuration_known", "reason", "stream_attached", "alert_policy", "pending",
                                          "sent", "missed", "overflow", "rejected", "unknown",
                                          "retired_entries", "retired_stale_entries"))
     if isinstance(tg, dict):

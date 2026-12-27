@@ -223,6 +223,9 @@ def shared_common_manager(
             factory = socket_factory or (lambda: MarketDataWebSocket(auth=_SHARED_AUTH, auto_reconnect=False))
             _SHARED_MANAGER = SharedIndexOnlyWebSocketManager(
                 socket_factory=factory,
+                auth_cooldown_provider=(
+                    getattr(_SHARED_AUTH, "connect_cooldown_remaining", None) if socket_factory is None else None
+                ),
                 # Keep the broker transport callback limited to bounded enqueue.
                 # Strategy normalization/cache fan-out runs on the shard worker,
                 # so a slow consumer cannot stall Angel's ping/pong loop.
