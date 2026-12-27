@@ -266,7 +266,10 @@ on:
         default: "1,2,4"
 
 jobs:
-  admission-benchmark:
+  # Separate the two latency-sensitive workloads from the long regression
+  # job and its SQLite/crash-test disk writes. Hosted jobs get independent
+  # runner instances; the production durability and latency gates are unchanged.
+  admission-regression-and-endurance:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -409,11 +412,6 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_callback_pipeline.py --events-per-lane 3000
-      - name: Run production-capacity paced engine and slow-consumer isolation gate
-        working-directory: backend
-        env:
-          PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 250
       - name: Run paced live ingress with independent external replay processes
         working-directory: backend
         env:
@@ -516,16 +514,6 @@ jobs:
         run: |
           python -m py_compile benchmarks/benchmark_recorder_fault_recovery.py
           python benchmarks/benchmark_recorder_fault_recovery.py --cycles 3 --normal-per-cycle 128 --hog-workers 2 --segmented-spool
-      - name: Qualify opt-in aggregate CPU allocation under paced durable load
-        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
-        timeout-minutes: 5
-        working-directory: backend
-        env:
-          PYTHONPATH: ${{ github.workspace }}/backend
-        run: |
-          python -m py_compile app/core/shared_cpu_budget.py app/core/shared_cpu_coordinator.py
-          python -m pytest tests/market_data/test_shared_cpu_allocation.py tests/market_data/test_shared_index_http_pressure.py -q
-          python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
       - name: Run spawned Model IV process benchmark
         id: spawned_model_iv
         # Collect independent model evidence after recorder performance failure.
@@ -567,3 +555,70 @@ jobs:
             --workers "1,2,4" \
             --producer-threads "12" \
             --worker-timeout-seconds "300"
+
+  admission-production-paced:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt pytest
+      - name: Finish runner setup disk writes before measured ingress
+        run: sync
+      - name: Run production-capacity paced engine and slow-consumer isolation gate
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 250
+
+  admission-aggregate-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt pytest
+      - name: Finish runner setup disk writes before measured ingress
+        run: sync
+      - name: Qualify opt-in aggregate CPU allocation under paced durable load
+        timeout-minutes: 5
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python -m py_compile app/core/shared_cpu_budget.py app/core/shared_cpu_coordinator.py
+          python -m pytest tests/market_data/test_shared_cpu_allocation.py tests/market_data/test_shared_index_http_pressure.py -q
+          sync
+          python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+
+  # Retain the existing required check name. Every isolated job must pass;
+  # failed, cancelled and skipped jobs cannot turn the gate green.
+  admission-benchmark:
+    needs: [admission-regression-and-endurance, admission-production-paced, admission-aggregate-cpu]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all admission jobs to succeed
+        env:
+          REGRESSION_RESULT: ${{ needs.admission-regression-and-endurance.result }}
+          PACED_RESULT: ${{ needs.admission-production-paced.result }}
+          AGGREGATE_RESULT: ${{ needs.admission-aggregate-cpu.result }}
+        run: |
+          set -eu
+          printf 'regression=%s paced=%s aggregate=%s\n' "$REGRESSION_RESULT" "$PACED_RESULT" "$AGGREGATE_RESULT"
+          test "$REGRESSION_RESULT" = success
+          test "$PACED_RESULT" = success
+          test "$AGGREGATE_RESULT" = success
