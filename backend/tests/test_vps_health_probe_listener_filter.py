@@ -9,7 +9,7 @@ from pathlib import Path
 class VpsHealthProbeListenerFilterTests(unittest.TestCase):
     def test_workflow_listener_filter_matches_expected_ports_only(self):
         root = Path(__file__).resolve().parents[2]
-        workflow = (root / ".github" / "workflows" / "vps-health-probe.yml").read_text(
+        workflow = (root / "deploy" / "vps-health-probe.sh").read_text(
             encoding="utf-8"
         )
         listener_line = next(

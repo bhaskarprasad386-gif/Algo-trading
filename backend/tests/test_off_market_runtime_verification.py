@@ -280,10 +280,12 @@ def test_offmarket_keyscan_failure_diagnostics_are_bounded():
 
     workflow = Path(__file__).resolve().parents[2] / '.github' / 'workflows' / 'offmarket-runtime-verification.yml'
     source = workflow.read_text(encoding='utf-8')
-    block = source.split('keyscan_ok=0', 1)[1].split('REMOTE_SCRIPT=', 1)[0]
-    assert '[[ -s "$keyscan_stdout" ]]' in block
-    assert 'SSH_KEYSCAN_ATTEMPT_FAILED=%s EXIT_CODE=%s STDOUT_BYTES=%s STDERR_BYTES=%s' in block
-    assert 'SSH_KEYSCAN_NO_STDERR=true' in block
-    assert 'SSH_KEYSCAN_FAILED: no host key received after 3 attempts' in block
+    block = source.split('Verified host key required', 1)[1].split('REMOTE_SCRIPT=', 1)[0]
+    assert 'secrets.VPS_KNOWN_HOSTS' in source
+    assert 'ssh-keyscan' not in source
+    assert 'ssh-keygen -F "$VPS_HOST"' in block
+    assert 'StrictHostKeyChecking yes' in block
+    assert 'GlobalKnownHostsFile /dev/null' in block
+    assert 'UpdateHostKeys no' in block
+    assert 'chmod 600 ~/.ssh/known_hosts' in block
     assert 'exit 1' in block
-    assert 'cat "$keyscan_stderr"' not in block

@@ -64,7 +64,7 @@ jobs:
           set -Eeuo pipefail
           umask 077
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$VPS_HOST" == 82.41.67.22 ]]
+          [[ "$VPS_HOST" == 109.122.43.73 ]]
           : "${VPS_USER:?VPS_USER missing}"
           : "${VPS_KEY:?VPS_SSH_KEY missing}"
           work=$(mktemp -d)

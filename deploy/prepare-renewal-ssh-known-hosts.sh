@@ -3,7 +3,7 @@
 set -euo pipefail
 host=${1:?SSH destination required}
 file=${2:?Known hosts file required}
-canonical=82.41.67.22
+canonical=109.122.43.73
 
 has_valid_pin() {
     ssh-keygen -F "$1" -f "$file" 2>/dev/null |
@@ -31,5 +31,5 @@ if [[ -n "$raw" ]]; then
         exit 0
     fi
 fi
-echo 'VPS_KNOWN_HOSTS_INVALID_OR_UNMATCHED: use a verified known_hosts entry for the SSH destination or 82.41.67.22, or a single verified ssh-ed25519 public key.' >&2
+echo 'VPS_KNOWN_HOSTS_INVALID_OR_UNMATCHED: use a verified known_hosts entry for the SSH destination or 109.122.43.73, or a single verified ssh-ed25519 public key.' >&2
 exit 1

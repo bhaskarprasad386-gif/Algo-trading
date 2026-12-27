@@ -9,15 +9,15 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
-WORKFLOW = (Path(__file__).resolve().parents[2] / ".github/workflows/vps-health-probe.yml").read_text(encoding="utf-8")
+WORKFLOW = (Path(__file__).resolve().parents[2] / "deploy/vps-health-probe.sh").read_text(encoding="utf-8")
 FORMATTER = textwrap.dedent(
-    WORKFLOW[WORKFLOW.index("          def iv_broker_evidence("):WORKFLOW.index("          import time\n          print(\"IV_BROKER_EVIDENCE=")]
+    WORKFLOW[WORKFLOW.index("def iv_broker_evidence("):WORKFLOW.index("import time\nprint(\"IV_BROKER_EVIDENCE=")]
 )
 _NAMESPACE = {}
 exec(compile(FORMATTER, "vps-health-probe:iv_broker_evidence", "exec"), _NAMESPACE)
 evidence = _NAMESPACE["iv_broker_evidence"]
 PROJECTION_FORMATTER = textwrap.dedent(
-    WORKFLOW[WORKFLOW.index("          def iv_projection_evidence("):WORKFLOW.index('          print("IV_PROJECTION_EVIDENCE=')]
+    WORKFLOW[WORKFLOW.index("def iv_projection_evidence("):WORKFLOW.index('print("IV_PROJECTION_EVIDENCE=')]
 )
 exec(compile(PROJECTION_FORMATTER, "vps-health-probe:iv_projection_evidence", "exec"), _NAMESPACE)
 projection = _NAMESPACE["iv_projection_evidence"]
