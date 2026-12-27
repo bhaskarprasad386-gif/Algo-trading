@@ -1,7 +1,5 @@
 import os
-import re
 import subprocess
-import textwrap
 from pathlib import Path
 
 
@@ -21,15 +19,7 @@ def test_rollback_script_has_valid_shell_syntax():
 
 
 def test_vps_deploy_remote_script_has_valid_shell_syntax():
-    workflow = (ROOT / ".github" / "workflows" / "vps-deploy.yml").read_text()
-    match = re.search(
-        r"cat > /tmp/vps_remote_deploy.sh <<'REMOTE_SCRIPT'\n(.*?)\n\s+REMOTE_SCRIPT\n",
-        workflow,
-        re.DOTALL,
-    )
-    assert match is not None
-    remote = textwrap.dedent(match.group(1))
-    remote = re.sub(r"\$\{\{.*?\}\}", "false", remote)
+    remote = (ROOT / "deploy" / "vps-remote-deploy.sh").read_text()
     subprocess.run(
         ["bash", "-n"], input=remote, text=True, check=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

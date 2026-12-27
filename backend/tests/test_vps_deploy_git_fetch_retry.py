@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "vps-deploy.yml"
+WORKFLOW_PATH = REPO_ROOT / "deploy" / "vps-remote-deploy.sh"
 START_MARKER = "# BEGIN GIT_FETCH_RETRY_HELPER"
 END_MARKER = "# END GIT_FETCH_RETRY_HELPER"
 

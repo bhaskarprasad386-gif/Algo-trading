@@ -54,7 +54,7 @@ class PublicWssProbeTests(unittest.TestCase):
 
 class MarketDeploymentCutoffTests(unittest.TestCase):
     def test_all_market_guards_protect_revised_derivative_close(self):
-        for path in (".github/workflows/vps-deploy.yml", ".github/workflows/vps-frontend-deploy.yml",
+        for path in ("deploy/vps-remote-deploy.sh", ".github/workflows/vps-frontend-deploy.yml",
                      "deploy/deploy-frontend-vps.sh"):
             source = (ROOT / path).read_text()
             assert '-lt 1530' not in source
