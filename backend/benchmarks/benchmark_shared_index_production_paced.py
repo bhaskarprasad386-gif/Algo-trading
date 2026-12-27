@@ -20,6 +20,9 @@ from threading import Event, Thread
 from time import monotonic, monotonic_ns, sleep, time_ns
 
 from benchmarks.shared_index_queue_delay_evidence import queue_delay_evidence
+from benchmarks.shared_index_http_pressure import (
+    COUNTER_COUNT, INGRESS_OFFSET, api_pressure_client, freeze_ingress, serve_pressure_app,
+)
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
@@ -174,63 +177,18 @@ class _LiveBenchmarkProjection:
                 "descriptors": self.descriptors, "lanes": lanes}
 
 
-def _api_pressure_worker(mailbox, ready, stop, counters, cpu_fraction, min_cpu_fraction, allocation_dir=None, policy=None):
+def _api_pressure_worker(mailbox, port, ready, stop, counters, cpu_fraction, min_cpu_fraction, allocation_dir=None, policy=None):
     import asyncio
-    import httpx
     from app.market_data.external_projection_api import create_app
-
-    async def exercise(shared_client):
-        app = create_app(mailbox, cpu_budget_fraction=cpu_fraction, adaptive_min_cpu_fraction=min_cpu_fraction,
-                         shared_cpu_client=shared_client)
-        async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
-                async def poll():
-                    while not stop.is_set():
-                        response = await client.get("/api/v1/market-data/external/latest")
-                        if response.status_code == 200:
-                            data = response.json()
-                            assert data["live_orders"] == "OFF"
-                            with counters.get_lock():
-                                counters[0] += 1
-                                counters[1] += int(len(data["records"]) == 52)
-                            ready.set()
-                        elif response.status_code == 503:
-                            with counters.get_lock():
-                                counters[2] += 1
-                        else:
-                            raise RuntimeError(f"unexpected API response {response.status_code}")
-                        await asyncio.sleep(.005)
-
-                async def health():
-                    while not stop.is_set():
-                        response = await client.get("/health/live")
-                        assert response.status_code == 200
-                        with counters.get_lock():
-                            counters[3] += 1
-                            pacing = app.state.projection_cpu_budget
-                            if pacing is not None:
-                                sample = pacing.snapshot()
-                                counters[4] = sample["pause_requests"]
-                                counters[5] = sample["wait_timeouts"]
-                                counters[6] = round(sample["fraction_of_one_core"] * 10000)
-                                counters[7] = sample["pressure_samples"]
-                                counters[8] = sample["pressure_failures"]
-                                counters[9] = sample["budget_changes"]
-                                counters[10] = sample["refresh_deferrals"]
-                                if shared_client is not None:
-                                    counters[11] = sample["shared_samples"]
-                                    counters[12] = sample["shared_failures"]
-                                    counters[13] = max(counters[13], counters[6])
-                        await asyncio.sleep(.05)
-
-                await asyncio.gather(*(poll() for _ in range(8)), health())
 
     with ExitStack() as stack:
         shared_client = None
         if policy is not None:
             from app.core.shared_cpu_budget import SharedCPUClient
             shared_client = stack.enter_context(SharedCPUClient(allocation_dir, policy, "api"))
-        asyncio.run(exercise(shared_client))
+        app = create_app(mailbox, cpu_budget_fraction=cpu_fraction, adaptive_min_cpu_fraction=min_cpu_fraction,
+                         shared_cpu_client=shared_client)
+        asyncio.run(serve_pressure_app(app, port, ready, stop, counters))
 
 
 def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, heavy, cpu_fraction, budget_pauses, min_cpu_fraction=None, budget_stats=None, allocation_dir=None, policy=None):
@@ -498,7 +456,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         external_budget_pauses = []
         external_budget_stats = []
         external_stop = None
-        api_worker = None
+        api_worker = api_client = api_window_start = None
         api_counters = None
         allocation_worker = allocation_counters = allocation_dir = None
         try:
@@ -545,14 +503,25 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                         raise RuntimeError("external consumer worker did not start")
                 if api_pressure:
                     api_ready = ctx.Event()
-                    api_counters = ctx.Array("q", 14)
+                    server_ready = ctx.Event()
+                    port = ctx.Value("i", 0)
+                    api_window_start = ctx.Value("d", 0.)
+                    api_counters = ctx.Array("q", COUNTER_COUNT)
                     api_worker = ctx.Process(target=_api_pressure_worker,
-                                             args=(mailbox, api_ready, external_stop, api_counters, api_cpu_fraction, api_min_cpu_fraction, allocation_dir, policy))
+                                             args=(mailbox, port, server_ready, external_stop, api_counters, api_cpu_fraction, api_min_cpu_fraction, allocation_dir, policy))
                     external_workers.append(api_worker)
                     api_worker.start()
-                    if not api_ready.wait(30):
-                        raise RuntimeError("projection API pressure worker did not start")
+                    if not server_ready.wait(30) or not api_worker.is_alive():
+                        raise RuntimeError("projection HTTP server did not start")
+                    api_client = ctx.Process(target=api_pressure_client,
+                                             args=(port.value, api_ready, external_stop, api_counters, api_window_start))
+                    external_workers.append(api_client)
+                    api_client.start()
+                    if not api_ready.wait(30) or not api_client.is_alive():
+                        raise RuntimeError("projection API pressure client did not start")
                 start = monotonic() + .1
+                if api_pressure:
+                    api_window_start.value = start
             pressure_before = host_pressure_evidence()
             for thread in threads:
                 thread.start()
@@ -569,9 +538,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             api_ingress_counts = None
             api_ingress_elapsed = None
             if api_pressure:
-                with api_counters.get_lock():
-                    api_ingress_counts = tuple(api_counters)
-                api_ingress_elapsed = max(0.001, monotonic() - start)
+                if not api_worker.is_alive() or not api_client.is_alive():
+                    raise RuntimeError("projection HTTP server/client exited during ingress")
+                api_ingress_counts, api_ingress_elapsed = freeze_ingress(api_counters, api_window_start)
             pressure_after = host_pressure_evidence()
             pacing = {lane: producer_pacing_evidence(producer_pacing[lane], seconds / count)
                       for lane, count in targets.items() if count}
@@ -756,16 +725,17 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             if api_pressure:
                 if not wait_for(lambda: api_counters[1] > 0 and api_counters[3] > 0, 5):
                     raise RuntimeError("projection API did not serve complete roster and liveness")
-                assert api_worker.is_alive()
+                assert api_worker.is_alive() and api_client.is_alive()
                 with api_counters.get_lock():
-                    served, full_roster, unavailable, live, pause_requests, budget_timeouts, effective, samples, failures, changes, refresh_deferrals, shared_samples, shared_failures, max_fraction = list(api_counters)
+                    served, full_roster, unavailable, live, pause_requests, budget_timeouts, effective, samples, failures, changes, refresh_deferrals, shared_samples, shared_failures, max_fraction = list(api_counters[:INGRESS_OFFSET])
                 # Admission is qualified only during paced ingress, never
                 # during post-ingress recorder and external-consumer drain.
                 ingress_served = api_ingress_counts[0]
                 ingress_elapsed = api_ingress_elapsed
                 required = max(20, int(seconds * 50))
                 ingress_rate = ingress_served / ingress_elapsed
-                if ingress_served < required or ingress_rate < 50:
+                if (ingress_served < required or ingress_rate < 50
+                        or api_ingress_counts[1] == 0 or api_ingress_counts[3] == 0):
                     print("API_PRESSURE_FAILURE_EVIDENCE=" + json.dumps({
                         "served_during_ingress": ingress_served,
                         "served_at_drain": served,
@@ -785,6 +755,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                           "ingress_successful_requests": ingress_served,
                                           "ingress_elapsed_seconds": round(ingress_elapsed, 3),
                                           "ingress_success_per_second": round(ingress_rate, 3),
+                                          "ingress_complete_roster_responses": api_ingress_counts[1],
+                                          "ingress_unavailable_responses": api_ingress_counts[2],
+                                          "ingress_liveness_success": api_ingress_counts[3],
                                           "successful_requests": served,
                                           "complete_roster_responses": full_roster,
                                           "unavailable_responses": unavailable, "liveness_success": live,
@@ -792,7 +765,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                           "cpu_budget_pause_requests": pause_requests,
                                           "cpu_budget_wait_timeouts": budget_timeouts,
                                           "refresh_deferrals": refresh_deferrals,
-                                          "transport": "in-process ASGI inside independent spawned process"}
+                                          "transport": "loopback HTTP, independent spawned server and load client",
+                                          "client_processes": 1}
                 if api_min_cpu_fraction is not None:
                     report["api_pressure"].update({"adaptive_min_fraction": api_min_cpu_fraction,
                         "effective_fraction_bps": effective, "pressure_samples": samples,
