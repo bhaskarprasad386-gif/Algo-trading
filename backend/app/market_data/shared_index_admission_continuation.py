@@ -13,6 +13,7 @@ MAX_OTHER_MICROBATCH_SIZE = 8
 
 # Parent-side scheduling hint only. Never persisted, never part of event
 # identity, and never a substitute for the recorder's durable receipt.
+OPTIONS_BACKLOG: ContextVar[bool] = ContextVar("shared_index_options_backlog", default=False)
 CORE_ADMISSION_ENQUEUED_NS: ContextVar[int] = ContextVar(
     "shared_index_core_admission_enqueued_ns", default=0)
 

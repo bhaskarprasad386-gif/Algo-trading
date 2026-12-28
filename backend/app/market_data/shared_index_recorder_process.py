@@ -20,7 +20,7 @@ from typing import Any
 
 from .contracts import InstrumentType, MarketDataRecord
 from .shared_index_admission_continuation import (
-    AdmissionTicket, CORE_ADMISSION_ENQUEUED_NS, notify_admission_wakeups,
+    AdmissionTicket, CORE_ADMISSION_ENQUEUED_NS, OPTIONS_BACKLOG, notify_admission_wakeups,
 )
 from .shared_index_spool_recorder import (
     SharedIndexSpoolRecorder, SpoolBackpressureError, SpoolRecorderError, _append_collector_needs_wake, _synchronous_lane_group_ready,
@@ -447,7 +447,7 @@ class SharedIndexRecorderProcess:
         # can exceed the interarrival period even on healthy storage. Never
         # apply the longer options-only collection window to a core receipt.
         if self._collection_pressure.active and any(
-                self._has_core_records(item["records"]) for item in self._pending):
+                item.get("delayed_option") or self._has_core_records(item["records"]) for item in self._pending):
             return IPC_APPEND_COLLECTION_SECONDS
         return self._collection_pressure.window
 
@@ -469,6 +469,9 @@ class SharedIndexRecorderProcess:
         if not synchronous:
             return max(base, pressured_target) if self._collection_pressure.active else base
         if count < 4 or count >= base:
+            return base
+        if (self._collection_pressure.active and count < 16
+                and self._pending[-1]["records"][-1].instrument_type == InstrumentType.OPTION):
             return base
         if _synchronous_lane_group_ready(
             ((record.instrument_type.value, record.instrument.exchange,
@@ -774,7 +777,11 @@ class SharedIndexRecorderProcess:
             urgent_core = (core_enqueued_ns > 0
                            and enqueued_ns - core_enqueued_ns >= IPC_URGENT_CORE_QUEUE_AGE_NS
                            and self._has_core_records(records))
-            self._pending.append({"records": records, "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
+            delayed_option = synchronous and OPTIONS_BACKLOG.get() and not self._has_core_records(records)
+            shorten_window = (delayed_option and self._collection_pressure.active
+                              and not any(item.get("delayed_option") for item in self._pending))
+            self._pending.append({"records": records, "delayed_option": delayed_option,
+                                  "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
                                   "enqueued_ns": enqueued_ns, "synchronous": synchronous,
                                   "urgent_core": urgent_core})
             self._metrics["ipc_urgent_core_groups"] += int(urgent_core)
@@ -790,7 +797,7 @@ class SharedIndexRecorderProcess:
             if (_append_collector_needs_wake(previous_pending, self._pending_records,
                                              effective_target)
                     or effective_target < self._ready_group_target
-                    or urgent_core
+                    or urgent_core or shorten_window
                     or (self._collection_pressure.active and self._has_core_records(records))):
                 self._condition.notify()
         return ticket

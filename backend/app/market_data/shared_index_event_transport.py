@@ -22,7 +22,7 @@ from typing import Any, Callable
 from .contracts import InstrumentKey, MarketDataRecord
 from .shared_index_admission_continuation import (
     AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission,
-    MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE, CORE_ADMISSION_ENQUEUED_NS,
+    MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE, CORE_ADMISSION_ENQUEUED_NS, OPTIONS_BACKLOG,
 )
 from .provider_sequence_tracker import ProviderSequenceTracker
 
@@ -115,14 +115,17 @@ class MarketDataEvent:
 
 
 def _invoke_admission_handler(handler, work, *, lane: str, enqueued_ns: int):
-    """Supply the original core queue age only while submitting admission."""
-    if lane == "options" and CORE_ADMISSION_ENQUEUED_NS.get() == 0:
+    """Keep transport delay hints local to this admission, including nested calls."""
+    delayed = lane == "options" and monotonic_ns() - enqueued_ns >= 8_000_000
+    if lane == "options" and not delayed and not OPTIONS_BACKLOG.get() and not CORE_ADMISSION_ENQUEUED_NS.get():
         return handler(work)
+    option_token = OPTIONS_BACKLOG.set(delayed)
     token = CORE_ADMISSION_ENQUEUED_NS.set(0 if lane == "options" else enqueued_ns)
     try:
         return handler(work)
     finally:
         CORE_ADMISSION_ENQUEUED_NS.reset(token)
+        OPTIONS_BACKLOG.reset(option_token)
 
 
 def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:

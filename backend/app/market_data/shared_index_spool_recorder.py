@@ -20,6 +20,7 @@ from .arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 from app.market_data.contracts import (
     InstrumentKey, InstrumentType, MarketDataRecord, OptionType,
 )
+from .shared_index_admission_continuation import OPTIONS_BACKLOG
 from .shared_index_durable_spool import SharedIndexDurableSpool, SpoolFullError
 from .shared_index_segmented_spool import SharedIndexSegmentedSpool
 from .shared_index_event_transport import PRODUCTION_SYNC_PARTITION_COUNTS
@@ -56,6 +57,12 @@ def _embedded_append_ready(pending: list[dict[str, Any]], target: int, *, pressu
     if len(pending) >= target:
         return True
     if len(pending) < 4:
+        return False
+    # Mixed groups under pressure need sixteen distinct option keys.
+    # An option at either edge rules out core-only release in O(1).
+    if (pressured and len(pending) < PRODUCTION_SYNC_PARTITION_COUNTS["options"]
+            and (pending[-1]["record_payload"].get("instrument_type") == "option"
+                 or pending[0]["record_payload"].get("instrument_type") == "option")):
         return False
     return _synchronous_lane_group_ready(
         ((row.get("instrument_type"), row.get("exchange"), row.get("segment"), row.get("token"))
@@ -531,6 +538,7 @@ class SharedIndexSpoolRecorder:
                     serialize_max = max(serialize_max, elapsed)
                 requests.append({
                     "record_payload": record_payload,
+                    "delayed_option": OPTIONS_BACKLOG.get() and record.instrument_type == InstrumentType.OPTION,
                     "event": Event(),
                     "offset": None,
                     "error": None,
@@ -580,7 +588,10 @@ class SharedIndexSpoolRecorder:
             # fixed deadline. Subthreshold arrivals cannot change that deadline.
             pressure = self._embedded_collection_pressured_locked()
             target = self._effective_append_target_locked(pressure)
-            if (_append_collector_needs_wake(previous_pending, len(self._append_pending), target)
+            first_delayed = (pressure and any(r["delayed_option"] for r in requests)
+                             and not any(self._append_pending[i]["delayed_option"] for i in range(previous_pending)))
+            if (first_delayed
+                    or _append_collector_needs_wake(previous_pending, len(self._append_pending), target)
                     or (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
                         and _embedded_append_ready(self._append_pending, target, pressured=pressure))):
                 self._append_condition.notify_all()
@@ -916,6 +927,12 @@ class SharedIndexSpoolRecorder:
                     and not self._closing
                     and self._append_batch_wait_seconds > 0
                 ):
+                    # A synchronous worker holds one of sixteen option slots
+                    # through fsync. Once options queue, do not spend the
+                    # extended pressure window waiting for more workers.
+                    if pressured_collection and any(item.get("delayed_option") for item in self._append_pending):
+                        collection_deadline_ns = min(collection_deadline_ns,
+                            oldest["enqueued_at_monotonic_ns"] + int(self.DEFAULT_APPEND_BATCH_WAIT_SECONDS * 1e9))
                     remaining = (collection_deadline_ns - monotonic_ns()) / 1e9
                     if remaining <= 0:
                         break

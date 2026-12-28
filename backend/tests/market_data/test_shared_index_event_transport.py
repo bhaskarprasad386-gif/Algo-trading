@@ -1388,3 +1388,19 @@ def test_core_admission_age_hint_is_scoped_and_never_leaks_to_options():
     assert _invoke_admission_handler(lambda _: CORE_ADMISSION_ENQUEUED_NS.get(),
                                      None, lane="spot", enqueued_ns=456) == 456
     assert CORE_ADMISSION_ENQUEUED_NS.get() == 0
+
+
+def test_option_backlog_hint_is_age_bounded_and_scoped(monkeypatch):
+    from app.market_data import shared_index_event_transport as transport
+    from app.market_data.shared_index_admission_continuation import OPTIONS_BACKLOG
+    monkeypatch.setattr(transport, "monotonic_ns", lambda: 20_000_000)
+    invoke = transport._invoke_admission_handler
+    assert not invoke(lambda _: OPTIONS_BACKLOG.get(), None, lane="options", enqueued_ns=12_000_001)
+    def handle(_):
+        assert OPTIONS_BACKLOG.get()
+        assert not invoke(lambda _: OPTIONS_BACKLOG.get(), None, lane="spot", enqueued_ns=1)
+        assert OPTIONS_BACKLOG.get()
+        raise RuntimeError("worker fault")
+    with pytest.raises(RuntimeError, match="worker fault"):
+        invoke(handle, None, lane="options", enqueued_ns=12_000_000)
+    assert not OPTIONS_BACKLOG.get()

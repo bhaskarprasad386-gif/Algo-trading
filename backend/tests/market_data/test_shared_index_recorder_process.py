@@ -1068,3 +1068,28 @@ def test_aged_core_wakes_existing_fifo_group_without_changing_durable_ack(tmp_pa
         assert _count_events(tmp_path) == 2
     finally:
         proxy.close()
+
+
+def test_delayed_synchronous_options_keep_normal_collection_window(tmp_path):
+    from app.market_data.shared_index_admission_continuation import OPTIONS_BACKLOG
+    from benchmarks.benchmark_shared_index_production_paced import record
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        with proxy._condition:
+            proxy._collection_pressure.active = True
+            token = OPTIONS_BACKLOG.set(True)
+            try:
+                first = proxy.submit_admission(record("options", 0))
+                assert proxy._effective_collection_window_locked() == .008
+                deadline = proxy._pending[0]["deadline"]
+                second = proxy._submit_batch_admission((record("options", 1),), synchronous=True)
+                assert proxy._effective_collection_window_locked() == .002
+                assert proxy._pending[0]["deadline"] == deadline
+                assert not first.done() and not second.done()
+            finally:
+                OPTIONS_BACKLOG.reset(token)
+        assert first.result(5)[0] and second.result(5)[0]
+        _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 2)
+    finally:
+        proxy.close()
