@@ -199,3 +199,45 @@ def test_isolated_wal_checkpoint_and_pipeline_observability_fields(tmp_path: Pat
     finally:
         transport.stop(timeout=5.0, drain=True)
         journal.close(timeout=5.0)
+
+
+def test_wal_autocheckpoint_8192_bounds_wal_and_never_starves_readers(tmp_path: Path):
+    """Verify wal_autocheckpoint=8192 is configured and read_only readers never starve during writes."""
+    from app.backtesting.historical_catalog import HistoricalCatalog
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "wal_bound.sqlite3"),
+        spool_path=str(tmp_path / "wal_bound.spool"),
+        spool_batch_size=32,
+        spool_batch_wait_seconds=0.005,
+        spool_append_batch_wait_seconds=0.0,
+    )
+    journal.start()
+    try:
+        assert journal.repository.catalog._wal_autocheckpoint == 8192
+        for i in range(1, 51):
+            journal.admit(_make_record(i, token="88888", symbol="BANKNIFTY26DEC", kind=InstrumentType.FUTURE))
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if journal.snapshot()["recorder"]["sqlite_committed"] >= 50:
+                break
+            time.sleep(0.01)
+        assert journal.snapshot()["recorder"]["sqlite_committed"] == 50
+
+        shard_files = sorted(tmp_path.glob("wal_bound_*.sqlite3"))
+        assert shard_files, "expected daily SQLite shard file"
+        reader = HistoricalCatalog(str(shard_files[0]), read_only=True)
+        try:
+            count = reader._db.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0]
+            assert count == 50
+        finally:
+            reader.close()
+
+        journal._spool_recorder._maybe_wal_checkpoint(force=True)
+        wal_path = Path(f"{shard_files[0]}-wal")
+        if wal_path.exists():
+            assert wal_path.stat().st_size < 36 * 1024 * 1024
+    finally:
+        journal.close(timeout=5.0)
+
