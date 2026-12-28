@@ -2308,3 +2308,64 @@ def test_background_collection_adapts_only_during_recent_ingress(monkeypatch):
     recorder._batch_wait_seconds = .012
     recorder._batch_size = 8
     assert recorder._effective_commit_wait_locked() == .012
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_backlog_batches_reduce_full_sync_transactions_without_checkpoint_overrun(tmp_path, segmented):
+    committed = []
+    sizes = []
+    confirmed_offsets = []
+    def commit(rows):
+        sizes.append(len(rows))
+        committed.extend(row["record"].provider_sequence_number for row in rows)
+        return (True,) * len(rows)
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "backlog.spool"), commit,
+        checkpoint_interval_seconds=1, checkpoint_max_frames=512,
+        batch_wait_seconds=0, segmented_spool=segmented,
+        append_batch_wait_seconds=0,
+    )
+    original_checkpoint = recorder._persist_checkpoint
+    def checkpoint(offset):
+        confirmed_offsets.append((offset, len(committed)))
+        original_checkpoint(offset)
+    recorder._persist_checkpoint = checkpoint
+    try:
+        stamp = time.time_ns()
+        for start in range(1, 601, 64):
+            recorder.append_records(tuple(_record(timestamp_ns=stamp+i, provider_sequence_number=i)
+                                          for i in range(start, min(start+64, 601))))
+        assert committed == []
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 600, timeout=5)
+        assert committed == list(range(1, 601))
+        assert sizes == [128, 256, 128, 88]
+        assert confirmed_offsets[0][1] == 512
+        snap = recorder.snapshot()
+        assert snap["commit_backlog_expanded_batches"] == 1
+        assert snap["commit_backlog_extra_frames"] == 128
+    finally:
+        recorder.close()
+    assert confirmed_offsets[-1][1] == 600
+
+
+def test_backlog_limit_preserves_custom_size_and_checkpoint_bounds():
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._batch_size = 128
+    recorder._checkpoint_interval_seconds = .25
+    recorder._checkpoint_max_frames = 512
+    recorder._checkpoint_dirty_frames = 320
+    recorder._previous_commit_full = True
+    assert recorder._effective_commit_limit_locked() == 192
+    recorder._checkpoint_dirty_frames = 480
+    assert recorder._effective_commit_limit_locked() == 32
+    recorder._previous_commit_full = False
+    assert recorder._effective_commit_limit_locked() == 32
+    recorder._checkpoint_dirty_frames = 0
+    assert recorder._effective_commit_limit_locked() == 128
+    recorder._previous_commit_full = True
+    recorder._batch_size = 64
+    assert recorder._effective_commit_limit_locked() == 64
+    recorder._batch_size = 128
+    recorder._checkpoint_interval_seconds = 0
+    assert recorder._effective_commit_limit_locked() == 128

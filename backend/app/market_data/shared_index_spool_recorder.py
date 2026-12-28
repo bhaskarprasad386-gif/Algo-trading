@@ -87,6 +87,7 @@ class SharedIndexSpoolRecorder:
     APPEND_PRESSURE_EXIT_GROUPS = 4
     # Background SQLite/checkpoint coalescing; not the callback fsync window.
     DEFAULT_COMMIT_BATCH_SIZE = 128
+    BACKLOG_COMMIT_BATCH_SIZE = 256
     DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012
     ACTIVE_COMMIT_BATCH_WAIT_SECONDS = 0.024
     # Production recovery watermark cadence. Committed frames remain in
@@ -168,6 +169,7 @@ class SharedIndexSpoolRecorder:
         self._commit_batch = commit_batch
         self._batch_size = batch_size
         self._batch_wait_seconds = float(batch_wait_seconds)
+        self._previous_commit_full = False
         self._wake = Event()
         self._stop = Event()
         self._lock = Lock()
@@ -238,6 +240,7 @@ class SharedIndexSpoolRecorder:
             "replay_read_cpu_total_ns": 0, "replay_read_cpu_max_ns": 0,
             "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
             "commit_active_collection_batches": 0,
+            "commit_backlog_expanded_batches": 0, "commit_backlog_extra_frames": 0,
             "commit_empty_tail_read_skips": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "sqlite_commit_cpu_total_ns": 0, "sqlite_commit_cpu_max_ns": 0,
@@ -347,6 +350,22 @@ class SharedIndexSpoolRecorder:
             return True
         last = self._last_durable_append_at
         return last is not None and 0 <= monotonic() - last < self.CHECKPOINT_APPEND_YIELD_SECONDS
+
+    def _effective_commit_limit_locked(self) -> int:
+        """Amortize FULL-sync ledger and shard transactions on durable backlog.
+
+        Only the default worker with coalesced checkpoints adapts. The
+        previous successfully committed full batch is evidence of sustained
+        backlog; a partial or idle pass resets the policy. Never add a wait
+        to collect a larger group or cross the existing checkpoint frame
+        watermark merely to improve batch utilization.
+        """
+        if (self._batch_size != self.DEFAULT_COMMIT_BATCH_SIZE
+                or self._checkpoint_interval_seconds <= 0):
+            return self._batch_size
+        remaining = max(1, self._checkpoint_max_frames - self._checkpoint_dirty_frames)
+        target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full else self._batch_size
+        return min(target, remaining)
 
     def _effective_commit_wait_locked(self) -> float:
         # Background journal collection only. The spool has already been
@@ -1118,8 +1137,12 @@ class SharedIndexSpoolRecorder:
                 with self._lock:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
-                frames = self._read_batch()
+                    batch_limit = self._effective_commit_limit_locked()
+                frames = (self._read_batch() if batch_limit == self._batch_size
+                          else self._read_batch(limit=batch_limit))
                 if not frames:
+                    with self._lock:
+                        self._previous_commit_full = False
                     self._flush_checkpoint_if_due(force=self._stop.is_set())
                     if self._segmented_spool:
                         self._retire_committed_segments()
@@ -1132,7 +1155,10 @@ class SharedIndexSpoolRecorder:
                     continue
                 with self._lock:
                     collection_wait = self._effective_commit_wait_locked()
-                if (len(frames) < self._batch_size and collection_wait > 0
+                # Expanded backlog batches never wait to fill beyond the
+                # original batch size or the remaining checkpoint frame budget.
+                collection_limit = min(batch_limit, self._batch_size)
+                if (len(frames) < collection_limit and collection_wait > 0
                         and not self._stop.is_set()):
                     # The append wake event is usually already set and would
                     # immediately end the collection window. Only retirement
@@ -1148,7 +1174,7 @@ class SharedIndexSpoolRecorder:
                     skip = self.spool.at_verified_durable_end(end)
                     tail = [] if skip else self._read_batch(
                         after_offset=end,
-                        limit=self._batch_size - len(frames),
+                        limit=collection_limit - len(frames),
                     )
                     frames.extend(tail)
                     with self._lock:
@@ -1214,6 +1240,9 @@ class SharedIndexSpoolRecorder:
                     self._metrics["sqlite_commit_total_ns"] += commit_elapsed
                     self._metrics["sqlite_commit_max_ns"] = max(
                         self._metrics["sqlite_commit_max_ns"], commit_elapsed)
+                    self._previous_commit_full = len(frames) >= self._batch_size
+                    self._metrics["commit_backlog_expanded_batches"] += int(len(frames) > self._batch_size)
+                    self._metrics["commit_backlog_extra_frames"] += max(0, len(frames) - self._batch_size)
                     self._metrics["batches"] += 1
                     self._metrics["sqlite_committed"] += sum(bool(value) for value in results)
                     self._metrics["sqlite_duplicates"] += sum(not bool(value) for value in results)

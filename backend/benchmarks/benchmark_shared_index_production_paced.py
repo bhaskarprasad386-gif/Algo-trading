@@ -655,6 +655,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "sqlite_pending_bytes": recorder["sqlite_pending_bytes"],
                     "checkpoint_interval_seconds": recorder["checkpoint_interval_seconds"],
                     "max_commit_batch": recorder["max_batch_size"],
+                    "commit_backlog_expanded_batches": recorder.get("commit_backlog_expanded_batches", 0),
+                    "commit_backlog_extra_frames": recorder.get("commit_backlog_extra_frames", 0),
                     "coalesced_frames": recorder["commit_coalesced_frames"],
                     "append_fsyncs": recorder["append_fsync_count"],
                     "append_collection_window_ms": (
