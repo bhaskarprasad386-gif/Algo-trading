@@ -1514,6 +1514,18 @@ class SharedIndexSpoolRecorder:
         # The durable checkpoint must cover it, and offsets are never rebased.
         with self._lock:
             checkpoint = self._checkpoint_cursor
+        # Reclamation fsyncs floor metadata and the directory on the same
+        # device as durable ingress. Yield during active admission, but
+        # reclaim once storage reaches half its configured capacity.
+        # Deferring unlink never advances the durable recovery watermark.
+        with self._lock:
+            append_active = self._append_recently_active_locked()
+        if append_active:
+            storage = self.spool.snapshot()
+            if storage.get("bytes", 0) < self.spool.max_bytes // 2:
+                with self._lock:
+                    self._metrics["spool_reclaim_append_deferrals"] += 1
+                return
         started = monotonic_ns()
         reclaimed = self.spool.reclaim_committed_prefix(checkpoint)
         if reclaimed:
