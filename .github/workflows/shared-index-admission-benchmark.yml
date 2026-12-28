@@ -137,6 +137,8 @@ on:
       - "backend/tests/market_data/test_analytics_isolation_benchmark_accounting.py"
       - ".github/workflows/shared-index-admission-benchmark.yml"
   push:
+    branches:
+      - main
     paths:
       - "backend/app/market_data/shared_index_consumer_hub.py"
       - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
@@ -268,6 +270,11 @@ on:
         description: Comma-separated worker scenarios
         required: true
         default: "1,2,4"
+
+# Cancel only superseded PR runs; manual qualifications remain independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Separate latency-sensitive workloads from the long regression
