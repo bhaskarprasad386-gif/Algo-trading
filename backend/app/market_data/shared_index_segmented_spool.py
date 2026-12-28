@@ -19,6 +19,7 @@ from typing import Any, Iterator, Mapping
 
 from .shared_index_durable_spool import (
     SharedIndexDurableSpool, SpoolCorruptionError, SpoolFullError,
+    FSYNC_STALL_THRESHOLDS_MS, _record_fsync_stalls,
 )
 
 
@@ -72,6 +73,7 @@ class SharedIndexSegmentedSpool:
         for phase in ("encode", "append_lock_wait", "rollover", "write", "fsync", "reclaim"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"{phase}_{measure}"] = 0
+        self._metrics.update({f"fsync_over_{ms}ms_count": 0 for ms in FSYNC_STALL_THRESHOLDS_MS})
         self._owner_fd = os.open(str(self.path) + ".owner.lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(self._owner_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -245,6 +247,8 @@ class SharedIndexSegmentedSpool:
         self._metrics[f"{phase}_count"] += 1
         self._metrics[f"{phase}_total_ns"] += elapsed
         self._metrics[f"{phase}_max_ns"] = max(self._metrics[f"{phase}_max_ns"], elapsed)
+        if phase == "fsync":
+            _record_fsync_stalls(self._metrics, elapsed)
 
     def _fail(self, error):
         with self._read_lock:

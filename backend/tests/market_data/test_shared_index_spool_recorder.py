@@ -2352,6 +2352,8 @@ def test_backlog_batches_reduce_full_sync_transactions_without_checkpoint_overru
 def test_backlog_limit_preserves_custom_size_and_checkpoint_bounds():
     recorder = object.__new__(SharedIndexSpoolRecorder)
     recorder._batch_size = 128
+    recorder._batch_wait_seconds = .012
+    recorder._last_storage_pressure_at = None
     recorder._checkpoint_interval_seconds = .25
     recorder._checkpoint_max_frames = 512
     recorder._checkpoint_dirty_frames = 320
@@ -2368,4 +2370,78 @@ def test_backlog_limit_preserves_custom_size_and_checkpoint_bounds():
     assert recorder._effective_commit_limit_locked() == 64
     recorder._batch_size = 128
     recorder._checkpoint_interval_seconds = 0
+    assert recorder._effective_commit_limit_locked() == 128
+
+
+@pytest.mark.parametrize("exclusive", [False, True])
+def test_recent_slow_io_expands_first_ready_prefix_without_extra_collection(tmp_path, monkeypatch, exclusive):
+    """An actual prior full batch is not necessary once I/O pressure is known."""
+    import app.market_data.shared_index_spool_recorder as module
+    committed, sizes, confirmed = [], [], []
+    def commit(rows):
+        sizes.append(len(rows))
+        committed.extend(row["record"].provider_sequence_number for row in rows)
+        return (True,) * len(rows)
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "pressure.spool"), commit, checkpoint_interval_seconds=.25,
+        checkpoint_max_frames=512, exclusive_append=exclusive,
+        append_batch_wait_seconds=0,
+    )
+    clock = [100.]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    original_checkpoint = recorder._persist_checkpoint
+    def checkpoint(offset):
+        confirmed.append(len(committed))
+        original_checkpoint(offset)
+    recorder._persist_checkpoint = checkpoint
+    try:
+        stamp = time.time_ns()
+        for start in range(1, 601, 64):
+            recorder.append_records(tuple(_record(timestamp_ns=stamp+i, provider_sequence_number=i)
+                                          for i in range(start, min(start+64, 601))))
+        # Supply a controlled observed append duration. All frames above
+        # already crossed real fsync; this changes only the background policy.
+        with recorder._lock:
+            recorder._observe_storage_pressure_locked(100_000_000, append=True)
+            assert recorder._previous_commit_full is False
+            assert recorder._effective_commit_limit_locked() == 256
+            assert recorder._effective_commit_wait_locked() <= .024
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 600, timeout=5)
+        assert committed == list(range(1, 601))
+        assert sizes == [256, 256, 88]
+        assert confirmed[0] == 512
+        snapshot = recorder.snapshot()
+        assert snapshot["commit_storage_pressure_expanded_batches"] == 1
+        assert snapshot["commit_storage_pressure_extra_frames"] == 128
+        assert snapshot["storage_pressure_slow_append_count"] >= 1
+    finally:
+        recorder.close()
+    assert confirmed[-1] == 600
+
+
+def test_storage_pressure_window_expires_and_custom_policy_and_frame_bound_hold(monkeypatch):
+    import app.market_data.shared_index_spool_recorder as module
+    clock = [20.]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._batch_size = 128
+    recorder._batch_wait_seconds = .012
+    recorder._checkpoint_interval_seconds = .25
+    recorder._checkpoint_max_frames = 512
+    recorder._checkpoint_dirty_frames = 0
+    recorder._previous_commit_full = False
+    recorder._last_storage_pressure_at = None
+    recorder._metrics = {"storage_pressure_slow_append_count": 0, "storage_pressure_slow_commit_count": 0}
+    assert recorder._effective_commit_limit_locked() == 128
+    recorder._observe_storage_pressure_locked(30_000_000, append=False)
+    assert recorder._effective_commit_limit_locked() == 256
+    assert recorder._metrics["storage_pressure_slow_commit_count"] == 1
+    recorder._checkpoint_dirty_frames = 480
+    assert recorder._effective_commit_limit_locked() == 32
+    recorder._checkpoint_dirty_frames = 0
+    recorder._batch_wait_seconds = 0
+    assert recorder._effective_commit_limit_locked() == 128
+    recorder._batch_wait_seconds = .012
+    clock[0] += .251
     assert recorder._effective_commit_limit_locked() == 128

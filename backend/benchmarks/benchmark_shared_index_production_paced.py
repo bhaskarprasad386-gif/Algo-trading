@@ -657,6 +657,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "max_commit_batch": recorder["max_batch_size"],
                     "commit_backlog_expanded_batches": recorder.get("commit_backlog_expanded_batches", 0),
                     "commit_backlog_extra_frames": recorder.get("commit_backlog_extra_frames", 0),
+                    "commit_storage_pressure_expanded_batches": recorder.get("commit_storage_pressure_expanded_batches", 0),
+                    "commit_storage_pressure_extra_frames": recorder.get("commit_storage_pressure_extra_frames", 0),
+                    "storage_pressure_slow_append_count": recorder.get("storage_pressure_slow_append_count", 0),
+                    "storage_pressure_slow_commit_count": recorder.get("storage_pressure_slow_commit_count", 0),
                     "coalesced_frames": recorder["commit_coalesced_frames"],
                     "append_fsyncs": recorder["append_fsync_count"],
                     "append_collection_window_ms": (
@@ -989,6 +993,9 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                     "recorder_io": {key: recorder.get(key) for key in (
                         "append_fsync_count", "append_fsync_max_ns", "append_ack_max_ns",
                         "sqlite_commit_max_ns", "checkpoint_sync_max_ns")},
+                    "physical_fsync_evidence": {key: recorder["spool"].get(key, 0) for key in (
+                        "fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
+                        "fsync_over_100ms_count", "fsync_over_250ms_count")},
                     "healthy_lanes": {lane: {key: lanes[lane].get(key) for key in (
                         "status", "lane_generation", "local_delivery_loss_events",
                         "queue_high_watermark", "max_queue_lag_ns")} for lane in targets},

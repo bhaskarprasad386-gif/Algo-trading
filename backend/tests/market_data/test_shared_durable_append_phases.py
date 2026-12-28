@@ -125,3 +125,34 @@ def test_ipc_ready_target_only_shortens_synchronous_full_lane(tmp_path):
             proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_actual_fsync_stall_counters_are_exact_and_do_not_change_durable_extent(tmp_path, monkeypatch, segmented):
+    import app.market_data.shared_index_durable_spool as legacy
+    import app.market_data.shared_index_segmented_spool as segments
+    spool = (segments.SharedIndexSegmentedSpool if segmented else legacy.SharedIndexDurableSpool)(
+        tmp_path / "stall.spool")
+    try:
+        module = segments if segmented else legacy
+        clock = [0]
+        durations = iter((25_000_000, 30_000_000, 150_000_000, 251_000_000))
+        real_fsync = module.os.fsync
+        def measured_fsync(fd):
+            real_fsync(fd)
+            clock[0] += next(durations)
+        # Simulated clock duration, real fsync and real durable append.
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "monotonic_ns", lambda: clock[0])
+            patch.setattr(module.os, "fsync", measured_fsync)
+            for n in range(4):
+                spool.append_many([{"n": n}])
+        sample = spool.snapshot()
+        assert sample["fsync_count"] == 4
+        assert sample["fsync_over_25ms_count"] == 3
+        assert sample["fsync_over_100ms_count"] == 2
+        assert sample["fsync_over_250ms_count"] == 1
+        assert sample["fsync_max_ns"] == 251_000_000
+        assert [row["n"] for _, row in spool.replay()] == list(range(4))
+    finally:
+        spool.close()

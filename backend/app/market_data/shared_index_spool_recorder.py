@@ -88,6 +88,10 @@ class SharedIndexSpoolRecorder:
     # Background SQLite/checkpoint coalescing; not the callback fsync window.
     DEFAULT_COMMIT_BATCH_SIZE = 128
     BACKLOG_COMMIT_BATCH_SIZE = 256
+    # Recent slow I/O is an independent reason to amortize already durable
+    # backlog. Reuse the production checkpoint cadence as a bounded horizon.
+    COMMIT_PRESSURE_WINDOW_SECONDS = 0.25
+    COMMIT_PRESSURE_ENTER_NS = 25_000_000
     DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012
     ACTIVE_COMMIT_BATCH_WAIT_SECONDS = 0.024
     # Production recovery watermark cadence. Committed frames remain in
@@ -170,6 +174,7 @@ class SharedIndexSpoolRecorder:
         self._batch_size = batch_size
         self._batch_wait_seconds = float(batch_wait_seconds)
         self._previous_commit_full = False
+        self._last_storage_pressure_at: float | None = None
         self._wake = Event()
         self._stop = Event()
         self._lock = Lock()
@@ -241,6 +246,10 @@ class SharedIndexSpoolRecorder:
             "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
             "commit_active_collection_batches": 0,
             "commit_backlog_expanded_batches": 0, "commit_backlog_extra_frames": 0,
+            "commit_storage_pressure_expanded_batches": 0,
+            "commit_storage_pressure_extra_frames": 0,
+            "storage_pressure_slow_append_count": 0,
+            "storage_pressure_slow_commit_count": 0,
             "commit_empty_tail_read_skips": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "sqlite_commit_cpu_total_ns": 0, "sqlite_commit_cpu_max_ns": 0,
@@ -351,20 +360,36 @@ class SharedIndexSpoolRecorder:
         last = self._last_durable_append_at
         return last is not None and 0 <= monotonic() - last < self.CHECKPOINT_APPEND_YIELD_SECONDS
 
+    def _observe_storage_pressure_locked(self, elapsed_ns: int, *, append: bool) -> None:
+        # Record only completed I/O observations; do not make an optimistic
+        # prediction about the next fsync or alter any durable ACK boundary.
+        threshold = self.APPEND_PRESSURE_ENTER_NS if append else self.COMMIT_PRESSURE_ENTER_NS
+        if elapsed_ns >= threshold:
+            self._last_storage_pressure_at = monotonic()
+            self._metrics["storage_pressure_slow_append_count" if append else
+                          "storage_pressure_slow_commit_count"] += 1
+
+    def _storage_pressure_recent_locked(self) -> bool:
+        last = self._last_storage_pressure_at
+        return last is not None and 0 <= monotonic() - last <= self.COMMIT_PRESSURE_WINDOW_SECONDS
+
     def _effective_commit_limit_locked(self) -> int:
         """Amortize FULL-sync ledger and shard transactions on durable backlog.
 
         Only the default worker with coalesced checkpoints adapts. The
-        previous successfully committed full batch is evidence of sustained
-        backlog; a partial or idle pass resets the policy. Never add a wait
-        to collect a larger group or cross the existing checkpoint frame
-        watermark merely to improve batch utilization.
+        previous successfully committed full batch or recently observed slow
+        I/O is evidence to drain the existing durable prefix more efficiently.
+        A partial prior batch must not hide an arriving backlog after a slow
+        append or SQLite transaction. Never add a wait to collect a larger
+        group or cross the existing checkpoint frame watermark.
         """
         if (self._batch_size != self.DEFAULT_COMMIT_BATCH_SIZE
                 or self._checkpoint_interval_seconds <= 0):
             return self._batch_size
         remaining = max(1, self._checkpoint_max_frames - self._checkpoint_dirty_frames)
-        target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full else self._batch_size
+        pressure = (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+                    and self._storage_pressure_recent_locked())
+        target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full or pressure else self._batch_size
         return min(target, remaining)
 
     def _effective_commit_wait_locked(self) -> float:
@@ -632,6 +657,7 @@ class SharedIndexSpoolRecorder:
                 self._metrics["append_fsync_total_ns"] += append_duration
                 self._metrics["append_fsync_max_ns"] = max(self._metrics["append_fsync_max_ns"], append_duration)
             if durable:
+                self._observe_storage_pressure_locked(append_duration, append=True)
                 self._last_durable_append_at = monotonic()
                 self._metrics["spool_appended"] += count
                 self._metrics["spool_append_batches"] += 1
@@ -965,6 +991,7 @@ class SharedIndexSpoolRecorder:
                     self._metrics["append_fsync_max_ns"], append_duration_ns
                 )
                 self._observe_append_pressure_locked(append_duration_ns)
+                self._observe_storage_pressure_locked(append_duration_ns, append=True)
                 self._last_durable_append_at = monotonic()
                 self._append_in_flight -= len(batch)
                 self._append_active_requests = []
@@ -1138,6 +1165,7 @@ class SharedIndexSpoolRecorder:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
                     batch_limit = self._effective_commit_limit_locked()
+                    pressure_expansion = batch_limit > self._batch_size and not self._previous_commit_full
                 frames = (self._read_batch() if batch_limit == self._batch_size
                           else self._read_batch(limit=batch_limit))
                 if not frames:
@@ -1240,6 +1268,10 @@ class SharedIndexSpoolRecorder:
                     self._metrics["sqlite_commit_total_ns"] += commit_elapsed
                     self._metrics["sqlite_commit_max_ns"] = max(
                         self._metrics["sqlite_commit_max_ns"], commit_elapsed)
+                    self._observe_storage_pressure_locked(commit_elapsed, append=False)
+                    if pressure_expansion and len(frames) > self._batch_size:
+                        self._metrics["commit_storage_pressure_expanded_batches"] += 1
+                        self._metrics["commit_storage_pressure_extra_frames"] += len(frames) - self._batch_size
                     self._previous_commit_full = len(frames) >= self._batch_size
                     self._metrics["commit_backlog_expanded_batches"] += int(len(frames) > self._batch_size)
                     self._metrics["commit_backlog_extra_frames"] += max(0, len(frames) - self._batch_size)
@@ -1313,6 +1345,7 @@ class SharedIndexSpoolRecorder:
                 "failed": self._failed_error is not None,
                 "error": self._failed_error,
                 "batch_size": self._batch_size,
+                "commit_storage_pressure_recent": self._storage_pressure_recent_locked(),
                 "batch_wait_seconds": self._batch_wait_seconds,
                 "append_batch_wait_seconds": self._append_batch_wait_seconds,
                 "append_effective_batch_wait_seconds": self._effective_append_wait_locked(),

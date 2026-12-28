@@ -16,6 +16,19 @@ from time import monotonic_ns, thread_time_ns
 from typing import Any, Iterator, Mapping
 
 
+# Cumulative exceedance counters for actual append fsync wall time, not the
+# enclosing append group (which also contains encoding and lock waits).
+# These are diagnostics only: no gate, timeout or acknowledgement is changed.
+FSYNC_STALL_THRESHOLDS_MS = (25, 100, 250)
+
+
+def _record_fsync_stalls(metrics: dict[str, int], elapsed_ns: int) -> None:
+    if elapsed_ns > 25_000_000:
+        for threshold in FSYNC_STALL_THRESHOLDS_MS:
+            if elapsed_ns > threshold * 1_000_000:
+                metrics[f"fsync_over_{threshold}ms_count"] += 1
+
+
 class SpoolCorruptionError(RuntimeError):
     """Raised when a complete spool frame fails integrity validation."""
 
@@ -57,6 +70,7 @@ class SharedIndexDurableSpool:
             for phase in ("encode", "append_lock_wait", "file_lock_wait", "write", "fsync")
             for measure in ("count", "total_ns", "max_ns", "cpu_total_ns", "cpu_max_ns")
         }
+        self._metrics.update({f"fsync_over_{ms}ms_count": 0 for ms in FSYNC_STALL_THRESHOLDS_MS})
         self._closed = False
         self._failed_error: str | None = None
         self._fd: int | None = None
@@ -183,6 +197,8 @@ class SharedIndexDurableSpool:
         self._metrics[f"{phase}_max_ns"] = max(self._metrics[f"{phase}_max_ns"], elapsed)
         self._metrics[f"{phase}_cpu_total_ns"] += cpu_elapsed
         self._metrics[f"{phase}_cpu_max_ns"] = max(self._metrics[f"{phase}_cpu_max_ns"], cpu_elapsed)
+        if phase == "fsync":
+            _record_fsync_stalls(self._metrics, elapsed)
 
     def append_many(self, payloads: list[Mapping[str, Any]]) -> tuple[int, ...]:
         """Append a group of frames with one fsync and all-or-nothing acknowledgement.
