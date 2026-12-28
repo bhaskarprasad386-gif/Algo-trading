@@ -793,10 +793,14 @@ class SharedIndexEventTransport:
                     and not self._sequence_tracker.is_nonadvancing_sequence(
                         instrument_key, session_id, sequence, exchange_timestamp_ns=exchange_ts,
                     )):
+                # Saturation is a capacity refusal, not an integrity fault.
+                # Do not fence or discard already accepted FIFO work.
+                # The rejected callback has NOT been durably admitted; callers
+                # must account for it as rejected, never as a delivered tick.
                 self._metrics[lane]["overflow_events"] += 1
-                self._overflowed.add(lane)
-                self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
-                return TransportAdmission.LANE_FENCED
+                self._metrics[lane]["overflow_rejected"] += 1
+                self._last_error[lane] = "bounded aggregate event lane queue full; callback rejected"
+                return TransportAdmission.REJECTED
             sequence_status = self._sequence_tracker.observe(
                 instrument_key, session_id, sequence, exchange_timestamp_ns=exchange_ts,
             )
@@ -866,10 +870,14 @@ class SharedIndexEventTransport:
             try:
                 inserted_depth = queue.put_nowait(event)
             except Full:
+                # Saturation is a capacity refusal, not an integrity fault.
+                # Do not fence or discard already accepted FIFO work.
+                # The rejected callback has NOT been durably admitted; callers
+                # must account for it as rejected, never as a delivered tick.
                 self._metrics[lane]["overflow_events"] += 1
-                self._overflowed.add(lane)
-                self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
-                return TransportAdmission.LANE_FENCED
+                self._metrics[lane]["overflow_rejected"] += 1
+                self._last_error[lane] = "bounded aggregate event lane queue full; callback rejected"
+                return TransportAdmission.REJECTED
             self._metrics[lane]["accepted"] += 1
             if sequence is not None and session_id:
                 self._recent_admitted[instrument_key] = record
