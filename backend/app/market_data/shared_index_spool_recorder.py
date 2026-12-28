@@ -697,16 +697,15 @@ class SharedIndexSpoolRecorder:
         error = None
         offsets = ()
         try:
-            serialized = []
-            for record in records:
-                phase = monotonic_ns()
-                try:
-                    serialized.append(record.as_dict())
-                finally:
-                    elapsed = monotonic_ns() - phase
-                    serialize_count += 1
-                    serialize_total += elapsed
-                    serialize_max = max(serialize_max, elapsed)
+            # Measure the complete serial group once. Per-record clock calls
+            # were on the 2,000-tick/s ACK critical path, although the group
+            # is already bounded to 64 records. Keep the per-record count and
+            # total; the max is a conservative upper bound for any one record.
+            serialize_started_ns = monotonic_ns()
+            serialized = [record.as_dict() for record in records]
+            serialize_total = max(0, monotonic_ns() - serialize_started_ns)
+            serialize_count = count
+            serialize_max = serialize_total
             identity_started_ns = monotonic_ns()
             try:
                 identities = self._reserve_receive_identities(count)
