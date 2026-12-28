@@ -2410,16 +2410,16 @@ def test_recent_slow_io_expands_first_ready_prefix_without_extra_collection(tmp_
         with recorder._lock:
             recorder._observe_storage_pressure_locked(100_000_000, phase="append")
             assert recorder._previous_commit_full is False
-            assert recorder._effective_commit_limit_locked() == 256
+            assert recorder._effective_commit_limit_locked() == 512
             assert recorder._effective_commit_wait_locked() <= .024
         recorder.start()
         _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 600, timeout=5)
         assert committed == list(range(1, 601))
-        assert sizes == [256, 256, 88]
+        assert sizes == [512, 88]
         assert confirmed[0] == 512
         snapshot = recorder.snapshot()
         assert snapshot["commit_storage_pressure_expanded_batches"] == 1
-        assert snapshot["commit_storage_pressure_extra_frames"] == 128
+        assert snapshot["commit_storage_pressure_extra_frames"] == 384
         assert snapshot["storage_pressure_slow_append_count"] >= 1
     finally:
         recorder.close()
@@ -2441,7 +2441,7 @@ def test_storage_pressure_window_expires_and_custom_policy_and_frame_bound_hold(
     recorder._metrics = {"storage_pressure_slow_append_count": 0, "storage_pressure_slow_commit_count": 0}
     assert recorder._effective_commit_limit_locked() == 128
     recorder._observe_storage_pressure_locked(30_000_000, phase="commit")
-    assert recorder._effective_commit_limit_locked() == 256
+    assert recorder._effective_commit_limit_locked() == 512
     assert recorder._metrics["storage_pressure_slow_commit_count"] == 1
     recorder._checkpoint_dirty_frames = 480
     assert recorder._effective_commit_limit_locked() == 32
@@ -2640,7 +2640,7 @@ def test_full_pressured_backlog_commits_one_ready_checkpoint_prefix(tmp_path, se
             recorder._observe_storage_pressure_locked(100_000_000, phase="commit")
         recorder.start()
         _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1024, timeout=5)
-        assert sizes == [256, 256, 512]
+        assert sizes == [512, 512]
         assert checkpoints == [512, 1024]
         assert committed == list(range(1, 1025))
     finally:

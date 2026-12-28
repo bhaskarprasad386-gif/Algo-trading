@@ -323,6 +323,40 @@ def test_recorder_reclaims_only_persisted_checkpoint_and_never_rebases(tmp_path)
             SharedIndexSpoolRecorder(path, commit, segmented_spool=True)
 
 
+
+def test_recent_append_does_not_defer_eligible_segment_retirement(tmp_path, monkeypatch):
+    """Both the active-only no-op and sealed-prefix retirement stay live."""
+    committed = []
+    def commit(rows):
+        committed.extend(row["record"].ltp for row in rows)
+        return (True,) * len(rows)
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "busy-retire.spool"), commit, segmented_spool=True,
+        segment_bytes=1, checkpoint_interval_seconds=0, batch_wait_seconds=0,
+        exclusive_append=True,
+    )
+    # Hold the busy predicate true regardless of host scheduling speed. The
+    # real spool and recovery cursor still cross their fsync boundaries.
+    monkeypatch.setattr(recorder, "_append_recently_active_locked", lambda: True)
+    try:
+        recorder.start()
+        assert recorder.append(_record(0)) == 0
+        _wait(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        first = recorder.snapshot()
+        assert first["spool"]["reclaim_noop_fast_path_count"] >= 1
+        assert first["spool"]["start_offset"] == 0
+        second_offset = recorder.append(_record(1))
+        _wait(lambda: recorder.snapshot()["sqlite_committed"] == 2)
+        state = recorder.snapshot()
+        assert not state["failed"]
+        assert state["spool"]["start_offset"] == second_offset
+        assert state["checkpoint_offset"] == recorder._load_checkpoint()
+        assert state["checkpoint_offset"] > second_offset
+        assert committed == [100, 101]
+    finally:
+        recorder.close()
+
+
 def test_partial_unlink_failure_fences_then_reopens_from_durable_floor(tmp_path, monkeypatch):
     path = tmp_path / "data.spool"
     with _new(path) as spool:

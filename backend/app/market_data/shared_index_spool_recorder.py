@@ -449,10 +449,12 @@ class SharedIndexSpoolRecorder:
         pressure = (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                     and self._storage_pressure_recent_locked())
         target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full or pressure else self._batch_size
-        # When a full transaction and recent slow I/O coincide, read one
-        # ready checkpoint prefix in a single transaction. Only start at a
-        # clean production watermark. No wait to fill the larger prefix.
-        if (pressure and self._previous_commit_full and not self._checkpoint_dirty_frames
+        # A slow completed I/O can leave an already-fsynced backlog even
+        # before the first SQLite transaction of an interval. Read up to one
+        # complete ready checkpoint prefix in that case, without waiting
+        # beyond the original collection target. Keep the exact production
+        # watermark and all explicit custom policies unchanged.
+        if (pressure and not self._checkpoint_dirty_frames
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
                 and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES):
             target = self.DEFAULT_CHECKPOINT_MAX_FRAMES
@@ -1514,18 +1516,6 @@ class SharedIndexSpoolRecorder:
         # The durable checkpoint must cover it, and offsets are never rebased.
         with self._lock:
             checkpoint = self._checkpoint_cursor
-        # Reclamation fsyncs floor metadata and the directory on the same
-        # device as durable ingress. Yield during active admission, but
-        # reclaim once storage reaches half its configured capacity.
-        # Deferring unlink never advances the durable recovery watermark.
-        with self._lock:
-            append_active = self._append_recently_active_locked()
-        if append_active:
-            storage = self.spool.snapshot()
-            if storage.get("bytes", 0) < self.spool.max_bytes // 2:
-                with self._lock:
-                    self._metrics["spool_reclaim_append_deferrals"] += 1
-                return
         started = monotonic_ns()
         reclaimed = self.spool.reclaim_committed_prefix(checkpoint)
         if reclaimed:
