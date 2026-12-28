@@ -2456,6 +2456,10 @@ def test_storage_pressure_window_expires_and_custom_policy_and_frame_bound_hold(
     recorder._observe_storage_pressure_locked(30_000_000, phase="commit")
     assert recorder._effective_commit_limit_locked() == 512
     assert recorder._metrics["storage_pressure_slow_commit_count"] == 1
+    # A dirty interval can still consume all remaining already durable frames
+    # without adding a collection wait or relaxing the 512-frame cap.
+    recorder._checkpoint_dirty_frames = 100
+    assert recorder._effective_commit_limit_locked() == 412
     recorder._checkpoint_dirty_frames = 480
     assert recorder._effective_commit_limit_locked() == 32
     recorder._checkpoint_dirty_frames = 0
@@ -2773,6 +2777,28 @@ def test_ingress_age_bounds_collection_even_when_spool_receipt_is_recent(monkeyp
     assert recorder._limit_collection_by_ingress_age(frames, .048) == .001
     frames[1][2]["record"]["received_at_wall_ns"] = now + 1
     assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
+
+
+def test_recent_historical_stall_removes_optional_collection_headroom(monkeypatch):
+    import app.market_data.shared_index_spool_recorder as module
+
+    now = 1_800_000_000_000_000_000
+    clock = [10.]
+    monkeypatch.setattr(module, "time_ns", lambda: now)
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._metrics = {"storage_pressure_slow_commit_count": 0}
+    frames = [(0, 1, {"record": {"received_at_wall_ns": now - 120_000_000},
+                       "received_at_ns": now})]
+    assert recorder._limit_collection_by_ingress_age(frames, .048) == .048
+    recorder._observe_storage_pressure_locked(400_000_000, phase="commit")
+    assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
+    clock[0] += .1
+    recorder._observe_storage_pressure_locked(30_000_000, phase="commit")
+    assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
+    clock[0] += .151
+    assert recorder._limit_collection_by_ingress_age(frames, .048) == .048
+    assert recorder.HISTORICAL_MATERIALIZATION_BUDGET_NS == 500_000_000
 
 
 def test_wal_maintenance_does_not_block_durable_admission_or_sql_commit(tmp_path, monkeypatch):

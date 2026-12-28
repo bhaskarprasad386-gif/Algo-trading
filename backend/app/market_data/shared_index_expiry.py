@@ -2,6 +2,8 @@
 from datetime import date
 from typing import Iterable
 
+from app.index_expiry_policy import locked_option_expiry_type_allowed
+
 from .shared_index_option_selection import _parse_expiry
 
 # NSE's weekly index option is NIFTY; BSE's is SENSEX. Other supported
@@ -28,12 +30,6 @@ def classify_index_expiry_dates(symbol: str, dates: Iterable[date]) -> dict[date
         expiry: "MONTHLY" if expiry in monthly_dates else "WEEKLY"
         for expiry in unique_dates
     }
-
-
-def locked_option_expiry_type_allowed(underlying: str, expiry_type: str | None) -> bool:
-    """NIFTY front expiry may be weekly or monthly; BANKNIFTY remains monthly."""
-    return isinstance(expiry_type, str) and expiry_type in ({"WEEKLY", "MONTHLY"} if underlying == "NIFTY"
-                           else {"MONTHLY"} if underlying == "BANKNIFTY" else set())
 
 
 def listed_index_option_expiries(rows: Iterable[dict], underlying: str) -> list[date]:

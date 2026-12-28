@@ -235,6 +235,9 @@ class SharedIndexSpoolRecorder:
         self._batch_wait_seconds = float(batch_wait_seconds)
         self._previous_commit_full = False
         self._last_storage_pressure_at: float | None = None
+        # Last large completed historical I/O stall; bounded recent evidence,
+        # not an estimate of the next I/O or a change to the 500ms SLO.
+        self._recent_historical_stall: tuple[float, int] | None = None
         self._wake = Event()
         self._stop = Event()
         self._lock = Lock()
@@ -450,8 +453,14 @@ class SharedIndexSpoolRecorder:
         # prediction about the next fsync or alter any durable ACK boundary.
         threshold = self.APPEND_PRESSURE_ENTER_NS if phase == "append" else self.COMMIT_PRESSURE_ENTER_NS
         if elapsed_ns >= threshold:
-            self._last_storage_pressure_at = monotonic()
+            now = monotonic()
+            self._last_storage_pressure_at = now
             self._metrics[f"storage_pressure_slow_{phase}_count"] += 1
+            if phase in ("commit", "checkpoint"):
+                previous = getattr(self, "_recent_historical_stall", None)
+                if (previous is None or now - previous[0] > self.COMMIT_PRESSURE_WINDOW_SECONDS
+                        or elapsed_ns >= previous[1]):
+                    self._recent_historical_stall = (now, elapsed_ns)
 
     def _storage_pressure_recent_locked(self) -> bool:
         last = self._last_storage_pressure_at
@@ -474,12 +483,12 @@ class SharedIndexSpoolRecorder:
         pressure = (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                     and self._storage_pressure_recent_locked())
         target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full or pressure else self._batch_size
-        # A slow completed I/O can leave an already-fsynced backlog even
-        # before the first SQLite transaction of an interval. Read up to one
-        # complete ready checkpoint prefix in that case, without waiting
-        # beyond the original collection target. Keep the exact production
-        # watermark and all explicit custom policies unchanged.
-        if (pressure and not self._checkpoint_dirty_frames
+        # A slow completed I/O can leave a large already-fsynced backlog at
+        # ANY point in the interval. Drain the whole remaining ready prefix
+        # instead of paying another sequence-ledger + SQLite FULL-sync
+        # transaction merely because a few rows were already committed.
+        # Do not wait for the larger target or cross the checkpoint watermark.
+        if (pressure
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
                 and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES):
             target = self.DEFAULT_CHECKPOINT_MAX_FRAMES
@@ -1628,9 +1637,11 @@ class SharedIndexSpoolRecorder:
         """Use actual earliest ingress, not the later spool-fsync timestamp.
 
         Arrival ordering across lanes need not match receive wall-clock order.
-        Reserve half the unchanged SLO for real SQLite work. Missing legacy
-        clocks fall back to the journal receipt; invalid future clocks cannot
-        justify any optional collection.
+        Reserve at least half the unchanged SLO for real SQLite work. If
+        a recent completed commit/checkpoint took longer, give it that much
+        headroom instead of spending the same fixed budget on collection.
+        Missing legacy clocks fall back to the journal receipt; invalid future
+        clocks cannot justify any optional collection.
         """
         if wait <= 0 or not frames:
             return wait
@@ -1643,7 +1654,12 @@ class SharedIndexSpoolRecorder:
             if type(stamp) is not int or stamp <= 0 or stamp > now:
                 return 0.
             oldest = min(oldest, stamp)
-        remaining = self.HISTORICAL_MATERIALIZATION_BUDGET_NS // 2 - (now - oldest)
+        budget = self.HISTORICAL_MATERIALIZATION_BUDGET_NS
+        reserve = budget // 2
+        recent = getattr(self, "_recent_historical_stall", None)
+        if recent is not None and 0 <= monotonic() - recent[0] <= self.COMMIT_PRESSURE_WINDOW_SECONDS:
+            reserve = max(reserve, min(budget, recent[1]))
+        remaining = budget - reserve - (now - oldest)
         return min(wait, max(0., remaining / 1e9))
 
     def _wal_checkpoint_due_at_locked(self) -> float | None:

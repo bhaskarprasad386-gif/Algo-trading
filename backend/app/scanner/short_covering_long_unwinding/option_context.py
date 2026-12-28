@@ -6,7 +6,7 @@ No wall time, synchronization tolerance, or expiry TTL participates in scores.
 """
 from __future__ import annotations
 
-from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
+from app.index_expiry_policy import locked_option_expiry_type_allowed
 
 from bisect import bisect_left
 from math import isclose

@@ -5,7 +5,7 @@ scans. Only bounded scalar serialization on this daemon thread.
 """
 from __future__ import annotations
 
-from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
+from app.index_expiry_policy import locked_option_expiry_type_allowed
 
 import logging
 from pathlib import Path

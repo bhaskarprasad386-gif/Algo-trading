@@ -17,16 +17,21 @@ def test_identity_reservation_latency_is_not_counted_as_spool_fsync(tmp_path, mo
     original_reserve = coordinator.reserve_range
     original_append = recorder.spool.append_many
 
+    # Drive the metric clock explicitly while still performing the real
+    # reservation and durable append. Real fsync scheduling can make a
+    # nominally 5ms phase slower than a nominally 50ms phase in CI.
+    import app.market_data.shared_index_spool_recorder as module
+    virtual_ns = [time.monotonic_ns()]
+
     def slow_reserve(**kwargs):
-        time.sleep(0.05)
-        return original_reserve(**kwargs)
+        result = original_reserve(**kwargs)
+        virtual_ns[0] += 50_000_000
+        return result
 
     def fast_append(payloads):
-        time.sleep(0.005)
-        return original_append(payloads)
-
-    monkeypatch.setattr(coordinator, "reserve_range", slow_reserve)
-    monkeypatch.setattr(recorder.spool, "append_many", fast_append)
+        result = original_append(payloads)
+        virtual_ns[0] += 5_000_000
+        return result
 
     record = MarketDataRecord(
         instrument=InstrumentKey("NSE", "NSE", "LATENCY-METRICS"),
@@ -38,12 +43,17 @@ def test_identity_reservation_latency_is_not_counted_as_spool_fsync(tmp_path, mo
         received_at_wall_ns=time.time_ns(),
     )
     try:
-        assert recorder.append(record) >= 0
-        metrics = recorder.snapshot()
+        with monkeypatch.context() as clock:
+            clock.setattr(module, "monotonic_ns", lambda: virtual_ns[0])
+            clock.setattr(recorder, "_append_batch_wait_seconds", 0.)
+            clock.setattr(coordinator, "reserve_range", slow_reserve)
+            clock.setattr(recorder.spool, "append_many", fast_append)
+            assert recorder.append(record) >= 0
+            metrics = recorder.snapshot()
         assert metrics["identity_reservation_count"] == 1
-        assert metrics["identity_reservation_total_ns"] >= 40_000_000
+        assert metrics["identity_reservation_total_ns"] == 50_000_000
         assert metrics["append_fsync_count"] == 1
-        assert metrics["append_fsync_total_ns"] < metrics["identity_reservation_total_ns"]
+        assert metrics["append_fsync_total_ns"] == 5_000_000
     finally:
         journal.close(timeout=3.0)
 
