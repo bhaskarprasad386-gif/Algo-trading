@@ -550,3 +550,24 @@ def test_segment_frame_scan_exact_offsets_with_short_reads_and_large_chunk(tmp_p
         assert list(SharedIndexSegmentedSpool._frames(fd, 0, cursor)) == expected
     finally:
         os.close(fd)
+
+
+def test_exclusive_identity_reservation_latency_metrics_are_reported(tmp_path):
+    """Every exclusive durable group reports identity timing without changing ACK semantics."""
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "identity-timing.spool"),
+        lambda rows: (True,) * len(rows),
+        segmented_spool=True, exclusive_append=True,
+    )
+    try:
+        before = recorder.snapshot()
+        assert before["exclusive_identity_reservation_count"] == 0
+        offsets = recorder.append_records((_record(1), _record(2)))
+        assert len(offsets) == 2
+        after = recorder.snapshot()
+        assert after["exclusive_identity_reservation_count"] == 1
+        assert after["exclusive_identity_reservation_total_ns"] >= 0
+        assert after["exclusive_identity_reservation_max_ns"] >= 0
+        assert len(list(recorder.spool.replay())) == 2
+    finally:
+        recorder.close()
