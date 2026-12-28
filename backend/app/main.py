@@ -1073,6 +1073,7 @@ def _configured_durable_iv_attachment_factory():
             session_factory=SessionLocal,
             database=database_path,
             spool_path=spool_directory / f"{symbol.lower()}-native-iv.sqlite3",
+            process_isolation=True,
         )
 
     return factory

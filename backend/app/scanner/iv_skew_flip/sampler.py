@@ -147,6 +147,7 @@ class IVOneSecondSampler:
         self._last_sample_duration_ms = 0.0
         self._max_sample_duration_ms = 0.0
         self._sample_deadline_misses = 0
+        self._sample_over_500ms_count = 0
         self._last_error: str | None = None
 
     @staticmethod
@@ -867,7 +868,9 @@ class IVOneSecondSampler:
         # already failed. The next successful persistence cycle will also run
         # retention maintenance; this avoids amplifying DB outages with a
         # separate prune connection on every sampler tick.
-        if persistence_error is None:
+        if persistence_error is None and not getattr(
+            getattr(self, "_durable_history_pipeline", None), "isolated_maintenance", False,
+        ):
             prune_started = monotonic()
             try:
                 self._prune_durable_history(sampled_at)
@@ -1015,6 +1018,7 @@ class IVOneSecondSampler:
                 previous._max_sample_duration_ms, previous._last_history_prune_ns,
                 previous._history_pruned_option_rows, previous._history_pruned_spot_rows,
                 previous._history_prune_backlog, dict(previous._history_stage_max_ms),
+                previous._sample_over_500ms_count,
             )
         with self._lock:
             self._sampler_generation = max(self._sampler_generation, cumulative[0] + 1)
@@ -1027,6 +1031,7 @@ class IVOneSecondSampler:
             self._history_pruned_option_rows = max(self._history_pruned_option_rows, cumulative[6])
             self._history_pruned_spot_rows = max(self._history_pruned_spot_rows, cumulative[7])
             self._history_prune_backlog = self._history_prune_backlog or cumulative[8]
+            self._sample_over_500ms_count = max(self._sample_over_500ms_count, cumulative[10])
             for stage, value in cumulative[9].items():
                 self._history_stage_max_ms[stage] = max(self._history_stage_max_ms[stage], value)
         # Pending writes already accepted by the sampler belong to the
@@ -1209,6 +1214,7 @@ class IVOneSecondSampler:
             sample_timing = {"last_duration_ms": self._last_sample_duration_ms,
                              "max_duration_ms": self._max_sample_duration_ms,
                              "deadline_misses": self._sample_deadline_misses,
+                             "over_500ms_count": self._sample_over_500ms_count,
                              "history_stage_max_ms": {key: round(value, 3)
                                  for key, value in self._history_stage_max_ms.items()}}
             history_retention = {
@@ -1316,6 +1322,7 @@ class IVOneSecondSampler:
             "history_persistence_pending_count": persistence_pending_count,
             "history_persistence_batch_size": persistence_batch_size,
             "history_persistence_progress": persistence_progress,
+            "history_worker": self._history_worker_health(),
             "history_persistence_dropped_count": persistence_dropped_count,
             "history_retention": history_retention,
             "five_minute_oi_reference_available": sum(
@@ -1324,6 +1331,13 @@ class IVOneSecondSampler:
             "status": "LIVE" if live_samples and error is None else "WAITING",
             "reason": error,
         }
+
+    def _history_worker_health(self):
+        pipeline = getattr(self, "_durable_history_pipeline", None)
+        health = getattr(pipeline, "worker_health", None)
+        if callable(health):
+            return health()
+        return {"worker_mode": "SPOOL_THREAD" if pipeline is not None else "INLINE_SQL"}
 
     def _notify_signal_change(self) -> None:
         """Coalesce source changes; sampling clock alone is not new evidence."""
@@ -1381,6 +1395,8 @@ class IVOneSecondSampler:
                     self._max_sample_duration_ms = max(self._max_sample_duration_ms, self._last_sample_duration_ms)
                     if duration > self.interval_seconds:
                         self._sample_deadline_misses += 1
+                    if duration > .5:
+                        self._sample_over_500ms_count += 1
             next_run += self.interval_seconds
             delay = max(0.0, next_run - monotonic())
             if self._stop.wait(delay):

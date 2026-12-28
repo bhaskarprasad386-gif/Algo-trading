@@ -24,6 +24,9 @@ class IVSpoolAttachment:
 
     def start(self) -> None:
         if self.started:
+            ensure_running = getattr(self.pipeline, "ensure_running", None)
+            if callable(ensure_running):
+                ensure_running()
             return
         # Switching a running sampler from direct SQL to spool is unsafe:
         # it can race with a sampling cycle and its source cursor ACK.
@@ -43,6 +46,10 @@ class IVSpoolAttachment:
         # Shutdown may be requested twice (rollover followed by runtime stop).
         # A detached attachment must not detach the same pipeline again.
         if not self.started:
+            # A process startup timeout may still own a worker. Stop that
+            # owner even if sampler configuration never completed.
+            if callable(getattr(self.pipeline, "ensure_running", None)):
+                return self.pipeline.stop(timeout)
             return True
         # The sampler must stop producing before the spool drain stops.
         # Otherwise queued samples can grow with no active destination worker.
@@ -65,6 +72,7 @@ class IVSpoolAttachment:
 def prepare_attachment(
     *, sampler: Any, session_factory: Any, database: str | Path,
     spool_path: str | Path, batch_size: int = 512, max_pending: int = 100_000,
+    process_isolation: bool = False,
 ) -> IVSpoolAttachment:
     schema = inspect_database(database)
     if not schema["ready"]:
@@ -126,7 +134,15 @@ def prepare_attachment(
     if shutil.disk_usage(spool_file.parent).free < 512 * 1024 * 1024:
         raise RuntimeError('IV_SPOOL_INSUFFICIENT_FREE_SPACE')
     spool = DurableIVSpool(spool_file, max_pending=max_pending)
-    pipeline = DurableIVHistoryPipeline(
-        spool=spool, session_factory=session_factory, batch_size=batch_size
-    )
+    if process_isolation:
+        from .spool_integration import ProcessIVHistoryPipeline
+        pipeline = ProcessIVHistoryPipeline(
+            spool=spool, session_factory=session_factory, database=destination,
+            symbol=sampler.config.symbol, history_seconds=sampler.history_limit,
+            batch_size=batch_size,
+        )
+    else:
+        pipeline = DurableIVHistoryPipeline(
+            spool=spool, session_factory=session_factory, batch_size=batch_size,
+        )
     return IVSpoolAttachment(sampler=sampler, pipeline=pipeline)

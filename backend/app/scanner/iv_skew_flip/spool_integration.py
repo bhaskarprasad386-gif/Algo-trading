@@ -90,3 +90,37 @@ class DurableIVHistoryPipeline:
             ),
             "retry_delay_seconds": self.worker.retry_delay_seconds,
         }
+
+
+class ProcessIVHistoryPipeline(DurableIVHistoryPipeline):
+    """Keep the producer receipt local; materialize in a spawned process."""
+
+    def __init__(self, *, spool, session_factory, database, symbol, history_seconds,
+                 batch_size=512):
+        super().__init__(spool=spool, session_factory=session_factory, batch_size=batch_size)
+        from .spool_process import IVSpoolProcess
+        self.worker = IVSpoolProcess(
+            database=database, spool=spool, batch_size=batch_size,
+            symbol=symbol, history_seconds=history_seconds,
+        )
+        self.isolated_maintenance = True
+
+    def stage(self, observations, *, acknowledge_source):
+        return stage_iv_projection(
+            self.spool, [observation_payload(item) for item in observations],
+            acknowledge_source=acknowledge_source, preserve_first_source=True,
+        )
+
+    def ensure_running(self):
+        # Runtime refresh checks ownership even when the attachment exists.
+        # Restart only the live recorder, never a historical replay/backtest.
+        self.worker.start()
+
+    def drain_once(self):
+        raise RuntimeError("IV_SPOOL_PROCESS_OWNS_DESTINATION")
+
+    def worker_health(self):
+        return self.worker.health()
+
+    def health(self):
+        return {**self.spool.capacity_snapshot(), **self.worker_health()}
