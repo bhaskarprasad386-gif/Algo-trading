@@ -30,7 +30,7 @@ def _append_collector_needs_wake(previous: int, current: int, target: int) -> bo
     return previous == 0 or previous < target <= current
 
 
-def _synchronous_lane_group_ready(keys) -> bool:
+def _synchronous_lane_group_ready(keys, *, pressured: bool = False) -> bool:
     """Flush a full synchronous lane instead of waiting for unavailable keys.
 
     Shared index has two spot and two futures keys; the options worker pool
@@ -43,18 +43,24 @@ def _synchronous_lane_group_ready(keys) -> bool:
         if kind not in unique:
             return False
         unique[kind].add((exchange, segment, token))
-    return (len(unique["index"]) >= 2 and len(unique["future"]) >= 2
+    # A full core cohort is an early release only when storage is healthy
+    # or no options are waiting. Under measured slow writes, repeatedly
+    # spending an fsync on a tiny mixed group starves the high-volume options
+    # lane. Continue collecting toward the unchanged record target/deadline.
+    core_ready = len(unique["index"]) >= 2 and len(unique["future"]) >= 2
+    return ((core_ready and (not pressured or not unique["option"]))
             or len(unique["option"]) >= PRODUCTION_SYNC_PARTITION_COUNTS["options"])
 
 
-def _embedded_append_ready(pending: list[dict[str, Any]], target: int) -> bool:
+def _embedded_append_ready(pending: list[dict[str, Any]], target: int, *, pressured: bool = False) -> bool:
     if len(pending) >= target:
         return True
     if len(pending) < 4:
         return False
     return _synchronous_lane_group_ready(
-        (row.get("instrument_type"), row.get("exchange"), row.get("segment"), row.get("token"))
-        for request in pending for row in (request["record_payload"],)
+        ((row.get("instrument_type"), row.get("exchange"), row.get("segment"), row.get("token"))
+         for request in pending for row in (request["record_payload"],)),
+        pressured=pressured,
     )
 
 
@@ -97,6 +103,10 @@ class SharedIndexSpoolRecorder:
     COMMIT_PRESSURE_ENTER_NS = 25_000_000
     DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012
     ACTIVE_COMMIT_BATCH_WAIT_SECONDS = 0.024
+    # Only after a durable SQLite prefix exists and recent storage contention
+    # is observed. The live ACK already followed spool fsync; this is bounded
+    # journal materialization, not admission or a latency gate extension.
+    PRESSURED_COMMIT_BATCH_WAIT_SECONDS = 0.048
     # Production recovery watermark cadence. Committed frames remain in
     # the fsynced spool until the existing crash-safe compaction protocol.
     PRODUCTION_CHECKPOINT_INTERVAL_SECONDS = 0.25
@@ -248,6 +258,8 @@ class SharedIndexSpoolRecorder:
             "replay_read_cpu_total_ns": 0, "replay_read_cpu_max_ns": 0,
             "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
             "commit_active_collection_batches": 0,
+            "commit_pressure_collection_batches": 0,
+            "commit_pressure_collection_frames": 0,
             "commit_backlog_expanded_batches": 0, "commit_backlog_extra_frames": 0,
             "commit_storage_pressure_expanded_batches": 0,
             "commit_storage_pressure_extra_frames": 0,
@@ -403,6 +415,18 @@ class SharedIndexSpoolRecorder:
         if (self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
                 and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                 and self._append_recently_active_locked()):
+            # Do not postpone the first SQLite visibility of a new
+            # checkpoint interval. During active, already durable backlog,
+            # amortize FULL-sync transactions but leave the pre-existing
+            # checkpoint deadline and frame watermark unchanged.
+            if (self._checkpoint_interval_seconds > 0
+                    and self._checkpoint_dirty_since is not None
+                    and self._storage_pressure_recent_locked()):
+                if self._checkpoint_dirty_frames >= self._checkpoint_max_frames:
+                    return 0.
+                remaining = max(0., self._checkpoint_dirty_since
+                                + self._checkpoint_interval_seconds - monotonic())
+                return min(self.PRESSURED_COMMIT_BATCH_WAIT_SECONDS, remaining)
             return self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS
         return self._batch_wait_seconds
 
@@ -545,7 +569,8 @@ class SharedIndexSpoolRecorder:
             if (_append_collector_needs_wake(previous_pending, len(self._append_pending),
                                              self._append_ready_target)
                     or (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
-                        and _embedded_append_ready(self._append_pending, self._append_ready_target))):
+                        and _embedded_append_ready(self._append_pending, self._append_ready_target,
+                                                    pressured=self._append_pressure_active))):
                 self._append_condition.notify_all()
 
         for request in requests:
@@ -860,7 +885,8 @@ class SharedIndexSpoolRecorder:
                 while (
                     len(self._append_pending) < self._append_ready_target
                     and not (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
-                             and _embedded_append_ready(self._append_pending, self._append_ready_target))
+                             and _embedded_append_ready(self._append_pending, self._append_ready_target,
+                                                    pressured=self._append_pressure_active))
                     and self._failed_error is None
                     and not self._closing
                     and self._append_batch_wait_seconds > 0
@@ -1218,6 +1244,10 @@ class SharedIndexSpoolRecorder:
                             collection_wait > self._batch_wait_seconds)
                         self._metrics["commit_coalesced_batches"] += 1
                         self._metrics["commit_coalesced_frames"] += len(tail)
+                        if (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+                                and collection_wait > self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS):
+                            self._metrics["commit_pressure_collection_batches"] += 1
+                            self._metrics["commit_pressure_collection_frames"] += len(tail)
                         self._metrics["commit_empty_tail_read_skips"] += int(skip)
                 requests = []
                 for _start, _end, payload in frames:

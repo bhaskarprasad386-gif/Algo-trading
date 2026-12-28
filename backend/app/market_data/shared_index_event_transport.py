@@ -22,7 +22,7 @@ from typing import Any, Callable
 from .contracts import InstrumentKey, MarketDataRecord
 from .shared_index_admission_continuation import (
     AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission,
-    MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE,
+    MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE, CORE_ADMISSION_ENQUEUED_NS,
 )
 from .provider_sequence_tracker import ProviderSequenceTracker
 
@@ -112,6 +112,17 @@ class MarketDataEvent:
             raise ValueError("market-data event instrument identity does not match its record")
         if not self.event_id or self.partition < 0 or self.owner_generation < 0:
             raise ValueError("market-data event identity and generation fields are invalid")
+
+
+def _invoke_admission_handler(handler, work, *, lane: str, enqueued_ns: int):
+    """Supply the original core queue age only while submitting admission."""
+    if lane == "options" and CORE_ADMISSION_ENQUEUED_NS.get() == 0:
+        return handler(work)
+    token = CORE_ADMISSION_ENQUEUED_NS.set(0 if lane == "options" else enqueued_ns)
+    try:
+        return handler(work)
+    finally:
+        CORE_ADMISSION_ENQUEUED_NS.reset(token)
 
 
 def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
@@ -941,7 +952,8 @@ class SharedIndexEventTransport:
                         metrics["last_queue_lag_ns"] = lag_ns
                         metrics["max_queue_lag_ns"] = max(metrics["max_queue_lag_ns"], lag_ns)
                         owns_handler = True
-                    accepted = self._handler(event)
+                    accepted = _invoke_admission_handler(self._handler, event,
+                                                         lane=lane, enqueued_ns=event.enqueued_at_ns)
                     if isinstance(accepted, DeferredAdmission):
                         if self._continuation_limits is None:
                             raise RuntimeError("handler returned a continuation without configured ownership")
@@ -1036,7 +1048,8 @@ class SharedIndexEventTransport:
                             metrics["max_queue_lag_ns"] = max(metrics["max_queue_lag_ns"], lag_ns)
                         owns_handler = True
                     try:
-                        result = self._batch_handler(events)
+                        result = _invoke_admission_handler(self._batch_handler, events,
+                                                           lane=lane, enqueued_ns=events[0].enqueued_at_ns)
                         if isinstance(result, DeferredBatchAdmission):
                             if (not isinstance(result.ticket, AdmissionTicket) or len(result.admitted) != count
                                     or not any(result.admitted)):

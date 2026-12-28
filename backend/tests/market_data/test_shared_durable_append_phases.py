@@ -156,3 +156,46 @@ def test_actual_fsync_stall_counters_are_exact_and_do_not_change_durable_extent(
         assert [row["n"] for _, row in spool.replay()] == list(range(4))
     finally:
         spool.close()
+
+
+def test_pressured_mixed_synchronous_cohort_keeps_ready_target_and_core_only_release():
+    from app.market_data.shared_index_spool_recorder import _embedded_append_ready
+
+    def row(kind, token):
+        return {"record_payload": {"instrument_type": kind, "exchange": "NSE",
+                                   "segment": kind, "token": token}}
+
+    core = [row("index", "a"), row("index", "b"), row("future", "c"), row("future", "d")]
+    options = [row("option", str(i)) for i in range(16)]
+    assert _embedded_append_ready(core, 16, pressured=True)
+    assert _embedded_append_ready(core + options[:1], 16)
+    assert not _embedded_append_ready(core + options[:1], 16, pressured=True)
+    assert not _embedded_append_ready(core + options[:11], 16, pressured=True)
+    assert _embedded_append_ready(core + options[:12], 16, pressured=True)
+    assert _embedded_append_ready(options, 16, pressured=True)
+    # Capacity smaller than the normal target still provides immediate release.
+    assert _embedded_append_ready(core + options[:1], 5, pressured=True)
+
+
+def test_ipc_pressured_mixed_synchronous_cohort_keeps_bounded_target(tmp_path):
+    from app.market_data.shared_index_recorder_process import SharedIndexRecorderProcess
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = SharedIndexRecorderProcess(str(tmp_path / "journal.sqlite3"),
+                                       spool_path=str(tmp_path / "journal.spool"))
+    try:
+        with proxy._condition:
+            core = [record("spot", i) for i in range(2)] + [record("futures", i) for i in range(2)]
+            for item in core:
+                proxy._pending.append({"records": (item,), "synchronous": True})
+            proxy._pending_records = len(core)
+            proxy._collection_pressure.observe(5_000_000)
+            assert proxy._effective_ready_target_locked() == 4
+            proxy._pending.append({"records": (record("options", 1),), "synchronous": True})
+            proxy._pending_records += 1
+            assert proxy._effective_ready_target_locked() == 16
+            assert proxy._effective_collection_window_locked() == .002
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()

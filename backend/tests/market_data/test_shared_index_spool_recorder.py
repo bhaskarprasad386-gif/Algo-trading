@@ -2293,6 +2293,11 @@ def test_background_collection_adapts_only_during_recent_ingress(monkeypatch):
     recorder._append_in_flight = 0
     recorder._append_flushing = False
     recorder._last_durable_append_at = None
+    recorder._checkpoint_interval_seconds = .25
+    recorder._checkpoint_dirty_since = None
+    recorder._checkpoint_dirty_frames = 0
+    recorder._checkpoint_max_frames = 512
+    recorder._last_storage_pressure_at = None
     clock = [20.0]
     monkeypatch.setattr(module, "monotonic", lambda: clock[0])
     assert recorder._effective_commit_wait_locked() == .012
@@ -2531,3 +2536,44 @@ def test_default_receive_id_block_refills_only_after_bounded_4096_ids(tmp_path):
     finally:
         recorder.close()
         ledger.close()
+
+
+def test_pressure_commit_collection_never_extends_checkpoint_or_custom_policy(monkeypatch):
+    import app.market_data.shared_index_spool_recorder as module
+
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._batch_size = recorder.DEFAULT_COMMIT_BATCH_SIZE
+    recorder._batch_wait_seconds = recorder.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+    recorder._append_pending = []
+    recorder._append_in_flight = 1
+    recorder._append_flushing = False
+    recorder._last_durable_append_at = None
+    recorder._last_storage_pressure_at = 20.
+    recorder._checkpoint_interval_seconds = .25
+    recorder._checkpoint_max_frames = 512
+    recorder._checkpoint_dirty_frames = 0
+    recorder._checkpoint_dirty_since = None
+    clock = [20.]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+
+    # Never delay the first committed prefix just because an append was slow.
+    assert recorder._effective_commit_wait_locked() == .024
+    recorder._checkpoint_dirty_frames = 100
+    recorder._checkpoint_dirty_since = 20.
+    assert recorder._effective_commit_wait_locked() == .048
+    clock[0] = 20.24
+    assert recorder._effective_commit_wait_locked() == pytest.approx(.01)
+    clock[0] = 20.25
+    assert recorder._effective_commit_wait_locked() == 0
+    recorder._checkpoint_dirty_frames = 512
+    assert recorder._effective_commit_wait_locked() == 0
+    recorder._checkpoint_dirty_frames = 100
+    recorder._checkpoint_dirty_since = 20.3
+    clock[0] = 20.3
+    assert recorder._effective_commit_wait_locked() == .024  # pressure expired
+    recorder._last_storage_pressure_at = 20.3
+    recorder._batch_wait_seconds = .003
+    assert recorder._effective_commit_wait_locked() == .003
+    recorder._batch_wait_seconds = .012
+    recorder._checkpoint_interval_seconds = 0
+    assert recorder._effective_commit_wait_locked() == .024

@@ -1031,3 +1031,40 @@ def test_pressure_collection_shortens_for_late_core_receipt(tmp_path):
             proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+def test_aged_core_wakes_existing_fifo_group_without_changing_durable_ack(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_admission_continuation import CORE_ADMISSION_ENQUEUED_NS
+    from app.market_data.shared_index_recorder_process import IPC_URGENT_CORE_QUEUE_AGE_NS, _ipc_dispatch_deadline
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        with proxy._condition:
+            option = record("options", 0)
+            future = record("futures", 0)
+            first = proxy.submit_admission(option)
+            original_deadline = proxy._pending[0]["deadline"]
+            assert proxy._effective_collection_window_locked() == .002
+            token = CORE_ADMISSION_ENQUEUED_NS.set(monotonic_ns() - IPC_URGENT_CORE_QUEUE_AGE_NS - 1)
+            try:
+                second = proxy.submit_admission(future)
+            finally:
+                CORE_ADMISSION_ENQUEUED_NS.reset(token)
+            assert [request["records"][0] for request in proxy._pending] == [option, future]
+            assert proxy._pending[0]["deadline"] == original_deadline
+            assert proxy._effective_collection_window_locked() == 0.
+            assert _ipc_dispatch_deadline(proxy._pending[0], 0.) <= monotonic()
+            assert not first.done() and not second.done()
+        assert first.result(5)[0] is True and second.result(5)[0] is True
+        _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 2)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_acked"] == 2
+        assert snapshot["ipc_urgent_core_groups"] == 1
+        assert snapshot["ipc_urgent_core_flush_batches"] == 1
+        assert snapshot["ipc_ack_timeouts"] == 0
+        assert _count_events(tmp_path) == 2
+    finally:
+        proxy.close()

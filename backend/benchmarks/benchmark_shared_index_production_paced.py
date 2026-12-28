@@ -586,6 +586,16 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "producer_pacing": pacing, "host_pressure": host_pressure,
                     "api_pressure_evidence": api_cpu_evidence,
                     "durable_committed_at_observation": recorder_status.get("sqlite_committed"),
+                    # Bounded structured write/queue evidence even if ingress
+                    # is fenced before the regular latency report exists.
+                    "recorder_io": {key: recorder_status.get(key) for key in (
+                        "spool_appended", "append_fsync_count", "append_fsync_total_ns",
+                        "append_fsync_max_ns", "append_ack_max_ns", "append_queue_high_watermark",
+                        "batches", "sqlite_commit_max_ns", "checkpoint_sync_max_ns",
+                        "commit_pressure_collection_batches", "commit_pressure_collection_frames")},
+                    "physical_fsync_evidence": {key: (recorder_status.get("spool") or {}).get(key)
+                        for key in ("fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
+                                    "fsync_over_100ms_count", "fsync_over_250ms_count")},
                     "recorder_process": recorder_process, "continuation_admission": continuation_admission,
                     "microbatch_admission": microbatch_admission, "segmented_spool": segmented_spool,
                     "lanes": {lane: {key: info.get(key) for key in (
@@ -656,6 +666,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "checkpoint_interval_seconds": recorder["checkpoint_interval_seconds"],
                     "max_commit_batch": recorder["max_batch_size"],
                     "commit_backlog_expanded_batches": recorder.get("commit_backlog_expanded_batches", 0),
+                    "commit_pressure_collection_batches": recorder.get("commit_pressure_collection_batches", 0),
+                    "commit_pressure_collection_frames": recorder.get("commit_pressure_collection_frames", 0),
                     "commit_backlog_extra_frames": recorder.get("commit_backlog_extra_frames", 0),
                     "commit_storage_pressure_expanded_batches": recorder.get("commit_storage_pressure_expanded_batches", 0),
                     "commit_storage_pressure_extra_frames": recorder.get("commit_storage_pressure_extra_frames", 0),

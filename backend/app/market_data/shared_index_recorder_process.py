@@ -19,7 +19,9 @@ from time import monotonic, monotonic_ns, sleep, thread_time_ns
 from typing import Any
 
 from .contracts import InstrumentType, MarketDataRecord
-from .shared_index_admission_continuation import AdmissionTicket, notify_admission_wakeups
+from .shared_index_admission_continuation import (
+    AdmissionTicket, CORE_ADMISSION_ENQUEUED_NS, notify_admission_wakeups,
+)
 from .shared_index_spool_recorder import (
     SharedIndexSpoolRecorder, SpoolBackpressureError, SpoolRecorderError, _append_collector_needs_wake, _synchronous_lane_group_ready,
 )
@@ -37,6 +39,9 @@ IPC_PRESSURE_ENTER_NS = SharedIndexSpoolRecorder.APPEND_PRESSURE_ENTER_NS
 IPC_PRESSURE_EXIT_NS = SharedIndexSpoolRecorder.APPEND_PRESSURE_EXIT_NS
 IPC_PRESSURE_EXIT_GROUPS = SharedIndexSpoolRecorder.APPEND_PRESSURE_EXIT_GROUPS
 IPC_PRESSURED_READY_RECORDS = 32
+# A core event that already waited one entire maximum optional collection
+# window in the transport is overdue for grouping, not for durability.
+IPC_URGENT_CORE_QUEUE_AGE_NS = int(IPC_PRESSURED_COLLECTION_SECONDS * 1e9)
 
 
 class _IPCCollectionPressure:
@@ -271,6 +276,8 @@ class SharedIndexRecorderProcess:
             "ipc_group_boundary_limited_batches": 0,
             "ipc_pressured_collection_batches": 0,
             "ipc_pressured_collection_records": 0,
+            "ipc_urgent_core_groups": 0,
+            "ipc_urgent_core_flush_batches": 0,
         }
         for phase in ("queue_wait", "send", "receive", "receipt_resolution", "receipt_notification",
                       "collection_wait", "post_ack_status_wait", "idle_status_exchange"):
@@ -430,6 +437,11 @@ class SharedIndexRecorderProcess:
                    for record in records)
 
     def _effective_collection_window_locked(self):
+        # An already delayed core claim must not pay another optional
+        # collection wait. Flush the existing FIFO prefix, including any
+        # earlier options, without changing its durable receipt deadline.
+        if any(item.get("urgent_core", False) for item in self._pending):
+            return 0.
         # A nonblocking continuation still holds a per-key claim until ACK.
         # At 100 ticks/s per futures key, an 8ms wait plus IPC/fsync overhead
         # can exceed the interarrival period even on healthy storage. Never
@@ -459,9 +471,10 @@ class SharedIndexRecorderProcess:
         if count < 4 or count >= base:
             return base
         if _synchronous_lane_group_ready(
-            (record.instrument_type.value, record.instrument.exchange,
-             record.instrument.segment, record.instrument.token)
-            for item in self._pending for record in item["records"]
+            ((record.instrument_type.value, record.instrument.exchange,
+              record.instrument.segment, record.instrument.token)
+             for item in self._pending for record in item["records"]),
+            pressured=self._collection_pressure.active,
         ):
             return count
         return base
@@ -562,6 +575,8 @@ class SharedIndexRecorderProcess:
                         if exit_reason is None:
                             raise RuntimeError("recorder collector exited before readiness")
                         self._metrics[f"ipc_collection_exit_{exit_reason}"] += 1
+                        if any(item.get("urgent_core", False) for item in self._pending):
+                            self._metrics["ipc_urgent_core_flush_batches"] += 1
                         batch, data = self._claim_ipc_batch_locked()
                         if self._collection_pressure.active:
                             self._metrics["ipc_pressured_collection_batches"] += 1
@@ -754,8 +769,15 @@ class SharedIndexRecorderProcess:
                 self._metrics["ipc_rejected"] += count
                 raise SpoolBackpressureError("bounded recorder IPC queue full")
             previous_pending = self._pending_records
+            enqueued_ns = monotonic_ns()
+            core_enqueued_ns = CORE_ADMISSION_ENQUEUED_NS.get()
+            urgent_core = (core_enqueued_ns > 0
+                           and enqueued_ns - core_enqueued_ns >= IPC_URGENT_CORE_QUEUE_AGE_NS
+                           and self._has_core_records(records))
             self._pending.append({"records": records, "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
-                                  "enqueued_ns": monotonic_ns(), "synchronous": synchronous})
+                                  "enqueued_ns": enqueued_ns, "synchronous": synchronous,
+                                  "urgent_core": urgent_core})
+            self._metrics["ipc_urgent_core_groups"] += int(urgent_core)
             self._pending_records += count
             self._metrics["ipc_admitted"] += count
             self._metrics["ipc_submission_groups"] += 1
@@ -768,6 +790,7 @@ class SharedIndexRecorderProcess:
             if (_append_collector_needs_wake(previous_pending, self._pending_records,
                                              effective_target)
                     or effective_target < self._ready_group_target
+                    or urgent_core
                     or (self._collection_pressure.active and self._has_core_records(records))):
                 self._condition.notify()
         return ticket

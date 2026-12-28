@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from threading import Event, Lock
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -9,6 +10,11 @@ from typing import Any, Callable
 # amortize one durable receipt over a backlog without another collection wait.
 MAX_FUTURES_MICROBATCH_SIZE = 16
 MAX_OTHER_MICROBATCH_SIZE = 8
+
+# Parent-side scheduling hint only. Never persisted, never part of event
+# identity, and never a substitute for the recorder's durable receipt.
+CORE_ADMISSION_ENQUEUED_NS: ContextVar[int] = ContextVar(
+    "shared_index_core_admission_enqueued_ns", default=0)
 
 
 @dataclass(frozen=True)

@@ -1368,3 +1368,23 @@ def test_sync_options_can_offer_full_durable_group_without_blocking_core():
     finally:
         release_ack.set()
         assert transport.stop(timeout=3)
+
+
+def test_core_admission_age_hint_is_scoped_and_never_leaks_to_options():
+    from app.market_data.shared_index_admission_continuation import CORE_ADMISSION_ENQUEUED_NS
+    from app.market_data.shared_index_event_transport import _invoke_admission_handler
+
+    def core_handler(_):
+        assert CORE_ADMISSION_ENQUEUED_NS.get() == 123
+        nested = _invoke_admission_handler(lambda _: CORE_ADMISSION_ENQUEUED_NS.get(),
+                                           None, lane="options", enqueued_ns=456)
+        assert nested == 0
+        assert CORE_ADMISSION_ENQUEUED_NS.get() == 123
+        raise RuntimeError("test handler failure")
+
+    with pytest.raises(RuntimeError, match="test handler failure"):
+        _invoke_admission_handler(core_handler, None, lane="futures", enqueued_ns=123)
+    assert CORE_ADMISSION_ENQUEUED_NS.get() == 0
+    assert _invoke_admission_handler(lambda _: CORE_ADMISSION_ENQUEUED_NS.get(),
+                                     None, lane="spot", enqueued_ns=456) == 456
+    assert CORE_ADMISSION_ENQUEUED_NS.get() == 0
