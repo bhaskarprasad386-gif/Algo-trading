@@ -1093,3 +1093,28 @@ def test_delayed_synchronous_options_keep_normal_collection_window(tmp_path):
         _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 2)
     finally:
         proxy.close()
+
+
+def test_slow_sync_urgent_core_preserves_absolute_cohort_window(tmp_path):
+    from benchmarks.benchmark_shared_index_production_paced import record
+    from app.market_data.shared_index_recorder_process import _ipc_dispatch_deadline
+    proxy = _new(tmp_path)
+    try:
+        older = {"records": (record("options", 0),), "synchronous": True,
+                 "deadline": 10.100, "enqueued_ns": 10_000_000_000}
+        core = {"records": (record("futures", 0),), "synchronous": True,
+                "urgent_core": True}
+        with proxy._receipt_guard():
+            proxy._pending.extend((older, core))
+            proxy._pending_records = 2
+            assert proxy._effective_collection_window_locked() == 0.
+            proxy._collection_pressure.observe(9_000_000)
+            assert proxy._effective_collection_window_locked() == .002
+            assert _ipc_dispatch_deadline(older, .002) == pytest.approx(10.002)
+            assert older["deadline"] == 10.100
+            core["synchronous"] = False
+            assert proxy._effective_collection_window_locked() == 0.
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()

@@ -1742,6 +1742,7 @@ def test_runtime_health_status_uses_worker_shared_runner_and_refresh_diagnostics
         )
         runtime._started = True
         runtime._thread = Worker(alive)
+        runtime._telegram_thread = Worker()
         runtime._last_refresh_ns = now_ns if refreshed else None
         runtime._last_error = dict(errors or {})
         return runtime
@@ -1762,12 +1763,18 @@ def test_runtime_health_status_uses_worker_shared_runner_and_refresh_diagnostics
     degraded = build(errors={"NIFTY_WEEKLY": "WAITING_FOR_SPOT"})
     assert degraded.snapshot()["health"]["status"] == "DEGRADED"
 
+    sender_down = build()
+    sender_down._telegram_thread = Worker(False)
+    assert sender_down.snapshot()["health"]["status"] == "DEGRADED"
+    assert sender_down.snapshot()["health"]["telegram_worker_alive"] is False
+
     crashed = build(alive=False)
     assert crashed.snapshot()["health"]["status"] == "ERROR"
 
-    for runtime in (waiting, starting, running, degraded, crashed):
+    for runtime in (waiting, starting, running, degraded, sender_down, crashed):
         runtime._started = False
         runtime._thread = None
+        runtime._telegram_thread = None
         runtime.stop()
 
 
@@ -2365,3 +2372,58 @@ def test_expedited_busy_refresh_keeps_only_current_sampler_wakeup():
     assert runtime._alert_wakeup.is_set()
     assert runtime._take_alert_wakeups() == {"NIFTY_WEEKLY": owner}
     assert not runtime._alert_wakeup.is_set()
+
+
+def test_dead_worker_recovery_preserves_live_sender_and_attachment(monkeypatch):
+    from threading import Thread, Event
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed())
+    runtime._started = True
+    release = Event()
+    telegram = Thread(target=release.wait, daemon=True)
+    telegram.start()
+    runtime._telegram_thread = telegram
+    sampler = object()
+    runtime._samplers["NIFTY_WEEKLY"] = sampler
+    monkeypatch.setattr(runtime, "_run", release.wait)
+    try:
+        assert runtime.recover_dead_workers()
+        refresh = runtime._thread
+        assert refresh.is_alive()
+        assert runtime._telegram_thread is telegram
+        assert runtime._samplers["NIFTY_WEEKLY"] is sampler
+        assert runtime._worker_restarts == {"refresh": 1, "telegram": 0}
+        assert not runtime.recover_dead_workers()
+        runtime._stop.set()
+        release.set()
+        refresh.join(2)
+        telegram.join(2)
+        assert not runtime.recover_dead_workers()
+    finally:
+        release.set()
+        telegram.join(2)
+        if runtime._thread is not None:
+            runtime._thread.join(2)
+
+
+def test_dead_telegram_worker_recovery_preserves_refresh_and_rate_limit(monkeypatch):
+    from threading import Thread, Event
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed())
+    runtime._started = True
+    release = Event()
+    refresh = Thread(target=release.wait, daemon=True)
+    refresh.start()
+    runtime._thread = refresh
+    runtime._telegram_pause_until_ns = 120000000000
+    monkeypatch.setattr(runtime, "_run_telegram_notifications", release.wait)
+    try:
+        assert runtime.recover_dead_workers()
+        assert runtime._thread is refresh
+        assert runtime._telegram_thread.is_alive()
+        assert runtime._telegram_pause_until_ns == 120000000000
+        assert runtime._worker_restarts == {"refresh": 0, "telegram": 1}
+        assert not runtime.recover_dead_workers()
+    finally:
+        release.set()
+        refresh.join(2)
+        if runtime._telegram_thread is not None:
+            runtime._telegram_thread.join(2)

@@ -258,6 +258,7 @@ class IVSkewFlipRuntime:
         self._native_alert_timing: dict[str, dict[str, Any]] = {}
         self._thread: Thread | None = None
         self._telegram_thread: Thread | None = None
+        self._worker_restarts = {"refresh": 0, "telegram": 0}
         self._rows_by_stream: dict[str, tuple[dict[str, Any], ...]] = {}
         self._option_feeds: dict[str, IVSkewFlipFeedAdapter] = {}
         self._samplers: dict[str, IVOneSecondSampler] = {}
@@ -2304,6 +2305,8 @@ class IVSkewFlipRuntime:
             last_phase = self._last_refresh_phase
             cycle_duration = self._last_refresh_cycle_duration_ns
             cycle_failed = self._last_refresh_cycle_failed
+            telegram_alive = bool(self._telegram_thread and self._telegram_thread.is_alive())
+            worker_restarts = dict(self._worker_restarts)
         active_cycle_age_ms = (
             max(0.0, (monotonic_ns() - cycle_started) / 1_000_000)
             if cycle_started is not None else None
@@ -2329,6 +2332,9 @@ class IVSkewFlipRuntime:
         elif refresh_stale:
             health_status = "DEGRADED"
             health_reason = "IV refresh heartbeat is stale"
+        elif not telegram_alive:
+            health_status = "DEGRADED"
+            health_reason = "IV Telegram sender worker is not alive"
         elif errors.get("RUNTIME") or errors.get("CLEANUP"):
             health_status = "DEGRADED"
             health_reason = errors.get("RUNTIME") or errors.get("CLEANUP") or "Runtime diagnostic error"
@@ -2348,6 +2354,8 @@ class IVSkewFlipRuntime:
             "status": health_status,
             "reason": health_reason,
             "worker_alive": worker_alive,
+            "telegram_worker_alive": telegram_alive,
+            "worker_restarts": worker_restarts,
             "shared_runner_ready": runner_ready,
             "last_refresh_age_ms": refresh_age_ms,
             "active_refresh_cycle_age_ms": active_cycle_age_ms,
@@ -2471,6 +2479,32 @@ class IVSkewFlipRuntime:
             return result
         finally:
             self._lock.release()
+
+    def recover_dead_workers(self) -> bool:
+        """Recover confirmed exited workers in place, preserving feed ownership.
+
+        A live but slow worker is never replaced. In particular a live
+        Telegram sender may still own a durable outbox claim. A stopped
+        runtime must finish cleanup before the application can restart it.
+        """
+        with self._lifecycle_lock, self._lock:
+            if not self._started or self._stopping or self._stop.is_set():
+                return False
+            changed = False
+            for attr, target, name, key in (
+                ("_thread", self._run, "iv-skew-flip-universe-refresh", "refresh"),
+                ("_telegram_thread", self._run_telegram_notifications,
+                 "iv-skew-flip-telegram-outbox", "telegram"),
+            ):
+                owner = getattr(self, attr)
+                if owner is not None and owner.is_alive():
+                    continue
+                replacement = Thread(target=target, name=name, daemon=True)
+                setattr(self, attr, replacement)
+                replacement.start()
+                self._worker_restarts[key] += 1
+                changed = True
+            return changed
 
     def lifecycle_status(self) -> str:
         """Read only the lifecycle flags; no feed, sampler or history snapshot."""

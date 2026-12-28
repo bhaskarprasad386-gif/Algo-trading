@@ -123,6 +123,9 @@ def test_running_iv_recovery_poll_does_not_build_full_snapshot(monkeypatch):
         def lifecycle_status(self):
             return "RUNNING"
 
+        def recover_dead_workers(self):
+            return False
+
         def snapshot(self):
             raise AssertionError("recovery poll must not build full option/history snapshot")
 
@@ -143,3 +146,38 @@ def test_iv_lifecycle_status_preserves_existing_snapshot_flags():
     assert runtime.lifecycle_status() == "RUNNING"
     runtime._stopping = True
     assert runtime.lifecycle_status() == "STOPPING"
+
+
+def test_iv_recovery_never_replaces_pending_cleanup_owner(monkeypatch):
+    class Runtime:
+        def lifecycle_status(self):
+            return "STOPPING"
+
+        def stop(self):
+            return {"status": "STOPPING"}
+
+    runtime = Runtime()
+    monkeypatch.setattr(main, "iv_skew_flip_runtime", runtime)
+    monkeypatch.setattr(main, "_start_iv_skew_flip_runtime",
+                        lambda: pytest.fail("must retain pending owner"))
+    assert main._iv_scanner_recovery_step() is False
+    assert main.iv_skew_flip_runtime is runtime
+
+
+def test_iv_recovery_starts_after_confirmed_retirement(monkeypatch):
+    class Runtime:
+        def lifecycle_status(self):
+            return "STOPPING"
+
+        def stop(self):
+            return {"status": "STOPPED"}
+
+    def start():
+        assert main.iv_skew_flip_runtime is None
+        return {"status": "RUNNING"}
+
+    monkeypatch.setattr(main, "iv_skew_flip_runtime", Runtime())
+    monkeypatch.setattr(main.shared_index_market_data_runner, "readiness_snapshot",
+                        lambda: {"enabled": True, "initial_option_bootstrap_done": True})
+    monkeypatch.setattr(main, "_start_iv_skew_flip_runtime", start)
+    assert main._iv_scanner_recovery_step()

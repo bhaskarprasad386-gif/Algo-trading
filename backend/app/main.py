@@ -230,17 +230,25 @@ async def _shared_index_market_data_recovery_loop() -> None:
 
 
 def _iv_scanner_recovery_step() -> bool:
-    """Inspect/start the existing IV consumer from the recovery worker only."""
+    """Reconcile a single IV owner without touching shared feed ownership."""
+    global iv_skew_flip_runtime
     with _iv_skew_flip_runtime_lock:
         runtime = iv_skew_flip_runtime
         status = runtime.lifecycle_status() if runtime is not None else None
-    if status == "RUNNING":
-        return False
-    runner_health = shared_index_market_data_runner.readiness_snapshot()
-    if not runner_health.get("enabled") or not runner_health.get("initial_option_bootstrap_done"):
-        return False
-    snapshot = _start_iv_skew_flip_runtime()
-    return snapshot.get("status") == "RUNNING"
+        if status == "RUNNING":
+            return runtime.recover_dead_workers()
+        if status == "STOPPING":
+            # Startup rollback may have retained a slow but still-owned
+            # resource. Retry only its existing cleanup, never replace it
+            # before all producers/drains have retired.
+            if runtime.stop().get("status") != "STOPPED":
+                return False
+            iv_skew_flip_runtime = None
+        runner_health = shared_index_market_data_runner.readiness_snapshot()
+        if not runner_health.get("enabled") or not runner_health.get("initial_option_bootstrap_done"):
+            return False
+        snapshot = _start_iv_skew_flip_runtime()
+        return snapshot.get("status") == "RUNNING"
 
 
 async def _iv_scanner_recovery_loop() -> None:

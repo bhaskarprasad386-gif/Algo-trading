@@ -441,6 +441,14 @@ class SharedIndexRecorderProcess:
         # collection wait. Flush the existing FIFO prefix, including any
         # earlier options, without changing its durable receipt deadline.
         if any(item.get("urgent_core", False) for item in self._pending):
+            # Synchronous lane workers release their next claims only after
+            # this exchange. Under slow exchanges, immediate tiny core-only
+            # fsyncs can trap options behind a repeating series of small
+            # batches. Keep the original unpressured 2ms absolute group cap
+            # for synchronous cohorts; no fresh wait on an already aged group.
+            if self._collection_pressure.active and all(
+                    item.get("synchronous") for item in self._pending):
+                return IPC_APPEND_COLLECTION_SECONDS
             return 0.
         # A nonblocking continuation still holds a per-key claim until ACK.
         # At 100 ticks/s per futures key, an 8ms wait plus IPC/fsync overhead
