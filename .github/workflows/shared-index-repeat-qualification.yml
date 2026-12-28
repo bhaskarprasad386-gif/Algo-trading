@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   repeat-qualification:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - name: Checkout exact candidate
@@ -65,7 +65,7 @@ jobs:
 
   scanner-worker-regressions:
     # Separate runner: these tests cannot contend with the six-run gate.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout exact candidate

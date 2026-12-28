@@ -274,7 +274,7 @@ jobs:
   # job and its SQLite/crash-test disk writes. Hosted jobs get independent
   # runner instances; the production durability and latency gates are unchanged.
   admission-regression-and-endurance:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -475,6 +475,9 @@ jobs:
     name: Paced qualification (${{ matrix.name }})
     strategy:
       fail-fast: false
+      # Bound concurrent disk-intensive qualification jobs; each retains its
+      # own unchanged workload, CPU limit, 250ms gate and real durable fsync.
+      max-parallel: 2
       matrix:
         include:
           - name: Run paced live ingress with independent external replay processes
@@ -497,7 +500,7 @@ jobs:
             args: --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 60 --p99-budget-ms 250
           - name: Run durable healthy-lane progress during isolated event worker fault
             args: --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -510,7 +513,15 @@ jobs:
         working-directory: backend
         run: python -m pip install -r requirements.txt pytest
       - name: Finish runner setup disk writes before measured ingress
-        run: sync
+        # Collect the actual benchmark filesystem and kernel evidence; never
+        # switch to tmpfs or skip a workload based on these diagnostics.
+        run: |
+          uname -a
+          cat /etc/os-release
+          findmnt -T "${TMPDIR:-/tmp}" -o TARGET,SOURCE,FSTYPE,OPTIONS
+          df -h "${TMPDIR:-/tmp}"
+          cat /proc/pressure/io /proc/pressure/cpu
+          sync
       - name: Execute unchanged paced qualification
         working-directory: backend
         env:
@@ -520,7 +531,7 @@ jobs:
         run: python benchmarks/benchmark_shared_index_production_paced.py $PACED_ARGS
 
   admission-coarse-repeats:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -533,7 +544,15 @@ jobs:
         working-directory: backend
         run: python -m pip install -r requirements.txt pytest
       - name: Finish runner setup disk writes before measured ingress
-        run: sync
+        # Collect the actual benchmark filesystem and kernel evidence; never
+        # switch to tmpfs or skip a workload based on these diagnostics.
+        run: |
+          uname -a
+          cat /etc/os-release
+          findmnt -T "${TMPDIR:-/tmp}" -o TARGET,SOURCE,FSTYPE,OPTIONS
+          df -h "${TMPDIR:-/tmp}"
+          cat /proc/pressure/io /proc/pressure/cpu
+          sync
       - name: Run coarse exchange-time microbatch FIFO qualification
         id: coarse_microbatch
         working-directory: backend
@@ -564,7 +583,7 @@ jobs:
           retention-days: 14
 
   admission-production-paced:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -577,7 +596,15 @@ jobs:
         working-directory: backend
         run: python -m pip install -r requirements.txt pytest
       - name: Finish runner setup disk writes before measured ingress
-        run: sync
+        # Collect the actual benchmark filesystem and kernel evidence; never
+        # switch to tmpfs or skip a workload based on these diagnostics.
+        run: |
+          uname -a
+          cat /etc/os-release
+          findmnt -T "${TMPDIR:-/tmp}" -o TARGET,SOURCE,FSTYPE,OPTIONS
+          df -h "${TMPDIR:-/tmp}"
+          cat /proc/pressure/io /proc/pressure/cpu
+          sync
       - name: Run production-capacity paced engine and slow-consumer isolation gate
         working-directory: backend
         env:
@@ -585,7 +612,7 @@ jobs:
         run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 250
 
   admission-aggregate-cpu:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -598,7 +625,15 @@ jobs:
         working-directory: backend
         run: python -m pip install -r requirements.txt pytest
       - name: Finish runner setup disk writes before measured ingress
-        run: sync
+        # Collect the actual benchmark filesystem and kernel evidence; never
+        # switch to tmpfs or skip a workload based on these diagnostics.
+        run: |
+          uname -a
+          cat /etc/os-release
+          findmnt -T "${TMPDIR:-/tmp}" -o TARGET,SOURCE,FSTYPE,OPTIONS
+          df -h "${TMPDIR:-/tmp}"
+          cat /proc/pressure/io /proc/pressure/cpu
+          sync
       - name: Qualify opt-in aggregate CPU allocation under paced durable load
         timeout-minutes: 5
         working-directory: backend
@@ -615,7 +650,7 @@ jobs:
   admission-benchmark:
     needs: [admission-regression-and-endurance, admission-production-paced, admission-aggregate-cpu, admission-paced-matrix, admission-coarse-repeats]
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require all admission jobs to succeed

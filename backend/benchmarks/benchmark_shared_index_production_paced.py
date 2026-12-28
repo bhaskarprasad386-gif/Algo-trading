@@ -661,6 +661,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "commit_storage_pressure_extra_frames": recorder.get("commit_storage_pressure_extra_frames", 0),
                     "storage_pressure_slow_append_count": recorder.get("storage_pressure_slow_append_count", 0),
                     "storage_pressure_slow_commit_count": recorder.get("storage_pressure_slow_commit_count", 0),
+                    "storage_pressure_slow_checkpoint_count": recorder.get("storage_pressure_slow_checkpoint_count", 0),
                     "coalesced_frames": recorder["commit_coalesced_frames"],
                     "append_fsyncs": recorder["append_fsync_count"],
                     "append_collection_window_ms": (

@@ -2402,7 +2402,7 @@ def test_recent_slow_io_expands_first_ready_prefix_without_extra_collection(tmp_
         # Supply a controlled observed append duration. All frames above
         # already crossed real fsync; this changes only the background policy.
         with recorder._lock:
-            recorder._observe_storage_pressure_locked(100_000_000, append=True)
+            recorder._observe_storage_pressure_locked(100_000_000, phase="append")
             assert recorder._previous_commit_full is False
             assert recorder._effective_commit_limit_locked() == 256
             assert recorder._effective_commit_wait_locked() <= .024
@@ -2434,7 +2434,7 @@ def test_storage_pressure_window_expires_and_custom_policy_and_frame_bound_hold(
     recorder._last_storage_pressure_at = None
     recorder._metrics = {"storage_pressure_slow_append_count": 0, "storage_pressure_slow_commit_count": 0}
     assert recorder._effective_commit_limit_locked() == 128
-    recorder._observe_storage_pressure_locked(30_000_000, append=False)
+    recorder._observe_storage_pressure_locked(30_000_000, phase="commit")
     assert recorder._effective_commit_limit_locked() == 256
     assert recorder._metrics["storage_pressure_slow_commit_count"] == 1
     recorder._checkpoint_dirty_frames = 480
@@ -2445,3 +2445,89 @@ def test_storage_pressure_window_expires_and_custom_policy_and_frame_bound_hold(
     recorder._batch_wait_seconds = .012
     clock[0] += .251
     assert recorder._effective_commit_limit_locked() == 128
+
+
+def test_slow_checkpoint_drains_newly_durable_suffix_in_existing_wait(tmp_path, monkeypatch):
+    """Real checkpoint and append fsyncs; simulated elapsed checkpoint time."""
+    import app.market_data.shared_index_spool_recorder as module
+
+    entered, release = Event(), Event()
+    sizes, committed = [], []
+
+    def commit(rows):
+        sizes.append(len(rows))
+        committed.extend(row["record"].provider_sequence_number for row in rows)
+        return (True,) * len(rows)
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "checkpoint-pressure.spool"), commit,
+        checkpoint_interval_seconds=.25, exclusive_append=True,
+        append_batch_wait_seconds=0,
+    )
+    original_wait = recorder._stop.wait
+    waits = []
+
+    def collection_wait(seconds):
+        waits.append(seconds)
+        entered.set()
+        assert release.wait(5)
+        return original_wait(0)
+
+    monkeypatch.setattr(recorder._stop, "wait", collection_wait)
+    monkeypatch.setattr(module, "monotonic", lambda: 100.)
+    try:
+        # Exercise the real checkpoint writer; inject wall-clock evidence
+        # only in this call, before the recorder thread is active.
+        clock_ns = iter((100_000_000, 150_000_000))
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "monotonic_ns", lambda: next(clock_ns))
+            recorder._persist_checkpoint(0)
+        assert recorder._load_checkpoint() == 0
+        assert recorder.snapshot()["storage_pressure_slow_checkpoint_count"] == 1
+        stamp = time.time_ns()
+        recorder.append_records(tuple(_record(timestamp_ns=stamp+i, provider_sequence_number=i)
+                                      for i in range(1, 9)))
+        recorder.start()
+        assert entered.wait(5)
+        for start in range(9, 209, 64):
+            recorder.append_records(tuple(_record(timestamp_ns=stamp+i, provider_sequence_number=i)
+                                          for i in range(start, min(start+64, 209))))
+        # All 208 records have crossed actual fsync; no SQLite commit yet.
+        assert recorder.snapshot()["spool_appended"] == 208
+        assert not committed
+        release.set()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 208, timeout=5)
+        assert sizes == [208]
+        assert committed == list(range(1, 209))
+        assert len(waits) == 1 and waits[0] <= .024
+        assert recorder.snapshot()["commit_storage_pressure_extra_frames"] == 80
+    finally:
+        release.set()
+        recorder.close()
+
+
+def test_default_receive_id_block_refills_only_after_bounded_4096_ids(tmp_path):
+    """A full-size reservation amortizes ledger fsync without ID reuse."""
+    from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+
+    ledger = SQLiteArrivalSequenceCoordinator(tmp_path / "ledger.sqlite3")
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "receive-ids.spool"), lambda rows: (True,) * len(rows),
+        identity_coordinator=ledger, minimum_receive_identity_ns=100,
+        exclusive_append=True, append_batch_wait_seconds=0,
+    )
+    try:
+        records = tuple(_record(token=f"LEASE-{i}") for i in range(64))
+        for _ in range(64):
+            recorder.append_records(records)
+        assert recorder.snapshot()["identity_reservation_count"] == 1
+        assert recorder.snapshot()["receive_identity_cache_remaining"] == 0
+        assert ledger.latest_reserved_sequence(source="shared-index-receive-identity", timeframe="tick") == 4196
+        recorder.append_records(records)
+        assert recorder.snapshot()["identity_reservation_count"] == 2
+        ids = [payload["receive_identity_ns"] for _, payload in recorder.spool.replay()]
+        assert ids == list(range(101, 4261))
+        assert ledger.latest_reserved_sequence(source="shared-index-receive-identity", timeframe="tick") == 8292
+    finally:
+        recorder.close()
+        ledger.close()

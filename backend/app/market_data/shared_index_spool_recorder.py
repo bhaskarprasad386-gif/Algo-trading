@@ -73,7 +73,10 @@ class SharedIndexSpoolRecorder:
     # Defer optional legacy copy/rename work during active ingress, but
     # never defer at the smaller of 64 MiB or half the configured cap.
     COMPACTION_PRESSURE_BYTES = 64 * 1024 * 1024
-    RECEIVE_IDENTITY_BLOCK_SIZE = 2048
+    # Receive IDs are opaque deduplication identities, not journal sequence
+    # numbers. Use the existing bounded maximum to halve FULL-sync ledger
+    # refill frequency during sustained ingress; unused IDs remain burned.
+    RECEIVE_IDENTITY_BLOCK_SIZE = 4096
     # Bounded group-commit tuning: after a slow durable exchange, an
     # 8ms collection cap amortizes fsyncs at paced ingress. This is not an ACK
     # deadline extension. The oldest request owns the fixed deadline, ready
@@ -250,6 +253,7 @@ class SharedIndexSpoolRecorder:
             "commit_storage_pressure_extra_frames": 0,
             "storage_pressure_slow_append_count": 0,
             "storage_pressure_slow_commit_count": 0,
+            "storage_pressure_slow_checkpoint_count": 0,
             "commit_empty_tail_read_skips": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "sqlite_commit_cpu_total_ns": 0, "sqlite_commit_cpu_max_ns": 0,
@@ -352,6 +356,7 @@ class SharedIndexSpoolRecorder:
             self._metrics["checkpoint_sync_total_ns"] += elapsed
             self._metrics["checkpoint_sync_max_ns"] = max(
                 self._metrics["checkpoint_sync_max_ns"], elapsed)
+            self._observe_storage_pressure_locked(elapsed, phase="checkpoint")
 
     def _append_recently_active_locked(self) -> bool:
         """Do not mistake a brief inter-group gap for idle durable ingress."""
@@ -360,14 +365,13 @@ class SharedIndexSpoolRecorder:
         last = self._last_durable_append_at
         return last is not None and 0 <= monotonic() - last < self.CHECKPOINT_APPEND_YIELD_SECONDS
 
-    def _observe_storage_pressure_locked(self, elapsed_ns: int, *, append: bool) -> None:
+    def _observe_storage_pressure_locked(self, elapsed_ns: int, *, phase: str) -> None:
         # Record only completed I/O observations; do not make an optimistic
         # prediction about the next fsync or alter any durable ACK boundary.
-        threshold = self.APPEND_PRESSURE_ENTER_NS if append else self.COMMIT_PRESSURE_ENTER_NS
+        threshold = self.APPEND_PRESSURE_ENTER_NS if phase == "append" else self.COMMIT_PRESSURE_ENTER_NS
         if elapsed_ns >= threshold:
             self._last_storage_pressure_at = monotonic()
-            self._metrics["storage_pressure_slow_append_count" if append else
-                          "storage_pressure_slow_commit_count"] += 1
+            self._metrics[f"storage_pressure_slow_{phase}_count"] += 1
 
     def _storage_pressure_recent_locked(self) -> bool:
         last = self._last_storage_pressure_at
@@ -657,7 +661,7 @@ class SharedIndexSpoolRecorder:
                 self._metrics["append_fsync_total_ns"] += append_duration
                 self._metrics["append_fsync_max_ns"] = max(self._metrics["append_fsync_max_ns"], append_duration)
             if durable:
-                self._observe_storage_pressure_locked(append_duration, append=True)
+                self._observe_storage_pressure_locked(append_duration, phase="append")
                 self._last_durable_append_at = monotonic()
                 self._metrics["spool_appended"] += count
                 self._metrics["spool_append_batches"] += 1
@@ -991,7 +995,7 @@ class SharedIndexSpoolRecorder:
                     self._metrics["append_fsync_max_ns"], append_duration_ns
                 )
                 self._observe_append_pressure_locked(append_duration_ns)
-                self._observe_storage_pressure_locked(append_duration_ns, append=True)
+                self._observe_storage_pressure_locked(append_duration_ns, phase="append")
                 self._last_durable_append_at = monotonic()
                 self._append_in_flight -= len(batch)
                 self._append_active_requests = []
@@ -1193,6 +1197,10 @@ class SharedIndexSpoolRecorder:
                     # interrupts this bounded window; no callback waits for it.
                     self._stop.wait(collection_wait)
                     # Read just the new suffix; never decode existing frames twice.
+                    # We waited only because the original target was short.
+                    # If pressure already selected a larger bounded target,
+                    # drain the entire ready durable prefix in this same pass
+                    # rather than forcing another FULL-sync SQLite transaction.
                     end = frames[-1][1]
                     # The frame boundary has already been verified by replay.
                     # If the published durable extent is unchanged, avoid
@@ -1202,7 +1210,7 @@ class SharedIndexSpoolRecorder:
                     skip = self.spool.at_verified_durable_end(end)
                     tail = [] if skip else self._read_batch(
                         after_offset=end,
-                        limit=collection_limit - len(frames),
+                        limit=batch_limit - len(frames),
                     )
                     frames.extend(tail)
                     with self._lock:
@@ -1248,6 +1256,7 @@ class SharedIndexSpoolRecorder:
                 next_offset = frames[-1][1]
                 with self._lock:
                     self._cursor = next_offset
+                    self._observe_storage_pressure_locked(commit_elapsed, phase="commit")
                     self._checkpoint_dirty_frames += len(frames)
                     if self._checkpoint_dirty_since is None:
                         self._checkpoint_dirty_since = monotonic()
@@ -1268,7 +1277,6 @@ class SharedIndexSpoolRecorder:
                     self._metrics["sqlite_commit_total_ns"] += commit_elapsed
                     self._metrics["sqlite_commit_max_ns"] = max(
                         self._metrics["sqlite_commit_max_ns"], commit_elapsed)
-                    self._observe_storage_pressure_locked(commit_elapsed, append=False)
                     if pressure_expansion and len(frames) > self._batch_size:
                         self._metrics["commit_storage_pressure_expanded_batches"] += 1
                         self._metrics["commit_storage_pressure_extra_frames"] += len(frames) - self._batch_size
