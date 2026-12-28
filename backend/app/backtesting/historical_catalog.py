@@ -47,13 +47,17 @@ class HistoricalCatalog:
         return max(cls._SQLITE_INT_MIN, min(value, cls._SQLITE_INT_MAX))
 
     def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL",
-                 shared_replay_receipts: bool = False, read_only: bool = False) -> None:
+                 shared_replay_receipts: bool = False, read_only: bool = False,
+                 wal_autocheckpoint: int = 1000) -> None:
         self.path = path
         self.read_only = bool(read_only)
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
             raise ValueError("synchronous must be NORMAL or FULL")
+        if isinstance(wal_autocheckpoint, bool) or not isinstance(wal_autocheckpoint, int) or wal_autocheckpoint < 0:
+            raise ValueError("wal_autocheckpoint must be a non-negative integer")
         self.synchronous = synchronous
+        self.wal_autocheckpoint = wal_autocheckpoint
         if self.read_only and path != ":memory:":
             from pathlib import Path
             uri = f"{Path(path).resolve().as_uri()}?mode=ro"
@@ -86,7 +90,14 @@ class HistoricalCatalog:
         # SQLite's synchronous setting is connection-local. Keep it on the
         # long-lived catalog connection used for every subsequent write.
         self._db.execute(f"PRAGMA synchronous={synchronous}")
-        self._db.execute("PRAGMA wal_autocheckpoint=1000")
+        self._db.execute(f"PRAGMA wal_autocheckpoint={wal_autocheckpoint}")
+        if wal_autocheckpoint == 0:
+            # A managed live WAL is periodically checkpointed on an independent
+            # connection. Limit *recycled* WAL allocation on the next reset;
+            # this never truncates uncheckpointed frames or pinned readers.
+            self._db.execute("PRAGMA journal_size_limit=67108864")
+        self._db.execute("PRAGMA cache_size=-16384")
+        self._db.execute("PRAGMA temp_store=MEMORY")
         self._db.execute("""CREATE TABLE IF NOT EXISTS data_catalog (
             source TEXT NOT NULL, instrument TEXT NOT NULL, timeframe TEXT NOT NULL,
             timestamp_ns INTEGER NOT NULL, sequence INTEGER, payload_json TEXT NOT NULL,
@@ -170,9 +181,26 @@ class HistoricalCatalog:
     def close(self) -> None:
         self._db.close()
 
-    @staticmethod
-    def _payload_json(payload: Mapping[str, Any]) -> str:
-        return json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), default=str)
+    _JOURNAL_RECORD_KEYS = (
+        "ask", "ask_qty", "bid", "bid_qty", "close", "exchange",
+        "exchange_timestamp_ns", "expiry", "expiry_type", "high",
+        "instrument_type", "journal_received_at_ns", "lot_size", "low", "ltp",
+        "oi", "open", "option_type", "payload", "provider_sequence_number",
+        "provider_session_id", "received_at_monotonic_ns",
+        "received_at_wall_ns", "segment", "strike", "symbol", "tick_size",
+        "timeframe", "timestamp_ns", "token", "underlying", "volume",
+    )
+
+    @classmethod
+    def _payload_json(cls, payload: Mapping[str, Any]) -> str:
+        if (
+            type(payload) is dict
+            and tuple(payload.keys()) == cls._JOURNAL_RECORD_KEYS
+            and not payload.get("payload")
+        ):
+            return json.dumps(payload, sort_keys=False, separators=(",", ":"), default=str)
+        target = payload if type(payload) is dict else dict(payload)
+        return json.dumps(target, sort_keys=True, separators=(",", ":"), default=str)
 
     @staticmethod
     def _hash(payload_json: str) -> str:

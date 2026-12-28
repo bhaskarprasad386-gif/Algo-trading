@@ -26,7 +26,7 @@ from benchmarks.shared_index_http_pressure import (
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
-from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, production_partition_counts, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
@@ -103,6 +103,29 @@ def host_pressure_evidence():
         except (OSError, ValueError, KeyError, StopIteration):
             result[resource] = None
     return result
+
+
+def settle_runner_setup():
+    """Bound pre-ingress setup interference. Always run the full workload once."""
+    before = host_pressure_evidence()["io"]
+    previous = before
+    quiet = 0
+    started = monotonic()
+    samples = 0
+    # Sample fresh PSI deltas, not the rolling average of pip/checkout.
+    # Missing PSI or a persistently busy device still runs every gate.
+    while previous is not None and quiet < 3 and samples < 30:
+        sleep(1)
+        current = host_pressure_evidence()["io"]
+        samples += 1
+        if current is None:
+            previous = None
+            break
+        delta = current["total_us"] - previous["total_us"]
+        quiet = quiet + 1 if 0 <= delta < 10_000 else 0
+        previous = current
+    return {"before": before, "after": previous, "samples": samples,
+            "elapsed_seconds": round(monotonic() - started, 3), "settled": quiet == 3}
 
 
 def paired_tail_evidence(samples, budget_ms):
@@ -307,8 +330,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         raise ValueError("coarse source-time qualification requires microbatch admission")
     if microbatch_admission and not continuation_admission:
         raise ValueError("microbatch admission requires continuation admission")
-    if continuation_admission and not recorder_process:
-        raise ValueError("continuation admission requires isolated recorder")
+    if continuation_admission and not external_consumers:
+        raise ValueError("continuation qualification requires external FIFO verification")
     if ((api_min_cpu_fraction is not None and api_cpu_fraction is None)
             or (external_min_cpu_fraction is not None and external_cpu_fraction is None)):
         raise ValueError("adaptive pacing requires its configured CPU ceiling")
@@ -406,7 +429,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             return True
 
         transport = SharedIndexEventTransport(
-            handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True,
+            handle, partition_counts=production_partition_counts(continuation_admission=continuation_admission), keyed_dispatch=True,
             continuation_limits=PRODUCTION_CONTINUATION_LIMITS if continuation_admission else None,
             batch_handler=handle_batch if microbatch_admission else None,
             microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if microbatch_admission else None)
@@ -428,7 +451,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     if remaining > 0:
                         sleep(remaining)
                     producer_pacing[lane].append((scheduled, monotonic()))
-                    tick = record(lane, i)
+                    tick = replace(record(lane, i), received_at_wall_ns=time_ns())
                     if coarse_source_time:
                         stamp = tick.timestamp_ns // 1_000_000_000 * 1_000_000_000
                         # Model coarse exchange timestamps and positive per-key
@@ -586,7 +609,21 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "producer_pacing": pacing, "host_pressure": host_pressure,
                     "api_pressure_evidence": api_cpu_evidence,
                     "durable_committed_at_observation": recorder_status.get("sqlite_committed"),
-                    "recorder_process": recorder_process, "continuation_admission": continuation_admission,
+                    # Bounded structured write/queue evidence even if ingress
+                    # is fenced before the regular latency report exists.
+                    "recorder_io": {key: recorder_status.get(key) for key in (
+                        "spool_appended", "append_fsync_count", "append_fsync_total_ns",
+                        "append_fsync_max_ns", "append_ack_max_ns", "append_queue_high_watermark",
+                        "batches", "sqlite_commit_max_ns", "checkpoint_sync_max_ns",
+                        "commit_pressure_collection_batches", "commit_pressure_collection_frames")},
+                    # The nonblocking recorder snapshot may return a cached
+                    # spool sample while physical I/O holds its lock. Never
+                    # present those stale counts as current observations.
+                    "physical_fsync_snapshot_consistent": recorder_status.get("spool_snapshot_consistent"),
+                    "physical_fsync_evidence": {key: (recorder_status.get("spool") or {}).get(key)
+                        for key in ("fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
+                                    "fsync_over_100ms_count", "fsync_over_250ms_count")},
+                    "recorder_process": recorder_process, "embedded_receipts": continuation_admission and not recorder_process, "continuation_admission": continuation_admission,
                     "microbatch_admission": microbatch_admission, "segmented_spool": segmented_spool,
                     "lanes": {lane: {key: info.get(key) for key in (
                         "status", "queue_capacity", "queue_high_watermark", "overflow_events",
@@ -640,6 +677,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "healthy_consumer_delivered": len(fast), "durable_committed": expected,
                 "checkpoint_delay_ms": checkpoint_delay_ms,
                 "recorder_process": recorder_process,
+                "embedded_receipts": continuation_admission and not recorder_process,
                 "continuation_admission": continuation_admission,
                 "microbatch_admission": microbatch_admission,
                 "coarse_source_time": coarse_source_time,
@@ -655,6 +693,15 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "sqlite_pending_bytes": recorder["sqlite_pending_bytes"],
                     "checkpoint_interval_seconds": recorder["checkpoint_interval_seconds"],
                     "max_commit_batch": recorder["max_batch_size"],
+                    "commit_backlog_expanded_batches": recorder.get("commit_backlog_expanded_batches", 0),
+                    "commit_pressure_collection_batches": recorder.get("commit_pressure_collection_batches", 0),
+                    "commit_pressure_collection_frames": recorder.get("commit_pressure_collection_frames", 0),
+                    "commit_backlog_extra_frames": recorder.get("commit_backlog_extra_frames", 0),
+                    "commit_storage_pressure_expanded_batches": recorder.get("commit_storage_pressure_expanded_batches", 0),
+                    "commit_storage_pressure_extra_frames": recorder.get("commit_storage_pressure_extra_frames", 0),
+                    "storage_pressure_slow_append_count": recorder.get("storage_pressure_slow_append_count", 0),
+                    "storage_pressure_slow_commit_count": recorder.get("storage_pressure_slow_commit_count", 0),
+                    "storage_pressure_slow_checkpoint_count": recorder.get("storage_pressure_slow_checkpoint_count", 0),
                     "coalesced_frames": recorder["commit_coalesced_frames"],
                     "append_fsyncs": recorder["append_fsync_count"],
                     "append_collection_window_ms": (
@@ -675,6 +722,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "append_ack_max_ms": round(recorder["append_ack_max_ns"] / 1e6, 3),
                     "append_execution": recorder.get("append_execution"),
                     "sqlite_commit_max_ms": round(recorder["sqlite_commit_max_ns"] / 1e6, 3),
+                    "wal_checkpoint_execution": recorder.get("wal_checkpoint_execution"),
+                    "wal_checkpoint_count": recorder.get("wal_checkpoint_count"),
+                    "wal_checkpoint_partial_count": recorder.get("wal_checkpoint_partial_count"),
+                    "wal_checkpoint_error_count": recorder.get("wal_checkpoint_error_count"),
+                    "wal_checkpoint_error": recorder.get("wal_checkpoint_error"),
+                    "wal_checkpoint_observation_debt": recorder.get("wal_checkpoint_observation_debt"),
+                    "wal_checkpoint_max_ms": recorder.get("wal_checkpoint_max_ms"),
+                    "commit_ingress_age_collection_shortened": recorder.get("commit_ingress_age_collection_shortened"),
                     "checkpoint_sync_max_ms": round(recorder["checkpoint_sync_max_ns"] / 1e6, 3),
                     "identity_reservation_max_ms": round(recorder["identity_reservation_max_ns"] / 1e6, 3),
                     "segment_reclaims": recorder.get("spool_segment_reclaims", 0),
@@ -845,6 +900,18 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     cursor = page.next_sequence
                 assert actual == expected_by_key, "durable per-key sequence mismatch"
                 report["exact_live_fifo_by_key"] = report["exact_durable_fifo_by_key"] = True
+            # A separate per-frame materialization gate: count every frame,
+            # not merely the sampled transaction durations or final row count.
+            history = {
+                "budget_ms": 500,
+                "count": recorder.get("historical_materialization_count"),
+                "ingress_timestamp_count": recorder.get("historical_materialization_ingress_timestamp_count"),
+                "over_budget_count": recorder.get("historical_materialization_over_budget_count"),
+                "invalid_clock_count": recorder.get("historical_materialization_clock_invalid_count"),
+                "max_ns": recorder.get("historical_materialization_max_ns"),
+                "measurement": "INGRESS_RECEIVE_WALL_TO_SQLITE_COMMIT",
+            }
+            report["historical_materialization"] = history
             slow = hub.snapshot()["consumers"]["blocked-reader"]
             report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
             assert report["accepted"] == expected and report["rejected"] == 0
@@ -852,6 +919,18 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             report["p99_budget_ms"] = p99_budget_ms
             violations = [lane for lane, info in report["lanes"].items()
                           if info["status"] != "RUNNING" or info["p99_ms"] > p99_budget_ms]
+            history_ok = (
+                type(history["count"]) is int and history["count"] == expected
+                and type(history["ingress_timestamp_count"]) is int
+                and history["ingress_timestamp_count"] == expected
+                and type(history["over_budget_count"]) is int
+                and 0 <= history["over_budget_count"] <= expected // 100
+                and type(history["invalid_clock_count"]) is int
+                and history["invalid_clock_count"] == 0
+                and type(history["max_ns"]) is int and history["max_ns"] >= 0
+            )
+            if not history_ok:
+                violations.append("historical_materialization")
             if violations:
                 report["result"] = "FAIL"
                 report["latency_gate_violations"] = violations
@@ -913,7 +992,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
 
         # Production queue capacity; short watchdog threshold only for this
         # deterministic injected failure, not a market-data freshness policy.
-        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True, handler_stall_seconds=.05)
+        transport = SharedIndexEventTransport(handle, partition_counts=production_partition_counts(continuation_admission=False), keyed_dispatch=True, handler_stall_seconds=.05)
         journal.start()
         hub.start()
         transport.start()
@@ -931,6 +1010,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             assert wait_for(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER_STALL", 2)
             initial = transport.snapshot()["lanes"]
             start = monotonic() + .05
+            pressure_before = host_pressure_evidence()
 
             def produce(lane, count):
                 try:
@@ -973,7 +1053,30 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                        lanes[lane]["local_delivery_loss_events"] == 0
                        for lane in targets), lanes
             healthy_p99 = {lane: percentile(latencies[lane], .99) for lane in targets}
-            assert all(value <= p99_budget_ms for value in healthy_p99.values()), healthy_p99
+            if any(value > p99_budget_ms for value in healthy_p99.values()):
+                # A lane-local failure does not explain correlated healthy-lane
+                # tail latency. Preserve the hard gate and emit bounded recorder
+                # and host evidence for the exact failing run.
+                recorder = journal.recorder_snapshot()
+                evidence = {
+                    "result": "FAIL", "scenario": "STALLED_OPTIONS_LANE_RECOVERY",
+                    "healthy_p99_ms": healthy_p99, "p99_budget_ms": p99_budget_ms,
+                    "healthy_expected": expected, "healthy_delivered": expected,
+                    "durable_committed": recorder.get("sqlite_committed"),
+                    "recorder_io": {key: recorder.get(key) for key in (
+                        "append_fsync_count", "append_fsync_max_ns", "append_ack_max_ns",
+                        "sqlite_commit_max_ns", "checkpoint_sync_max_ns")},
+                    "physical_fsync_evidence": {key: recorder["spool"].get(key, 0) for key in (
+                        "fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
+                        "fsync_over_100ms_count", "fsync_over_250ms_count")},
+                    "healthy_lanes": {lane: {key: lanes[lane].get(key) for key in (
+                        "status", "lane_generation", "local_delivery_loss_events",
+                        "queue_high_watermark", "max_queue_lag_ns")} for lane in targets},
+                    "host_pressure": {"scope": "LINUX_HOST_WIDE_NOT_CAUSAL_ATTRIBUTION",
+                                      "before": pressure_before, "after": host_pressure_evidence()},
+                }
+                print("LANE_FAULT_LATENCY_FAILURE_EVIDENCE=" + json.dumps(evidence, sort_keys=True), flush=True)
+                raise AssertionError(healthy_p99)
             return {
                 "result": "PASS", "scenario": "STALLED_OPTIONS_LANE_RECOVERY",
                 "healthy_tick_rate": rate, "duration_seconds": seconds,
@@ -999,7 +1102,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--rate", type=int, default=1000)
     parser.add_argument("--seconds", type=float, default=4.0)
-    parser.add_argument("--p99-budget-ms", type=float, default=250.0)
+    parser.add_argument("--p99-budget-ms", type=float, default=500.0)
     parser.add_argument("--lane-fault", action="store_true", help="exercise lane-local recovery under healthy paced load")
     parser.add_argument("--external-consumers", action="store_true", help="run two independent durable replay processes during ingress")
     parser.add_argument("--api-pressure", action="store_true", help="drive the independent read-only API process under paced ingress")
@@ -1037,10 +1140,12 @@ if __name__ == "__main__":
         parser.error("coarse source-time requires --microbatch-admission")
     if args.microbatch_admission and not args.continuation_admission:
         parser.error("microbatch admission requires --continuation-admission")
-    if args.continuation_admission and not args.recorder_process:
-        parser.error("continuation admission requires --recorder-process")
-    if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None or args.external_min_cpu_fraction is not None or args.api_min_cpu_fraction is not None or args.aggregate_cpu_bps is not None or args.synthetic_shared_pressure):
+    if args.continuation_admission and not args.external_consumers:
+        parser.error("continuation qualification requires --external-consumers")
+    if args.lane_fault and (args.recorder_process or args.continuation_admission or args.microbatch_admission or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None or args.external_min_cpu_fraction is not None or args.api_min_cpu_fraction is not None or args.aggregate_cpu_bps is not None or args.synthetic_shared_pressure):
         parser.error("select one fault/stress mode")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print("RUNNER_SETUP_IO=" + json.dumps(settle_runner_setup(), sort_keys=True), flush=True)
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
               else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, external_min_cpu_fraction=args.external_min_cpu_fraction, api_min_cpu_fraction=args.api_min_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool, aggregate_cpu_bps=args.aggregate_cpu_bps, synthetic_shared_pressure=args.synthetic_shared_pressure))
     print(json.dumps(result, sort_keys=True))

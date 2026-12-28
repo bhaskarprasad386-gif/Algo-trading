@@ -1,0 +1,8 @@
+# Install as /etc/systemd/system/algo-trading.service.d/iv-isolation.conf
+# only after schema, free space and CI qualification pass.
+# Explicitly disable any conflicting IV_DURABLE_SPOOL_ENABLED=0 in the env file.
+[Service]
+StateDirectory=algo-native-iv-spool
+StateDirectoryMode=0700
+Environment=IV_DURABLE_SPOOL_ENABLED=1
+Environment=IV_DURABLE_SPOOL_DIR=/var/lib/algo-native-iv-spool

@@ -332,6 +332,16 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
             manager.subscribe("shared-index-market-data:futures", [nifty_fut.key], mode=3)
 
         connect_calls.clear()
+        # A shared auth cooldown defers all missing groups without creating
+        # socket generations or counting a new failed connection.
+        manager._group_reconnect.groups.clear()
+        monkeypatch.setattr(manager, "_auth_connect_cooldown_remaining", lambda: 900.0)
+        failures = manager._connect_failures
+        manager._reconcile()
+        assert not connect_calls
+        assert manager._connect_failures == failures
+        assert manager._auth_connect_deferred > 0
+        monkeypatch.setattr(manager, "_auth_connect_cooldown_remaining", lambda: 0.0)
         # Simulate outage recovery pass while 0 sockets are connected & _connect_failures > 0:
         # Only ONE probe group should be attempted, not all 3!
         with pytest.raises(TradingAppException):
@@ -351,3 +361,60 @@ def test_single_recovery_probe_and_group_isolation_on_outage(monkeypatch):
         }
     finally:
         manager.close()
+
+
+def test_closed_network_cooldown_rebases_once_after_market_open_only():
+    now = [1000.0]
+    market_open = [False]
+    auth = _new_test_auth(clock=lambda: now[0], is_market_open=False)
+    auth._is_market_open_fn = lambda: market_open[0]
+    auth._consecutive_failures = 6
+    with auth._circuit_lock:
+        auth._record_auth_failure_locked(ConnectTimeout("network timed out"))
+    assert auth.connect_cooldown_remaining() == 1800
+    now[0] += 60
+    market_open[0] = True
+    assert auth.connect_cooldown_remaining() == 30
+    now[0] += 10
+    assert auth.connect_cooldown_remaining() == 20
+    now[0] += 20
+    assert auth.circuit_snapshot()["state"] == "HALF_OPEN_READY"
+
+
+def test_prior_429_circuit_cannot_extend_rate_limit_or_be_shortened(monkeypatch):
+    now = [1000.0]
+    market_open = [False]
+    auth = _new_test_auth(clock=lambda: now[0], is_market_open=False)
+    auth._is_market_open_fn = lambda: market_open[0]
+    with auth._circuit_lock:
+        auth._record_auth_failure_locked(RuntimeError("HTTP 429 too many requests"))
+    market_open[0] = True
+    assert auth.connect_cooldown_remaining() == 300
+    monkeypatch.setattr(common_ws, "_SHARED_BROKER_COOLDOWN_UNTIL", 0.0)
+    with pytest.raises(TradingAppException) as exc_info:
+        auth.login()
+    assert exc_info.value.name == "AngelAuthCircuitOpen"
+    assert not apply_shared_broker_cooldown(exc_info.value)
+    assert not apply_shared_broker_cooldown(str(exc_info.value))
+    assert shared_broker_cooldown_remaining() == 0.0
+
+
+def test_production_shared_factory_binds_exact_auth_cooldown(monkeypatch):
+    import app.market_data.common_strategy_feed as shared
+    now = [1000.0]
+    auth = _new_test_auth(clock=lambda: now[0], is_market_open=False)
+    with auth._circuit_lock:
+        auth._record_auth_failure_locked(ConnectTimeout("network timed out"))
+    # No socket or broker I/O: use an empty registry and inspect the actual
+    # production manager factory wiring, not only a monkeypatched manager.
+    monkeypatch.setattr(shared, "_SHARED_MANAGER", None)
+    monkeypatch.setattr(shared, "_SHARED_AUTH", None)
+    monkeypatch.setattr(shared, "_SHARED_MANAGER_CLOSING", False)
+    manager = shared.shared_common_manager(auth=auth)
+    try:
+        assert manager._auth_connect_cooldown_remaining() == 300
+        assert not manager._sockets
+        now[0] += 300
+        assert manager._auth_connect_cooldown_remaining() == 0
+    finally:
+        shared.close_shared_common_manager()

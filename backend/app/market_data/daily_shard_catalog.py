@@ -39,16 +39,23 @@ class DailyMarketDataShardCatalog:
     """Route new records to daily SQLite shards while reading legacy + shards."""
 
     def __init__(self, base_path: str | Path, *, synchronous: str = "NORMAL",
-                 shared_replay_receipts: bool = False) -> None:
+                 shared_replay_receipts: bool = False, wal_autocheckpoint: int = 1000) -> None:
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
             raise ValueError("synchronous must be NORMAL or FULL")
+        if isinstance(wal_autocheckpoint, bool) or not isinstance(wal_autocheckpoint, int) or wal_autocheckpoint < 0:
+            raise ValueError("wal_autocheckpoint must be a non-negative integer")
         self._synchronous = synchronous
         self._shared_replay_receipts = shared_replay_receipts
+        self._wal_autocheckpoint = wal_autocheckpoint
         self.base_path = Path(base_path)
         self.base_path.parent.mkdir(parents=True, exist_ok=True)
         self._catalogs: dict[Path, HistoricalCatalog] = {}
         self._receipt_floors: dict[str, int | None] = {}
+        # Only live callback-written shards qualify for independent WAL
+        # maintenance. Never discover or reopen historical inventory for this.
+        self._callback_wal_paths: dict[Path, int] = {}
+        self._callback_wal_generation = 0
         self._catalog_lock = RLock()
         # Replay repeatedly asks for the same unfiltered stream instrument set.
         # Cache only that stable discovery result; filtered historical queries
@@ -170,7 +177,8 @@ class DailyMarketDataShardCatalog:
             catalog = self._catalogs.get(path)
             if catalog is None:
                 catalog = HistoricalCatalog(str(path), synchronous=self._synchronous,
-                                            shared_replay_receipts=self._shared_replay_receipts)
+                                            shared_replay_receipts=self._shared_replay_receipts,
+                                            wal_autocheckpoint=self._wal_autocheckpoint)
                 self._catalogs[path] = catalog
                 if self._shared_replay_receipts:
                     self._receipt_floors[path.name] = catalog.shared_replay_proof_floor
@@ -399,6 +407,11 @@ class DailyMarketDataShardCatalog:
                 .ingest_observations_if_identity_absent_batch(run)
             )
         if any(results):
+            if self._wal_autocheckpoint == 0:
+                with self._catalog_lock:
+                    self._callback_wal_generation += 1
+                    for path in paths.values():
+                        self._callback_wal_paths[path] = self._callback_wal_generation
             self._invalidate_instrument_cache_for_records(item[0] for item in items)
             self._invalidate_instrument_shard_cache_for_records(item[0] for item in items)
         return tuple(results)
@@ -666,6 +679,49 @@ class DailyMarketDataShardCatalog:
         catalogs = self._opened_catalogs() if opened_only else self._catalogs_for_read()
         rows = [catalog.checkpoint(mode=mode) for catalog in catalogs]
         return rows[-1] if rows else (0, 0, 0)
+
+    def checkpoint_live_wal_passive(self) -> tuple[int, int, int]:
+        """Checkpoint only live-written shards using independent connections.
+
+        No journal writer mutex or catalog connection is held during I/O.
+        PASSIVE never waits for a reader to release its snapshot. The caller
+        owns a single maintenance worker and joins it before repository close.
+        Partial checkpoints are reported, not treated as completed work.
+        """
+        with self._catalog_lock:
+            paths = tuple(sorted(self._callback_wal_paths.items()))
+        busy = log_frames = checkpointed_frames = 0
+        for path, generation in paths:
+            # mode=rw rejects missing files instead of silently creating a
+            # replacement shard. No schema or journal-mode changes here.
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw",
+                                   uri=True, timeout=0)
+            try:
+                conn.execute("PRAGMA busy_timeout=0")
+                conn.execute("PRAGMA synchronous=FULL")
+                row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                if row is None or len(row) != 3:
+                    raise RuntimeError("SQLite WAL checkpoint returned no progress")
+                blocked, frames, completed = map(int, row)
+                busy += blocked
+                if frames >= 0:
+                    if not 0 <= completed <= frames:
+                        raise RuntimeError("SQLite WAL checkpoint returned invalid progress")
+                    log_frames += frames
+                    checkpointed_frames += completed
+                    if not blocked and completed == frames:
+                        with self._catalog_lock:
+                            if self._callback_wal_paths.get(path) == generation:
+                                self._callback_wal_paths.pop(path, None)
+                elif blocked:
+                    # SQLite can report (-1,-1) when another checkpoint owns
+                    # the WAL; the busy flag still retains retry accounting.
+                    continue
+                else:
+                    raise RuntimeError("live shard no longer has a WAL")
+            finally:
+                conn.close()
+        return busy, log_frames, checkpointed_frames
 
     def release_previous_shard(self, path: Path) -> None:
         """Caller holds the serialized journal lock through reader/writer drain."""

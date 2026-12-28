@@ -19,6 +19,7 @@ from typing import Any, Iterator, Mapping
 
 from .shared_index_durable_spool import (
     SharedIndexDurableSpool, SpoolCorruptionError, SpoolFullError,
+    FSYNC_STALL_THRESHOLDS_MS, _record_fsync_stalls, _CanonicalFrameProofs,
 )
 
 
@@ -36,7 +37,7 @@ class _Segment:
 class SharedIndexSegmentedSpool:
     """Single owner, bounded disk/descriptor inventory, pinned durable reads."""
 
-    DEFAULT_SEGMENT_BYTES = 4 * 1024 * 1024
+    DEFAULT_SEGMENT_BYTES = 16 * 1024 * 1024
     MAX_SEGMENTS = 1024
     MAX_FRAME_BYTES = SharedIndexDurableSpool.MAX_FRAME_BYTES
     FORMAT = "shared-index-segments-v1"
@@ -57,6 +58,7 @@ class SharedIndexSegmentedSpool:
         self.segment_bytes = segment_bytes
         self._append_lock = Lock()
         self._read_lock = Lock()
+        self._canonical_proofs = _CanonicalFrameProofs()
         self._maintenance_lock = Lock()
         self._segments: list[_Segment] = []
         self._stored_bytes = 0
@@ -69,9 +71,10 @@ class SharedIndexSegmentedSpool:
         self._metrics = {"segment_rotations": 0, "segment_reclaims": 0,
                          "segments_reclaimed": 0, "reclaimed_bytes": 0,
                           "reclaim_noop_fast_path_count": 0}
-        for phase in ("encode", "append_lock_wait", "rollover", "write", "fsync", "reclaim"):
+        for phase in ("encode", "append_lock_wait", "rollover", "rollover_file_sync", "rollover_dir_sync", "write", "fsync", "reclaim"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"{phase}_{measure}"] = 0
+        self._metrics.update({f"fsync_over_{ms}ms_count": 0 for ms in FSYNC_STALL_THRESHOLDS_MS})
         self._owner_fd = os.open(str(self.path) + ".owner.lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(self._owner_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -132,8 +135,14 @@ class SharedIndexSegmentedSpool:
     def _create_segment(self, start: int) -> _Segment:
         fd = os.open(self._segment_path(start), os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_APPEND, 0o600)
         try:
+            started = monotonic_ns()
             os.fsync(fd)
+            with self._read_lock:
+                self._observe_locked("rollover_file_sync", started)
+            started = monotonic_ns()
             self._sync_directory(self.directory)
+            with self._read_lock:
+                self._observe_locked("rollover_dir_sync", started)
         except BaseException:
             os.close(fd)
             # An uncertain directory entry must not be reused in-process.
@@ -162,7 +171,7 @@ class SharedIndexSegmentedSpool:
         return value["floor"]
 
     @classmethod
-    def _frames(cls, fd: int, start: int, end: int, *, allow_torn_tail=False):
+    def _frames(cls, fd: int, start: int, end: int, *, allow_torn_tail=False, proofs=None):
         """Read exact validated physical offsets from a pinned immutable extent."""
         pending = bytearray()
         offset = start
@@ -183,7 +192,7 @@ class SharedIndexSegmentedSpool:
                 begin = base + consumed
                 raw = bytes(pending[consumed:boundary])
                 consumed = boundary + 1
-                yield begin, base + consumed, SharedIndexDurableSpool._decode_frame(raw)
+                yield begin, base + consumed, SharedIndexDurableSpool._decode_frame(raw, proofs=proofs)
             if consumed:
                 del pending[:consumed]
             if len(pending) > cls.MAX_FRAME_BYTES:
@@ -245,6 +254,8 @@ class SharedIndexSegmentedSpool:
         self._metrics[f"{phase}_count"] += 1
         self._metrics[f"{phase}_total_ns"] += elapsed
         self._metrics[f"{phase}_max_ns"] = max(self._metrics[f"{phase}_max_ns"], elapsed)
+        if phase == "fsync":
+            _record_fsync_stalls(self._metrics, elapsed)
 
     def _fail(self, error):
         with self._read_lock:
@@ -318,6 +329,7 @@ class SharedIndexSegmentedSpool:
                     self._fail(f"append rollback not durable: {exc}")
                     raise OSError("segment rollback not durable; spool fenced") from exc
                 raise
+            self._canonical_proofs.remember_fsynced(frames)
             with self._read_lock:
                 # Never expose a partially written or unacknowledged extent.
                 active.size += len(batch)
@@ -363,7 +375,7 @@ class SharedIndexSegmentedSpool:
                 physical = max(0, after_offset - start)
                 if physical and os.pread(fd, 1, physical - 1) != b"\n":
                     raise ValueError("after_offset must point to a frame boundary")
-                for left, right, payload in self._frames(fd, physical, size):
+                for left, right, payload in self._frames(fd, physical, size, proofs=self._canonical_proofs):
                     yield start + left, start + right, payload
         finally:
             for _, fd, _ in pinned:

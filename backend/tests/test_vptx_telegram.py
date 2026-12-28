@@ -414,3 +414,38 @@ def test_duplicate_delayed_and_missed_early_entry_alerts_preserve_policy(tmp_pat
     finally:
         out.close()
 
+
+
+def test_live_heartbeats_published_while_api_reads_are_not_future(tmp_path, monkeypatch):
+    from app.scanner import vpt_x_reversal_routes as routes, vptx_live_mailbox as mailbox, vptx_telegram as t
+    scanner = LiveScanner()
+    frame, now = replay_frame(IMPULSE)
+    result = scanner.step(frame, now)
+    clock = [now]
+    result["published_at_ms"] = now + 1
+    result["source_published_at_ms"] = now + 1
+    monkeypatch.setattr(mailbox, "RESULT_PATH", tmp_path / "result.json")
+    monkeypatch.setattr(t, "STATUS_PATH", tmp_path / "status.json")
+    monkeypatch.setattr(routes, "_live_generation_provider", lambda: frame["generation"])
+    monkeypatch.setattr(routes, "_now_ms", lambda: clock[0])
+    mailbox.write_snapshot(mailbox.RESULT_PATH, result)
+    mailbox.write_snapshot(t.STATUS_PATH, {"status": "READY", "configured": True, "published_at_ms": now + 2})
+    read = mailbox.read_snapshot
+
+    def read_advancing(path, **kwargs):
+        clock[0] += 1
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(mailbox, "read_snapshot", read_advancing)
+    live = routes.live()
+    assert live["worker_heartbeat_ok"] and live["source_heartbeat_ok"]
+    assert live["telegram"]["status"] == "READY"
+    assert live["telegram"]["configured"] is True
+    # Strict rejection of truly future and stale timestamps stays in force.
+    for stamp in (now + 1000, now - 5000):
+        mailbox.write_snapshot(t.STATUS_PATH, {"status": "READY", "configured": True, "published_at_ms": stamp})
+        unavailable = routes.live()["telegram"]
+        assert unavailable["status"] == "UNAVAILABLE"
+        assert unavailable["configuration_known"] is False
+    t.STATUS_PATH.unlink()
+    assert routes.live()["telegram"]["reason"] == "STATUS_UNREADABLE"

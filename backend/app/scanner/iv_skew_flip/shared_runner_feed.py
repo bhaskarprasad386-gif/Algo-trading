@@ -601,7 +601,7 @@ class IVSharedRunnerOptionFeedAdapter:
             pending = self._projection_pending
             universe = self._universe
             generation = self._attachment_generation
-        if pending is None or universe is None or not self._attachment_is_current(universe, generation):
+        if pending is None or pending[0].is_set() or universe is None or not self._attachment_is_current(universe, generation):
             return None
         return pending
 

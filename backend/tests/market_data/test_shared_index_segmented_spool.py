@@ -53,6 +53,36 @@ def test_logical_offsets_remain_stable_across_seal_retire_and_reopen(tmp_path):
         assert [payload["i"] for _, payload in spool.replay(after_offset=next_offset)] == [5]
 
 
+def test_rollover_file_and_directory_sync_metrics_are_independent(tmp_path, monkeypatch):
+    # No wall-clock performance assertion: prove that both mandatory fsync
+    # phases are counted, including initial segment creation, without
+    # changing durable publication or the number of sync operations.
+    original_fsync = os.fsync
+    sync_calls = {"file": 0, "directory": 0}
+
+    def tracked_fsync(fd):
+        kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        sync_calls[kind] += 1
+        return original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", tracked_fsync)
+    with _new(tmp_path / "data.spool") as spool:
+        before = spool.snapshot()
+        assert before["rollover_file_sync_count"] == 1
+        assert before["rollover_dir_sync_count"] == 1
+        _append(spool, 0)
+        _append(spool, 1)  # segment_bytes=1 forces a rollover
+        after = spool.snapshot()
+        assert after["segment_rotations"] == 1
+        assert after["rollover_file_sync_count"] == 2
+        assert after["rollover_dir_sync_count"] == 2
+        assert after["rollover_file_sync_max_ns"] >= 0
+        assert after["rollover_dir_sync_max_ns"] >= 0
+        assert [row["i"] for _, row in spool.replay()] == [0, 1]
+    assert sync_calls["file"] >= 4
+    assert sync_calls["directory"] >= 2
+
+
 def test_reclaim_does_not_hold_append_or_read_lock_during_floor_sync(tmp_path, monkeypatch):
     with _new(tmp_path / "data.spool") as spool:
         _append(spool, 0)
@@ -293,6 +323,40 @@ def test_recorder_reclaims_only_persisted_checkpoint_and_never_rebases(tmp_path)
             SharedIndexSpoolRecorder(path, commit, segmented_spool=True)
 
 
+
+def test_recent_append_does_not_defer_eligible_segment_retirement(tmp_path, monkeypatch):
+    """Both the active-only no-op and sealed-prefix retirement stay live."""
+    committed = []
+    def commit(rows):
+        committed.extend(row["record"].ltp for row in rows)
+        return (True,) * len(rows)
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "busy-retire.spool"), commit, segmented_spool=True,
+        segment_bytes=1, checkpoint_interval_seconds=0, batch_wait_seconds=0,
+        exclusive_append=True,
+    )
+    # Hold the busy predicate true regardless of host scheduling speed. The
+    # real spool and recovery cursor still cross their fsync boundaries.
+    monkeypatch.setattr(recorder, "_append_recently_active_locked", lambda: True)
+    try:
+        recorder.start()
+        assert recorder.append(_record(0)) == 0
+        _wait(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        first = recorder.snapshot()
+        assert first["spool"]["reclaim_noop_fast_path_count"] >= 1
+        assert first["spool"]["start_offset"] == 0
+        second_offset = recorder.append(_record(1))
+        _wait(lambda: recorder.snapshot()["sqlite_committed"] == 2)
+        state = recorder.snapshot()
+        assert not state["failed"]
+        assert state["spool"]["start_offset"] == second_offset
+        assert state["checkpoint_offset"] == recorder._load_checkpoint()
+        assert state["checkpoint_offset"] > second_offset
+        assert committed == [100, 101]
+    finally:
+        recorder.close()
+
+
 def test_partial_unlink_failure_fences_then_reopens_from_durable_floor(tmp_path, monkeypatch):
     path = tmp_path / "data.spool"
     with _new(path) as spool:
@@ -520,3 +584,24 @@ def test_segment_frame_scan_exact_offsets_with_short_reads_and_large_chunk(tmp_p
         assert list(SharedIndexSegmentedSpool._frames(fd, 0, cursor)) == expected
     finally:
         os.close(fd)
+
+
+def test_exclusive_identity_reservation_latency_metrics_are_reported(tmp_path):
+    """Every exclusive durable group reports identity timing without changing ACK semantics."""
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "identity-timing.spool"),
+        lambda rows: (True,) * len(rows),
+        segmented_spool=True, exclusive_append=True,
+    )
+    try:
+        before = recorder.snapshot()
+        assert before["exclusive_identity_reservation_count"] == 0
+        offsets = recorder.append_records((_record(1), _record(2)))
+        assert len(offsets) == 2
+        after = recorder.snapshot()
+        assert after["exclusive_identity_reservation_count"] == 1
+        assert after["exclusive_identity_reservation_total_ns"] >= 0
+        assert after["exclusive_identity_reservation_max_ns"] >= 0
+        assert len(list(recorder.spool.replay())) == 2
+    finally:
+        recorder.close()

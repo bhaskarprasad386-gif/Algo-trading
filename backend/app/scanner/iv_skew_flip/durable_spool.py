@@ -70,7 +70,8 @@ class DurableIVSpool:
             db.execute("INSERT INTO pending(identity,payload) VALUES (?,?)", (identity, encoded))
         return True
 
-    def append_batch(self, entries: list[tuple[str, dict[str, Any]]]) -> tuple[int, int]:
+    def append_batch(self, entries: list[tuple[str, dict[str, Any]]], *,
+                     preserve_first_source: bool = False) -> tuple[int, int]:
         """Atomically stage a projection, or stage none on any failure.
 
         Validate and serialize before taking the SQLite writer lock. A
@@ -98,7 +99,18 @@ class DurableIVSpool:
                 ).fetchall())
             for identity, payload in existing.items():
                 if payload != encoded[identity]:
-                    raise SpoolIdentityConflictError("IV_SPOOL_SOURCE_IDENTITY_CONFLICT")
+                    # The sampler can rederive a page after a crash between
+                    # durable stage and source ACK. Keep the first exact
+                    # captured payload, but reject a conflicting raw quote.
+                    # Generic callers retain strict whole-payload equality.
+                    old, new = json.loads(payload), json.loads(encoded[identity])
+                    raw_fields = ("token", "underlying", "expiry", "strike", "option_type",
+                                  "source_timestamp_ns", "oi", "oi_timestamp_ns",
+                                  "bid", "ask", "ltp", "mark", "volume")
+                    if not preserve_first_source or any(
+                        old.get(field) != new.get(field) for field in raw_fields
+                    ):
+                        raise SpoolIdentityConflictError("IV_SPOOL_SOURCE_IDENTITY_CONFLICT")
             missing = [(identity, value) for identity, value in encoded.items()
                        if identity not in existing]
             count = db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]

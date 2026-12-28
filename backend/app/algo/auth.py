@@ -96,6 +96,7 @@ class AngelOneAuth:
         self._is_market_open_fn: Callable[[], bool] = _default_is_market_open
         self._consecutive_failures: int = 0
         self._open_until: Optional[float] = None
+        self._network_cooldown_issued_closed = False
         self._probe_in_flight: bool = False
         self._last_error_category: Optional[str] = None
         self._last_failure_at: Optional[float] = None
@@ -111,12 +112,15 @@ class AngelOneAuth:
                 if not hasattr(self, "_circuit_lock"):
                     self._init_circuit_state()
 
-    def _cooldown_bounds(self) -> tuple[float, float]:
-        is_open = False
+    def _market_is_open(self) -> bool:
         try:
-            is_open = bool(self._is_market_open_fn())
+            return bool(self._is_market_open_fn())
         except Exception:
-            is_open = False
+            return False
+
+    def _cooldown_bounds(self, is_open: Optional[bool] = None) -> tuple[float, float]:
+        if is_open is None:
+            is_open = self._market_is_open()
         if is_open:
             base = max(1.0, float(getattr(settings, "ANGEL_AUTH_CIRCUIT_BASE_COOLDOWN_SECONDS", 30.0)))
             cap = max(base, float(getattr(settings, "ANGEL_AUTH_CIRCUIT_MAX_COOLDOWN_SECONDS", 900.0)))
@@ -128,6 +132,7 @@ class AngelOneAuth:
     def _record_auth_success_locked(self) -> None:
         self._consecutive_failures = 0
         self._open_until = None
+        self._network_cooldown_issued_closed = False
         self._probe_in_flight = False
         self._last_error_category = None
         self._login_successes += 1
@@ -139,12 +144,47 @@ class AngelOneAuth:
         self._last_error_category = category
         now = self._clock()
         self._last_failure_at = now
-        base, cap = self._cooldown_bounds()
-        raw_delay = min(cap, base * (2 ** (self._consecutive_failures - 1)))
+        is_open = self._market_is_open()
+        base, cap = self._cooldown_bounds(is_open)
+        # Saturate the exponent before constructing huge integers on a
+        # prolonged outage. The deadline already saturates at the cap.
+        raw_delay = min(cap, base * (2 ** min(32, self._consecutive_failures - 1)))
         jitter_ratio = max(0.0, min(0.2, float(self._jitter_fn(0.0, 0.2))))
         delay = min(cap, raw_delay * (1.0 + jitter_ratio))
         self._open_until = now + delay
+        self._network_cooldown_issued_closed = (
+            not is_open and category in {"NETWORK_CONNECT_TIMEOUT", "NETWORK_TIMEOUT", "NETWORK_CONNECTION_ERROR", "TLS_ERROR"}
+        )
         return category
+
+    def _effective_open_until_locked(self, now: float) -> Optional[float]:
+        # Closed-session network pacing must not hold the market open hostage
+        # for 30 minutes. On a verified session transition permit one probe
+        # within the open-session base interval, never immediately force it.
+        # Broker 429/auth rejection cooldowns are intentionally NOT shortened.
+        if (self._open_until is not None and self._network_cooldown_issued_closed
+                and now < self._open_until and self._market_is_open()):
+            base, _ = self._cooldown_bounds(True)
+            self._open_until = min(self._open_until, now + base)
+            self._network_cooldown_issued_closed = False
+        return self._open_until
+
+    def connect_cooldown_remaining(self) -> float:
+        """Local admission telemetry: no SDK call or credential access."""
+        self._ensure_circuit_state()
+        with self._circuit_lock:
+            now = self._clock()
+            deadline = self._effective_open_until_locked(now)
+            return max(0.0, deadline - now) if deadline is not None else 0.0
+
+    @classmethod
+    def shared_connect_cooldown_remaining(cls) -> float:
+        # Do not instantiate auth (or credentials) for an idle manager.
+        with cls._instance_lock:
+            instance = cls._instance
+        if instance is None or not getattr(instance, "_initialized", False):
+            return 0.0
+        return instance.connect_cooldown_remaining()
 
     def _admit_or_join_auth(
         self,
@@ -165,6 +205,7 @@ class AngelOneAuth:
                     return dict(self._inflight_result)
 
             now = self._clock()
+            self._effective_open_until_locked(now)
             if self._open_until is not None:
                 if now < self._open_until or self._probe_in_flight:
                     self._suppressed_attempts += 1
@@ -208,6 +249,7 @@ class AngelOneAuth:
         self._ensure_circuit_state()
         with self._circuit_lock:
             now = self._clock()
+            self._effective_open_until_locked(now)
             if self._probe_in_flight:
                 state = "HALF_OPEN"
             elif self._open_until is not None and now < self._open_until:

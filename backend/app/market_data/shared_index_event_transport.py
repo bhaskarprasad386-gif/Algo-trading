@@ -10,8 +10,9 @@ from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from enum import Enum
+from functools import lru_cache
 from hashlib import blake2b
-from math import isfinite
+from math import ceil, isfinite
 from operator import attrgetter
 from queue import Empty, Full, Queue
 from threading import Condition, Event, Lock, Thread
@@ -19,8 +20,11 @@ from time import monotonic, monotonic_ns, time_ns
 from types import MappingProxyType
 from typing import Any, Callable
 
-from .contracts import MarketDataRecord
-from .shared_index_admission_continuation import AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission
+from .contracts import InstrumentKey, MarketDataRecord
+from .shared_index_admission_continuation import (
+    AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission,
+    MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE, CORE_ADMISSION_ENQUEUED_NS, OPTIONS_BACKLOG,
+)
 from .provider_sequence_tracker import ProviderSequenceTracker
 
 
@@ -29,10 +33,25 @@ LANES = ("spot", "options", "futures")
 # Static worker count for the whole owner lifetime, never a dynamic thread
 # spawner. All partition queues still share the same lane capacity.
 PRODUCTION_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 12, "futures": 4})
+# A synchronous worker remains occupied until its durable ACK. Give that
+# path a full 16-key options cohort without increasing lane queue capacity.
+# Continuations already release workers while awaiting ACK; retain 4/12/4.
+PRODUCTION_SYNC_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 16, "futures": 4})
+
+
+def production_partition_counts(*, continuation_admission: bool):
+    return PRODUCTION_PARTITION_COUNTS if continuation_admission else PRODUCTION_SYNC_PARTITION_COUNTS
+
+
 # Fixed bounded outstanding keys in continuation mode; worker counts stay 4/12/4.
 PRODUCTION_CONTINUATION_LIMITS = MappingProxyType({"spot": 4, "options": 64, "futures": 4})
 # No collection delay: take only the already queued FIFO prefix, per key.
-PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({"spot": 8, "options": 4, "futures": 8})
+# A slow receipt can leave >8 ticks queued on either futures key; the
+# next claim drains a larger prefix rather than requiring another round trip.
+# Options likewise drain a queued prefix of up to eight, not a timed batch.
+PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({
+    "spot": 8, "options": 8, "futures": MAX_FUTURES_MICROBATCH_SIZE,
+})
 # Give ACK reconciliation a head start without starving eligible new claims.
 # Measured in work items (each bounded by the existing microbatch limit).
 _COMPLETION_BURST = 4
@@ -96,11 +115,37 @@ class MarketDataEvent:
             raise ValueError("market-data event identity and generation fields are invalid")
 
 
-def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
-    """Decode manager-issued process/group/generation fencing metadata."""
-    if not provider_session_id:
-        return None
-    parts = str(provider_session_id).split(":")
+def _invoke_admission_handler(handler, work, *, lane: str, enqueued_ns: int):
+    """Keep transport delay hints local to this admission, including nested calls."""
+    delayed = lane == "options" and monotonic_ns() - enqueued_ns >= 8_000_000
+    if lane == "options" and not delayed and not OPTIONS_BACKLOG.get() and not CORE_ADMISSION_ENQUEUED_NS.get():
+        return handler(work)
+    option_token = OPTIONS_BACKLOG.set(delayed)
+    token = CORE_ADMISSION_ENQUEUED_NS.set(0 if lane == "options" else enqueued_ns)
+    try:
+        return handler(work)
+    finally:
+        CORE_ADMISSION_ENQUEUED_NS.reset(token)
+        OPTIONS_BACKLOG.reset(option_token)
+
+
+def _percentile_ms(samples: deque[int], percentile: float) -> float:
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    index = min(len(ordered) - 1, max(0, int(ceil((percentile / 100.0) * len(ordered))) - 1))
+    return round(ordered[index] / 1_000_000.0, 3)
+
+
+@lru_cache(maxsize=4096)
+def _partition_index(instrument_key: str, partition_count: int) -> int:
+    digest = blake2b(instrument_key.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") % partition_count
+
+
+@lru_cache(maxsize=512)
+def _decode_feed_epoch(provider_session_id: str) -> tuple[str, str, int] | None:
+    parts = provider_session_id.split(":")
     if len(parts) < 4:
         return None
     try:
@@ -110,6 +155,13 @@ def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
     if mode < 1 or shard < 0 or generation < 1:
         return None
     return parts[0], f"{mode}:{shard}", generation
+
+
+def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
+    """Decode manager-issued process/group/generation fencing metadata."""
+    if not provider_session_id:
+        return None
+    return _decode_feed_epoch(str(provider_session_id))
 
 
 def _lane_for(record: Any) -> str | None:
@@ -407,9 +459,11 @@ class SharedIndexEventTransport:
         if microbatch_limits is not None and (
             not callable(batch_handler) or self._continuation_limits is None
             or not isinstance(microbatch_limits, Mapping) or set(microbatch_limits) != set(LANES)
-            or any(type(limit) is not int or not 2 <= limit <= 8 for limit in microbatch_limits.values())
+            or any(type(limit) is not int or not 2 <= limit <= (
+                MAX_FUTURES_MICROBATCH_SIZE if lane == "futures" else MAX_OTHER_MICROBATCH_SIZE
+            ) for lane, limit in microbatch_limits.items())
         ):
-            raise ValueError("microbatch requires continuation mode and lane limits between 2 and 8")
+            raise ValueError("microbatch requires continuation mode and lane limits between 2 and 8 (futures: 2 and 16)")
         self._batch_handler = batch_handler
         self._microbatch_limits = dict(microbatch_limits) if microbatch_limits is not None else None
         group_limits = self._microbatch_limits or dict.fromkeys(LANES, 1)
@@ -483,6 +537,9 @@ class SharedIndexEventTransport:
         self._recent_admitted: OrderedDict[str, MarketDataRecord] = OrderedDict()
         self._recent_admitted_limit = max(64, min(2048, capacity_per_lane * len(LANES)))
         self._inflight_started_ns: dict[str, dict[int, int]] = {lane: {} for lane in LANES}
+        self._queue_wait_samples_ns: dict[str, deque[int]] = {lane: deque(maxlen=512) for lane in LANES}
+        self._worker_service_samples_ns: dict[str, deque[int]] = {lane: deque(maxlen=512) for lane in LANES}
+        self._callback_to_admission_samples_ns: dict[str, deque[int]] = {lane: deque(maxlen=512) for lane in LANES}
 
     def _start_lane_workers_locked(self, lane: str) -> None:
         """Start a new generation only after all previous lane workers exited."""
@@ -639,8 +696,7 @@ class SharedIndexEventTransport:
                 return {"lane": lane, "status": "RECOVERED", "lane_status": "RUNNING"}
 
     def _partition_for(self, instrument_key: str, lane: str) -> int:
-        digest = blake2b(instrument_key.encode("utf-8"), digest_size=8).digest()
-        return int.from_bytes(digest, "big") % self._partition_counts[lane]
+        return _partition_index(instrument_key, self._partition_counts[lane])
 
     @staticmethod
     def _event_id(
@@ -652,11 +708,14 @@ class SharedIndexEventTransport:
     ) -> str:
         if session_id and sequence is not None:
             return f"{session_id}:{instrument_key}:{sequence}"
-        receive_id = (
-            getattr(record, "received_at_wall_ns", None)
-            or getattr(record, "received_at_monotonic_ns", None)
-            or receive_fallback_ns
-        )
+        if type(record) is MarketDataRecord:
+            receive_id = record.received_at_wall_ns or record.received_at_monotonic_ns or receive_fallback_ns
+        else:
+            receive_id = (
+                getattr(record, "received_at_wall_ns", None)
+                or getattr(record, "received_at_monotonic_ns", None)
+                or receive_fallback_ns
+            )
         return f"{session_id or 'unknown'}:{instrument_key}:receive:{receive_id}"
 
     def enqueue(self, record: Any, *, owner_generation: int = 0) -> bool:
@@ -665,16 +724,28 @@ class SharedIndexEventTransport:
 
     def enqueue_result(self, record: Any, *, owner_generation: int = 0) -> TransportAdmission:
         """Distinguish a verified exact duplicate from every other rejection."""
-        lane = _lane_for(record)
-        instrument = getattr(record, "instrument", None)
-        instrument_key = str(getattr(instrument, "value", "") or "")
+        if type(record) is MarketDataRecord and type(record.instrument) is InstrumentKey:
+            kind = record.instrument_type.value
+            lane = _INSTRUMENT_LANE.get(kind)
+            instrument_key = record.instrument.value
+            session_id = record.provider_session_id
+            sequence = record.provider_sequence_number
+        else:
+            # Retain the public boundary's existing defensive behavior for
+            # malformed/duck-typed inputs and dataclass subclasses.
+            lane = _lane_for(record)
+            instrument = getattr(record, "instrument", None)
+            instrument_key = str(getattr(instrument, "value", "") or "")
+            if lane is None or not instrument_key:
+                return TransportAdmission.REJECTED
+            kind = str(getattr(getattr(record, "instrument_type", None), "value", "")).lower()
+            session_id = getattr(record, "provider_session_id", None)
+            sequence = getattr(record, "provider_sequence_number", None)
         if lane is None or not instrument_key:
             return TransportAdmission.REJECTED
-        session_id = getattr(record, "provider_session_id", None)
-        sequence = getattr(record, "provider_sequence_number", None)
         # Enforce the Angel One protocol contract at the transport boundary too:
         # index packets do not carry a usable provider sequence number.
-        if str(getattr(getattr(record, "instrument_type", None), "value", "")).lower() == "index" and sequence is not None:
+        if kind == "index" and sequence is not None:
             try:
                 record = replace(record, provider_sequence_number=None)
             except (TypeError, ValueError):
@@ -722,10 +793,14 @@ class SharedIndexEventTransport:
                     and not self._sequence_tracker.is_nonadvancing_sequence(
                         instrument_key, session_id, sequence, exchange_timestamp_ns=exchange_ts,
                     )):
+                # Saturation is a capacity refusal, not an integrity fault.
+                # Do not fence or discard already accepted FIFO work.
+                # The rejected callback has NOT been durably admitted; callers
+                # must account for it as rejected, never as a delivered tick.
                 self._metrics[lane]["overflow_events"] += 1
-                self._overflowed.add(lane)
-                self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
-                return TransportAdmission.LANE_FENCED
+                self._metrics[lane]["overflow_rejected"] += 1
+                self._last_error[lane] = "bounded aggregate event lane queue full; callback rejected"
+                return TransportAdmission.REJECTED
             sequence_status = self._sequence_tracker.observe(
                 instrument_key, session_id, sequence, exchange_timestamp_ns=exchange_ts,
             )
@@ -795,10 +870,14 @@ class SharedIndexEventTransport:
             try:
                 inserted_depth = queue.put_nowait(event)
             except Full:
+                # Saturation is a capacity refusal, not an integrity fault.
+                # Do not fence or discard already accepted FIFO work.
+                # The rejected callback has NOT been durably admitted; callers
+                # must account for it as rejected, never as a delivered tick.
                 self._metrics[lane]["overflow_events"] += 1
-                self._overflowed.add(lane)
-                self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
-                return TransportAdmission.LANE_FENCED
+                self._metrics[lane]["overflow_rejected"] += 1
+                self._last_error[lane] = "bounded aggregate event lane queue full; callback rejected"
+                return TransportAdmission.REJECTED
             self._metrics[lane]["accepted"] += 1
             if sequence is not None and session_id:
                 self._recent_admitted[instrument_key] = record
@@ -829,14 +908,7 @@ class SharedIndexEventTransport:
                 return "stale_epoch_rejected", "provider_epoch_retired"
         return None
 
-    def _finish_handler(self, event: MarketDataEvent, handler_accepted: Any) -> None:
-        lane = event.lane
-        with self._lock:
-            self._metrics[lane]["processed"] += 1
-            if handler_accepted is False:
-                self._metrics[lane]["handler_declined"] += 1
-        if handler_accepted is False:
-            return
+    def _dispatch_sequence_callbacks(self, event: MarketDataEvent, lane: str) -> None:
         if event.sequence_status == "GAP" and self._on_sequence_gap is not None:
             try:
                 self._on_sequence_gap(
@@ -856,6 +928,16 @@ class SharedIndexEventTransport:
                 with self._lock:
                     self._metrics[lane]["provider_sequence_callback_errors"] += 1
 
+    def _finish_handler(self, event: MarketDataEvent, handler_accepted: Any) -> None:
+        lane = event.lane
+        with self._lock:
+            self._metrics[lane]["processed"] += 1
+            if handler_accepted is False:
+                self._metrics[lane]["handler_declined"] += 1
+        if handler_accepted is False:
+            return
+        self._dispatch_sequence_callbacks(event, lane)
+
     def _run_partition(self, lane: str, partition: int, queue: Queue | _KeyedLaneQueue, stop: Event) -> None:
         while (not stop.is_set() or not queue.empty()
                or (self._continuation_limits is not None and queue.has_active_claims())):
@@ -872,6 +954,8 @@ class SharedIndexEventTransport:
             started_ns = work.started_ns if resuming else monotonic_ns()
             handed_off = False
             owns_handler = resuming
+            completed_accepted: Any = None
+            has_completed = False
             try:
                 if resuming:
                     with self._lock:
@@ -905,8 +989,10 @@ class SharedIndexEventTransport:
                         self._inflight_started_ns[lane][id(event)] = started_ns
                         metrics["last_queue_lag_ns"] = lag_ns
                         metrics["max_queue_lag_ns"] = max(metrics["max_queue_lag_ns"], lag_ns)
+                        self._queue_wait_samples_ns[lane].append(lag_ns)
                         owns_handler = True
-                    accepted = self._handler(event)
+                    accepted = _invoke_admission_handler(self._handler, event,
+                                                         lane=lane, enqueued_ns=event.enqueued_at_ns)
                     if isinstance(accepted, DeferredAdmission):
                         if self._continuation_limits is None:
                             raise RuntimeError("handler returned a continuation without configured ownership")
@@ -926,7 +1012,10 @@ class SharedIndexEventTransport:
                             raise
                         handed_off = True
                         continue
-                self._finish_handler(event, accepted)
+                completed_accepted = accepted
+                has_completed = True
+                if accepted is not False:
+                    self._dispatch_sequence_callbacks(event, lane)
             except BaseException as exc:
                 with self._lock:
                     self._metrics[lane]["handler_errors"] += 1
@@ -939,15 +1028,23 @@ class SharedIndexEventTransport:
             finally:
                 if not handed_off:
                     if owns_handler:
-                        service_ns = max(0, monotonic_ns() - started_ns)
+                        completed_ns = monotonic_ns()
+                        service_ns = max(0, completed_ns - started_ns)
+                        cta_ns = max(0, completed_ns - event.enqueued_at_ns)
                         with self._lock:
                             metrics = self._metrics[lane]
                             metrics["in_flight"] -= 1
                             self._inflight_started_ns[lane].pop(id(event), None)
+                            self._worker_service_samples_ns[lane].append(service_ns)
+                            self._callback_to_admission_samples_ns[lane].append(cta_ns)
                             metrics["worker_service_completed"] += 1
                             metrics["worker_service_last_ns"] = service_ns
                             metrics["worker_service_total_ns"] += service_ns
                             metrics["worker_service_max_ns"] = max(metrics["worker_service_max_ns"], service_ns)
+                            if has_completed:
+                                metrics["processed"] += 1
+                                if completed_accepted is False:
+                                    metrics["handler_declined"] += 1
                     if self._keyed_dispatch:
                         queue.task_done(event, stop=stop)
                     else:
@@ -1001,7 +1098,8 @@ class SharedIndexEventTransport:
                             metrics["max_queue_lag_ns"] = max(metrics["max_queue_lag_ns"], lag_ns)
                         owns_handler = True
                     try:
-                        result = self._batch_handler(events)
+                        result = _invoke_admission_handler(self._batch_handler, events,
+                                                           lane=lane, enqueued_ns=events[0].enqueued_at_ns)
                         if isinstance(result, DeferredBatchAdmission):
                             if (not isinstance(result.ticket, AdmissionTicket) or len(result.admitted) != count
                                     or not any(result.admitted)):
@@ -1030,6 +1128,8 @@ class SharedIndexEventTransport:
 
                 # Reconcile each durable record, even when an earlier handler
                 # fails or reconnect/recovery fences the lane mid-batch.
+                completed_count = 0
+                declined_count = 0
                 for index, event in enumerate(events):
                     try:
                         if resuming:
@@ -1044,7 +1144,11 @@ class SharedIndexEventTransport:
                                 accepted = False
                         else:
                             accepted = result[index]  # no durable submission
-                        self._finish_handler(event, accepted)
+                        completed_count += 1
+                        if accepted is False:
+                            declined_count += 1
+                        else:
+                            self._dispatch_sequence_callbacks(event, lane)
                     except BaseException as exc:
                         self._mark_batch_error(lane, exc)
                         if not isinstance(exc, Exception):
@@ -1054,16 +1158,24 @@ class SharedIndexEventTransport:
             finally:
                 if not handed_off:
                     if owns_handler:
-                        service_ns = max(0, monotonic_ns() - started_ns)
+                        completed_ns = monotonic_ns()
+                        service_ns = max(0, completed_ns - started_ns)
+                        cta_ns = max(0, completed_ns - events[-1].enqueued_at_ns)
+                        lag_ns = max(0, started_ns - events[0].enqueued_at_ns)
                         with self._lock:
                             metrics = self._metrics[lane]
                             metrics["in_flight"] -= count
                             for event in events:
                                 self._inflight_started_ns[lane].pop(id(event), None)
+                            self._queue_wait_samples_ns[lane].append(lag_ns)
+                            self._worker_service_samples_ns[lane].append(service_ns)
+                            self._callback_to_admission_samples_ns[lane].append(cta_ns)
                             metrics["worker_service_completed"] += count
                             metrics["worker_service_last_ns"] = service_ns
                             metrics["worker_service_total_ns"] += service_ns * count
                             metrics["worker_service_max_ns"] = max(metrics["worker_service_max_ns"], service_ns)
+                            metrics["processed"] += completed_count
+                            metrics["handler_declined"] += declined_count
                     queue.task_done(events, stop=stop)
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
@@ -1203,6 +1315,12 @@ class SharedIndexEventTransport:
                     "last_out_of_order_sequence": dict(self._last_out_of_order_sequence[lane]) if self._last_out_of_order_sequence[lane] else None,
                     "out_of_order_exchange_time_counts": dict(self._out_of_order_exchange_time_counts[lane]),
                     "service_time_semantics": "CLAIM_TO_COMPLETION_INCLUDING_DURABLE_WAIT",
+                    "callback_to_admission_p50_ms": _percentile_ms(self._callback_to_admission_samples_ns[lane], 50.0),
+                    "callback_to_admission_p95_ms": _percentile_ms(self._callback_to_admission_samples_ns[lane], 95.0),
+                    "callback_to_admission_p99_ms": _percentile_ms(self._callback_to_admission_samples_ns[lane], 99.0),
+                    "queue_wait_p99_ms": _percentile_ms(self._queue_wait_samples_ns[lane], 99.0),
+                    "worker_dispatch_p99_ms": _percentile_ms(self._queue_wait_samples_ns[lane], 99.0),
+                    "worker_service_p99_ms": _percentile_ms(self._worker_service_samples_ns[lane], 99.0),
                 })
                 if keyed is not None:
                     metrics.update(keyed)

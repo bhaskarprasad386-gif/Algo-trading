@@ -26,7 +26,7 @@ from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
 from .shared_index_event_transport import (
-    LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS,
+    LANES, production_partition_counts, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS,
     MarketDataEvent, SharedIndexEventTransport, TransportAdmission,
 )
 from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
@@ -50,10 +50,33 @@ EXPECTED_LOCKED_INSTRUMENT_COUNT = sum(
 )
 
 
+def _read_cpu_throttling_diagnostics() -> dict[str, Any]:
+    for candidate in ("/sys/fs/cgroup/cpu.stat", "/sys/fs/cgroup/cpu/cpu.stat"):
+        try:
+            with open(candidate, "r", encoding="utf-8") as handle:
+                parsed: dict[str, int] = {}
+                for line in handle:
+                    parts = line.strip().split()
+                    if len(parts) == 2 and parts[1].isdigit():
+                        parsed[parts[0]] = int(parts[1])
+                if parsed:
+                    throttled_usec = parsed.get("throttled_usec", parsed.get("throttled_time", 0) // 1000)
+                    return {
+                        "available": True,
+                        "nr_periods": parsed.get("nr_periods", 0),
+                        "throttled_periods": parsed.get("nr_throttled", 0),
+                        "throttled_ms": round(throttled_usec / 1000.0, 3),
+                    }
+        except OSError:
+            continue
+    return {"available": False, "nr_periods": 0, "throttled_periods": 0, "throttled_ms": 0.0}
+
+
 def _pipeline_observability_snapshot(
     state: dict[str, Any],
     transport: dict[str, Any],
     consumer_hub: dict[str, Any],
+    journal: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reconcile read-only counters across the shared market-data pipeline.
 
@@ -111,8 +134,46 @@ def _pipeline_observability_snapshot(
         int(value.get("errors", 0) or 0)
         for value in consumers.values() if isinstance(value, dict)
     )
+    journal_map = journal if isinstance(journal, dict) else {}
+    spool_rec = journal_map.get("spool_recorder") if isinstance(journal_map.get("spool_recorder"), dict) else {}
+    proc_rec = journal_map.get("recorder") if isinstance(journal_map.get("recorder"), dict) else {}
+    storage_source = spool_rec or proc_rec
+    per_lane_queue_depth = {
+        lane: int(value.get("queue_depth", 0) or 0)
+        for lane, value in lanes.items() if isinstance(value, dict)
+    }
+    per_lane_latency_ms = {
+        lane: {
+            "callback_to_admission_p50_ms": float(value.get("callback_to_admission_p50_ms", 0.0) or 0.0),
+            "callback_to_admission_p95_ms": float(value.get("callback_to_admission_p95_ms", 0.0) or 0.0),
+            "callback_to_admission_p99_ms": float(value.get("callback_to_admission_p99_ms", 0.0) or 0.0),
+            "queue_wait_p99_ms": float(value.get("queue_wait_p99_ms", 0.0) or 0.0),
+            "worker_dispatch_p99_ms": float(value.get("worker_dispatch_p99_ms", 0.0) or 0.0),
+            "worker_service_p99_ms": float(value.get("worker_service_p99_ms", 0.0) or 0.0),
+        }
+        for lane, value in lanes.items() if isinstance(value, dict)
+    }
+    oldest_transport_age_ms = round(
+        max(
+            (
+                max(int(v.get("oldest_queued_age_ns", 0) or 0), int(v.get("oldest_in_flight_age_ns", 0) or 0))
+                for v in lanes.values() if isinstance(v, dict)
+            ),
+            default=0,
+        ) / 1_000_000.0,
+        3,
+    )
+    oldest_storage_age_ms = float(storage_source.get("oldest_pending_age_ms", 0.0) or 0.0)
+    durable_obs_count = int(
+        storage_source.get("sqlite_committed", 0)
+        or journal_map.get("admitted_records", 0)
+        or durable_admitted
+    )
+    recorder_backlog_bytes = int(storage_source.get("sqlite_pending_bytes", 0) or storage_source.get("pending_bytes", 0) or 0)
+    storage_degraded = bool(storage_source.get("storage_degraded", False))
+    storage_degradation_status = str(storage_source.get("storage_degradation_status") or ("DEGRADED_STORAGE_PRESSURE" if storage_degraded else "HEALTHY"))
     return {
-        "status": "DEGRADED" if degraded_lanes or admission_errors or failed_consumers else (
+        "status": "DEGRADED" if degraded_lanes or admission_errors or failed_consumers or storage_degraded else (
             "RUNNING" if transport.get("enabled") else "STOPPED"
         ),
         "semantics": "cumulative_stage_counters; in_flight_and_filtering_are_not_loss",
@@ -120,6 +181,8 @@ def _pipeline_observability_snapshot(
             **lane_totals,
             "lane_status": lane_statuses,
             "degraded_lanes": degraded_lanes,
+            "per_lane_queue_depth": per_lane_queue_depth,
+            "per_lane_latency_ms": per_lane_latency_ms,
             "historical_local_loss_lanes": sorted(
                 lane for lane, value in lanes.items()
                 if isinstance(value, dict) and value.get("local_delivery_loss_events", 0)
@@ -128,6 +191,7 @@ def _pipeline_observability_snapshot(
         "state_admission": {
             "accepted_ticks": live_accepted,
             "durable_admitted_ticks": durable_admitted,
+            "durable_observation_count": durable_obs_count,
             "admission_errors": admission_errors,
             "admission_rejected": admission_rejected,
             "journaled_not_live_published_ticks": not_live_published,
@@ -141,6 +205,29 @@ def _pipeline_observability_snapshot(
             "failed_consumers": failed_consumers,
             "callback_errors": consumer_errors,
         },
+        "latency_ms": {
+            "callback_to_admission_p50_ms": max((v["callback_to_admission_p50_ms"] for v in per_lane_latency_ms.values()), default=0.0),
+            "callback_to_admission_p95_ms": max((v["callback_to_admission_p95_ms"] for v in per_lane_latency_ms.values()), default=0.0),
+            "callback_to_admission_p99_ms": max((v["callback_to_admission_p99_ms"] for v in per_lane_latency_ms.values()), default=0.0),
+            "queue_wait_p99_ms": max((v["queue_wait_p99_ms"] for v in per_lane_latency_ms.values()), default=0.0),
+            "worker_dispatch_p99_ms": max((v["worker_dispatch_p99_ms"] for v in per_lane_latency_ms.values()), default=0.0),
+            "durable_ack_p99_ms": float(storage_source.get("append_ack_p99_ms", 0.0) or 0.0),
+            "spool_fsync_p99_ms": float(storage_source.get("append_fsync_p99_ms", 0.0) or 0.0),
+            "spool_fsync_max_ms": float(storage_source.get("append_fsync_max_ms", 0.0) or 0.0),
+            "sqlite_commit_p99_ms": float(storage_source.get("sqlite_commit_p99_ms", 0.0) or 0.0),
+            "sqlite_commit_max_ms": float(storage_source.get("sqlite_commit_max_ms", 0.0) or 0.0),
+            "checkpoint_duration_ms": float(storage_source.get("wal_checkpoint_last_ms", 0.0) or 0.0),
+            "checkpoint_max_ms": float(storage_source.get("wal_checkpoint_max_ms", 0.0) or 0.0),
+            "ipc_rtt_p99_ms": float(proc_rec.get("ipc_rtt_p99_ms", 0.0) or 0.0),
+            "oldest_pending_observation_age_ms": max(oldest_transport_age_ms, oldest_storage_age_ms),
+        },
+        "storage": {
+            "recorder_backlog_bytes": recorder_backlog_bytes,
+            "durable_observation_count": durable_obs_count,
+            "storage_degraded": storage_degraded,
+            "storage_degradation_status": storage_degradation_status,
+        },
+        "cpu_throttling": _read_cpu_throttling_diagnostics(),
         "interpretation": {
             "transport_backlog": lane_totals["queue_depth"] + lane_totals["in_flight"],
             "consumer_backlog": consumer_totals["queue_depth"] + consumer_totals["in_flight"],
@@ -388,7 +475,7 @@ class SharedIndexMarketDataRunner:
         # bounded, lane-isolated keyed worker pools before touching live state.
         self._event_transport = SharedIndexEventTransport(
             self._process_market_data_event,
-            partition_counts=PRODUCTION_PARTITION_COUNTS,
+            partition_counts=production_partition_counts(continuation_admission=submit_admission is not None),
             keyed_dispatch=True,
             continuation_limits=PRODUCTION_CONTINUATION_LIMITS if submit_admission is not None else None,
             batch_handler=self._process_market_data_batch if submit_batch_admission is not None else None,
@@ -1761,6 +1848,7 @@ class SharedIndexMarketDataRunner:
         )
         pipeline_observability = _pipeline_observability_snapshot(
             state, event_transport_snapshot, consumer_hub_snapshot,
+            journal=state.get("observation_journal"),
         )
         from .shared_index_aggregate_coverage import assess_feed_coverage
         coverage_diagnostics = assess_feed_coverage(lifecycle, feed_groups)

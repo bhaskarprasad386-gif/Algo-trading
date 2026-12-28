@@ -21,21 +21,29 @@ class IVSpoolAttachment:
         self.sampler = sampler
         self.pipeline = pipeline
         self.started = False
+        self._pipeline_start_attempted = False
 
     def start(self) -> None:
         if self.started:
+            # Only the process pipeline has live-recorder restart semantics.
+            if getattr(self.pipeline, "isolated_maintenance", False) is True:
+                self.pipeline.ensure_running()
             return
         # Switching a running sampler from direct SQL to spool is unsafe:
         # it can race with a sampling cycle and its source cursor ACK.
         thread = getattr(self.sampler, '_thread', None)
         if isinstance(thread, Thread) and thread.is_alive():
             raise RuntimeError('IV_SPOOL_ATTACH_REQUIRES_STOPPED_SAMPLER')
+        # A startup exception may leave a process that owns the spool.
+        # Record that ownership even before sampler configuration succeeds.
+        self._pipeline_start_attempted = True
         self.pipeline.start()
         try:
             self.sampler.configure_durable_history(self.pipeline)
         except BaseException:
             if not self.pipeline.stop():
                 raise RuntimeError("IV_SPOOL_WORKER_STOP_TIMEOUT")
+            self._pipeline_start_attempted = False
             raise
         self.started = True
 
@@ -43,7 +51,14 @@ class IVSpoolAttachment:
         # Shutdown may be requested twice (rollover followed by runtime stop).
         # A detached attachment must not detach the same pipeline again.
         if not self.started:
-            return True
+            # A process startup timeout may still own a worker. Stop that
+            # owner even if sampler configuration never completed.
+            if not self._pipeline_start_attempted:
+                return True
+            stopped = self.pipeline.stop(timeout)
+            if stopped:
+                self._pipeline_start_attempted = False
+            return stopped
         # The sampler must stop producing before the spool drain stops.
         # Otherwise queued samples can grow with no active destination worker.
         thread = getattr(self.sampler, "_thread", None)
@@ -56,6 +71,7 @@ class IVSpoolAttachment:
             # data with no drain owner.
             self.sampler.detach_durable_history(self.pipeline)
             self.started = False
+            self._pipeline_start_attempted = False
         return stopped
 
     def health(self) -> dict:
@@ -65,6 +81,7 @@ class IVSpoolAttachment:
 def prepare_attachment(
     *, sampler: Any, session_factory: Any, database: str | Path,
     spool_path: str | Path, batch_size: int = 512, max_pending: int = 100_000,
+    process_isolation: bool = False,
 ) -> IVSpoolAttachment:
     schema = inspect_database(database)
     if not schema["ready"]:
@@ -126,7 +143,15 @@ def prepare_attachment(
     if shutil.disk_usage(spool_file.parent).free < 512 * 1024 * 1024:
         raise RuntimeError('IV_SPOOL_INSUFFICIENT_FREE_SPACE')
     spool = DurableIVSpool(spool_file, max_pending=max_pending)
-    pipeline = DurableIVHistoryPipeline(
-        spool=spool, session_factory=session_factory, batch_size=batch_size
-    )
+    if process_isolation:
+        from .spool_integration import ProcessIVHistoryPipeline
+        pipeline = ProcessIVHistoryPipeline(
+            spool=spool, session_factory=session_factory, database=destination,
+            symbol=sampler.config.symbol, history_seconds=sampler.history_limit,
+            batch_size=batch_size,
+        )
+    else:
+        pipeline = DurableIVHistoryPipeline(
+            spool=spool, session_factory=session_factory, batch_size=batch_size,
+        )
     return IVSpoolAttachment(sampler=sampler, pipeline=pipeline)

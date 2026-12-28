@@ -54,3 +54,176 @@ def test_failed_fsync_is_observable_but_never_publishes_new_extent(tmp_path, mon
         assert spool.published_durable_bytes() == before
         assert spool.snapshot()["fsync_count"] == 2
         assert [payload["n"] for _, payload in spool.replay()] == [1]
+
+
+def test_ipc_pressure_adapts_only_next_group_and_preserves_headroom():
+    from app.market_data.shared_index_recorder_process import (
+        _IPCCollectionPressure, _ipc_collection_exit, _ipc_dispatch_deadline,
+        IPC_PRESSURE_ENTER_NS, IPC_PRESSURE_EXIT_NS, IPC_PRESSURE_EXIT_GROUPS,
+    )
+    policy = _IPCCollectionPressure()
+    oldest = {"enqueued_ns": 10_000_000_000, "deadline": 10.100}
+    assert policy.window == .002
+    policy.observe(IPC_PRESSURE_ENTER_NS)
+    assert policy.active and policy.window == .008
+    assert _ipc_dispatch_deadline(oldest, policy.window) == pytest.approx(10.008)
+    assert _ipc_collection_exit(1, 16, False, 10.003, oldest, policy.window) is None
+    assert _ipc_collection_exit(16, 16, False, 10.001, oldest, policy.window) == "ready"
+    assert _ipc_collection_exit(1, 16, False, 10.009, oldest, policy.window) == "window_elapsed"
+    tight = {"enqueued_ns": 10_000_000_000, "deadline": 10.003}
+    assert _ipc_dispatch_deadline(tight, policy.window) < 10
+    assert _ipc_collection_exit(1, 16, False, 10., tight, policy.window) == "deadline_headroom"
+    for _ in range(IPC_PRESSURE_EXIT_GROUPS - 1):
+        policy.observe(IPC_PRESSURE_EXIT_NS)
+        assert policy.active
+    policy.observe(IPC_PRESSURE_EXIT_NS + 1)
+    assert policy.fast_groups == 0
+    for _ in range(IPC_PRESSURE_EXIT_GROUPS):
+        policy.observe(IPC_PRESSURE_EXIT_NS)
+    assert not policy.active and policy.window == .002
+    assert oldest["deadline"] == 10.100
+
+
+def test_embedded_core_key_group_does_not_wait_for_unavailable_option_lane():
+    from app.market_data.shared_index_spool_recorder import _embedded_append_ready
+    def row(kind, token):
+        return {"record_payload": {"instrument_type": kind, "exchange": "NSE",
+                                   "segment": kind, "token": token}}
+    core = [row("index", "a"), row("index", "b"), row("future", "c"), row("future", "d")]
+    assert _embedded_append_ready(core, 16)
+    assert not _embedded_append_ready(core[:3], 16)
+    assert not _embedded_append_ready([*core[:3], core[2]], 16)
+    assert not _embedded_append_ready([*core[:3], row("option", "d")], 16)
+    assert not _embedded_append_ready([row("option", str(i)) for i in range(11)], 16)
+    assert not _embedded_append_ready([row("option", str(i)) for i in range(12)], 16)
+    assert not _embedded_append_ready([row("option", str(i)) for i in range(15)], 16)
+    assert not _embedded_append_ready([row("option", "same") for _ in range(12)], 16)
+    assert _embedded_append_ready([row("option", str(i)) for i in range(16)], 16)
+
+
+def test_ipc_ready_target_only_shortens_synchronous_full_lane(tmp_path):
+    from app.market_data.shared_index_recorder_process import SharedIndexRecorderProcess
+    from benchmarks.benchmark_shared_index_production_paced import record
+    proxy = SharedIndexRecorderProcess(str(tmp_path / "journal.sqlite3"),
+                                       spool_path=str(tmp_path / "journal.spool"))
+    try:
+        with proxy._condition:
+            for i in range(12):
+                proxy._pending.append({"records": (record("options", i),), "synchronous": True})
+            proxy._pending_records = 12
+            assert proxy._effective_ready_target_locked() == 16
+            proxy._pending[0]["synchronous"] = False
+            assert proxy._effective_ready_target_locked() == 16
+            proxy._pending.clear()
+            proxy._pending_records = 0
+            for lane in ("spot", "futures"):
+                for i in range(2):
+                    proxy._pending.append({"records": (record(lane, i),), "synchronous": True})
+            proxy._pending_records = 4
+            assert proxy._effective_ready_target_locked() == 4
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_actual_fsync_stall_counters_are_exact_and_do_not_change_durable_extent(tmp_path, monkeypatch, segmented):
+    import app.market_data.shared_index_durable_spool as legacy
+    import app.market_data.shared_index_segmented_spool as segments
+    spool = (segments.SharedIndexSegmentedSpool if segmented else legacy.SharedIndexDurableSpool)(
+        tmp_path / "stall.spool")
+    try:
+        module = segments if segmented else legacy
+        clock = [0]
+        durations = iter((25_000_000, 30_000_000, 150_000_000, 251_000_000))
+        real_fsync = module.os.fsync
+        def measured_fsync(fd):
+            real_fsync(fd)
+            clock[0] += next(durations)
+        # Simulated clock duration, real fsync and real durable append.
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "monotonic_ns", lambda: clock[0])
+            patch.setattr(module.os, "fsync", measured_fsync)
+            for n in range(4):
+                spool.append_many([{"n": n}])
+        sample = spool.snapshot()
+        assert sample["fsync_count"] == 4
+        assert sample["fsync_over_25ms_count"] == 3
+        assert sample["fsync_over_100ms_count"] == 2
+        assert sample["fsync_over_250ms_count"] == 1
+        assert sample["fsync_max_ns"] == 251_000_000
+        assert [row["n"] for _, row in spool.replay()] == list(range(4))
+    finally:
+        spool.close()
+
+
+def test_pressured_mixed_synchronous_cohort_keeps_ready_target_and_core_only_release():
+    from app.market_data.shared_index_spool_recorder import _embedded_append_ready
+
+    def row(kind, token):
+        return {"record_payload": {"instrument_type": kind, "exchange": "NSE",
+                                   "segment": kind, "token": token}}
+
+    core = [row("index", "a"), row("index", "b"), row("future", "c"), row("future", "d")]
+    options = [row("option", str(i)) for i in range(16)]
+    assert _embedded_append_ready(core, 16, pressured=True)
+    assert _embedded_append_ready(core + options[:1], 16)
+    assert not _embedded_append_ready(core + options[:1], 16, pressured=True)
+    assert not _embedded_append_ready(core + options[:11], 16, pressured=True)
+    assert _embedded_append_ready(core + options[:12], 16, pressured=True)
+    assert _embedded_append_ready(options, 16, pressured=True)
+    # Under measured shared-disk pressure, sixteen mixed records no longer
+    # prematurely release a cohort that can contain twenty within the same
+    # eight-millisecond absolute window. Core-only and full options still
+    # have an early-release path.
+    assert not _embedded_append_ready(core + options[:12], 20, pressured=True)
+    assert not _embedded_append_ready(core + options[:15], 20, pressured=True)
+    assert _embedded_append_ready(core + options, 20, pressured=True)
+    assert _embedded_append_ready(core, 20, pressured=True)
+    assert _embedded_append_ready(options, 20, pressured=True)
+    # Capacity smaller than the normal target still provides immediate release.
+    assert _embedded_append_ready(core + options[:1], 5, pressured=True)
+
+
+def test_ipc_pressured_mixed_synchronous_cohort_keeps_bounded_target(tmp_path):
+    from app.market_data.shared_index_recorder_process import SharedIndexRecorderProcess
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = SharedIndexRecorderProcess(str(tmp_path / "journal.sqlite3"),
+                                       spool_path=str(tmp_path / "journal.spool"))
+    try:
+        with proxy._condition:
+            core = [record("spot", i) for i in range(2)] + [record("futures", i) for i in range(2)]
+            for item in core:
+                proxy._pending.append({"records": (item,), "synchronous": True})
+            proxy._pending_records = len(core)
+            proxy._collection_pressure.observe(5_000_000)
+            assert proxy._effective_ready_target_locked() == 4
+            proxy._pending.append({"records": (record("options", 1),), "synchronous": True})
+            proxy._pending_records += 1
+            assert proxy._effective_ready_target_locked() == 16
+            assert proxy._effective_collection_window_locked() == .002
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+@pytest.mark.parametrize("increments,expected,settled", [
+    ([0, 50000, 0, 0, 0], 5, True),
+    ([25000] * 30, 30, False),
+    ([None], 1, False),
+])
+def test_runner_setup_is_bounded_and_never_rejects_busy_host(monkeypatch, increments, expected, settled):
+    from benchmarks import benchmark_shared_index_production_paced as paced
+    from itertools import accumulate
+    samples = iter([0] + list(accumulate(increments)))
+    def pressure():
+        total = next(samples)
+        return {"io": None if total is None else {"total_us": total}}
+    monkeypatch.setattr(paced, "host_pressure_evidence", pressure)
+    monkeypatch.setattr(paced, "sleep", lambda seconds: None)
+    evidence = paced.settle_runner_setup()
+    assert evidence["samples"] == expected
+    assert evidence["settled"] is settled

@@ -10,10 +10,24 @@ import hashlib
 import json
 import os
 import tempfile
+from collections import OrderedDict
 from pathlib import Path
 from threading import Lock, RLock
 from time import monotonic_ns, thread_time_ns
 from typing import Any, Iterator, Mapping
+
+
+# Cumulative exceedance counters for actual append fsync wall time, not the
+# enclosing append group (which also contains encoding and lock waits).
+# These are diagnostics only: no gate, timeout or acknowledgement is changed.
+FSYNC_STALL_THRESHOLDS_MS = (25, 100, 250)
+
+
+def _record_fsync_stalls(metrics: dict[str, int], elapsed_ns: int) -> None:
+    if elapsed_ns > 25_000_000:
+        for threshold in FSYNC_STALL_THRESHOLDS_MS:
+            if elapsed_ns > threshold * 1_000_000:
+                metrics[f"fsync_over_{threshold}ms_count"] += 1
 
 
 class SpoolCorruptionError(RuntimeError):
@@ -22,6 +36,43 @@ class SpoolCorruptionError(RuntimeError):
 
 class SpoolFullError(OSError):
     """Configured spool capacity is exhausted; callback admission fails closed."""
+
+
+class _CanonicalFrameProofs:
+    """Bounded proof cache for canonical frames this owner durably appended.
+
+    A cached digest never replaces the disk-byte checksum. Recovered, foreign,
+    or evicted frames always use the full legacy canonical validation.
+    """
+
+    LIMIT = 8192
+    PREFIX = b'{"body":'
+    SUFFIX = b',"sha256":"'
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._known: OrderedDict[bytes, None] = OrderedDict()
+
+    def remember_fsynced(self, frames: tuple[bytes, ...]) -> None:
+        with self._lock:
+            for frame in frames:
+                digest = frame[-67:-3]
+                self._known[digest] = None
+                self._known.move_to_end(digest)
+            while len(self._known) > self.LIMIT:
+                self._known.popitem(last=False)
+
+    def matches(self, raw: bytes, checksum: str) -> bool:
+        end = len(raw) - 66 - len(self.SUFFIX)
+        if (not raw.startswith(self.PREFIX)
+                or not raw.endswith(b'"}')
+                or raw[end:end + len(self.SUFFIX)] != self.SUFFIX
+                or raw[-66:-2] != checksum.encode("ascii", errors="replace")):
+            return False
+        with self._lock:
+            if raw[-66:-2] not in self._known:
+                return False
+        return hashlib.sha256(memoryview(raw)[len(self.PREFIX):end]).hexdigest() == checksum
 
 
 class SharedIndexDurableSpool:
@@ -51,12 +102,14 @@ class SharedIndexDurableSpool:
         self._read_fd: int | None = None
         self._durable_end = 0
         self._read_fenced = False
+        self._canonical_proofs = _CanonicalFrameProofs()
         # Fixed-size phase counters; no per-frame history or extra disk I/O.
         self._metrics = {
             f"{phase}_{measure}": 0
             for phase in ("encode", "append_lock_wait", "file_lock_wait", "write", "fsync")
             for measure in ("count", "total_ns", "max_ns", "cpu_total_ns", "cpu_max_ns")
         }
+        self._metrics.update({f"fsync_over_{ms}ms_count": 0 for ms in FSYNC_STALL_THRESHOLDS_MS})
         self._closed = False
         self._failed_error: str | None = None
         self._fd: int | None = None
@@ -109,7 +162,7 @@ class SharedIndexDurableSpool:
         return frame
 
     @classmethod
-    def _decode_frame(cls, raw: bytes) -> dict[str, Any]:
+    def _decode_frame(cls, raw: bytes, *, proofs: _CanonicalFrameProofs | None = None) -> dict[str, Any]:
         # raw excludes the newline; enforce the same limit as the writer even
         # when a complete oversized frame arrives in a single read chunk.
         if len(raw) + 1 > cls.MAX_FRAME_BYTES:
@@ -125,9 +178,12 @@ class SharedIndexDurableSpool:
             version = body["version"]
             if isinstance(version, bool) or not isinstance(version, int) or version != cls.VERSION:
                 raise SpoolCorruptionError("unsupported spool frame version")
-            expected = hashlib.sha256(cls._canonical(body)).hexdigest()
-            if not isinstance(checksum, str) or checksum != expected:
+            if not isinstance(checksum, str):
                 raise SpoolCorruptionError("spool frame checksum mismatch")
+            if proofs is None or not proofs.matches(raw, checksum):
+                expected = hashlib.sha256(cls._canonical(body)).hexdigest()
+                if checksum != expected:
+                    raise SpoolCorruptionError("spool frame checksum mismatch")
             payload = body["payload"]
             if not isinstance(payload, dict):
                 raise SpoolCorruptionError("spool frame payload must be an object")
@@ -183,6 +239,8 @@ class SharedIndexDurableSpool:
         self._metrics[f"{phase}_max_ns"] = max(self._metrics[f"{phase}_max_ns"], elapsed)
         self._metrics[f"{phase}_cpu_total_ns"] += cpu_elapsed
         self._metrics[f"{phase}_cpu_max_ns"] = max(self._metrics[f"{phase}_cpu_max_ns"], cpu_elapsed)
+        if phase == "fsync":
+            _record_fsync_stalls(self._metrics, elapsed)
 
     def append_many(self, payloads: list[Mapping[str, Any]]) -> tuple[int, ...]:
         """Append a group of frames with one fsync and all-or-nothing acknowledgement.
@@ -257,6 +315,7 @@ class SharedIndexDurableSpool:
                 # Publish only AFTER the full group has been fsynced. The
                 # reader can pin the previous durable prefix even while the
                 # next group is inside write/fsync/rollback.
+                self._canonical_proofs.remember_fsynced(frames)
                 with self._read_lock:
                     self._durable_end = offset + len(batch)
                 offsets = []
@@ -332,7 +391,7 @@ class SharedIndexDurableSpool:
                     raw = bytes(pending[consumed:boundary])
                     consumed = boundary + 1
                     frame_end = base + consumed
-                    yield frame_start, frame_end, self._decode_frame(raw)
+                    yield frame_start, frame_end, self._decode_frame(raw, proofs=self._canonical_proofs)
                 # Preserve only the incomplete suffix for the next read.
                 # Readers that stop early release the pinned fd in finally.
                 if consumed:

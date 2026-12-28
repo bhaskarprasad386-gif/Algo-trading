@@ -59,6 +59,7 @@ def commit_iv_spool_batch(
         seen.add(key)
         row = {k: v for k, v in payload.items() if k in IV_FIELDS}
         row["observation_kind"] = "WS_QUOTE"
+        row["iv_source"] = row.get("iv_source") or "DISABLED"
         rows.append(row)
 
     session = session_factory()

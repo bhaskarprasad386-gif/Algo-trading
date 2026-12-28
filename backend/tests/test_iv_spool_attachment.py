@@ -406,3 +406,21 @@ def test_runtime_shutdown_stops_spool_after_sampler(tmp_path):
     except AttributeError:
         pass
     assert calls[:2] == ["sampler", "spool"]
+
+
+def test_failed_process_start_retains_ownership_until_confirmed_stop():
+    sampler = Mock()
+    pipeline = Mock()
+    pipeline.isolated_maintenance = True
+    pipeline.start.side_effect = RuntimeError("startup failed")
+    pipeline.stop.side_effect = [False, True]
+    attachment = IVSpoolAttachment(sampler=sampler, pipeline=pipeline)
+    with pytest.raises(RuntimeError, match="startup failed"):
+        attachment.start()
+    assert not attachment.started
+    assert attachment.stop(timeout=.01) is False
+    assert attachment.stop(timeout=1) is True
+    assert attachment.stop(timeout=1) is True
+    assert pipeline.stop.call_count == 2
+    sampler.configure_durable_history.assert_not_called()
+    sampler.detach_durable_history.assert_not_called()

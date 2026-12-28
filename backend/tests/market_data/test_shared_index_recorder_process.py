@@ -973,3 +973,148 @@ def test_recorder_status_age_distinguishes_ack_and_validated_status(tmp_path, mo
         # No child was spawned; avoid manufacturing a live deadline.
         proxy._last_reply = 0.
         proxy.close()
+
+
+@pytest.mark.parametrize("capacity", [5, 16, 24, 4096])
+def test_pressure_ready_target_bounded_for_async_and_sync_receipts(tmp_path, capacity):
+    """A pressured continuation can fill a larger group, but synchronous
+    callers still flush on completion-dependent lane readiness."""
+    from app.market_data.shared_index_spool_recorder import _append_collector_needs_wake
+    proxy = _new(tmp_path, ipc_capacity=capacity)
+    try:
+        base = min(16, capacity)
+        pressured = min(32, capacity)
+        with proxy._receipt_guard():
+            proxy._pending.append({"synchronous": False, "records": (_record(1),)})
+            proxy._pending_records = 1
+            assert proxy._effective_ready_target_locked() == base
+            proxy._collection_pressure.observe(5_000_000)
+            assert proxy._effective_ready_target_locked() == pressured
+            assert _append_collector_needs_wake(pressured - 1, pressured, pressured)
+            proxy._pending.clear()
+            proxy._pending_records = 0
+            proxy._pending.append({"synchronous": True, "records": (_record(2),)})
+            proxy._pending_records = 1
+            assert proxy._effective_ready_target_locked() == base
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+def test_pressure_collection_shortens_for_late_core_receipt(tmp_path):
+    """A core arrival must shorten, never restart, an options collection window."""
+    from dataclasses import replace
+    from app.market_data.contracts import OptionType
+    from app.market_data.shared_index_recorder_process import _ipc_dispatch_deadline
+    proxy = _new(tmp_path)
+    try:
+        option = replace(_record(1), instrument_type=InstrumentType.OPTION,
+                         strike=24000, option_type=OptionType.CALL)
+        future = replace(_record(2), instrument_type=InstrumentType.FUTURE)
+        older = {"records": (option,), "enqueued_ns": 10_000_000_000,
+                 "deadline": 10.100, "synchronous": False}
+        with proxy._receipt_guard():
+            proxy._collection_pressure.observe(5_000_000)
+            proxy._pending.append(older)
+            proxy._pending_records = 1
+            window = proxy._effective_collection_window_locked()
+            assert window == .008
+            original = _ipc_dispatch_deadline(older, window)
+            proxy._pending.append({"records": (future,), "synchronous": False})
+            proxy._pending_records = 2
+            window = proxy._effective_collection_window_locked()
+            assert window == .002
+            assert _ipc_dispatch_deadline(older, window) < original
+            assert older["deadline"] == 10.100
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+def test_aged_core_wakes_existing_fifo_group_without_changing_durable_ack(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_admission_continuation import CORE_ADMISSION_ENQUEUED_NS
+    from app.market_data.shared_index_recorder_process import IPC_URGENT_CORE_QUEUE_AGE_NS, _ipc_dispatch_deadline
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        with proxy._condition:
+            option = record("options", 0)
+            future = record("futures", 0)
+            first = proxy.submit_admission(option)
+            original_deadline = proxy._pending[0]["deadline"]
+            assert proxy._effective_collection_window_locked() == .002
+            token = CORE_ADMISSION_ENQUEUED_NS.set(monotonic_ns() - IPC_URGENT_CORE_QUEUE_AGE_NS - 1)
+            try:
+                second = proxy.submit_admission(future)
+            finally:
+                CORE_ADMISSION_ENQUEUED_NS.reset(token)
+            assert [request["records"][0] for request in proxy._pending] == [option, future]
+            assert proxy._pending[0]["deadline"] == original_deadline
+            assert proxy._effective_collection_window_locked() == 0.
+            assert _ipc_dispatch_deadline(proxy._pending[0], 0.) <= monotonic()
+            assert not first.done() and not second.done()
+        assert first.result(5)[0] is True and second.result(5)[0] is True
+        _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 2)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_acked"] == 2
+        assert snapshot["ipc_urgent_core_groups"] == 1
+        assert snapshot["ipc_urgent_core_flush_batches"] == 1
+        assert snapshot["ipc_ack_timeouts"] == 0
+        assert _count_events(tmp_path) == 2
+    finally:
+        proxy.close()
+
+
+def test_delayed_synchronous_options_keep_normal_collection_window(tmp_path):
+    from app.market_data.shared_index_admission_continuation import OPTIONS_BACKLOG
+    from benchmarks.benchmark_shared_index_production_paced import record
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        with proxy._condition:
+            proxy._collection_pressure.active = True
+            token = OPTIONS_BACKLOG.set(True)
+            try:
+                first = proxy.submit_admission(record("options", 0))
+                assert proxy._effective_collection_window_locked() == .008
+                deadline = proxy._pending[0]["deadline"]
+                second = proxy._submit_batch_admission((record("options", 1),), synchronous=True)
+                assert proxy._effective_collection_window_locked() == .002
+                assert proxy._pending[0]["deadline"] == deadline
+                assert not first.done() and not second.done()
+            finally:
+                OPTIONS_BACKLOG.reset(token)
+        assert first.result(5)[0] and second.result(5)[0]
+        _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 2)
+    finally:
+        proxy.close()
+
+
+def test_slow_sync_urgent_core_preserves_absolute_cohort_window(tmp_path):
+    from benchmarks.benchmark_shared_index_production_paced import record
+    from app.market_data.shared_index_recorder_process import _ipc_dispatch_deadline
+    proxy = _new(tmp_path)
+    try:
+        older = {"records": (record("options", 0),), "synchronous": True,
+                 "deadline": 10.100, "enqueued_ns": 10_000_000_000}
+        core = {"records": (record("futures", 0),), "synchronous": True,
+                "urgent_core": True}
+        with proxy._receipt_guard():
+            proxy._pending.extend((older, core))
+            proxy._pending_records = 2
+            assert proxy._effective_collection_window_locked() == 0.
+            proxy._collection_pressure.observe(9_000_000)
+            assert proxy._effective_collection_window_locked() == .002
+            assert _ipc_dispatch_deadline(older, .002) == pytest.approx(10.002)
+            assert older["deadline"] == 10.100
+            core["synchronous"] = False
+            assert proxy._effective_collection_window_locked() == 0.
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()

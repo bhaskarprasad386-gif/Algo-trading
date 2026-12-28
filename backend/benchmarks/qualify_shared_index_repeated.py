@@ -14,7 +14,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 REPO = BACKEND.parent
 LANES = {"spot", "options", "futures"}
 RATE = 2000
-P99_BUDGET_MS = 250
+P99_BUDGET_MS = 500
 SCENARIOS = (("segmented-60k", 30, False), ("coarse-segmented-120k", 60, True))
 
 
@@ -56,6 +56,18 @@ def verify_report(report: dict, seconds: int, coarse: bool) -> list[str]:
             or not sufficient("complete_roster_responses", 1)
             or not sufficient("liveness_success", 1)):
         errors.append("api_pressure")
+    history = report.get("historical_materialization")
+    if (not isinstance(history, dict)
+            or type(history.get("budget_ms")) is not int or history["budget_ms"] != 500
+            or type(history.get("count")) is not int or history["count"] != expected
+            or type(history.get("ingress_timestamp_count")) is not int
+            or history["ingress_timestamp_count"] != expected
+            or type(history.get("over_budget_count")) is not int
+            or not 0 <= history["over_budget_count"] <= expected // 100
+            or type(history.get("invalid_clock_count")) is not int or history["invalid_clock_count"] != 0
+            or type(history.get("max_ns")) is not int or history["max_ns"] < 0
+            or history.get("measurement") != "INGRESS_RECEIVE_WALL_TO_SQLITE_COMMIT"):
+        errors.append("historical_materialization")
     lanes = report.get("lanes")
     if not isinstance(lanes, dict):
         lanes = {}

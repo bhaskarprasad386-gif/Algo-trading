@@ -258,6 +258,7 @@ class IVSkewFlipRuntime:
         self._native_alert_timing: dict[str, dict[str, Any]] = {}
         self._thread: Thread | None = None
         self._telegram_thread: Thread | None = None
+        self._worker_restarts = {"refresh": 0, "telegram": 0}
         self._rows_by_stream: dict[str, tuple[dict[str, Any], ...]] = {}
         self._option_feeds: dict[str, IVSkewFlipFeedAdapter] = {}
         self._samplers: dict[str, IVOneSecondSampler] = {}
@@ -1230,7 +1231,13 @@ class IVSkewFlipRuntime:
 
     def _run_expedited_alerts(self, pending):
         """Same runtime worker and admission guards; no universe or UI work."""
-        if not pending or not self._refresh_serial_lock.acquire(blocking=False):
+        if not pending:
+            return
+        if not self._refresh_serial_lock.acquire(blocking=False):
+            # Coalesce with notifications received during a concurrent refresh.
+            # Revalidate ownership so retired samplers cannot wake a new roster.
+            for stream_id, owner in pending.items():
+                self._request_alert_wakeup(stream_id, owner)
             return
         try:
             if self._stop.is_set() or self._stopping or not self._started:
@@ -1269,8 +1276,11 @@ class IVSkewFlipRuntime:
                         coverage=coverage, quotes=quotes, expected=coverage.get("expected_contracts"),
                         available=coverage.get("available_contracts", len(quotes)),
                         now_ns=self.clock_ns(), allow_full=True)
-                except Exception:
-                    # The normal refresh remains the authority for health/recovery.
+                    with self._lock:
+                        self._last_error.pop(f"{stream_id}_EXPEDITED", None)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error[f"{stream_id}_EXPEDITED"] = type(exc).__name__
                     continue
             self._expedited_alert_cycles += 1
         finally:
@@ -2183,7 +2193,7 @@ class IVSkewFlipRuntime:
                 return True
             # Never schedule new work inside the regular maintenance margin.
             if deadline-monotonic() <= .1:
-                return self._alert_wakeup.is_set()
+                return self._alert_wakeup.wait(max(0., deadline-monotonic()))
             if self._queue_future_changes(baseline, self._future_probe_markers()):
                 return True
         return False
@@ -2193,7 +2203,6 @@ class IVSkewFlipRuntime:
         while not self._stop.is_set():
             baseline = None
             if self.shared_runner is not None:
-                self._take_alert_wakeups()
                 try:
                     baseline = self._future_probe_markers()
                 except Exception:
@@ -2296,6 +2305,8 @@ class IVSkewFlipRuntime:
             last_phase = self._last_refresh_phase
             cycle_duration = self._last_refresh_cycle_duration_ns
             cycle_failed = self._last_refresh_cycle_failed
+            telegram_alive = bool(self._telegram_thread and self._telegram_thread.is_alive())
+            worker_restarts = dict(self._worker_restarts)
         active_cycle_age_ms = (
             max(0.0, (monotonic_ns() - cycle_started) / 1_000_000)
             if cycle_started is not None else None
@@ -2321,6 +2332,9 @@ class IVSkewFlipRuntime:
         elif refresh_stale:
             health_status = "DEGRADED"
             health_reason = "IV refresh heartbeat is stale"
+        elif not telegram_alive:
+            health_status = "DEGRADED"
+            health_reason = "IV Telegram sender worker is not alive"
         elif errors.get("RUNTIME") or errors.get("CLEANUP"):
             health_status = "DEGRADED"
             health_reason = errors.get("RUNTIME") or errors.get("CLEANUP") or "Runtime diagnostic error"
@@ -2340,6 +2354,8 @@ class IVSkewFlipRuntime:
             "status": health_status,
             "reason": health_reason,
             "worker_alive": worker_alive,
+            "telegram_worker_alive": telegram_alive,
+            "worker_restarts": worker_restarts,
             "shared_runner_ready": runner_ready,
             "last_refresh_age_ms": refresh_age_ms,
             "active_refresh_cycle_age_ms": active_cycle_age_ms,
@@ -2463,6 +2479,32 @@ class IVSkewFlipRuntime:
             return result
         finally:
             self._lock.release()
+
+    def recover_dead_workers(self) -> bool:
+        """Recover confirmed exited workers in place, preserving feed ownership.
+
+        A live but slow worker is never replaced. In particular a live
+        Telegram sender may still own a durable outbox claim. A stopped
+        runtime must finish cleanup before the application can restart it.
+        """
+        with self._lifecycle_lock, self._lock:
+            if not self._started or self._stopping or self._stop.is_set():
+                return False
+            changed = False
+            for attr, target, name, key in (
+                ("_thread", self._run, "iv-skew-flip-universe-refresh", "refresh"),
+                ("_telegram_thread", self._run_telegram_notifications,
+                 "iv-skew-flip-telegram-outbox", "telegram"),
+            ):
+                owner = getattr(self, attr)
+                if owner is not None and owner.is_alive():
+                    continue
+                replacement = Thread(target=target, name=name, daemon=True)
+                setattr(self, attr, replacement)
+                replacement.start()
+                self._worker_restarts[key] += 1
+                changed = True
+            return changed
 
     def lifecycle_status(self) -> str:
         """Read only the lifecycle flags; no feed, sampler or history snapshot."""

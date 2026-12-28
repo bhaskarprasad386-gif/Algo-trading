@@ -76,3 +76,39 @@ class ScannerProductionPreflightTests(unittest.TestCase):
             self.assertEqual(stream["missing_rows"],1)
             self.assertEqual(stream["complete_roster_captures"],0)
             self.assertEqual(output["status"],"OBSERVED_RECEIPTS_ONLY")
+
+    def test_live_status_reads_nested_runtime_and_distinguishes_absent_runtime(self):
+        from unittest.mock import patch
+        from scripts.scanner_production_preflight import live_status
+
+        envelope = {
+            "status": "ok", "orders_enabled": False, "runner_status": "RUNNING",
+            "runtime": {
+                "status": "RUNNING", "orders_enabled": False, "telegram_configured": True,
+                "telegram_delivery": {"status": "READY", "worker_alive": True, "token": "must-not-leak"},
+                "option_chains": {
+                    "NIFTY_WEEKLY": {"enabled": True, "status": "LIVE", "universe_tokens": 26,
+                                     "sampler": {"iv_live_count": 26}, "option_feed": {}},
+                    "BANKNIFTY_MONTHLY": {"enabled": True, "status": "LIVE", "universe_tokens": 22},
+                },
+                "early_entry_alerts_by_underlying": {"NIFTY": {"state": "READY", "signals_allowed": True}},
+            },
+        }
+        with patch("scripts.scanner_production_preflight.api",
+                   side_effect=lambda path: envelope if "iv-skew-flip" in path else {}):
+            result = live_status()["iv"]
+            self.assertTrue(result["runtime_present"])
+            self.assertEqual(result["runtime_status"], "RUNNING")
+            self.assertTrue(result["telegram"]["worker_alive"])
+            self.assertEqual(result["chains"]["NIFTY_WEEKLY"]["sampler"]["iv_live_count"], 26)
+            self.assertEqual(result["chains"]["BANKNIFTY_MONTHLY"]["universe_tokens"], 22)
+            self.assertTrue(result["alerts"]["NIFTY"]["signals_allowed"])
+            self.assertNotIn("must-not-leak", json.dumps(result))
+            envelope["runtime"] = None
+            envelope["runner_status"] = "SHARED_RUNNER_DISCONNECTED"
+            result = live_status()["iv"]
+            self.assertFalse(result["runtime_present"])
+            self.assertEqual(result["runner_status"], "SHARED_RUNNER_DISCONNECTED")
+            self.assertIsNone(result["runtime_status"])
+            self.assertEqual(result["chains"], {})
+            self.assertEqual(result["telegram"], {})

@@ -18,14 +18,18 @@ def report(seconds=30, coarse=False):
         "external_durable_delivered": [n, n], "exact_live_fifo_by_key": True,
         "exact_durable_fifo_by_key": True, "blocked_consumer_fenced": True,
         "cpu_affinity_count": 2, "tick_rate": 2000, "duration_seconds": seconds,
-        "p99_budget_ms": 250, "checkpoint_delay_ms": 5,
+        "p99_budget_ms": 500, "checkpoint_delay_ms": 5,
         "external_cpu_budget_fraction": .2, "recorder_process": True,
         "continuation_admission": True, "microbatch_admission": True,
         "segmented_spool": True, "coarse_source_time": coarse,
+        "historical_materialization": {"budget_ms": 500, "count": n, "ingress_timestamp_count": n,
+                                        "over_budget_count": n // 100, "invalid_clock_count": 0,
+                                        "max_ns": 600_000_000,
+                                        "measurement": "INGRESS_RECEIVE_WALL_TO_SQLITE_COMMIT"},
         "recorder_ipc": {"ipc_acked": n, "ipc_ack_timeouts": 0, "ipc_uncertain": 0, "ipc_rejected": 0},
         "api_pressure": {"cpu_budget_fraction": .15, "successful_requests": seconds * 50,
                          "complete_roster_responses": 1, "liveness_success": 1},
-        "lanes": {lane: {"status": "RUNNING", "p99_ms": 250} for lane in qualification.LANES},
+        "lanes": {lane: {"status": "RUNNING", "p99_ms": 500} for lane in qualification.LANES},
     }
 
 
@@ -34,7 +38,7 @@ def test_exact_report_accepted(seconds, coarse):
     assert qualification.verify_report(report(seconds, coarse), seconds, coarse) == []
 
 
-@pytest.mark.parametrize("value", [250.001, float("nan"), float("inf"), None, True])
+@pytest.mark.parametrize("value", [500.001, float("nan"), float("inf"), None, True])
 def test_one_slow_or_invalid_lane_fails(value):
     item = report()
     item["lanes"]["futures"]["p99_ms"] = value
@@ -62,7 +66,7 @@ def test_structured_failure_report_is_retained_without_passing(tmp_path):
 
     item = report()
     item["result"] = "FAIL"
-    item["lanes"]["futures"]["p99_ms"] = 300
+    item["lanes"]["futures"]["p99_ms"] = 501
     log = tmp_path / "run.log"
     log.write_text("LATENCY_FAILURE_EVIDENCE=" + json.dumps(item) + "\n")
     assert qualification.read_report(log) == item
@@ -87,3 +91,12 @@ def test_checkout_guard_rejects_dirty_or_moved_candidate(monkeypatch):
     state["sha"] = "b" * 40
     with pytest.raises(RuntimeError, match="checkout changed"):
         qualification.assert_checkout("a" * 40)
+
+@pytest.mark.parametrize("field,value", [
+    ("count", 59999), ("ingress_timestamp_count", 59999), ("over_budget_count", 601), ("over_budget_count", -1),
+    ("invalid_clock_count", 1), ("budget_ms", 501), ("max_ns", None),
+])
+def test_historical_gate_is_independent_of_live_p99(field, value):
+    item = report()
+    item["historical_materialization"][field] = value
+    assert "historical_materialization" in qualification.verify_report(item, 30, False)

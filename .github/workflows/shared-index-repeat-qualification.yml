@@ -11,9 +11,14 @@ on:
 permissions:
   contents: read
 
+# Cancel only superseded PR runs; manual qualifications remain independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   repeat-qualification:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - name: Checkout exact candidate
@@ -65,7 +70,7 @@ jobs:
 
   scanner-worker-regressions:
     # Separate runner: these tests cannot contend with the six-run gate.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout exact candidate

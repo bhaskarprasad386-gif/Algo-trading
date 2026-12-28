@@ -26,6 +26,7 @@ def stage_iv_projection(
     observations: Iterable[dict[str, Any]],
     *,
     acknowledge_source: Callable[[], None],
+    preserve_first_source: bool = False,
 ) -> StageResult:
     """Stage the complete projection before acknowledging its source cursor.
 
@@ -42,6 +43,7 @@ def stage_iv_projection(
         if not isinstance(token, str) or not token or type(source_ns) is not int or source_ns <= 0:
             raise ValueError("IV_PROJECTION_INVALID_SOURCE_IDENTITY")
         entries.append((f"{token}:{source_ns}", row))
-    staged, already = spool.append_batch(entries)
+    staged, already = (spool.append_batch(entries, preserve_first_source=True)
+                       if preserve_first_source else spool.append_batch(entries))
     acknowledge_source()
     return StageResult(staged, already, True)
