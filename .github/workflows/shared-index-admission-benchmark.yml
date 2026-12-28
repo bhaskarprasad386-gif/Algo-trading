@@ -54,6 +54,7 @@ on:
       - "backend/tests/market_data/test_shared_index_feed_process.py"
       - "deploy/systemd/algo-market-data.service.example"
       - "deploy/algo-trading.service"
+      - "backend/app/market_data/contracts.py"
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
       - "backend/app/market_data/shared_index_market_data_state.py"
@@ -62,6 +63,7 @@ on:
       - "backend/app/market_data/shared_index_control_worker.py"
       - "backend/app/market_data/shared_index_instrument_recovery.py"
       - "backend/app/market_data/provider_sequence_tracker.py"
+      - "backend/tests/market_data/test_canonical_record_hot_paths.py"
       - "backend/tests/market_data/test_shared_index_event_transport.py"
       - "backend/tests/market_data/test_shared_index_spool_latency_metrics.py"
       - "backend/tests/market_data/test_shared_index_runner_lifecycle_stress.py"
@@ -203,6 +205,7 @@ on:
       - "backend/app/market_data/shared_index_feed_lifecycle.py"
       - "backend/app/market_data/shared_index_recovery_health.py"
       - "backend/tests/test_angel_callback_retirement_tracking.py"
+      - "backend/app/market_data/contracts.py"
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
       - "backend/app/market_data/shared_index_market_data_state.py"
@@ -211,6 +214,7 @@ on:
       - "backend/app/market_data/shared_index_control_worker.py"
       - "backend/app/market_data/shared_index_instrument_recovery.py"
       - "backend/app/market_data/provider_sequence_tracker.py"
+      - "backend/tests/market_data/test_canonical_record_hot_paths.py"
       - "backend/tests/market_data/test_shared_index_event_transport.py"
       - "backend/tests/market_data/test_shared_index_spool_latency_metrics.py"
       - "backend/tests/market_data/test_shared_index_runner_lifecycle_stress.py"
@@ -364,6 +368,7 @@ jobs:
           LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
         run: >-
           python -m pytest -q --tb=short
+          tests/market_data/test_canonical_record_hot_paths.py
           tests/market_data/test_shared_index_event_transport.py
           tests/market_data/test_shared_index_continuation_admission.py
           tests/market_data/test_shared_index_microbatch_admission.py

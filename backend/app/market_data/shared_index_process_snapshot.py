@@ -388,8 +388,11 @@ class FeedProcessSnapshotPublisher:
             raw_records = []
             for record in records:
                 # Never export the raw SDK payload (may contain arbitrary data).
-                row = {name: getattr(record, name) for name in _RECORD_FIELDS}
-                row.update(asdict(record.instrument))
+                if type(record) is MarketDataRecord and type(record.instrument) is InstrumentKey:
+                    row = record.as_dict(include_payload=False)
+                else:
+                    row = {name: getattr(record, name) for name in _RECORD_FIELDS}
+                    row.update(asdict(record.instrument))
                 raw_records.append(row)
             frame = {
                 **{name: captured[name] for name in (

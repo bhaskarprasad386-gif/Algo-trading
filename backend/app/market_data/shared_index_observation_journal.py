@@ -18,6 +18,7 @@ from typing import Any, Iterable
 from app.backtesting.historical_catalog import HistoricalRecord
 from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 from app.market_data.bounded_buffer import BufferPriority
+from app.market_data.contracts import MarketDataRecord
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
 from app.market_data.daily_shard_catalog import _record_date, shard_path
@@ -408,6 +409,11 @@ class SharedIndexObservationJournal:
         # have different durability/visibility semantics. Never mix them in
         # one journal instance: a queued lower sequence could otherwise commit
         # after a synchronous higher sequence and fall behind an arrival cursor.
+        # Write mode is assigned once under the lock and never reset.
+        # Same-mode callers have no state change to serialize. First claims
+        # and conflicts still pass through the original atomic check.
+        if self._write_mode == mode:
+            return
         with self._mode_lock:
             if self._write_mode is None:
                 self._write_mode = mode
@@ -468,8 +474,12 @@ class SharedIndexObservationJournal:
         prepared = []
         for request in requests:
             record = request["record"]
-            provider_sequence_number = getattr(record, "provider_sequence_number", None)
-            provider_session_id = getattr(record, "provider_session_id", None)
+            if type(record) is MarketDataRecord:
+                provider_sequence_number = record.provider_sequence_number
+                provider_session_id = record.provider_session_id
+            else:
+                provider_sequence_number = getattr(record, "provider_sequence_number", None)
+                provider_session_id = getattr(record, "provider_session_id", None)
             identity_provider_session_id = (
                 provider_session_id if provider_sequence_number is not None else None
             )
@@ -761,16 +771,23 @@ class SharedIndexObservationJournal:
     def _validate_admission_record(self, record: Any) -> None:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
-        instrument = getattr(record, "instrument", None)
-        timestamp_ns = getattr(record, "timestamp_ns", None)
+        if type(record) is MarketDataRecord:
+            instrument, timestamp_ns = record.instrument, record.timestamp_ns
+        else:
+            instrument = getattr(record, "instrument", None)
+            timestamp_ns = getattr(record, "timestamp_ns", None)
         if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
             raise ValueError("accepted observation requires instrument identity and source timestamp")
         try:
             _record_date(timestamp_ns)
         except (OverflowError, OSError, ValueError) as exc:
             raise ValueError("observation timestamp is outside the supported journal date range") from exc
-        provider_session_id = getattr(record, "provider_session_id", None)
-        provider_sequence_number = getattr(record, "provider_sequence_number", None)
+        if type(record) is MarketDataRecord:
+            provider_session_id = record.provider_session_id
+            provider_sequence_number = record.provider_sequence_number
+        else:
+            provider_session_id = getattr(record, "provider_session_id", None)
+            provider_sequence_number = getattr(record, "provider_sequence_number", None)
         if provider_sequence_number is not None and (
             isinstance(provider_sequence_number, bool)
             or not isinstance(provider_sequence_number, int)

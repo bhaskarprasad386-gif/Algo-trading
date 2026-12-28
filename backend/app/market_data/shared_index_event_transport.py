@@ -19,7 +19,7 @@ from time import monotonic, monotonic_ns, time_ns
 from types import MappingProxyType
 from typing import Any, Callable
 
-from .contracts import MarketDataRecord
+from .contracts import InstrumentKey, MarketDataRecord
 from .shared_index_admission_continuation import (
     AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission,
     MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE,
@@ -672,11 +672,14 @@ class SharedIndexEventTransport:
     ) -> str:
         if session_id and sequence is not None:
             return f"{session_id}:{instrument_key}:{sequence}"
-        receive_id = (
-            getattr(record, "received_at_wall_ns", None)
-            or getattr(record, "received_at_monotonic_ns", None)
-            or receive_fallback_ns
-        )
+        if type(record) is MarketDataRecord:
+            receive_id = record.received_at_wall_ns or record.received_at_monotonic_ns or receive_fallback_ns
+        else:
+            receive_id = (
+                getattr(record, "received_at_wall_ns", None)
+                or getattr(record, "received_at_monotonic_ns", None)
+                or receive_fallback_ns
+            )
         return f"{session_id or 'unknown'}:{instrument_key}:receive:{receive_id}"
 
     def enqueue(self, record: Any, *, owner_generation: int = 0) -> bool:
@@ -685,16 +688,28 @@ class SharedIndexEventTransport:
 
     def enqueue_result(self, record: Any, *, owner_generation: int = 0) -> TransportAdmission:
         """Distinguish a verified exact duplicate from every other rejection."""
-        lane = _lane_for(record)
-        instrument = getattr(record, "instrument", None)
-        instrument_key = str(getattr(instrument, "value", "") or "")
+        if type(record) is MarketDataRecord and type(record.instrument) is InstrumentKey:
+            kind = record.instrument_type.value
+            lane = _INSTRUMENT_LANE.get(kind)
+            instrument_key = record.instrument.value
+            session_id = record.provider_session_id
+            sequence = record.provider_sequence_number
+        else:
+            # Retain the public boundary's existing defensive behavior for
+            # malformed/duck-typed inputs and dataclass subclasses.
+            lane = _lane_for(record)
+            instrument = getattr(record, "instrument", None)
+            instrument_key = str(getattr(instrument, "value", "") or "")
+            if lane is None or not instrument_key:
+                return TransportAdmission.REJECTED
+            kind = str(getattr(getattr(record, "instrument_type", None), "value", "")).lower()
+            session_id = getattr(record, "provider_session_id", None)
+            sequence = getattr(record, "provider_sequence_number", None)
         if lane is None or not instrument_key:
             return TransportAdmission.REJECTED
-        session_id = getattr(record, "provider_session_id", None)
-        sequence = getattr(record, "provider_sequence_number", None)
         # Enforce the Angel One protocol contract at the transport boundary too:
         # index packets do not carry a usable provider sequence number.
-        if str(getattr(getattr(record, "instrument_type", None), "value", "")).lower() == "index" and sequence is not None:
+        if kind == "index" and sequence is not None:
             try:
                 record = replace(record, provider_sequence_number=None)
             except (TypeError, ValueError):

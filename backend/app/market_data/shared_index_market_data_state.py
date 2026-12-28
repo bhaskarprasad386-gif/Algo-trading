@@ -6,12 +6,15 @@ from time import monotonic_ns, time_ns
 from typing import Any, Callable
 from collections import deque
 from bisect import bisect_left, bisect_right
-from operator import itemgetter
+from operator import attrgetter, itemgetter
 from uuid import uuid4
 
 from .shared_admission_roster import AdmissionRosterStamp
 
 _HISTORY_TIMESTAMP = itemgetter(0)
+_SOURCE_QUOTE_FIELDS = ("ltp", "bid", "ask", "bid_qty", "ask_qty", "oi", "volume",
+                        "open", "high", "low", "close")
+_SOURCE_QUOTE = attrgetter(*_SOURCE_QUOTE_FIELDS)
 
 from .shared_index_admission_continuation import (
     AdmissionTicket, DeferredAdmission, DeferredBatchAdmission,
@@ -182,16 +185,21 @@ class SharedIndexMarketDataState:
         timestamp plus identical canonical quote fields is the conservative
         duplicate rule. Arrival-clock differences alone do not prove a new tick.
         """
+        if type(first) is MarketDataRecord and type(second) is MarketDataRecord:
+            if (first.provider_sequence_number is not None and second.provider_sequence_number is not None
+                    and first.provider_session_id and second.provider_session_id):
+                return (first.provider_session_id, first.provider_sequence_number) == (
+                    second.provider_session_id, second.provider_sequence_number
+                )
+            return _SOURCE_QUOTE(first) == _SOURCE_QUOTE(second) and first.payload == second.payload
         first_seq = getattr(first, "provider_sequence_number", None)
         second_seq = getattr(second, "provider_sequence_number", None)
         first_session = getattr(first, "provider_session_id", None)
         second_session = getattr(second, "provider_session_id", None)
         if first_seq is not None and second_seq is not None and first_session and second_session:
             return (first_session, first_seq) == (second_session, second_seq)
-        fields = ("ltp", "bid", "ask", "bid_qty", "ask_qty", "oi", "volume",
-                  "open", "high", "low", "close")
         return (
-            all(getattr(first, field, None) == getattr(second, field, None) for field in fields)
+            all(getattr(first, field, None) == getattr(second, field, None) for field in _SOURCE_QUOTE_FIELDS)
             and getattr(first, "payload", None) == getattr(second, "payload", None)
         )
 
@@ -258,8 +266,11 @@ class SharedIndexMarketDataState:
         return True
 
     def _preflight_record(self, record: Any) -> bool:
-        key = getattr(getattr(record, "instrument", None), "value", "")
-        ts = getattr(record, "timestamp_ns", None)
+        if type(record) is MarketDataRecord:
+            key, ts = record.instrument.value, record.timestamp_ns
+        else:
+            key = getattr(getattr(record, "instrument", None), "value", "")
+            ts = getattr(record, "timestamp_ns", None)
         if not key:
             return False
         if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
@@ -480,17 +491,19 @@ class SharedIndexMarketDataState:
                 ):
                     raise ValueError("journal admission returned an invalid sequence")
                 durable_admitted = True
-                with self._lock:
-                    self._durable_admitted += 1
             except SpoolBackpressureError:
                 return self._transient_backpressure_error()
             except Exception:
                 return self._admission_error()
-        if fence_reason is not None:
-            with self._lock:
-                self._record_journaled_not_live_published(fence_reason, durable_admitted=durable_admitted)
-            return False
         with self._lock:
+            # The receipt is already durable; update its accounting under the
+            # existing publication lock, including every fenced/rejected path.
+            # No extra lock acquisition or ACK-before-fsync is introduced.
+            if durable_admitted:
+                self._durable_admitted += 1
+            if fence_reason is not None:
+                self._record_journaled_not_live_published(fence_reason, durable_admitted=durable_admitted)
+                return False
             if self._allowed_keys is not None and key not in self._allowed_keys:
                 self._retired_dropped += 1
                 self._record_journaled_not_live_published(
@@ -534,19 +547,25 @@ class SharedIndexMarketDataState:
             ))
             if not delayed:
                 self._latest[key] = record
+            if type(record) is MarketDataRecord:
+                token = str(record.instrument.token or "")
+                raw_underlying = str(record.underlying or "")
+                kind = record.instrument_type.value
+            else:
+                token = str(getattr(getattr(record, "instrument", None), "token", "") or "") if not delayed else ""
+                raw_underlying = str(getattr(record, "underlying", "") or "")
+                kind = getattr(getattr(record, "instrument_type", None), "value", None)
             if not delayed:
-                token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
                 if token:
                     # Broker tokens are only unique within an exchange/segment.
                     # Preserve full identity so NSE/NFO collisions cannot cross-match.
                     self._latest_by_token.setdefault(token, {})[key] = record
-                underlying = str(getattr(record, "underlying", "") or "").strip().upper()
-                kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
-                if underlying and kind == "index":
-                    self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
+                underlying = raw_underlying.strip().upper()
+                normalized_kind = str(kind or "").lower()
+                if underlying and normalized_kind == "index":
+                    self._latest_by_underlying_type.setdefault((underlying, normalized_kind), {})[key] = record
             self._accepted += 1
-            if (getattr(getattr(record, "instrument_type", None), "value", None) in {"index", "future"}
-                    and str(getattr(record, "underlying", None) or "").upper() in {"NIFTY", "BANKNIFTY"}):
+            if kind in {"index", "future"} and raw_underlying.upper() in {"NIFTY", "BANKNIFTY"}:
                 tape = self._vptx_arrivals.get(key)
                 if tape is None:
                     tape = self._vptx_arrivals[key] = deque(maxlen=self.VPTX_ARRIVAL_CAPACITY)

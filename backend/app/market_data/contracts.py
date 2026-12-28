@@ -37,13 +37,26 @@ class InstrumentKey:
     token: str
 
     def __post_init__(self) -> None:
+        # Keep raw dataclass fields/equality/wire shape unchanged. Canonical
+        # string keys are immutable: derive their normalized identity once
+        # without a global cache, intern table or cached_property lock.
+        if type(self.exchange) is str and type(self.segment) is str and type(self.token) is str:
+            exchange, segment, token = self.exchange.strip(), self.segment.strip(), self.token.strip()
+            if exchange and segment and token:
+                object.__setattr__(self, "_canonical_value", f"{exchange}:{segment}:{token}")
+                return
+        # Preserve validation and legacy subclass/non-string behavior.
         for name, value in (("exchange", self.exchange), ("segment", self.segment), ("token", self.token)):
             if not str(value).strip():
                 raise ValueError(f"{name} is required")
 
     @property
     def value(self) -> str:
-        return f"{self.exchange.strip()}:{self.segment.strip()}:{self.token.strip()}"
+        try:
+            return self._canonical_value
+        except AttributeError:
+            # Older pickles and non-canonical subclasses have no cached value.
+            return f"{self.exchange.strip()}:{self.segment.strip()}:{self.token.strip()}"
 
 @dataclass(frozen=True)
 class MarketDataRecord:
@@ -117,12 +130,16 @@ class MarketDataRecord:
             raise ValueError("provider_session_id cannot be blank when provided")
         if not str(self.timeframe).strip():
             raise ValueError("timeframe is required")
-        for name in ("ltp", "bid", "ask", "bid_qty", "ask_qty", "high", "low", "open", "close", "strike", "tick_size"):
-            value = getattr(self, name)
+        # Direct field loads avoid 14 dynamic lookups on every construction.
+        # Keep the same validation order and field-specific error messages.
+        for name, value in zip(
+            ("ltp", "bid", "ask", "bid_qty", "ask_qty", "high", "low", "open", "close", "strike", "tick_size"),
+            (self.ltp, self.bid, self.ask, self.bid_qty, self.ask_qty, self.high,
+             self.low, self.open, self.close, self.strike, self.tick_size),
+        ):
             if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or not isfinite(float(value))):
                 raise ValueError(f"{name} must be finite when provided")
-        for name in ("volume", "oi", "lot_size"):
-            value = getattr(self, name)
+        for name, value in zip(("volume", "oi", "lot_size"), (self.volume, self.oi, self.lot_size)):
             if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
                 raise ValueError(f"{name} must be a non-negative integer when provided")
         if self.option_type is not None and not isinstance(self.option_type, OptionType):
