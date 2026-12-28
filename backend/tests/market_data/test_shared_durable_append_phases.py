@@ -95,7 +95,8 @@ def test_embedded_core_key_group_does_not_wait_for_unavailable_option_lane():
     assert not _embedded_append_ready([*core[:3], core[2]], 16)
     assert not _embedded_append_ready([*core[:3], row("option", "d")], 16)
     assert not _embedded_append_ready([row("option", str(i)) for i in range(11)], 16)
-    assert _embedded_append_ready([row("option", str(i)) for i in range(12)], 16)
+    assert not _embedded_append_ready([row("option", str(i)) for i in range(12)], 16)
+    assert not _embedded_append_ready([row("option", str(i)) for i in range(15)], 16)
     assert not _embedded_append_ready([row("option", "same") for _ in range(12)], 16)
     assert _embedded_append_ready([row("option", str(i)) for i in range(16)], 16)
 
@@ -110,7 +111,7 @@ def test_ipc_ready_target_only_shortens_synchronous_full_lane(tmp_path):
             for i in range(12):
                 proxy._pending.append({"records": (record("options", i),), "synchronous": True})
             proxy._pending_records = 12
-            assert proxy._effective_ready_target_locked() == 12
+            assert proxy._effective_ready_target_locked() == 16
             proxy._pending[0]["synchronous"] = False
             assert proxy._effective_ready_target_locked() == 16
             proxy._pending.clear()

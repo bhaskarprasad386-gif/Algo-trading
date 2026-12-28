@@ -32,6 +32,16 @@ LANES = ("spot", "options", "futures")
 # Static worker count for the whole owner lifetime, never a dynamic thread
 # spawner. All partition queues still share the same lane capacity.
 PRODUCTION_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 12, "futures": 4})
+# A synchronous worker remains occupied until its durable ACK. Give that
+# path a full 16-key options cohort without increasing lane queue capacity.
+# Continuations already release workers while awaiting ACK; retain 4/12/4.
+PRODUCTION_SYNC_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 16, "futures": 4})
+
+
+def production_partition_counts(*, continuation_admission: bool):
+    return PRODUCTION_PARTITION_COUNTS if continuation_admission else PRODUCTION_SYNC_PARTITION_COUNTS
+
+
 # Fixed bounded outstanding keys in continuation mode; worker counts stay 4/12/4.
 PRODUCTION_CONTINUATION_LIMITS = MappingProxyType({"spot": 4, "options": 64, "futures": 4})
 # No collection delay: take only the already queued FIFO prefix, per key.

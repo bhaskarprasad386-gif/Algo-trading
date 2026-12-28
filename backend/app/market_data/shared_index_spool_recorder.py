@@ -22,7 +22,7 @@ from app.market_data.contracts import (
 )
 from .shared_index_durable_spool import SharedIndexDurableSpool, SpoolFullError
 from .shared_index_segmented_spool import SharedIndexSegmentedSpool
-from .shared_index_event_transport import PRODUCTION_PARTITION_COUNTS
+from .shared_index_event_transport import PRODUCTION_SYNC_PARTITION_COUNTS
 
 
 def _append_collector_needs_wake(previous: int, current: int, target: int) -> bool:
@@ -44,7 +44,7 @@ def _synchronous_lane_group_ready(keys) -> bool:
             return False
         unique[kind].add((exchange, segment, token))
     return (len(unique["index"]) >= 2 and len(unique["future"]) >= 2
-            or len(unique["option"]) >= PRODUCTION_PARTITION_COUNTS["options"])
+            or len(unique["option"]) >= PRODUCTION_SYNC_PARTITION_COUNTS["options"])
 
 
 def _embedded_append_ready(pending: list[dict[str, Any]], target: int) -> bool:

@@ -946,11 +946,14 @@ def test_partial_replacement_thread_start_failure_preserves_fence_and_retries(mo
 
 
 @pytest.mark.parametrize("keyed_dispatch", [False, True])
-def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane(keyed_dispatch):
+@pytest.mark.parametrize("continuation_admission, options_workers", [(True, 12), (False, 16)])
+def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane(keyed_dispatch, continuation_admission, options_workers):
     from collections import defaultdict
     from threading import Lock
-    from app.market_data.shared_index_event_transport import PRODUCTION_PARTITION_COUNTS
+    from app.market_data.shared_index_event_transport import production_partition_counts
 
+    counts = production_partition_counts(continuation_admission=continuation_admission)
+    assert dict(counts) == {"spot": 4, "options": options_workers, "futures": 4}
     seen = defaultdict(list)
     seen_lock = Lock()
     def observed_count():
@@ -973,13 +976,13 @@ def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane(keyed_dis
         return True
 
     transport = SharedIndexEventTransport(
-        handle, keyed_dispatch=keyed_dispatch, capacity_per_lane=256, partition_counts=PRODUCTION_PARTITION_COUNTS,
+        handle, keyed_dispatch=keyed_dispatch, capacity_per_lane=256, partition_counts=counts,
     )
     transport.start()
     try:
         initial = transport.snapshot()
-        assert initial["total_worker_count"] == 20
-        assert initial["partition_counts"] == dict(PRODUCTION_PARTITION_COUNTS)
+        assert initial["total_worker_count"] == 8 + options_workers
+        assert initial["partition_counts"] == dict(counts)
         for sequence in range(1, 5):
             for token in range(48):
                 assert transport.enqueue(_record(f"OPT-{token}", InstrumentType.OPTION, sequence))
@@ -996,8 +999,8 @@ def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane(keyed_dis
         assert _wait(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER")
         assert transport.recover_lane("options", timeout=2)["status"] == "RECOVERED"
         final = transport.snapshot()
-        assert final["total_worker_count"] == 20
-        assert final["lanes"]["options"]["workers"] == 12
+        assert final["total_worker_count"] == 8 + options_workers
+        assert final["lanes"]["options"]["workers"] == options_workers
         assert final["lanes"]["options"]["lane_generation"] == initial["lanes"]["options"]["lane_generation"] + 1
         for lane in ("spot", "futures"):
             assert final["lanes"][lane]["lane_generation"] == initial["lanes"][lane]["lane_generation"]
@@ -1321,3 +1324,47 @@ def test_rejected_sequence_diagnostic_compares_exchange_time_without_admitting(
         assert transport.snapshot()["lanes"]["futures"]["accepted"] == 1
     finally:
         assert transport.stop(timeout=2.0)
+
+
+def test_sync_options_can_offer_full_durable_group_without_blocking_core():
+    from threading import Lock
+    from app.market_data.shared_index_event_transport import production_partition_counts
+
+    release_ack, full_group, core_progress = Event(), Event(), Event()
+    lock = Lock()
+    active = set()
+    completed = []
+
+    def handle(event):
+        if event.lane != "options":
+            core_progress.set()
+            return True
+        with lock:
+            active.add(event.instrument_key)
+            if len(active) == 16:
+                full_group.set()
+        if not release_ack.wait(5):
+            raise RuntimeError("test durable ACK not released")
+        with lock:
+            completed.append(event.instrument_key)
+        return True
+
+    transport = SharedIndexEventTransport(
+        handle, capacity_per_lane=32, keyed_dispatch=True,
+        partition_counts=production_partition_counts(continuation_admission=False),
+    )
+    transport.start()
+    try:
+        for token in range(16):
+            assert transport.enqueue(_record(f"SYNC-{token}", InstrumentType.OPTION, 1))
+        assert full_group.wait(3)
+        assert not completed
+        # Core has its own workers even while every options worker waits on ACK.
+        assert transport.enqueue(_record("CORE-FUT", InstrumentType.FUTURE, 1))
+        assert core_progress.wait(2)
+        release_ack.set()
+        assert _wait(lambda: len(completed) == 16)
+        assert len(set(completed)) == 16
+    finally:
+        release_ack.set()
+        assert transport.stop(timeout=3)

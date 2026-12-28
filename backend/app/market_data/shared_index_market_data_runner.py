@@ -26,7 +26,7 @@ from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
 from .shared_index_event_transport import (
-    LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS,
+    LANES, production_partition_counts, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS,
     MarketDataEvent, SharedIndexEventTransport, TransportAdmission,
 )
 from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
@@ -388,7 +388,7 @@ class SharedIndexMarketDataRunner:
         # bounded, lane-isolated keyed worker pools before touching live state.
         self._event_transport = SharedIndexEventTransport(
             self._process_market_data_event,
-            partition_counts=PRODUCTION_PARTITION_COUNTS,
+            partition_counts=production_partition_counts(continuation_admission=submit_admission is not None),
             keyed_dispatch=True,
             continuation_limits=PRODUCTION_CONTINUATION_LIMITS if submit_admission is not None else None,
             batch_handler=self._process_market_data_batch if submit_batch_admission is not None else None,

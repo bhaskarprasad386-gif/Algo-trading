@@ -26,7 +26,7 @@ from benchmarks.shared_index_http_pressure import (
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
-from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, production_partition_counts, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
@@ -406,7 +406,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             return True
 
         transport = SharedIndexEventTransport(
-            handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True,
+            handle, partition_counts=production_partition_counts(continuation_admission=continuation_admission), keyed_dispatch=True,
             continuation_limits=PRODUCTION_CONTINUATION_LIMITS if continuation_admission else None,
             batch_handler=handle_batch if microbatch_admission else None,
             microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if microbatch_admission else None)
@@ -915,7 +915,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
 
         # Production queue capacity; short watchdog threshold only for this
         # deterministic injected failure, not a market-data freshness policy.
-        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True, handler_stall_seconds=.05)
+        transport = SharedIndexEventTransport(handle, partition_counts=production_partition_counts(continuation_admission=False), keyed_dispatch=True, handler_stall_seconds=.05)
         journal.start()
         hub.start()
         transport.start()
