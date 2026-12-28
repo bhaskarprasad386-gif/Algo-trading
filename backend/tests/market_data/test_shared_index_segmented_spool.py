@@ -53,6 +53,36 @@ def test_logical_offsets_remain_stable_across_seal_retire_and_reopen(tmp_path):
         assert [payload["i"] for _, payload in spool.replay(after_offset=next_offset)] == [5]
 
 
+def test_rollover_file_and_directory_sync_metrics_are_independent(tmp_path, monkeypatch):
+    # No wall-clock performance assertion: prove that both mandatory fsync
+    # phases are counted, including initial segment creation, without
+    # changing durable publication or the number of sync operations.
+    original_fsync = os.fsync
+    sync_calls = {"file": 0, "directory": 0}
+
+    def tracked_fsync(fd):
+        kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        sync_calls[kind] += 1
+        return original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", tracked_fsync)
+    with _new(tmp_path / "data.spool") as spool:
+        before = spool.snapshot()
+        assert before["rollover_file_sync_count"] == 1
+        assert before["rollover_dir_sync_count"] == 1
+        _append(spool, 0)
+        _append(spool, 1)  # segment_bytes=1 forces a rollover
+        after = spool.snapshot()
+        assert after["segment_rotations"] == 1
+        assert after["rollover_file_sync_count"] == 2
+        assert after["rollover_dir_sync_count"] == 2
+        assert after["rollover_file_sync_max_ns"] >= 0
+        assert after["rollover_dir_sync_max_ns"] >= 0
+        assert [row["i"] for _, row in spool.replay()] == [0, 1]
+    assert sync_calls["file"] >= 4
+    assert sync_calls["directory"] >= 2
+
+
 def test_reclaim_does_not_hold_append_or_read_lock_during_floor_sync(tmp_path, monkeypatch):
     with _new(tmp_path / "data.spool") as spool:
         _append(spool, 0)
