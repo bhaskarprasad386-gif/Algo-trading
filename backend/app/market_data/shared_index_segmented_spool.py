@@ -71,7 +71,7 @@ class SharedIndexSegmentedSpool:
         self._metrics = {"segment_rotations": 0, "segment_reclaims": 0,
                          "segments_reclaimed": 0, "reclaimed_bytes": 0,
                           "reclaim_noop_fast_path_count": 0}
-        for phase in ("encode", "append_lock_wait", "rollover", "write", "fsync", "reclaim"):
+        for phase in ("encode", "append_lock_wait", "rollover", "rollover_file_sync", "rollover_dir_sync", "write", "fsync", "reclaim"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"{phase}_{measure}"] = 0
         self._metrics.update({f"fsync_over_{ms}ms_count": 0 for ms in FSYNC_STALL_THRESHOLDS_MS})
@@ -135,8 +135,14 @@ class SharedIndexSegmentedSpool:
     def _create_segment(self, start: int) -> _Segment:
         fd = os.open(self._segment_path(start), os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_APPEND, 0o600)
         try:
+            started = monotonic_ns()
             os.fsync(fd)
+            with self._read_lock:
+                self._observe_locked("rollover_file_sync", started)
+            started = monotonic_ns()
             self._sync_directory(self.directory)
+            with self._read_lock:
+                self._observe_locked("rollover_dir_sync", started)
         except BaseException:
             os.close(fd)
             # An uncertain directory entry must not be reused in-process.
