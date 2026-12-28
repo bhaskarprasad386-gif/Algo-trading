@@ -593,6 +593,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                         "append_fsync_max_ns", "append_ack_max_ns", "append_queue_high_watermark",
                         "batches", "sqlite_commit_max_ns", "checkpoint_sync_max_ns",
                         "commit_pressure_collection_batches", "commit_pressure_collection_frames")},
+                    # The nonblocking recorder snapshot may return a cached
+                    # spool sample while physical I/O holds its lock. Never
+                    # present those stale counts as current observations.
+                    "physical_fsync_snapshot_consistent": recorder_status.get("spool_snapshot_consistent"),
                     "physical_fsync_evidence": {key: (recorder_status.get("spool") or {}).get(key)
                         for key in ("fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
                                     "fsync_over_100ms_count", "fsync_over_250ms_count")},

@@ -89,6 +89,11 @@ class SharedIndexSpoolRecorder:
     # groups flush immediately, and the 64-record hard bound is unchanged.
     # Exclusive IPC owners bypass this collector entirely.
     APPEND_READY_GROUP_SIZE = 16
+    # Under shared storage pressure, the synchronous transport can have
+    # sixteen option calls plus two spot and two futures calls in flight.
+    # Use the already bounded append window to collect that cohort instead
+    # of flushing at sixteen; never expand the 64-record physical group cap.
+    PRESSURED_APPEND_READY_GROUP_SIZE = 20
     DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.002
     PRESSURED_APPEND_BATCH_WAIT_SECONDS = 0.008
     APPEND_PRESSURE_ENTER_NS = 5_000_000
@@ -566,11 +571,11 @@ class SharedIndexSpoolRecorder:
                 raise
             # The sole collector waits for work or its oldest request's
             # fixed deadline. Subthreshold arrivals cannot change that deadline.
-            if (_append_collector_needs_wake(previous_pending, len(self._append_pending),
-                                             self._append_ready_target)
+            pressure = self._embedded_collection_pressured_locked()
+            target = self._effective_append_target_locked(pressure)
+            if (_append_collector_needs_wake(previous_pending, len(self._append_pending), target)
                     or (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
-                        and _embedded_append_ready(self._append_pending, self._append_ready_target,
-                                                    pressured=self._append_pressure_active))):
+                        and _embedded_append_ready(self._append_pending, target, pressured=pressure))):
                 self._append_condition.notify_all()
 
         for request in requests:
@@ -858,8 +863,20 @@ class SharedIndexSpoolRecorder:
             else:
                 self._append_pressure_fast_groups = 0
 
+    def _embedded_collection_pressured_locked(self) -> bool:
+        # A handful of fast append fsyncs cannot establish healthy storage
+        # while FULL-sync SQLite/checkpoint I/O is still stalling on the same
+        # device. Reuse the existing bounded recent-pressure horizon.
+        return (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
+                and (self._append_pressure_active or self._storage_pressure_recent_locked()))
+
+    def _effective_append_target_locked(self, pressured: bool) -> int:
+        if pressured:
+            return min(self.PRESSURED_APPEND_READY_GROUP_SIZE, self._append_queue_capacity)
+        return self._append_ready_target
+
     def _effective_append_wait_locked(self) -> float:
-        if self._append_pressure_active:
+        if self._embedded_collection_pressured_locked():
             return self.PRESSURED_APPEND_BATCH_WAIT_SECONDS
         return self._append_batch_wait_seconds
 
@@ -877,16 +894,17 @@ class SharedIndexSpoolRecorder:
                 # ready target or the oldest request's existing time budget.
                 oldest = self._append_pending[0]
                 effective_wait = self._effective_append_wait_locked()
-                pressured_collection = self._append_pressure_active
+                pressured_collection = self._embedded_collection_pressured_locked()
+                target = self._effective_append_target_locked(pressured_collection)
                 collection_deadline_ns = min(
                     oldest["enqueued_at_monotonic_ns"] + int(effective_wait * 1e9),
                     oldest["deadline_ns"],
                 )
                 while (
-                    len(self._append_pending) < self._append_ready_target
+                    len(self._append_pending) < target
                     and not (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
-                             and _embedded_append_ready(self._append_pending, self._append_ready_target,
-                                                    pressured=self._append_pressure_active))
+                             and _embedded_append_ready(self._append_pending, target,
+                                                        pressured=pressured_collection))
                     and self._failed_error is None
                     and not self._closing
                     and self._append_batch_wait_seconds > 0
@@ -1388,6 +1406,9 @@ class SharedIndexSpoolRecorder:
                 "append_batch_wait_seconds": self._append_batch_wait_seconds,
                 "append_effective_batch_wait_seconds": self._effective_append_wait_locked(),
                 "append_pressure_active": self._append_pressure_active,
+                "append_collection_storage_pressure": self._embedded_collection_pressured_locked(),
+                "append_effective_ready_group_size": self._effective_append_target_locked(
+                    self._embedded_collection_pressured_locked()),
                 "append_ready_group_size": self.APPEND_READY_GROUP_SIZE,
                 "append_ack_timeout_seconds": self._append_ack_timeout_seconds,
                 "append_worker_alive": bool(self._append_thread and self._append_thread.is_alive()),

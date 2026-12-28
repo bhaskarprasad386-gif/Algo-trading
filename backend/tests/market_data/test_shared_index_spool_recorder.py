@@ -2206,6 +2206,7 @@ def test_embedded_append_pressure_window_is_bounded_and_recovers():
     recorder._append_batch_wait_seconds = .002
     recorder._append_pressure_active = False
     recorder._append_pressure_fast_groups = 0
+    recorder._last_storage_pressure_at = None
     assert recorder._effective_append_wait_locked() == .002
     recorder._observe_append_pressure_locked(5_000_000)
     assert recorder._effective_append_wait_locked() == .008
@@ -2577,3 +2578,37 @@ def test_pressure_commit_collection_never_extends_checkpoint_or_custom_policy(mo
     recorder._batch_wait_seconds = .012
     recorder._checkpoint_interval_seconds = 0
     assert recorder._effective_commit_wait_locked() == .024
+
+
+def test_embedded_group_pressure_survives_fast_append_while_sqlite_stalled(monkeypatch):
+    import app.market_data.shared_index_spool_recorder as module
+    clock = [100.]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._append_batch_wait_seconds = .002
+    recorder._append_pressure_active = False
+    recorder._append_pressure_fast_groups = 0
+    recorder._last_storage_pressure_at = None
+    recorder._append_ready_target = 16
+    recorder._append_queue_capacity = 64
+    recorder._metrics = {"storage_pressure_slow_commit_count": 0}
+    assert recorder._effective_append_wait_locked() == .002
+    assert recorder._effective_append_target_locked(False) == 16
+    recorder._observe_storage_pressure_locked(440_000_000, phase="commit")
+    recorder._observe_append_pressure_locked(5_000_000)
+    for _ in range(4):
+        recorder._observe_append_pressure_locked(500_000)
+    assert not recorder._append_pressure_active
+    assert recorder._embedded_collection_pressured_locked()
+    assert recorder._effective_append_wait_locked() == .008
+    assert recorder._effective_append_target_locked(True) == 20
+    recorder._append_queue_capacity = 18
+    assert recorder._effective_append_target_locked(True) == 18
+    clock[0] += .251
+    assert not recorder._embedded_collection_pressured_locked()
+    assert recorder._effective_append_wait_locked() == .002
+    assert recorder._effective_append_target_locked(False) == 16
+    recorder._append_batch_wait_seconds = .001
+    recorder._observe_storage_pressure_locked(440_000_000, phase="commit")
+    assert not recorder._embedded_collection_pressured_locked()
+    assert recorder._effective_append_wait_locked() == .001

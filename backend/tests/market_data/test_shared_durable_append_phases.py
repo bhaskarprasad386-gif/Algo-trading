@@ -173,6 +173,15 @@ def test_pressured_mixed_synchronous_cohort_keeps_ready_target_and_core_only_rel
     assert not _embedded_append_ready(core + options[:11], 16, pressured=True)
     assert _embedded_append_ready(core + options[:12], 16, pressured=True)
     assert _embedded_append_ready(options, 16, pressured=True)
+    # Under measured shared-disk pressure, sixteen mixed records no longer
+    # prematurely release a cohort that can contain twenty within the same
+    # eight-millisecond absolute window. Core-only and full options still
+    # have an early-release path.
+    assert not _embedded_append_ready(core + options[:12], 20, pressured=True)
+    assert not _embedded_append_ready(core + options[:15], 20, pressured=True)
+    assert _embedded_append_ready(core + options, 20, pressured=True)
+    assert _embedded_append_ready(core, 20, pressured=True)
+    assert _embedded_append_ready(options, 20, pressured=True)
     # Capacity smaller than the normal target still provides immediate release.
     assert _embedded_append_ready(core + options[:1], 5, pressured=True)
 
