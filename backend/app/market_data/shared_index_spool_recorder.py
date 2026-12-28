@@ -9,11 +9,20 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections import deque
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 from time import monotonic, monotonic_ns, thread_time_ns, time_ns
 from typing import Any, Callable
+
+
+def _percentile_ms(samples: deque[int], percentile: float) -> float:
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    index = min(len(ordered) - 1, max(0, int(math.ceil((percentile / 100.0) * len(ordered))) - 1))
+    return round(ordered[index] / 1_000_000.0, 3)
 
 from .arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 
@@ -126,6 +135,8 @@ class SharedIndexSpoolRecorder:
     # Only time-triggered background cursor fsync may yield briefly to a
     # live durable append. Frame bounds and forced checkpoints never yield.
     CHECKPOINT_APPEND_YIELD_SECONDS = 0.025
+    WAL_CHECKPOINT_THRESHOLD_FRAMES = 4096
+    WAL_CHECKPOINT_MAX_DEFER_FRAMES = 65536
 
     def __init__(
         self,
@@ -146,9 +157,15 @@ class SharedIndexSpoolRecorder:
         segmented_spool: bool = False,
         exclusive_append: bool = False,
         segment_bytes: int = SharedIndexSegmentedSpool.DEFAULT_SEGMENT_BYTES,
+        hydrate_record: bool = True,
+        wal_checkpoint: Callable[[], Any] | None = None,
     ) -> None:
         if not callable(commit_batch):
             raise TypeError("commit_batch must be callable")
+        if wal_checkpoint is not None and not callable(wal_checkpoint):
+            raise TypeError("wal_checkpoint must be callable")
+        if type(hydrate_record) is not bool:
+            raise ValueError("hydrate_record must be boolean")
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         if (isinstance(batch_wait_seconds, bool)
@@ -191,6 +208,9 @@ class SharedIndexSpoolRecorder:
             raise ValueError("exclusive_append must be boolean")
         self._segmented_spool = segmented_spool
         self._exclusive_append = exclusive_append
+        self._hydrate_record = hydrate_record
+        self._wal_checkpoint = wal_checkpoint
+        self._wal_dirty_frames = 0
         self._direct_started_ns = 0
         self.spool = (SharedIndexSegmentedSpool(spool_path, max_bytes=max_spool_bytes, segment_bytes=segment_bytes)
                       if segmented_spool else SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes))
@@ -245,6 +265,10 @@ class SharedIndexSpoolRecorder:
         self._checkpoint_max_frames = checkpoint_max_frames
         self._checkpoint_dirty_frames = 0
         self._checkpoint_dirty_since: float | None = None
+        self._append_ack_samples_ns: deque[int] = deque(maxlen=512)
+        self._append_fsync_samples_ns: deque[int] = deque(maxlen=512)
+        self._sqlite_commit_samples_ns: deque[int] = deque(maxlen=512)
+        self._wal_checkpoint_samples_ns: deque[int] = deque(maxlen=128)
         self._metrics = {
             "spool_appended": 0, "spool_append_batches": 0, "max_spool_append_batch_size": 0,
             "sqlite_committed": 0, "sqlite_duplicates": 0,
@@ -286,6 +310,9 @@ class SharedIndexSpoolRecorder:
             "checkpoint_sync_total_ns": 0, "checkpoint_sync_max_ns": 0,
             "checkpoint_sync_cpu_total_ns": 0, "checkpoint_sync_cpu_max_ns": 0,
             "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
+            "wal_checkpoint_count": 0, "wal_checkpoint_deferred_count": 0,
+            "wal_checkpoint_total_ns": 0, "wal_checkpoint_max_ns": 0,
+            "wal_checkpoint_last_ns": 0,
         }
         try:
             # Force cursor/frame-boundary validation before this recorder can accept.
@@ -612,6 +639,7 @@ class SharedIndexSpoolRecorder:
             self._metrics["append_ack_max_ns"] = max(
                 self._metrics["append_ack_max_ns"], ack_duration_ns
             )
+            self._append_ack_samples_ns.append(ack_duration_ns)
         for request in requests:
             if request["error"] is not None:
                 raise request["error"]
@@ -706,10 +734,12 @@ class SharedIndexSpoolRecorder:
             self._metrics["append_ack_count"] += count
             self._metrics["append_ack_total_ns"] += duration * count
             self._metrics["append_ack_max_ns"] = max(self._metrics["append_ack_max_ns"], duration)
+            self._append_ack_samples_ns.append(duration)
             if append_attempted:
                 self._metrics["append_fsync_count"] += 1
                 self._metrics["append_fsync_total_ns"] += append_duration
                 self._metrics["append_fsync_max_ns"] = max(self._metrics["append_fsync_max_ns"], append_duration)
+                self._append_fsync_samples_ns.append(append_duration)
             if durable:
                 self._observe_storage_pressure_locked(append_duration, phase="append")
                 self._last_durable_append_at = monotonic()
@@ -1091,6 +1121,7 @@ class SharedIndexSpoolRecorder:
                 self._metrics["append_fsync_max_ns"] = max(
                     self._metrics["append_fsync_max_ns"], append_duration_ns
                 )
+                self._append_fsync_samples_ns.append(append_duration_ns)
                 self._observe_append_pressure_locked(append_duration_ns)
                 self._observe_storage_pressure_locked(append_duration_ns, phase="append")
                 self._last_durable_append_at = monotonic()
@@ -1323,7 +1354,12 @@ class SharedIndexSpoolRecorder:
                         self._metrics["commit_empty_tail_read_skips"] += int(skip)
                 requests = []
                 for _start, _end, payload in frames:
-                    record = self._record(payload)
+                    if self._hydrate_record:
+                        record = self._record(payload)
+                    else:
+                        record = payload.get("record")
+                        if not isinstance(record, dict):
+                            raise ValueError("spool frame record must be a mapping")
                     received_at_ns = payload.get("received_at_ns")
                     receive_identity_ns = payload.get(
                         "receive_identity_ns", received_at_ns
@@ -1360,6 +1396,7 @@ class SharedIndexSpoolRecorder:
                     self._cursor = next_offset
                     self._observe_storage_pressure_locked(commit_elapsed, phase="commit")
                     self._checkpoint_dirty_frames += len(frames)
+                    self._wal_dirty_frames += len(frames)
                     if self._checkpoint_dirty_since is None:
                         self._checkpoint_dirty_since = monotonic()
                 # Avoid taking the spool fsync lock just to read its size
@@ -1372,7 +1409,9 @@ class SharedIndexSpoolRecorder:
                     reclaimed = self._compact_legacy_prefix(next_offset, len(frames))
                 else:
                     self._flush_checkpoint_if_due()
+                self._maybe_wal_checkpoint()
                 with self._lock:
+                    self._sqlite_commit_samples_ns.append(commit_elapsed)
                     self._metrics["sqlite_commit_cpu_total_ns"] += commit_cpu_elapsed
                     self._metrics["sqlite_commit_cpu_max_ns"] = max(
                         self._metrics["sqlite_commit_cpu_max_ns"], commit_cpu_elapsed)
@@ -1432,6 +1471,34 @@ class SharedIndexSpoolRecorder:
                 metrics["legacy_compaction_cpu_total_ns"] += cpu_elapsed
                 metrics["legacy_compaction_cpu_max_ns"] = max(metrics["legacy_compaction_cpu_max_ns"], cpu_elapsed)
 
+    def _maybe_wal_checkpoint(self, *, force: bool = False) -> None:
+        wal_checkpoint = getattr(self, "_wal_checkpoint", None)
+        if wal_checkpoint is None:
+            return
+        with self._lock:
+            dirty = getattr(self, "_wal_dirty_frames", 0)
+            if not force and dirty < self.WAL_CHECKPOINT_THRESHOLD_FRAMES:
+                return
+            if (
+                not force
+                and dirty < self.WAL_CHECKPOINT_MAX_DEFER_FRAMES
+                and (self._append_pending or self._append_in_flight)
+            ):
+                self._metrics["wal_checkpoint_deferred_count"] += 1
+                return
+        started_ns = monotonic_ns()
+        wal_checkpoint()
+        elapsed_ns = max(0, monotonic_ns() - started_ns)
+        with self._lock:
+            self._wal_dirty_frames = 0
+            self._metrics["wal_checkpoint_count"] += 1
+            self._metrics["wal_checkpoint_total_ns"] += elapsed_ns
+            self._metrics["wal_checkpoint_max_ns"] = max(
+                self._metrics["wal_checkpoint_max_ns"], elapsed_ns
+            )
+            self._metrics["wal_checkpoint_last_ns"] = elapsed_ns
+            self._wal_checkpoint_samples_ns.append(elapsed_ns)
+
     def _retire_committed_segments(self) -> None:
         # Never retire a segment based only on the in-memory SQLite cursor.
         # The durable checkpoint must cover it, and offsets are never rebased.
@@ -1448,14 +1515,56 @@ class SharedIndexSpoolRecorder:
                 self._metrics["spool_maintenance_max_ns"] = max(self._metrics["spool_maintenance_max_ns"], elapsed)
 
     def snapshot(self) -> dict[str, Any]:
+        append_ack_samples = getattr(self, "_append_ack_samples_ns", ())
+        append_fsync_samples = getattr(self, "_append_fsync_samples_ns", ())
+        sqlite_commit_samples = getattr(self, "_sqlite_commit_samples_ns", ())
+        wal_checkpoint_samples = getattr(self, "_wal_checkpoint_samples_ns", ())
         with self._lock:
             result = dict(self._metrics)
+            oldest_pending_ns = (
+                max(0, monotonic_ns() - self._append_pending[0]["enqueued_at_monotonic_ns"])
+                if self._append_pending else 0
+            )
+            oldest_in_flight_ns = (
+                max(0, monotonic_ns() - self._append_active_requests[0]["enqueued_at_monotonic_ns"])
+                if self._append_active_requests else (
+                    max(0, monotonic_ns() - self._direct_started_ns) if self._direct_started_ns else 0)
+            )
+            storage_degraded = bool(
+                self._failed_error is not None
+                or self._append_pressure_active
+                or self._storage_pressure_recent_locked()
+            )
+            if self._failed_error is not None:
+                degradation_status = "FENCED"
+            elif self._append_pressure_active or self._storage_pressure_recent_locked():
+                degradation_status = "DEGRADED_STORAGE_PRESSURE"
+            else:
+                degradation_status = "HEALTHY"
             result.update({
                 "running": bool(self._thread and self._thread.is_alive()),
                 "failed": self._failed_error is not None,
                 "error": self._failed_error,
                 "batch_size": self._batch_size,
                 "commit_storage_pressure_recent": self._storage_pressure_recent_locked(),
+                "storage_degraded": storage_degraded,
+                "storage_degradation_status": degradation_status,
+                "append_ack_p50_ms": _percentile_ms(append_ack_samples, 50.0),
+                "append_ack_p95_ms": _percentile_ms(append_ack_samples, 95.0),
+                "append_ack_p99_ms": _percentile_ms(append_ack_samples, 99.0),
+                "append_ack_max_ms": round(result.get("append_ack_max_ns", 0) / 1_000_000.0, 3),
+                "append_fsync_p50_ms": _percentile_ms(append_fsync_samples, 50.0),
+                "append_fsync_p95_ms": _percentile_ms(append_fsync_samples, 95.0),
+                "append_fsync_p99_ms": _percentile_ms(append_fsync_samples, 99.0),
+                "append_fsync_max_ms": round(result.get("append_fsync_max_ns", 0) / 1_000_000.0, 3),
+                "sqlite_commit_p50_ms": _percentile_ms(sqlite_commit_samples, 50.0),
+                "sqlite_commit_p95_ms": _percentile_ms(sqlite_commit_samples, 95.0),
+                "sqlite_commit_p99_ms": _percentile_ms(sqlite_commit_samples, 99.0),
+                "sqlite_commit_max_ms": round(result.get("sqlite_commit_max_ns", 0) / 1_000_000.0, 3),
+                "wal_checkpoint_p99_ms": _percentile_ms(wal_checkpoint_samples, 99.0),
+                "wal_checkpoint_max_ms": round(result.get("wal_checkpoint_max_ns", 0) / 1_000_000.0, 3),
+                "wal_checkpoint_last_ms": round(result.get("wal_checkpoint_last_ns", 0) / 1_000_000.0, 3),
+                "oldest_pending_age_ms": round(max(oldest_pending_ns, oldest_in_flight_ns) / 1_000_000.0, 3),
                 "batch_wait_seconds": self._batch_wait_seconds,
                 "append_batch_wait_seconds": self._append_batch_wait_seconds,
                 "append_effective_batch_wait_seconds": self._effective_append_wait_locked(),
@@ -1475,15 +1584,8 @@ class SharedIndexSpoolRecorder:
                 "receive_identity_standby_ids": len(self._identity_standby),
                 "receive_identity_block_size": self._identity_block_size,
                 "receive_identity_cache_remaining": self._identity_end - self._identity_next,
-                "append_oldest_pending_age_ns": (
-                    max(0, monotonic_ns() - self._append_pending[0]["enqueued_at_monotonic_ns"])
-                    if self._append_pending else 0
-                ),
-                "append_oldest_in_flight_age_ns": (
-                    max(0, monotonic_ns() - self._append_active_requests[0]["enqueued_at_monotonic_ns"])
-                    if self._append_active_requests else (
-                        max(0, monotonic_ns() - self._direct_started_ns) if self._direct_started_ns else 0)
-                ),
+                "append_oldest_pending_age_ns": oldest_pending_ns,
+                "append_oldest_in_flight_age_ns": oldest_in_flight_ns,
                 "checkpoint_path": str(self.checkpoint_path),
                 "committed_offset": self._cursor,
                 "checkpoint_interval_seconds": self._checkpoint_interval_seconds,

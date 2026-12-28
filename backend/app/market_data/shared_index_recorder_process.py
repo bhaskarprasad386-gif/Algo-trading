@@ -287,6 +287,17 @@ class SharedIndexRecorderProcess:
                 for measure in ("cpu_total_ns", "cpu_max_ns"):
                     self._metrics[f"ipc_{phase}_{measure}"] = 0
 
+        self._ipc_rtt_samples_ns: deque[int] = deque(maxlen=512)
+        self._ipc_queue_wait_samples_ns: deque[int] = deque(maxlen=512)
+
+    @staticmethod
+    def _percentile_ms(samples: deque[int], percentile: float) -> float:
+        if not samples:
+            return 0.0
+        ordered = sorted(samples)
+        index = min(len(ordered) - 1, max(0, int(math.ceil((percentile / 100.0) * len(ordered))) - 1))
+        return round(ordered[index] / 1_000_000.0, 3)
+
     def _observe_ipc_locked(self, phase, duration_ns, *, count=1, maximum_ns=None, cpu_ns=None):
         self._metrics[f"ipc_{phase}_count"] += count
         self._metrics[f"ipc_{phase}_total_ns"] += duration_ns
@@ -524,6 +535,7 @@ class SharedIndexRecorderProcess:
         self._active_records = count
         self._observe_ipc_locked("queue_wait", weighted_wait,
                                  count=count, maximum_ns=max_wait)
+        self._ipc_queue_wait_samples_ns.append(max_wait)
         return batch, tuple(records)
 
     def _run_ipc(self) -> None:
@@ -621,6 +633,7 @@ class SharedIndexRecorderProcess:
                             # scheduling/IPC contention, not causal disk attribution.
                             # Do not modify any outstanding receipt deadline.
                             self._collection_pressure.observe(send_ns + receive_ns)
+                            self._ipc_rtt_samples_ns.append(send_ns + receive_ns)
                             self._metrics["ipc_acked"] += len(data)
                             self._metrics["ipc_batches"] += 1
                             self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
@@ -910,6 +923,11 @@ class SharedIndexRecorderProcess:
             "ipc_phase": self._ipc_phase,
             "last_fence_evidence": self._last_fence_evidence,
             "ipc_fault_notifications_in_flight": self._fault_dispatches_inflight,
+            "ipc_rtt_p50_ms": self._percentile_ms(self._ipc_rtt_samples_ns, 50.0),
+            "ipc_rtt_p95_ms": self._percentile_ms(self._ipc_rtt_samples_ns, 95.0),
+            "ipc_rtt_p99_ms": self._percentile_ms(self._ipc_rtt_samples_ns, 99.0),
+            "ipc_rtt_max_ms": round((self._metrics.get("ipc_send_max_ns", 0) + self._metrics.get("ipc_receive_max_ns", 0)) / 1_000_000.0, 3),
+            "ipc_queue_wait_p99_ms": self._percentile_ms(self._ipc_queue_wait_samples_ns, 99.0),
         }
 
     def recorder_snapshot(self) -> dict:

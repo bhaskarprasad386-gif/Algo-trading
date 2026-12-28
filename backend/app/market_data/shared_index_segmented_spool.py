@@ -37,7 +37,7 @@ class _Segment:
 class SharedIndexSegmentedSpool:
     """Single owner, bounded disk/descriptor inventory, pinned durable reads."""
 
-    DEFAULT_SEGMENT_BYTES = 4 * 1024 * 1024
+    DEFAULT_SEGMENT_BYTES = 16 * 1024 * 1024
     MAX_SEGMENTS = 1024
     MAX_FRAME_BYTES = SharedIndexDurableSpool.MAX_FRAME_BYTES
     FORMAT = "shared-index-segments-v1"

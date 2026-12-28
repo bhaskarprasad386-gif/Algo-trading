@@ -39,12 +39,15 @@ class DailyMarketDataShardCatalog:
     """Route new records to daily SQLite shards while reading legacy + shards."""
 
     def __init__(self, base_path: str | Path, *, synchronous: str = "NORMAL",
-                 shared_replay_receipts: bool = False) -> None:
+                 shared_replay_receipts: bool = False, wal_autocheckpoint: int = 1000) -> None:
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
             raise ValueError("synchronous must be NORMAL or FULL")
+        if isinstance(wal_autocheckpoint, bool) or not isinstance(wal_autocheckpoint, int) or wal_autocheckpoint < 0:
+            raise ValueError("wal_autocheckpoint must be a non-negative integer")
         self._synchronous = synchronous
         self._shared_replay_receipts = shared_replay_receipts
+        self._wal_autocheckpoint = wal_autocheckpoint
         self.base_path = Path(base_path)
         self.base_path.parent.mkdir(parents=True, exist_ok=True)
         self._catalogs: dict[Path, HistoricalCatalog] = {}
@@ -170,7 +173,8 @@ class DailyMarketDataShardCatalog:
             catalog = self._catalogs.get(path)
             if catalog is None:
                 catalog = HistoricalCatalog(str(path), synchronous=self._synchronous,
-                                            shared_replay_receipts=self._shared_replay_receipts)
+                                            shared_replay_receipts=self._shared_replay_receipts,
+                                            wal_autocheckpoint=self._wal_autocheckpoint)
                 self._catalogs[path] = catalog
                 if self._shared_replay_receipts:
                     self._receipt_floors[path.name] = catalog.shared_replay_proof_floor

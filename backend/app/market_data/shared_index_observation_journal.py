@@ -240,15 +240,19 @@ class SharedIndexObservationJournal:
         spool_checkpoint_max_frames: int = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES,
         spool_segmented: bool = False,
         _spool_exclusive_append: bool = False,
-        spool_segment_bytes: int = 4 * 1024 * 1024,
+        spool_segment_bytes: int = 16 * 1024 * 1024,
         external_replay_enabled: bool = False,
     ) -> None:
         if spool_segmented and (not spool_path or not external_replay_enabled):
             raise ValueError("segmented spool requires durable spool and external replay")
         if not str(path).strip():
             raise ValueError("journal path is required")
-        self.repository = DailySQLiteMarketDataRepository(str(path), synchronous="FULL",
-                                                           shared_replay_receipts=external_replay_enabled)
+        self.repository = DailySQLiteMarketDataRepository(
+            str(path),
+            synchronous="FULL",
+            shared_replay_receipts=external_replay_enabled,
+            wal_autocheckpoint=8192 if spool_path is not None else 1000,
+        )
         self._serialized_repository = _SerializedJournalRepository(self.repository)
         self.ingestor = BoundedMarketDataIngestor(
             self._serialized_repository,
@@ -394,6 +398,8 @@ class SharedIndexObservationJournal:
                 segmented_spool=spool_segmented,
                 exclusive_append=_spool_exclusive_append,
                 segment_bytes=spool_segment_bytes,
+                hydrate_record=False,
+                wal_checkpoint=lambda: self._serialized_repository.checkpoint(mode="PASSIVE", opened_only=True),
             )
         else:
             self._spool_recorder = None
@@ -474,19 +480,61 @@ class SharedIndexObservationJournal:
         prepared = []
         for request in requests:
             record = request["record"]
-            if type(record) is MarketDataRecord:
-                provider_sequence_number = record.provider_sequence_number
-                provider_session_id = record.provider_session_id
+            if type(record) is dict:
+                provider_sequence_number = record.get("provider_sequence_number")
+                provider_session_id = record.get("provider_session_id")
+                instrument_value = f"{record['exchange']}:{record['segment']}:{record['token']}"
+                timestamp_ns = int(record["timestamp_ns"])
+                payload = {
+                    "ask": record["ask"],
+                    "ask_qty": record["ask_qty"],
+                    "bid": record["bid"],
+                    "bid_qty": record["bid_qty"],
+                    "close": record["close"],
+                    "exchange": record["exchange"],
+                    "exchange_timestamp_ns": record["exchange_timestamp_ns"],
+                    "expiry": record["expiry"],
+                    "expiry_type": record["expiry_type"],
+                    "high": record["high"],
+                    "instrument_type": record["instrument_type"],
+                    "journal_received_at_ns": request["received_at_ns"],
+                    "lot_size": record["lot_size"],
+                    "low": record["low"],
+                    "ltp": record["ltp"],
+                    "oi": record["oi"],
+                    "open": record["open"],
+                    "option_type": record["option_type"],
+                    "payload": record["payload"],
+                    "provider_sequence_number": provider_sequence_number,
+                    "provider_session_id": provider_session_id,
+                    "received_at_monotonic_ns": record["received_at_monotonic_ns"],
+                    "received_at_wall_ns": record["received_at_wall_ns"],
+                    "segment": record["segment"],
+                    "strike": record["strike"],
+                    "symbol": record["symbol"],
+                    "tick_size": record["tick_size"],
+                    "timeframe": record["timeframe"],
+                    "timestamp_ns": timestamp_ns,
+                    "token": record["token"],
+                    "underlying": record["underlying"],
+                    "volume": record["volume"],
+                }
             else:
-                provider_sequence_number = getattr(record, "provider_sequence_number", None)
-                provider_session_id = getattr(record, "provider_session_id", None)
+                if type(record) is MarketDataRecord:
+                    provider_sequence_number = record.provider_sequence_number
+                    provider_session_id = record.provider_session_id
+                else:
+                    provider_sequence_number = getattr(record, "provider_sequence_number", None)
+                    provider_session_id = getattr(record, "provider_session_id", None)
+                instrument_value = record.instrument.value
+                timestamp_ns = record.timestamp_ns
+                payload = record.as_dict()
+                payload["journal_received_at_ns"] = request["received_at_ns"]
             identity_provider_session_id = (
                 provider_session_id if provider_sequence_number is not None else None
             )
-            payload = record.as_dict()
-            payload["journal_received_at_ns"] = request["received_at_ns"]
             prepared.append((
-                record, payload, identity_provider_session_id,
+                instrument_value, timestamp_ns, payload, identity_provider_session_id,
                 provider_sequence_number, request.get("receive_identity_ns", request["received_at_ns"]),
                 request["received_at_ns"],
             ))
@@ -500,8 +548,7 @@ class SharedIndexObservationJournal:
         if self._external_replay_enabled and self._write_mode == "spooled":
             day_by_stamp = {}
             days = []
-            for record, *_ in prepared:
-                stamp = record.timestamp_ns
+            for _instrument_value, stamp, *_ in prepared:
                 if stamp not in day_by_stamp:
                     day_by_stamp[stamp] = _record_date(stamp)
                 day = day_by_stamp[stamp]
@@ -513,7 +560,7 @@ class SharedIndexObservationJournal:
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
             nonlocal shard_write_seconds
             observations = []
-            for request, (record, payload, identity_provider_session_id,
+            for request, (instrument_value, timestamp_ns, payload, identity_provider_session_id,
                  provider_sequence_number, receive_identity_ns, received_at_ns), sequence in zip(requests, prepared, sequences):
                 # Return the exact allocator value with the admission ack. Do
                 # not infer it from max_sequence_all(): concurrent instruments
@@ -521,9 +568,9 @@ class SharedIndexObservationJournal:
                 request["journal_sequence"] = sequence
                 event = HistoricalRecord(
                     source=self.SOURCE,
-                    instrument=record.instrument.value,
+                    instrument=instrument_value,
                     timeframe=self.TIMEFRAME,
-                    timestamp_ns=record.timestamp_ns,
+                    timestamp_ns=timestamp_ns,
                     sequence=sequence,
                     payload=payload,
                 )
