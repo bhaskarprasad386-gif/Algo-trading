@@ -1492,7 +1492,7 @@ class SharedIndexSpoolRecorder:
             if (
                 not force
                 and dirty < self.WAL_CHECKPOINT_MAX_DEFER_FRAMES
-                and (self._append_pending or self._append_in_flight)
+                and self._append_recently_active_locked()
             ):
                 self._metrics["wal_checkpoint_deferred_count"] += 1
                 return
