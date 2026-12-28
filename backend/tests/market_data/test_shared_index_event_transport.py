@@ -749,7 +749,7 @@ def test_hot_partition_can_borrow_lane_capacity_without_cross_lane_starvation():
         assert transport.stop(timeout=3.0)
 
 
-def test_shared_lane_budget_still_fences_on_real_aggregate_overflow():
+def test_shared_lane_budget_rejects_new_events_without_fencing_accepted_fifo():
     entered, release = Event(), Event()
 
     def handler(event):
@@ -765,13 +765,15 @@ def test_shared_lane_budget_still_fences_on_real_aggregate_overflow():
             assert transport.enqueue(_record("HOT-OPTION", InstrumentType.OPTION, sequence))
         assert not transport.enqueue(_record("HOT-OPTION", InstrumentType.OPTION, 6))
         lane = transport.snapshot()["lanes"]["options"]
-        assert lane["status"] == "DEGRADED_OVERFLOW"
+        assert lane["status"] == "RUNNING"
         assert lane["queue_depth"] == 4
-        assert lane["overflow_events"] == 1
+        assert lane["overflow_events"] == lane["overflow_rejected"] == 1
     finally:
         release.set()
         assert transport.stop(timeout=3.0)
-    assert transport.snapshot()["lanes"]["options"]["overflow_discarded"] == 4
+    lane = transport.snapshot()["lanes"]["options"]
+    assert lane["overflow_discarded"] == 0
+    assert lane["processed"] == 5
 
 
 def test_handler_declines_are_distinct_from_successful_processing():
@@ -906,11 +908,11 @@ def test_full_lane_duplicate_never_fences_or_advances_rejected_sequence(keyed_di
         assert transport.enqueue(second)
         assert transport.enqueue_result(second) is TransportAdmission.EXACT_DUPLICATE_REJECTED
         assert transport.snapshot()["lanes"]["futures"]["status"] == "RUNNING"
-        assert transport.enqueue_result(_record("F", InstrumentType.FUTURE, 3)) is TransportAdmission.LANE_FENCED
+        assert transport.enqueue_result(_record("F", InstrumentType.FUTURE, 3)) is TransportAdmission.REJECTED
         cursor = transport.snapshot()["provider_sequence_integrity"]["latest_by_instrument"]["NFO:NFO:F"]
         assert cursor["current"] == 2
         release.set()
-        assert transport.recover_lane("futures", timeout=1)["status"] == "RECOVERED"
+        assert _wait(lambda: transport.snapshot()["lanes"]["futures"]["queue_depth"] == 0)
         assert transport.enqueue(_record("F", InstrumentType.FUTURE, 4))
         integrity = transport.snapshot()["provider_sequence_integrity"]
         assert integrity["last_gaps_by_instrument"]["NFO:NFO:F"]["missing_count"] == 1
@@ -1124,7 +1126,7 @@ def test_keyed_dispatch_round_robin_and_empty_keys_are_reclaimed():
         assert transport.stop(timeout=2)
 
 
-def test_keyed_dispatch_overflow_retires_active_key_before_restart():
+def test_keyed_dispatch_saturation_preserves_active_key_and_healthy_lane():
     entered, release, healthy = Event(), Event(), Event()
     seen = []
 
@@ -1148,23 +1150,20 @@ def test_keyed_dispatch_overflow_retires_active_key_before_restart():
         assert not transport.enqueue(_record("BLOCK", InstrumentType.OPTION, 6))
         initial = transport.snapshot()["lanes"]
         assert initial["options"]["queue_depth"] == 4
-        assert initial["options"]["status"] == "DEGRADED_OVERFLOW"
-        assert transport.recover_lane("options", timeout=.01)["status"] == "PENDING_OLD_WORKERS"
-        info = transport.snapshot()["lanes"]["options"]
-        assert info["queue_depth"] == info["ready_keys"] == info["waiting_keys"] == 0
-        assert info["active_keys"] == 1
-        assert info["recovery_discarded"] == 4
+        assert initial["options"]["status"] == "RUNNING"
+        assert initial["options"]["overflow_rejected"] == 1
+        assert initial["options"]["overflow_discarded"] == 0
         assert transport.enqueue(_record("HEALTHY", InstrumentType.FUTURE, 1))
         assert healthy.wait(2)
         release.set()
-        assert transport.recover_lane("options", timeout=2)["status"] == "RECOVERED"
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["processed"] == 5)
         assert transport.enqueue(_record("BLOCK", InstrumentType.OPTION, 7))
         assert _wait(lambda: ("BLOCK", 7) in seen)
         final = transport.snapshot()["lanes"]
-        assert final["options"]["lane_generation"] == initial["options"]["lane_generation"] + 1
+        assert final["options"]["lane_generation"] == initial["options"]["lane_generation"]
         assert final["futures"]["lane_generation"] == initial["futures"]["lane_generation"]
-        assert [seq for key, seq in seen if key == "BLOCK"] == [1, 7]
-        assert final["options"]["local_delivery_loss_events"] == 5
+        assert [seq for key, seq in seen if key == "BLOCK"] == [1, 2, 3, 4, 5, 7]
+        assert final["options"]["overflow_discarded"] == 0
     finally:
         release.set()
         assert transport.stop(timeout=2)
