@@ -106,6 +106,7 @@ class SharedIndexMarketDataState:
         self._volume_history: dict[str, deque[tuple[int, int]]] = {}
         self._tick_history: dict[str, deque[tuple[int, float | None, float | None, float | None, float | None, float | None]]] = {}
         self._observation_history: dict[str, deque[Any]] = {}
+        self._option_observation_counts: dict[str, int] = {}
         # Four active spot/futures lanes only. References are appended once
         # at the existing accepted-state boundary, never serialized or
         # delivered to a consumer under the feed lock.
@@ -545,6 +546,8 @@ class SharedIndexMarketDataState:
                 self._history_for(self._oi_history, key, self.MAX_OI_HISTORY) if record.oi is not None else None,
                 self._history_for(self._volume_history, key, self.MAX_VOLUME_HISTORY) if record.volume is not None else None,
             ))
+            if getattr(record, "instrument_type", None) is InstrumentType.OPTION:
+                self._option_observation_counts[key] = self._option_observation_counts.get(key, 0) + 1
             if not delayed:
                 self._latest[key] = record
             if type(record) is MarketDataRecord:
@@ -653,6 +656,7 @@ class SharedIndexMarketDataState:
             self._volume_history.clear()
             self._tick_history.clear()
             self._observation_history.clear()
+            self._option_observation_counts.clear()
             self._vptx_arrivals.clear()
             self._admission_sequences.clear()
             # A full runner stop/start is the recovery boundary for a prior
@@ -705,6 +709,7 @@ class SharedIndexMarketDataState:
                 self._volume_history.pop(key, None)
                 self._tick_history.pop(key, None)
                 self._observation_history.pop(key, None)
+                self._option_observation_counts.pop(key, None)
                 self._vptx_arrivals.pop(key, None)
             return len(removed)
 
@@ -874,14 +879,22 @@ class SharedIndexMarketDataState:
         finally:
             self._lock.release()
 
-    def observation_history_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[dict[str, Any], ...]:
-        """Return bounded source-time-ordered accepted observations, including delayed ticks."""
+    def observation_live_window_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None):
+        """Atomically capture bounded references and accepted option counts.
+
+        Counts distinguish bounded in-memory window overruns from durable
+        recording loss. The broker timestamps do not serve as arrival cursors.
+        """
         requested = {str(token) for token in tokens if str(token)}
         wanted_exchange = str(exchange or "").strip().upper()
         wanted_segment = str(segment or "").strip().upper()
         with self._lock:
             keys = {key for token in requested for key in self._latest_by_token.get(token, {})}
             histories = tuple(tuple(self._observation_history.get(key, ())) for key in keys)
+            counts = {key: self._option_observation_counts[key] for key in keys
+                      if key in self._option_observation_counts
+                      and (not wanted_exchange or key.split(":", 2)[0].upper() == wanted_exchange)
+                      and (not wanted_segment or key.split(":", 2)[1].upper() == wanted_segment)}
         # Capture references at one state boundary; venue filtering and
         # sorting need not hold the feed writer's lock.
         rows = [
@@ -890,7 +903,15 @@ class SharedIndexMarketDataState:
             and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
         ]
         rows.sort(key=lambda record: (record.timestamp_ns, str(record.instrument.value)))
-        return tuple(record.as_dict() for record in rows)
+        return tuple(rows), counts
+
+    def observation_references_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[MarketDataRecord, ...]:
+        return self.observation_live_window_for_tokens(tokens, exchange=exchange, segment=segment)[0]
+
+    def observation_history_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[dict[str, Any], ...]:
+        """Compatibility reader for bounded accepted source history."""
+        return tuple(record.as_dict() for record in self.observation_references_for_tokens(
+            tokens, exchange=exchange, segment=segment))
 
 
     def latest(self, key: str) -> Any | None:

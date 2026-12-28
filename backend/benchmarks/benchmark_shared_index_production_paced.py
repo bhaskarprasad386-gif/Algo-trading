@@ -330,8 +330,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         raise ValueError("coarse source-time qualification requires microbatch admission")
     if microbatch_admission and not continuation_admission:
         raise ValueError("microbatch admission requires continuation admission")
-    if continuation_admission and not external_consumers:
-        raise ValueError("continuation qualification requires external FIFO verification")
+    if continuation_admission and not (external_consumers or recorder_process):
+        raise ValueError("continuation qualification requires external or isolated live-only durable FIFO verification")
     if ((api_min_cpu_fraction is not None and api_cpu_fraction is None)
             or (external_min_cpu_fraction is not None and external_cpu_fraction is None)):
         raise ValueError("adaptive pacing requires its configured CPU ceiling")
@@ -352,11 +352,12 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         journal_cls = SharedIndexObservationJournal
         extra = {}
         if recorder_process:
-            if not external_consumers:
-                raise ValueError("process recorder requires external replay consumers")
+            if not external_consumers and (not continuation_admission or segmented_spool):
+                raise ValueError("live-only process qualification requires continuations and original spool format")
             from app.market_data.shared_index_recorder_process import SharedIndexRecorderProcess
             journal_cls = SharedIndexRecorderProcess
             extra["checkpoint_delay_ms"] = checkpoint_delay_ms
+            extra["live_only"] = not external_consumers
         journal = journal_cls(
             db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
             put_timeout_seconds=2, spool_path=db + ".spool",
@@ -879,25 +880,45 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 # Check exact per-key FIFO identities in the live consumer and
                 # committed-prefix external reader *after* paced ingress ends.
                 assert live_by_key == expected_by_key, "live per-key sequence mismatch"
-                from app.market_data.shared_index_external_replay import ExternalFeedReplayReader, ExternalReplayUnavailable
-                reader = ExternalFeedReplayReader(db, mailbox)
                 actual = defaultdict(list)
-                cursor = 0
-                deadline = monotonic() + 45
-                while cursor < expected:
-                    if monotonic() >= deadline:
-                        raise RuntimeError("exact durable sequence verification deadline exceeded")
-                    try:
-                        page = reader.page(after_sequence=cursor)
-                    except ExternalReplayUnavailable:
-                        sleep(.02)
-                        continue
-                    if not page.observations:
-                        sleep(.02)
-                        continue
-                    for observation in page.observations:
-                        actual[observation.record.instrument.value].append(identity(observation.record))
-                    cursor = page.next_sequence
+                if external_consumers:
+                    from app.market_data.shared_index_external_replay import ExternalFeedReplayReader, ExternalReplayUnavailable
+                    reader = ExternalFeedReplayReader(db, mailbox)
+                    cursor = 0
+                    deadline = monotonic() + 45
+                    while cursor < expected:
+                        if monotonic() >= deadline:
+                            raise RuntimeError("exact durable sequence verification deadline exceeded")
+                        try:
+                            page = reader.page(after_sequence=cursor)
+                        except ExternalReplayUnavailable:
+                            sleep(.02)
+                            continue
+                        if not page.observations:
+                            sleep(.02)
+                            continue
+                        for observation in page.observations:
+                            actual[observation.record.instrument.value].append(identity(observation.record))
+                        cursor = page.next_sequence
+                else:
+                    # Post-ingress read-only exact verification. No external
+                    # replay workers or manifests ran during live delivery.
+                    import sqlite3
+                    durable_rows = []
+                    for shard in Path(root).glob("journal_????_??_??.sqlite3"):
+                        with sqlite3.connect(shard.as_uri() + "?mode=ro", uri=True) as reader:
+                            durable_rows.extend(reader.execute(
+                                "SELECT sequence, instrument, timestamp_ns, payload_json "
+                                "FROM data_catalog WHERE source='shared-index-runner'"))
+                    for sequence, instrument, stamp, encoded in sorted(durable_rows):
+                        payload = json.loads(encoded)
+                        actual[instrument].append((stamp, payload.get("provider_session_id"),
+                            payload.get("provider_sequence_number"), payload.get("ltp"),
+                            payload.get("oi"), payload.get("volume")))
+                    assert journal.try_external_replay_manifest() is None
+                    assert len(durable_rows) == expected
+                    report["external_replay_enabled"] = False
+                    report["durable_fifo_verification"] = "POST_INGRESS_READ_ONLY_SQLITE"
                 assert actual == expected_by_key, "durable per-key sequence mismatch"
                 report["exact_live_fifo_by_key"] = report["exact_durable_fifo_by_key"] = True
             # A separate per-frame materialization gate: count every frame,
@@ -1140,8 +1161,8 @@ if __name__ == "__main__":
         parser.error("coarse source-time requires --microbatch-admission")
     if args.microbatch_admission and not args.continuation_admission:
         parser.error("microbatch admission requires --continuation-admission")
-    if args.continuation_admission and not args.external_consumers:
-        parser.error("continuation qualification requires --external-consumers")
+    if args.continuation_admission and not (args.external_consumers or args.recorder_process):
+        parser.error("continuation qualification requires --external-consumers or --recorder-process")
     if args.lane_fault and (args.recorder_process or args.continuation_admission or args.microbatch_admission or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None or args.external_min_cpu_fraction is not None or args.api_min_cpu_fraction is not None or args.aggregate_cpu_bps is not None or args.synthetic_shared_pressure):
         parser.error("select one fault/stress mode")
     if os.environ.get("GITHUB_ACTIONS") == "true":

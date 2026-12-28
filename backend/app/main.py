@@ -48,6 +48,7 @@ from app.market_data.client import MarketDataClient
 from app.market_data.dashboard_snapshot_cache import cached_snapshot
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_recorder_process import SharedIndexRecorderProcess
 from app.market_data.shared_index_lifecycle_worker import SerializedLifecycleWorker
 from app.market_data.shared_index_recovery_controller import (
     recover_shared_index_recorder as _recover_shared_index_recorder,
@@ -107,7 +108,7 @@ install_iv_basket_immutability_guards(engine)
 # Reuse one process-local instrument-master manager for live feed/API resolution.
 # Its own lazy cache prevents repeated OpenAPIScripMaster downloads.
 instrument_master = InstrumentMaster()
-shared_index_observation_journal: SharedIndexObservationJournal | None = None
+shared_index_observation_journal: SharedIndexObservationJournal | SharedIndexRecorderProcess | None = None
 
 def _admit_shared_index_record(record) -> tuple[bool, int | None]:
     journal = shared_index_observation_journal
@@ -131,8 +132,12 @@ def _submit_shared_index_record(record):
 shared_index_market_data_runner = SharedIndexMarketDataRunner(
     instrument_master=instrument_master,
     admit=_admit_shared_index_record,
-    submit_admission=_submit_shared_index_record if settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED else None,
-    submit_batch_admission=_submit_shared_index_batch if settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED else None,
+    submit_admission=_submit_shared_index_record if (
+        settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED or
+        settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED) else None,
+    submit_batch_admission=_submit_shared_index_batch if (
+        settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED or
+        settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED) else None,
 )
 shared_index_lifecycle_worker = SerializedLifecycleWorker()
 
@@ -386,6 +391,7 @@ async def lifespan(app: FastAPI):
     if settings.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
         shared_index_observation_journal = create_shared_index_observation_journal(
             settings, external_replay_enabled=bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
+            embedded_live_only=not bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
         )
         shared_index_observation_journal.start()
     else:
@@ -1144,7 +1150,10 @@ def _start_iv_skew_flip_runtime():
                 enforce_live_max_age=True,
             ),
             model_iv_lane=configured_model_iv_lane(settings),
-            observation_journal=shared_index_observation_journal,
+            # Live IV uses accepted in-memory Shared Runner observations.
+            # Historical tick recording stays mandatory, but no automatically
+            # started historical replay/checkpoint worker feeds live signals.
+            observation_journal=None,
             durable_iv_attachment_factory=_configured_durable_iv_attachment_factory(),
         )
         runtime.set_page_update_callback(

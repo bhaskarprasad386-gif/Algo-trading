@@ -822,3 +822,64 @@ def test_projection_sampling_uses_latest_quotes_without_copying_full_history(mon
         assert adapter.sampling_observations() == expected
     finally:
         adapter.stop()
+
+
+def test_live_only_reads_accepted_memory_without_sqlite_projection_and_reuses_quotes(monkeypatch):
+    from dataclasses import replace
+    from app.market_data.contracts import (
+        InstrumentKey, InstrumentType, MarketDataRecord, OptionType,
+    )
+
+    now = time_ns()
+    universe = make_universe()
+    runner = FakeSharedRunner(make_records(universe, now), make_descriptors(universe))
+    contract = universe.contracts[0]
+    latest = MarketDataRecord(
+        InstrumentKey("NFO", "NFO", contract.token), contract.symbol,
+        InstrumentType.OPTION, now, exchange_timestamp_ns=now,
+        underlying=universe.underlying, expiry=universe.expiry,
+        strike=contract.strike, option_type=OptionType(contract.option_type),
+        ltp=121., bid=120., ask=122., oi=1000, volume=2000,
+    )
+    delayed = replace(latest, timestamp_ns=now-2_000_000_000,
+                      exchange_timestamp_ns=now-2_000_000_000)
+    synthetic = replace(latest, timestamp_ns=now-1, exchange_timestamp_ns=None)
+    records = [delayed, synthetic, latest]
+    counts = {latest.instrument.value: 3}
+    runner.state.observation_live_window_for_tokens = lambda *args, **kwargs: (tuple(records), dict(counts))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("live IV must not open a journal replay consumer")
+    runner.register_durable_consumer = forbidden
+    runner.register_durable_projection_consumer = forbidden
+    runner.state.observation_history_for_tokens = forbidden
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="BANKNIFTY_MONTHLY", clock_ns=lambda: now)
+    assert adapter.start(universe)["delivery"] == "LIVE_SHARED_RUNNER_MEMORY"
+    try:
+        first = adapter.observation_history()
+        assert [q.timestamp_ns for q in first] == [delayed.timestamp_ns, latest.timestamp_ns]
+        second = adapter.observation_history()
+        assert first[0] is second[0] and first[1] is second[1]
+        # A genuinely late arrival is retained despite a larger prior source stamp.
+        older = replace(latest, timestamp_ns=now-3_000_000_000, exchange_timestamp_ns=now-3_000_000_000)
+        records.insert(0, older)
+        counts[latest.instrument.value] += 1
+        observed = adapter.sampling_observations()
+        assert len({q.token for q in observed}) == len(universe.contracts)
+        assert (contract.token, older.timestamp_ns) in {(q.token,q.timestamp_ns) for q in observed}
+        assert adapter.projection_batch() is None
+        assert adapter.snapshot()["sampling_source"] == "SHARED_RUNNER_MEMORY"
+        assert not adapter.snapshot()["durable_consumer"]["durable_replay"]
+        assert adapter.snapshot()["durable_consumer"]["live_window_unseen_observations"] == 0
+        # Simulate accepted events that aged out before this sampler read.
+        # Do not confuse this explicit live-window gap with raw recorder loss.
+        counts[latest.instrument.value] += 5
+        records[:] = [latest]
+        assert len(adapter.observation_history()) == 1
+        assert len(adapter._live_reference_cache) == 1
+        assert adapter.snapshot()["durable_consumer"]["live_window_unseen_observations"] == 5
+        adapter.observation_history()
+        assert adapter.snapshot()["durable_consumer"]["live_window_unseen_observations"] == 5
+    finally:
+        adapter.stop()
+    assert not adapter._live_reference_cache

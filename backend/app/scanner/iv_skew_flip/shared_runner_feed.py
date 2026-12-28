@@ -198,7 +198,7 @@ class IVSharedRunnerSpotFeedAdapter:
 
 
 class IVSharedRunnerOptionFeedAdapter:
-    """Consume one expiry window from Shared Runner state and durable journal replay."""
+    """Consume the active Shared Runner window; journal replay is explicit only."""
 
     def __init__(
         self,
@@ -226,6 +226,12 @@ class IVSharedRunnerOptionFeedAdapter:
         self._oi_timestamp_by_token: dict[str, int] = {}
         self._event_history = deque(maxlen=observation_capacity)
         self._event_keys: set[tuple[str, int]] = set()
+        # One bounded cache of immutable accepted references (no DB cursors).
+        # References retained here prevent Python id reuse between samples.
+        self._live_reference_cache: dict[int, tuple[Any, OptionQuote | None]] = {}
+        self._live_window_counts: dict[str, int] = {}
+        self._live_window_unseen = 0
+        self._live_window_counter_resets = 0
         self._durable_registered = False
         self._consumer_name = f"iv-skew-flip-{self.stream_id.lower()}"
         # Fence overlapping attach/rotation/stop calls. A slow older attach
@@ -285,6 +291,8 @@ class IVSharedRunnerOptionFeedAdapter:
             self._oi_timestamp_by_token.clear()
             self._event_history.clear()
             self._event_keys.clear()
+            self._live_reference_cache.clear()
+            self._live_window_counts.clear()
             previous_registration = self._durable_registered
         if previous_registration:
             unregister = getattr(self.shared_runner, "unregister_consumer", None)
@@ -370,7 +378,9 @@ class IVSharedRunnerOptionFeedAdapter:
             self._started = True
             self._event_history.clear()
             self._event_keys.clear()
-        durable_status = "STATE_HISTORY_FALLBACK"
+            self._live_reference_cache.clear()
+            self._live_window_counts.clear()
+        durable_status = "LIVE_SHARED_RUNNER_MEMORY" if self.journal is None else "STATE_HISTORY_FALLBACK"
         if self.journal is not None:
             register = getattr(self.shared_runner, "register_durable_consumer", None)
             if not callable(register):
@@ -671,17 +681,87 @@ class IVSharedRunnerOptionFeedAdapter:
         return latest
 
     def sampling_observations(self) -> tuple[OptionQuote, ...]:
-        """Use latest quotes + pending journal page in production projection mode.
+        """Use accepted live quotes, or an explicitly attached journal page.
 
-        The sampler reads the page separately and acknowledges it after commit;
-        repeatedly copying the entire historical deque is unnecessary. Legacy
-        state-only consumers retain their existing observation-history path.
+        The sampler reads a projection page separately when explicitly attached.
+        Live mode reads the bounded accepted state history, preserving delayed
+        input observations plus the latest quote for every active contract.
         """
         with self._lock:
             durable = self._durable_registered
+            universe, generation = self._universe, self._attachment_generation
         if durable and callable(getattr(self.shared_runner, "register_durable_projection_consumer", None)):
             return self.latest_quotes()
-        return self.observation_history()
+        history = self.observation_history()
+        if self.journal is not None:
+            return history
+        # Native Greeks can change while an option's quote timestamp is
+        # unchanged. Always include the newest state quote and carried OI.
+        latest = self.latest_quotes()
+        if universe is None or not self._attachment_is_current(universe, generation):
+            return ()
+        by_key = {(q.token, q.timestamp_ns): q for q in history}
+        by_key.update({(q.token, q.timestamp_ns): q for q in latest})
+        return tuple(by_key.values())
+
+    def _live_reference_history(self, reader, expected, universe, generation, *, counted=False):
+        # Snapshot immutable references once, then convert only new identities
+        # outside the shared state lock. The cache is bounded by the state's
+        # existing per-token observation retention, not by session duration.
+        window = reader(expected, exchange="NFO", segment="NFO")
+        records, counts = window if counted else (window, {})
+        with self._lock:
+            previous_cache = self._live_reference_cache
+            previous = dict(previous_cache)
+            previous_counts = dict(self._live_window_counts)
+        current = {}
+        introduced = {}
+        result = []
+        for record in records:
+            key = id(record)
+            cached = previous.get(key)
+            if cached is not None and cached[0] is record:
+                quote = cached[1]
+            else:
+                if counted:
+                    instrument = record.instrument.value
+                    introduced[instrument] = introduced.get(instrument, 0) + 1
+                row = record.as_dict(include_payload=False)
+                contract = expected.get(str(row.get("token") or ""))
+                timestamp = row.get("timestamp_ns")
+                quote = None
+                if (self._row_matches_contract(row, universe, contract)
+                        and type(timestamp) is int and timestamp > 0
+                        and type(row.get("exchange_timestamp_ns")) is int
+                        and row["exchange_timestamp_ns"] == timestamp):
+                    quote = self._quote_from_row(row, universe, contract)
+            current[key] = (record, quote)
+            if quote is not None:
+                result.append(quote)
+        if not self._attachment_is_current(universe, generation):
+            return ()
+        with self._lock:
+            if (generation != self._attachment_generation or not self._started
+                    or self._universe is not universe):
+                return ()
+            if self._live_reference_cache is not previous_cache:
+                # A concurrent reader already installed a newer baseline.
+                # Do not move the observation count backwards or double count gaps.
+                return tuple(result)
+            self._live_reference_cache = current
+            # The first read/reattach establishes a baseline, not an inferred
+            # historical gap. Counts are generation-scoped, not exchange time.
+            if counted:
+                for instrument, total in counts.items():
+                    before = previous_counts.get(instrument)
+                    if before is None:
+                        continue
+                    if total < before:
+                        self._live_window_counter_resets += 1
+                    else:
+                        self._live_window_unseen += max(0, total - before - introduced.get(instrument, 0))
+                self._live_window_counts = counts
+        return tuple(result)
 
     def observation_history(self) -> tuple[OptionQuote, ...]:
         """Expose bounded accepted source events, including delayed ticks, to the sampler."""
@@ -694,6 +774,12 @@ class IVSharedRunnerOptionFeedAdapter:
         with self._lock:
             durable_rows = tuple(self._event_history)
         state = getattr(self.shared_runner, "state", None)
+        live_window = getattr(state, "observation_live_window_for_tokens", None)
+        if self.journal is None and callable(live_window):
+            return self._live_reference_history(live_window, expected, universe, generation, counted=True)
+        references = getattr(state, "observation_references_for_tokens", None)
+        if self.journal is None and callable(references):
+            return self._live_reference_history(references, expected, universe, generation)
         reader = getattr(state, "observation_history_for_tokens", None)
         if not callable(reader):
             return durable_rows or self.latest_quotes()
@@ -849,8 +935,13 @@ class IVSharedRunnerOptionFeedAdapter:
             started = self._started
         if not registered:
             return {
-                "status": "STATE_HISTORY_FALLBACK" if started else "DETACHED",
+                "status": ("LIVE_SHARED_RUNNER_MEMORY" if self.journal is None
+                           else "STATE_HISTORY_FALLBACK") if started else "DETACHED",
                 "registered": False,
+                "historical_replay_started": False,
+                "bounded_live_history": self.journal is None,
+                "live_window_unseen_observations": self._live_window_unseen,
+                "live_window_counter_resets": self._live_window_counter_resets,
                 "durable_replay": False,
                 "checkpoint_sequence": None,
                 "recoveries": 0,
@@ -1021,6 +1112,8 @@ class IVSharedRunnerOptionFeedAdapter:
             "quotes": display_quotes,
             "owns_subscriptions": False,
             "durable_consumer": durable_consumer,
+            "sampling_source": ("SHARED_RUNNER_MEMORY" if self.journal is None
+                                else "EXPLICIT_JOURNAL_PROJECTION"),
         }
 
     def stop(self) -> None:
@@ -1034,6 +1127,8 @@ class IVSharedRunnerOptionFeedAdapter:
             self._oi_timestamp_by_token.clear()
             self._event_history.clear()
             self._event_keys.clear()
+            self._live_reference_cache.clear()
+            self._live_window_counts.clear()
             registered = self._durable_registered
         if registered:
             unregister = getattr(self.shared_runner, "unregister_consumer", None)

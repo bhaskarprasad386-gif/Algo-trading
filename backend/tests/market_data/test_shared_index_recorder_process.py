@@ -1118,3 +1118,58 @@ def test_slow_sync_urgent_core_preserves_absolute_cohort_window(tmp_path):
             proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(tmp_path):
+    config = SimpleNamespace(
+        SHARED_INDEX_RECORDER_PROCESS_ENABLED=True,
+        SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED=True,
+        SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED=True,
+        SHARED_INDEX_OWNER_LOCK=str(tmp_path / "feed-owner.lock"),
+        SHARED_INDEX_OBSERVATION_JOURNAL_DB=str(tmp_path / "journal.sqlite3"),
+        SHARED_INDEX_OBSERVATION_QUEUE_MAX=10000,
+        SHARED_INDEX_OBSERVATION_BATCH_SIZE=250,
+        SHARED_INDEX_OBSERVATION_FLUSH_SECONDS=.25,
+        SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS=2.,
+    )
+    # Constructor mode is explicit; the production lifespan holds the lease.
+    # Use the real factory and spawned process; do not change global lease
+    # state in the suite (the lifecycle of the feed lock is tested separately).
+    with pytest.raises(ValueError, match="dedicated owner"):
+        create_shared_index_observation_journal(config)
+    config.SHARED_INDEX_OWNER_LOCK = ""
+    with pytest.raises(ValueError, match="exclusive feed owner lease"):
+        create_shared_index_observation_journal(config, embedded_live_only=True)
+    config.SHARED_INDEX_OWNER_LOCK = str(tmp_path / "feed-owner.lock")
+    config.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED = False
+    config.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED = False
+    with pytest.raises(ValueError, match="nonblocking continuation admission"):
+        create_shared_index_observation_journal(config, embedded_live_only=True)
+    config.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED = True
+    config.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED = True
+    config.SHARED_INDEX_SEGMENTED_SPOOL_ENABLED = True
+    with pytest.raises(ValueError, match="does not migrate"):
+        create_shared_index_observation_journal(config, embedded_live_only=True)
+    config.SHARED_INDEX_SEGMENTED_SPOOL_ENABLED = False
+    proxy = create_shared_index_observation_journal(config, embedded_live_only=True)
+    proxy.start()
+    try:
+        assert proxy.recorder_snapshot()["live_only"] is True
+        assert proxy.recorder_snapshot()["process_pid"] != os.getpid()
+        assert proxy.snapshot()["external_replay"]["enabled"] is False
+        assert proxy.try_external_replay_manifest() is None
+        records = tuple(_record(i) for i in range(64))
+        proxy.submit_batch_admission(records).result(8)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 64
+        old = proxy._process
+        old.kill()
+        old.join(5)
+        _wait(lambda: proxy.recorder_snapshot()["failed"])
+        assert proxy.retry_spool_recorder()
+        _wait(lambda: _count_events(tmp_path) == 64)
+        proxy.submit_batch_admission(tuple(_record(i) for i in range(64, 80))).result(8)
+        _wait(lambda: _count_events(tmp_path) == 80)
+        assert proxy.try_external_replay_manifest() is None
+    finally:
+        proxy.close()
+    assert _count_events(tmp_path) == 80

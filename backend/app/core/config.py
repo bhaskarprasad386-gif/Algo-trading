@@ -83,7 +83,8 @@ class Settings(BaseSettings):
     # Optional shadow mailbox for qualification of the external read-only
     # interface. Disabled by default; never changes broker ownership.
     SHARED_INDEX_EXPORT_SNAPSHOT_PATH: str = ""
-    # Shadow-only: child owns the sole spool and SQLite writer.
+    # Opt-in isolated child owns the sole spool/SQLite writer. Embedded live-only
+    # mode requires the existing feed lease and continuation admission; no replay.
     SHARED_INDEX_RECORDER_PROCESS_ENABLED: bool = False
     # Qualification-only nonblocking durable receipts; requires isolated recorder.
     SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED: bool = False

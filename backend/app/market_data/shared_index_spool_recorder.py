@@ -516,6 +516,23 @@ class SharedIndexSpoolRecorder:
             return self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS
         return self._batch_wait_seconds
 
+    def _collection_target_locked(self, batch_limit: int) -> int:
+        """Amortize two FULL-sync SQL transactions on a young durable prefix.
+
+        Only the default pressured policy may collect toward the existing
+        backlog target. The pre-existing age/deadline limit still controls
+        *time* spent gathering and the checkpoint frame cap controls size.
+        """
+        target = self._batch_size
+        if (batch_limit > target
+                and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+                and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                and self._checkpoint_dirty_since is not None
+                and self._storage_pressure_recent_locked()):
+            target = self.BACKLOG_COMMIT_BATCH_SIZE
+        return min(batch_limit, target)
+
     def _checkpoint_due_at_locked(self) -> float | None:
         """Bound time-only checkpoint deferral during active durable admission."""
         dirty_since = self._checkpoint_dirty_since
@@ -1453,9 +1470,11 @@ class SharedIndexSpoolRecorder:
                     with self._lock:
                         self._metrics["commit_ingress_age_collection_shortened"] += 1
                 collection_wait = age_limited_wait
-                # Expanded backlog batches never wait to fill beyond the
-                # original batch size or the remaining checkpoint frame budget.
-                collection_limit = min(batch_limit, self._batch_size)
+                # Only a young already-durable prefix with pressure and
+                # checkpoint headroom may collect toward the backlog target.
+                # No wait is added after the age budget is exhausted.
+                with self._lock:
+                    collection_limit = self._collection_target_locked(batch_limit)
                 if (len(frames) < collection_limit and collection_wait > 0
                         and not self._stop.is_set()):
                     # The append wake event is usually already set and would

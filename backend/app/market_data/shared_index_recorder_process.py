@@ -199,14 +199,15 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
 class SharedIndexRecorderProcess:
     """Bounded ticket API over one IPC owner thread and one spawned child.
 
-    This is the data-only feed-owner journal interface. It deliberately has
+    This is the data-only feed-owner journal interface (including explicit
+    embedded live-only mode). It deliberately has
     no synchronous SQLite replay/write or scanner/checkpoint APIs in the
     parent; independent consumers use the committed-prefix external reader.
     """
 
     def __init__(self, path: str, *, spool_path: str, ipc_capacity: int = 4096,
                  ack_timeout_seconds: float = 10., startup_timeout_seconds: float = 30.,
-                 checkpoint_delay_ms: float = 0., _child_target=_recorder_child,
+                 checkpoint_delay_ms: float = 0., live_only: bool = False, _child_target=_recorder_child,
                  **journal_options: Any):
         if not spool_path or not path:
             raise ValueError("recorder requires journal and spool paths")
@@ -217,8 +218,17 @@ class SharedIndexRecorderProcess:
                 raise ValueError("recorder deadlines must be finite and positive")
         if not math.isfinite(checkpoint_delay_ms) or not 0 <= checkpoint_delay_ms <= 100:
             raise ValueError("invalid benchmark checkpoint delay")
-        if journal_options.get("external_replay_enabled", True) is not True:
-            raise ValueError("isolated recorder requires external replay")
+        # The embedded live owner has no historical replay consumers. Permit
+        # this explicit mode without enabling external manifests or changing
+        # the existing spool format. Dedicated shadow qualification is unchanged.
+        external_replay = journal_options.get("external_replay_enabled", not live_only)
+        if type(live_only) is not bool or type(external_replay) is not bool:
+            raise ValueError("recorder modes must be boolean")
+        if live_only and (external_replay or journal_options.get("spool_segmented", False)):
+            raise ValueError("live-only recorder cannot enable external replay or segmented migration")
+        if not live_only and not external_replay:
+            raise ValueError("isolated recorder requires external replay or explicit live-only mode")
+        self._live_only = live_only
         self._path = str(path)
         self._options = {
             **journal_options, "spool_path": str(spool_path),
@@ -226,7 +236,7 @@ class SharedIndexRecorderProcess:
             # A single serial IPC child already owns the group; do not pay
             # another supervisor queue and per-record Event handoff.
             "_spool_exclusive_append": True,
-            "external_replay_enabled": True,
+            "external_replay_enabled": external_replay,
         }
         self._capacity = ipc_capacity
         self._ready_group_target = min(SharedIndexSpoolRecorder.APPEND_READY_GROUP_SIZE, ipc_capacity)
@@ -898,6 +908,7 @@ class SharedIndexRecorderProcess:
         oldest = self._active[0] if self._active else (self._pending[0] if self._pending else None)
         return {
             **self._snapshot.get("recorder", {}), **self._metrics,
+            "live_only": self._live_only,
             "enabled": not self._closed,
             "running": bool(process and process.is_alive() and self._ready.is_set() and not self._failed),
             "failed": self._failed is not None,

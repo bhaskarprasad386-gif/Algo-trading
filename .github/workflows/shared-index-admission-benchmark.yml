@@ -497,6 +497,8 @@ jobs:
             args: --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
           - name: Run sustained two-core embedded receipt qualification
             args: --continuation-admission --microbatch-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
+          - name: Run embedded live-only isolated recorder without historical replay
+            args: --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --api-pressure --checkpoint-delay-ms 5 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
           - name: Run sustained two-core mixed ingress with isolated recorder process
             args: --recorder-process --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
           - name: Run sustained two-core mixed ingress with nonblocking durable receipts

@@ -3088,3 +3088,25 @@ def test_embedded_receipts_share_record_capacity_and_close_drains_without_early_
         recorder.close()
     assert not recorder._append_watchdog_thread.is_alive()
 
+
+
+def test_pressure_collection_target_amortizes_bounded_sql_prefix_without_extending_watermark(monkeypatch):
+    import app.market_data.shared_index_spool_recorder as module
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder._batch_size = 128
+    recorder._batch_wait_seconds = .012
+    recorder._checkpoint_interval_seconds = .25
+    recorder._checkpoint_max_frames = 512
+    recorder._checkpoint_dirty_since = None
+    recorder._last_storage_pressure_at = 20.
+    monkeypatch.setattr(module, "monotonic", lambda: 20.1)
+    assert recorder._collection_target_locked(512) == 128  # first visibility
+    recorder._checkpoint_dirty_since = 20.
+    assert recorder._collection_target_locked(412) == 256
+    assert recorder._collection_target_locked(180) == 180
+    assert recorder._collection_target_locked(12) == 12
+    recorder._batch_wait_seconds = .003
+    assert recorder._collection_target_locked(412) == 128
+    recorder._batch_wait_seconds = .012
+    recorder._last_storage_pressure_at = 19.
+    assert recorder._collection_target_locked(412) == 128
