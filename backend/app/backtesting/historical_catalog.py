@@ -91,6 +91,11 @@ class HistoricalCatalog:
         # long-lived catalog connection used for every subsequent write.
         self._db.execute(f"PRAGMA synchronous={synchronous}")
         self._db.execute(f"PRAGMA wal_autocheckpoint={wal_autocheckpoint}")
+        if wal_autocheckpoint == 0:
+            # A managed live WAL is periodically checkpointed on an independent
+            # connection. Limit *recycled* WAL allocation on the next reset;
+            # this never truncates uncheckpointed frames or pinned readers.
+            self._db.execute("PRAGMA journal_size_limit=67108864")
         self._db.execute("PRAGMA cache_size=-16384")
         self._db.execute("PRAGMA temp_store=MEMORY")
         self._db.execute("""CREATE TABLE IF NOT EXISTS data_catalog (

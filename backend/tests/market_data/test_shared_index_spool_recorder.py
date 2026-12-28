@@ -2751,3 +2751,159 @@ def test_historical_materialization_reports_every_frame_after_independent_ingres
             recorder.close(timeout=5)
         finally:
             connection.close()
+
+
+def test_ingress_age_bounds_collection_even_when_spool_receipt_is_recent(monkeypatch):
+    import app.market_data.shared_index_spool_recorder as module
+
+    now = 1_800_000_000_000_000_000
+    monkeypatch.setattr(module, "time_ns", lambda: now)
+    # The first frame is newer, because per-key dispatch need not preserve
+    # wall time across lanes. The second has already spent 240ms in ingress.
+    frames = [(0, 1, {"record": {"received_at_wall_ns": now - 10_000_000},
+                       "received_at_ns": now}),
+              (1, 2, {"record": {"received_at_wall_ns": now - 240_000_000},
+                       "received_at_ns": now})]
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    assert recorder._limit_collection_by_ingress_age(frames, .048) == .01
+    frames[1][2]["record"]["received_at_wall_ns"] = now - 300_000_000
+    assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
+    frames[1][2]["record"]["received_at_wall_ns"] = None
+    frames[1][2]["received_at_ns"] = now - 249_000_000
+    assert recorder._limit_collection_by_ingress_age(frames, .048) == .001
+    frames[1][2]["record"]["received_at_wall_ns"] = now + 1
+    assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
+
+
+def test_wal_maintenance_does_not_block_durable_admission_or_sql_commit(tmp_path, monkeypatch):
+    """Real journal and spool; a stalled maintenance worker cannot stall either lane."""
+    import sqlite3
+    from threading import Event
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "market.sqlite3"), spool_path=str(tmp_path / "market.spool"),
+        spool_checkpoint_interval_seconds=.25, external_replay_enabled=True,
+    )
+    recorder = journal._spool_recorder
+    entered, release = Event(), Event()
+    original = recorder._wal_checkpoint
+    monkeypatch.setattr(recorder, "WAL_CHECKPOINT_THRESHOLD_FRAMES", 1)
+    monkeypatch.setattr(recorder, "WAL_CHECKPOINT_MAX_DEFER_FRAMES", 1)
+    def blocked():
+        entered.set()
+        assert release.wait(5)
+        return original()
+    monkeypatch.setattr(recorder, "_wal_checkpoint", blocked)
+    journal.start()
+    try:
+        assert journal.admit(_record("1", provider_sequence_number=1))
+        assert entered.wait(3)
+        # Checkpoint worker is deliberately parked while 10 more ticks are
+        # fsynced and FULL-sync SQLite-materialized on the original writer.
+        for i in range(2, 12):
+            assert journal.admit(_record(str(i), provider_sequence_number=i))
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 11, timeout=3)
+        assert recorder.snapshot()["wal_checkpoint_inflight"]
+        assert recorder.snapshot()["wal_checkpoint_observation_debt"] == 11
+        shard = next(tmp_path.glob("market_????_??_??.sqlite3"))
+        with sqlite3.connect(shard.as_uri() + "?mode=ro", uri=True) as reader:
+            assert reader.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0] == 11
+        writer = journal.repository.catalog._catalogs[shard]._db
+        assert writer.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+        assert writer.execute("PRAGMA synchronous").fetchone()[0] == 2
+        # The maintenance job must not acquire the serialized journal writer
+        # lock -- doing so would deadlock here until this assertion times out.
+        with journal._serialized_repository._lock:
+            release.set()
+            _wait_until(lambda: recorder.snapshot()["wal_checkpoint_count"] >= 1, timeout=3)
+        _wait_until(lambda: recorder.snapshot()["wal_checkpoint_observation_debt"] == 0, timeout=3)
+        assert recorder.snapshot()["wal_checkpoint_error_count"] == 0
+        assert recorder.snapshot()["historical_materialization_count"] == 11
+    finally:
+        release.set()
+        journal.close()
+    # Durable restart still reads exactly the accepted observations.
+    reopened = SharedIndexObservationJournal(
+        str(tmp_path / "market.sqlite3"), spool_path=str(tmp_path / "market.spool"),
+        spool_checkpoint_interval_seconds=.25, external_replay_enabled=True,
+    )
+    try:
+        assert reopened.repository.catalog.read_source_summary(
+            tmp_path / "market.sqlite3", source="shared-index-runner", timeframe="tick",
+        )["record_count"] == 11
+    finally:
+        reopened.close()
+
+
+def test_wal_partial_checkpoint_preserves_debt_and_retries(tmp_path, monkeypatch):
+    """Pinned readers cannot be treated as a completed WAL checkpoint."""
+    from threading import Event
+
+    partial_seen, finish = Event(), Event()
+    calls = []
+    def checkpoint():
+        calls.append(1)
+        if len(calls) == 1:
+            partial_seen.set()
+            return (0, 6, 2)
+        assert finish.wait(5)
+        return (0, 6, 6)
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "wal.spool"), lambda rows: (True,) * len(rows),
+        checkpoint_interval_seconds=.25, wal_checkpoint=checkpoint,
+        append_batch_wait_seconds=0,
+    )
+    monkeypatch.setattr(recorder, "WAL_CHECKPOINT_THRESHOLD_FRAMES", 1)
+    monkeypatch.setattr(recorder, "WAL_CHECKPOINT_MAX_DEFER_FRAMES", 1)
+    try:
+        recorder.start()
+        recorder.append(_record(provider_sequence_number=1))
+        assert partial_seen.wait(3)
+        _wait_until(lambda: recorder.snapshot()["wal_checkpoint_partial_count"] == 1)
+        assert recorder.snapshot()["wal_checkpoint_observation_debt"] == 1
+        # Idle retry is timed even with no further market ticks.
+        _wait_until(lambda: len(calls) == 2, timeout=3)
+        finish.set()
+        _wait_until(lambda: recorder.snapshot()["wal_checkpoint_observation_debt"] == 0)
+        assert recorder.snapshot()["wal_checkpoint_error_count"] == 0
+    finally:
+        finish.set()
+        recorder.close()
+
+
+def test_real_passive_wal_checkpoint_reports_pinned_reader_without_losing_ticks(tmp_path):
+    import sqlite3
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "market.sqlite3"), spool_path=str(tmp_path / "market.spool"),
+        spool_checkpoint_interval_seconds=.25, external_replay_enabled=True,
+    )
+    recorder = journal._spool_recorder
+    journal.start()
+    try:
+        assert journal.admit(_record("1", provider_sequence_number=1))
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        shard = next(tmp_path.glob("market_????_??_??.sqlite3"))
+        reader = sqlite3.connect(shard.as_uri() + "?mode=ro", uri=True)
+        try:
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0] == 1
+            for i in range(2, 7):
+                assert journal.admit(_record(str(i), provider_sequence_number=i))
+            _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 6)
+            busy, frames, completed = journal.repository.catalog.checkpoint_live_wal_passive()
+            assert busy or completed < frames
+            # The pinned read snapshot cannot be advanced or invalidated by
+            # maintenance. The committed current snapshot retains all rows.
+            assert reader.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0] == 1
+        finally:
+            reader.close()
+        busy, frames, completed = journal.repository.catalog.checkpoint_live_wal_passive()
+        assert not busy and completed == frames
+        with sqlite3.connect(shard.as_uri() + "?mode=ro", uri=True) as verify:
+            assert verify.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0] == 6
+        writer = journal.repository.catalog._catalogs[shard]._db
+        assert writer.execute("PRAGMA journal_size_limit").fetchone()[0] == 67108864
+    finally:
+        journal.close()

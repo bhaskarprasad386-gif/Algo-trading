@@ -251,7 +251,10 @@ class SharedIndexObservationJournal:
             str(path),
             synchronous="FULL",
             shared_replay_receipts=external_replay_enabled,
-            wal_autocheckpoint=8192 if spool_path is not None else 1000,
+            # Spool mode uses a bounded independent PASSIVE checkpoint worker.
+            # SQLite auto-checkpoint otherwise runs synchronously in the very
+            # FULL-sync event commit whose latency scanners are qualifying.
+            wal_autocheckpoint=0 if spool_path is not None else 1000,
         )
         self._serialized_repository = _SerializedJournalRepository(self.repository)
         self.ingestor = BoundedMarketDataIngestor(
@@ -399,7 +402,7 @@ class SharedIndexObservationJournal:
                 exclusive_append=_spool_exclusive_append,
                 segment_bytes=spool_segment_bytes,
                 hydrate_record=False,
-                wal_checkpoint=lambda: self._serialized_repository.checkpoint(mode="PASSIVE", opened_only=True),
+                wal_checkpoint=self.repository.catalog.checkpoint_live_wal_passive,
             )
         else:
             self._spool_recorder = None

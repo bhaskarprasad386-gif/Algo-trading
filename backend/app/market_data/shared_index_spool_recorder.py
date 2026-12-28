@@ -139,7 +139,13 @@ class SharedIndexSpoolRecorder:
     # live durable append. Frame bounds and forced checkpoints never yield.
     CHECKPOINT_APPEND_YIELD_SECONDS = 0.025
     WAL_CHECKPOINT_THRESHOLD_FRAMES = 4096
-    WAL_CHECKPOINT_MAX_DEFER_FRAMES = 65536
+    # Count committed observations (not physical SQLite WAL pages). A
+    # passive checkpoint runs at idle after 4k or under sustained ingress
+    # after 8k even if the sender never goes idle. Pinned readers can still
+    # prevent completion, so retry at a bounded cadence.
+    WAL_CHECKPOINT_MAX_DEFER_FRAMES = 8192
+    WAL_CHECKPOINT_RETRY_SECONDS = .25
+    WAL_CHECKPOINT_ERROR_RETRY_SECONDS = 1.
 
     def __init__(
         self,
@@ -214,6 +220,10 @@ class SharedIndexSpoolRecorder:
         self._hydrate_record = hydrate_record
         self._wal_checkpoint = wal_checkpoint
         self._wal_dirty_frames = 0
+        self._wal_checkpoint_thread: Thread | None = None
+        self._wal_checkpoint_inflight = False
+        self._wal_checkpoint_retry_at = 0.
+        self._wal_checkpoint_error: str | None = None
         self._direct_started_ns = 0
         self.spool = (SharedIndexSegmentedSpool(spool_path, max_bytes=max_spool_bytes, segment_bytes=segment_bytes)
                       if segmented_spool else SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes))
@@ -321,6 +331,9 @@ class SharedIndexSpoolRecorder:
             "checkpoint_sync_cpu_total_ns": 0, "checkpoint_sync_cpu_max_ns": 0,
             "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
             "wal_checkpoint_count": 0, "wal_checkpoint_deferred_count": 0,
+            "wal_checkpoint_partial_count": 0, "wal_checkpoint_error_count": 0,
+            "wal_checkpoint_last_log_frames": 0, "wal_checkpoint_last_completed_frames": 0,
+            "commit_ingress_age_collection_shortened": 0,
             "wal_checkpoint_total_ns": 0, "wal_checkpoint_max_ns": 0,
             "wal_checkpoint_last_ns": 0,
         }
@@ -1275,7 +1288,9 @@ class SharedIndexSpoolRecorder:
         """
         with self._lock:
             deadline = self._checkpoint_due_at_locked()
-            return None if deadline is None else max(0.0, deadline - monotonic())
+            wal_deadline = self._wal_checkpoint_due_at_locked()
+            deadlines = [value for value in (deadline, wal_deadline) if value is not None]
+            return max(0., min(deadlines) - monotonic()) if deadlines else None
 
     def _legacy_compaction_due(self, committed_offset: int) -> bool:
         """Keep optional copy/rename I/O out of busy append periods when safe.
@@ -1327,6 +1342,7 @@ class SharedIndexSpoolRecorder:
                     self._flush_checkpoint_if_due(force=self._stop.is_set())
                     if self._segmented_spool:
                         self._retire_committed_segments()
+                    self._maybe_wal_checkpoint()
                     if self._stop.is_set():
                         return  # append worker has already retired
                     # No speculative spool scans or segment-maintenance lock
@@ -1339,10 +1355,11 @@ class SharedIndexSpoolRecorder:
                 # The historical worker may coalesce only while the oldest
                 # durable observation has headroom. Never extend the live
                 # receipt or wait for a larger prefix when storage is behind.
-                oldest_received = frames[0][2].get("received_at_ns")
-                if (type(oldest_received) is int
-                        and time_ns() - oldest_received >= self.HISTORICAL_MATERIALIZATION_BUDGET_NS // 2):
-                    collection_wait = 0.
+                age_limited_wait = self._limit_collection_by_ingress_age(frames, collection_wait)
+                if age_limited_wait < collection_wait:
+                    with self._lock:
+                        self._metrics["commit_ingress_age_collection_shortened"] += 1
+                collection_wait = age_limited_wait
                 # Expanded backlog batches never wait to fill beyond the
                 # original batch size or the remaining checkpoint frame budget.
                 collection_limit = min(batch_limit, self._batch_size)
@@ -1522,33 +1539,107 @@ class SharedIndexSpoolRecorder:
                 metrics["legacy_compaction_cpu_total_ns"] += cpu_elapsed
                 metrics["legacy_compaction_cpu_max_ns"] = max(metrics["legacy_compaction_cpu_max_ns"], cpu_elapsed)
 
-    def _maybe_wal_checkpoint(self, *, force: bool = False) -> None:
-        wal_checkpoint = getattr(self, "_wal_checkpoint", None)
-        if wal_checkpoint is None:
-            return
+    def _limit_collection_by_ingress_age(self, frames, wait: float) -> float:
+        """Use actual earliest ingress, not the later spool-fsync timestamp.
+
+        Arrival ordering across lanes need not match receive wall-clock order.
+        Reserve half the unchanged SLO for real SQLite work. Missing legacy
+        clocks fall back to the journal receipt; invalid future clocks cannot
+        justify any optional collection.
+        """
+        if wait <= 0 or not frames:
+            return wait
+        now = time_ns()
+        oldest = now
+        for _start, _end, payload in frames:
+            stamp = payload["record"].get("received_at_wall_ns")
+            if type(stamp) is not int or stamp <= 0:
+                stamp = payload.get("received_at_ns")
+            if type(stamp) is not int or stamp <= 0 or stamp > now:
+                return 0.
+            oldest = min(oldest, stamp)
+        remaining = self.HISTORICAL_MATERIALIZATION_BUDGET_NS // 2 - (now - oldest)
+        return min(wait, max(0., remaining / 1e9))
+
+    def _wal_checkpoint_due_at_locked(self) -> float | None:
+        if (getattr(self, "_wal_checkpoint", None) is None or self._wal_checkpoint_inflight
+                or self._stop.is_set()
+                or self._wal_dirty_frames < self.WAL_CHECKPOINT_THRESHOLD_FRAMES):
+            return None
+        due = self._wal_checkpoint_retry_at
+        if self._wal_dirty_frames < self.WAL_CHECKPOINT_MAX_DEFER_FRAMES:
+            if self._append_pending or self._append_in_flight or self._append_flushing:
+                # Append completion publishes the existing wake event.
+                return None
+            if self._last_durable_append_at is not None:
+                due = max(due, self._last_durable_append_at + self.CHECKPOINT_APPEND_YIELD_SECONDS)
+        return due
+
+    def _maybe_wal_checkpoint(self) -> None:
+        """Schedule a single-flight WAL maintenance job; never wait on I/O."""
         with self._lock:
-            dirty = getattr(self, "_wal_dirty_frames", 0)
-            if not force and dirty < self.WAL_CHECKPOINT_THRESHOLD_FRAMES:
+            due = self._wal_checkpoint_due_at_locked()
+            if due is None or monotonic() < due:
+                if (self._wal_checkpoint is not None
+                        and self._wal_dirty_frames >= self.WAL_CHECKPOINT_THRESHOLD_FRAMES
+                        and not self._stop.is_set()):
+                    self._metrics["wal_checkpoint_deferred_count"] += 1
                 return
-            if (
-                not force
-                and dirty < self.WAL_CHECKPOINT_MAX_DEFER_FRAMES
-                and self._append_recently_active_locked()
-            ):
-                self._metrics["wal_checkpoint_deferred_count"] += 1
-                return
-        started_ns = monotonic_ns()
-        wal_checkpoint()
-        elapsed_ns = max(0, monotonic_ns() - started_ns)
-        with self._lock:
-            self._wal_dirty_frames = 0
-            self._metrics["wal_checkpoint_count"] += 1
-            self._metrics["wal_checkpoint_total_ns"] += elapsed_ns
-            self._metrics["wal_checkpoint_max_ns"] = max(
-                self._metrics["wal_checkpoint_max_ns"], elapsed_ns
-            )
-            self._metrics["wal_checkpoint_last_ns"] = elapsed_ns
-            self._wal_checkpoint_samples_ns.append(elapsed_ns)
+            claimed = self._wal_dirty_frames
+            self._wal_checkpoint_inflight = True
+            worker = Thread(target=self._run_wal_checkpoint, args=(claimed,),
+                            name="shared-index-wal-checkpoint", daemon=True)
+            self._wal_checkpoint_thread = worker
+            try:
+                worker.start()
+            except Exception as exc:
+                self._wal_checkpoint_thread = None
+                self._wal_checkpoint_inflight = False
+                self._wal_checkpoint_error = type(exc).__name__
+                self._metrics["wal_checkpoint_error_count"] += 1
+                self._wal_checkpoint_retry_at = monotonic() + self.WAL_CHECKPOINT_ERROR_RETRY_SECONDS
+
+    def _run_wal_checkpoint(self, claimed: int) -> None:
+        started = monotonic_ns()
+        complete = False
+        error = None
+        log_frames = completed_frames = 0
+        try:
+            busy, log_frames, completed_frames = self._wal_checkpoint()
+            if (min(busy, log_frames, completed_frames) < 0
+                    or completed_frames > log_frames):
+                raise RuntimeError("invalid WAL checkpoint result")
+            complete = not busy and completed_frames == log_frames
+        except Exception as exc:
+            # FULL-sync event transactions remain durable in their WAL. Keep
+            # the outstanding maintenance debt and expose actual failure;
+            # never fence already durable live data merely for a busy reader.
+            error = type(exc).__name__
+        finally:
+            elapsed = max(0, monotonic_ns() - started)
+            with self._lock:
+                self._metrics["wal_checkpoint_count"] += 1
+                self._metrics["wal_checkpoint_total_ns"] += elapsed
+                self._metrics["wal_checkpoint_max_ns"] = max(
+                    self._metrics["wal_checkpoint_max_ns"], elapsed)
+                self._metrics["wal_checkpoint_last_ns"] = elapsed
+                self._metrics["wal_checkpoint_last_log_frames"] = log_frames
+                self._metrics["wal_checkpoint_last_completed_frames"] = completed_frames
+                self._wal_checkpoint_samples_ns.append(elapsed)
+                self._wal_checkpoint_error = error
+                if error is not None:
+                    self._metrics["wal_checkpoint_error_count"] += 1
+                elif not complete:
+                    self._metrics["wal_checkpoint_partial_count"] += 1
+                if complete:
+                    # Commits made during checkpoint are conservatively
+                    # retained as debt for the next maintenance pass.
+                    self._wal_dirty_frames = max(0, self._wal_dirty_frames - claimed)
+                retry = (self.WAL_CHECKPOINT_ERROR_RETRY_SECONDS if error
+                         else self.WAL_CHECKPOINT_RETRY_SECONDS)
+                self._wal_checkpoint_retry_at = monotonic() + retry
+                self._wal_checkpoint_inflight = False
+            self._wake.set()
 
     def _retire_committed_segments(self) -> None:
         # Never retire a segment based only on the in-memory SQLite cursor.
@@ -1581,13 +1672,18 @@ class SharedIndexSpoolRecorder:
                 if self._append_active_requests else (
                     max(0, monotonic_ns() - self._direct_started_ns) if self._direct_started_ns else 0)
             )
+            wal_degraded = (self._wal_checkpoint is not None and (
+                self._wal_checkpoint_error is not None
+                or self._wal_dirty_frames >= self.WAL_CHECKPOINT_MAX_DEFER_FRAMES))
             storage_degraded = bool(
-                self._failed_error is not None
+                wal_degraded or self._failed_error is not None
                 or self._append_pressure_active
                 or self._storage_pressure_recent_locked()
             )
             if self._failed_error is not None:
                 degradation_status = "FENCED"
+            elif wal_degraded:
+                degradation_status = "DEGRADED_WAL_CHECKPOINT"
             elif self._append_pressure_active or self._storage_pressure_recent_locked():
                 degradation_status = "DEGRADED_STORAGE_PRESSURE"
             else:
@@ -1615,6 +1711,10 @@ class SharedIndexSpoolRecorder:
                 "wal_checkpoint_p99_ms": _percentile_ms(wal_checkpoint_samples, 99.0),
                 "wal_checkpoint_max_ms": round(result.get("wal_checkpoint_max_ns", 0) / 1_000_000.0, 3),
                 "wal_checkpoint_last_ms": round(result.get("wal_checkpoint_last_ns", 0) / 1_000_000.0, 3),
+                "wal_checkpoint_inflight": self._wal_checkpoint_inflight,
+                "wal_checkpoint_observation_debt": self._wal_dirty_frames,
+                "wal_checkpoint_error": self._wal_checkpoint_error,
+                "wal_checkpoint_execution": "INDEPENDENT_PASSIVE_CONNECTION" if self._wal_checkpoint else "DISABLED",
                 "oldest_pending_age_ms": round(max(oldest_pending_ns, oldest_in_flight_ns) / 1_000_000.0, 3),
                 "batch_wait_seconds": self._batch_wait_seconds,
                 "append_batch_wait_seconds": self._append_batch_wait_seconds,
@@ -1698,6 +1798,14 @@ class SharedIndexSpoolRecorder:
             thread.join(timeout=max(0.0, deadline - monotonic()))
             if thread.is_alive():
                 raise TimeoutError("spool recorder did not drain before shutdown timeout")
+        # Never close the owning journal while independent checkpoint I/O
+        # may still reference its active shard. A timeout retains ownership
+        # for a safe close retry.
+        wal_thread = self._wal_checkpoint_thread
+        if wal_thread is not None:
+            wal_thread.join(timeout=max(0., deadline - monotonic()))
+            if wal_thread.is_alive():
+                raise TimeoutError("WAL checkpoint worker did not retire before shutdown timeout")
         self.spool.close()
         with self._append_condition:
             self._closed = True

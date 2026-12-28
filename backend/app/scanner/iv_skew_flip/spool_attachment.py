@@ -21,24 +21,29 @@ class IVSpoolAttachment:
         self.sampler = sampler
         self.pipeline = pipeline
         self.started = False
+        self._pipeline_start_attempted = False
 
     def start(self) -> None:
         if self.started:
-            ensure_running = getattr(self.pipeline, "ensure_running", None)
-            if callable(ensure_running):
-                ensure_running()
+            # Only the process pipeline has live-recorder restart semantics.
+            if getattr(self.pipeline, "isolated_maintenance", False) is True:
+                self.pipeline.ensure_running()
             return
         # Switching a running sampler from direct SQL to spool is unsafe:
         # it can race with a sampling cycle and its source cursor ACK.
         thread = getattr(self.sampler, '_thread', None)
         if isinstance(thread, Thread) and thread.is_alive():
             raise RuntimeError('IV_SPOOL_ATTACH_REQUIRES_STOPPED_SAMPLER')
+        # A startup exception may leave a process that owns the spool.
+        # Record that ownership even before sampler configuration succeeds.
+        self._pipeline_start_attempted = True
         self.pipeline.start()
         try:
             self.sampler.configure_durable_history(self.pipeline)
         except BaseException:
             if not self.pipeline.stop():
                 raise RuntimeError("IV_SPOOL_WORKER_STOP_TIMEOUT")
+            self._pipeline_start_attempted = False
             raise
         self.started = True
 
@@ -48,9 +53,12 @@ class IVSpoolAttachment:
         if not self.started:
             # A process startup timeout may still own a worker. Stop that
             # owner even if sampler configuration never completed.
-            if callable(getattr(self.pipeline, "ensure_running", None)):
-                return self.pipeline.stop(timeout)
-            return True
+            if not self._pipeline_start_attempted:
+                return True
+            stopped = self.pipeline.stop(timeout)
+            if stopped:
+                self._pipeline_start_attempted = False
+            return stopped
         # The sampler must stop producing before the spool drain stops.
         # Otherwise queued samples can grow with no active destination worker.
         thread = getattr(self.sampler, "_thread", None)
@@ -63,6 +71,7 @@ class IVSpoolAttachment:
             # data with no drain owner.
             self.sampler.detach_durable_history(self.pipeline)
             self.started = False
+            self._pipeline_start_attempted = False
         return stopped
 
     def health(self) -> dict:
