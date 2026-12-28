@@ -34,22 +34,24 @@ def test_stalled_same_key_keeps_order_and_other_key_can_progress():
     queue = _KeyedLaneQueue(capacity=32, partitions=1, active_limit=2, batch_limit=4)
     first = _event("FUT-A", 1)
     queue.put_nowait(first)
-    assert queue.get(0.01) == (first,)
+    first_claim = queue.get(0.01)
+    assert first_claim == (first,)
     for sequence in range(2, 12):
         queue.put_nowait(_event("FUT-A", sequence))
     independent = _event("FUT-B", 1)
     queue.put_nowait(independent)
-    assert queue.get(0.01) == (independent,)
+    independent_claim = queue.get(0.01)
+    assert independent_claim == (independent,)
     with pytest.raises(Empty):
         queue.get(0.001)
     snapshot = queue.diagnostics(monotonic_ns())
     assert snapshot["queue_depth"] == 10
     assert snapshot["active_keys"] == 2
     assert snapshot["active_events"] == 2
-    queue.task_done((independent,))
+    queue.task_done(independent_claim)
     with pytest.raises(Empty):
         queue.get(0.001)
-    queue.task_done((first,))
+    queue.task_done(first_claim)
     sequences = []
     while queue.qsize():
         claim = queue.get(0.01)
