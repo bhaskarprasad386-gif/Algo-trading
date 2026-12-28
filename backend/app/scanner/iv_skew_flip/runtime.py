@@ -1230,7 +1230,13 @@ class IVSkewFlipRuntime:
 
     def _run_expedited_alerts(self, pending):
         """Same runtime worker and admission guards; no universe or UI work."""
-        if not pending or not self._refresh_serial_lock.acquire(blocking=False):
+        if not pending:
+            return
+        if not self._refresh_serial_lock.acquire(blocking=False):
+            # Coalesce with notifications received during a concurrent refresh.
+            # Revalidate ownership so retired samplers cannot wake a new roster.
+            for stream_id, owner in pending.items():
+                self._request_alert_wakeup(stream_id, owner)
             return
         try:
             if self._stop.is_set() or self._stopping or not self._started:
@@ -1269,8 +1275,11 @@ class IVSkewFlipRuntime:
                         coverage=coverage, quotes=quotes, expected=coverage.get("expected_contracts"),
                         available=coverage.get("available_contracts", len(quotes)),
                         now_ns=self.clock_ns(), allow_full=True)
-                except Exception:
-                    # The normal refresh remains the authority for health/recovery.
+                    with self._lock:
+                        self._last_error.pop(f"{stream_id}_EXPEDITED", None)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error[f"{stream_id}_EXPEDITED"] = type(exc).__name__
                     continue
             self._expedited_alert_cycles += 1
         finally:
@@ -2183,7 +2192,7 @@ class IVSkewFlipRuntime:
                 return True
             # Never schedule new work inside the regular maintenance margin.
             if deadline-monotonic() <= .1:
-                return self._alert_wakeup.is_set()
+                return self._alert_wakeup.wait(max(0., deadline-monotonic()))
             if self._queue_future_changes(baseline, self._future_probe_markers()):
                 return True
         return False
@@ -2193,7 +2202,6 @@ class IVSkewFlipRuntime:
         while not self._stop.is_set():
             baseline = None
             if self.shared_runner is not None:
-                self._take_alert_wakeups()
                 try:
                     baseline = self._future_probe_markers()
                 except Exception:

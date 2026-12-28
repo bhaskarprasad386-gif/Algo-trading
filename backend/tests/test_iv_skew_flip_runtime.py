@@ -2351,3 +2351,17 @@ def test_expedited_native_dedupe_preserves_receipt_and_momentum_changes(monkeypa
     evaluate(replace(receipt, iv_change_since_prev=0.1))
     evaluate(replace(receipt, iv_change_since_prev=0.1, iv_interval_seconds=30.0))
     assert len(calls) == 4
+
+
+def test_expedited_busy_refresh_keeps_only_current_sampler_wakeup():
+    from threading import Lock
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed())
+    runtime._started = True
+    owner = object()
+    runtime._samplers = {"NIFTY_WEEKLY": owner, "BANKNIFTY_MONTHLY": object()}
+    runtime._refresh_serial_lock = Lock()
+    with runtime._refresh_serial_lock:
+        runtime._run_expedited_alerts({"NIFTY_WEEKLY": owner, "BANKNIFTY_MONTHLY": object()})
+    assert runtime._alert_wakeup.is_set()
+    assert runtime._take_alert_wakeups() == {"NIFTY_WEEKLY": owner}
+    assert not runtime._alert_wakeup.is_set()

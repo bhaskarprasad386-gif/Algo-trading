@@ -2645,3 +2645,42 @@ def test_full_pressured_backlog_commits_one_ready_checkpoint_prefix(tmp_path, se
         assert committed == list(range(1, 1025))
     finally:
         recorder.close()
+
+
+def test_standby_reservation_allows_cached_ids_and_preserves_disjoint_ranges(tmp_path, monkeypatch):
+    from threading import Thread, Event
+    from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+    ledger = SQLiteArrivalSequenceCoordinator(tmp_path / "ids.sqlite3")
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "ids.spool"), lambda rows: (True,) * len(rows),
+        identity_coordinator=ledger, minimum_receive_identity_ns=100,
+        checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
+    )
+    entered, release = Event(), Event()
+    reserve = ledger.reserve_range
+
+    def blocked(**kwargs):
+        entered.set()
+        assert release.wait(3)
+        return reserve(**kwargs)
+
+    worker = Thread(target=recorder._prefetch_receive_block)
+    try:
+        assert recorder._reserve_receive_identities(3072)[-1] == 3172
+        monkeypatch.setattr(ledger, "reserve_range", blocked)
+        worker.start()
+        assert entered.wait(2)
+        assert recorder._reserve_receive_identities(1024)[-1] == 4196
+        release.set()
+        worker.join(2)
+        assert recorder.snapshot()["receive_identity_standby_ids"] == 4096
+        recorder._prefetch_receive_block()
+        assert recorder._reserve_receive_identities(2) == (4197, 4198)
+        assert recorder.snapshot()["identity_reservation_count"] == 2
+        assert recorder.snapshot()["receive_identity_standby_ids"] == 0
+    finally:
+        release.set()
+        if worker.ident is not None:
+            worker.join(4)
+        recorder.close()
+        ledger.close()

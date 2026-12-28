@@ -231,6 +231,8 @@ class SharedIndexSpoolRecorder:
         # the FULL-sync allocator. Unused IDs are intentionally never returned
         # to that allocator, including on crash, close, or a new spool owner.
         self._identity_block_size = receive_identity_block_size
+        self._identity_refill = Lock()
+        self._identity_standby = ()
         self._identity_next = 0
         self._identity_end = 0
         try:
@@ -822,9 +824,41 @@ class SharedIndexSpoolRecorder:
                 self._metrics["identity_consumed_ids"] += count
                 self._metrics["identity_cached_groups"] += 1
                 return tuple(range(first, first + count))
-        # Do not hold the callback-facing condition during ledger I/O. The
-        # sole append worker owns allocation; concurrent lanes only enqueue.
-        block_size = max(count, self._identity_block_size)
+        # Only cache misses serialize with the background reservation.
+        # Cache hits above can proceed throughout the ledger transaction.
+        with self._identity_refill:
+            with self._lock:
+                reserved = self._identity_standby
+                self._identity_standby = ()
+            if not reserved:
+                reserved = self._reserve_block(max(count, self._identity_block_size))
+            with self._lock:
+                self._metrics["identity_abandoned_ids"] += available
+                self._metrics["identity_consumed_ids"] += count
+                self._identity_next = reserved[0] + count
+                self._identity_end = reserved[-1] + 1
+            return reserved[:count]
+
+    def _prefetch_receive_block(self) -> None:
+        """Reserve one disjoint durable range while the writer still has IDs."""
+        if (self._identity_coordinator is None or self._stop.is_set()
+                or self._identity_block_size != self.RECEIVE_IDENTITY_BLOCK_SIZE
+                or self._checkpoint_interval_seconds != self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+                or not self._identity_refill.acquire(blocking=False)):
+            return
+        try:
+            with self._lock:
+                if (self._identity_standby or not self._identity_end or self._failed_error
+                        or self._identity_end - self._identity_next > self._identity_block_size // 4):
+                    return
+            reserved = self._reserve_block(self._identity_block_size)
+            with self._lock:
+                self._identity_standby = reserved
+        finally:
+            self._identity_refill.release()
+
+    def _reserve_block(self, block_size: int) -> tuple[int, ...]:
+        coordinator = self._identity_coordinator
         started_ns = monotonic_ns()
         try:
             reserved = coordinator.reserve_range(
@@ -848,13 +882,8 @@ class SharedIndexSpoolRecorder:
         ):
             raise SpoolRecorderError("durable receive identity allocator returned an invalid range")
         with self._append_condition:
-            self._metrics["identity_abandoned_ids"] += available
             self._metrics["identity_reserved_ids"] += block_size
-            self._metrics["identity_consumed_ids"] += count
-            first = reserved[0]
-            self._identity_next = first + count
-            self._identity_end = first + block_size
-        return reserved[:count]
+        return reserved
 
     def _reject_pending_locked(self) -> None:
         """Fail unstarted writes without pretending that any frame was durable."""
@@ -1233,6 +1262,7 @@ class SharedIndexSpoolRecorder:
                 # No concurrent append, failure or shutdown wakeup can be lost
                 # between the predicate read and the following idle wait.
                 self._wake.clear()
+                self._prefetch_receive_block()
                 with self._lock:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
@@ -1442,6 +1472,7 @@ class SharedIndexSpoolRecorder:
                 "append_queue_capacity": self._append_queue_capacity,
                 "append_queue_high_watermark": self._append_queue_high_watermark,
                 "append_queue_overflows": self._append_queue_overflows,
+                "receive_identity_standby_ids": len(self._identity_standby),
                 "receive_identity_block_size": self._identity_block_size,
                 "receive_identity_cache_remaining": self._identity_end - self._identity_next,
                 "append_oldest_pending_age_ns": (
