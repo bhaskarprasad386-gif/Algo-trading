@@ -2524,3 +2524,31 @@ def test_nifty_current_month_end_kept_until_actual_1530_close():
     assert (after_selection["NIFTY"]["selected_expiry"], after_selection["NIFTY"]["expiry_type"]) == ("2027-01-05", "WEEKLY")
     assert before_selection["BANKNIFTY"]["selected_expiry"] == "2026-12-29"
     assert after_selection["BANKNIFTY"]["selected_expiry"] == "2027-01-26"
+
+
+
+def test_off_releases_undecided_startup_gate_before_workers_drain():
+    from threading import Event, Thread
+    from app.market_data.shared_index_market_data_runner import _StartupIngressGate
+
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
+    # Model the narrow interleaving where OFF wins after subscription failure
+    # but before the failed-start cleanup has signalled its startup workers.
+    runner._startup_ingress = _StartupIngressGate(1)
+    waiting = Event()
+    outcome = []
+
+    def work():
+        waiting.set()
+        outcome.append(runner._startup_ingress_committed(1))
+
+    thread = Thread(target=work, daemon=True)
+    thread.start()
+    assert waiting.wait(1)
+    try:
+        runner.stop()
+        thread.join(1)
+        assert outcome == [False]
+    finally:
+        runner._startup_ingress.decided.set()
+        thread.join(1)

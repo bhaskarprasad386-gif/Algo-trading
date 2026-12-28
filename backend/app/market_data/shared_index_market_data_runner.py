@@ -1462,6 +1462,12 @@ class SharedIndexMarketDataRunner:
             self._stopping = True
             with self._ingress_condition:
                 self._ingress_generation = None
+                # OFF may win the lifecycle lock after subscribe throws but
+                # before the failed-start exception handler acquires it.
+                # Always release an undecided startup gate before draining.
+                gate = self._startup_ingress
+                if gate is not None:
+                    gate.decided.set()
                 self._spot_records.clear()
             self._run_generation += 1
             self._running = False
