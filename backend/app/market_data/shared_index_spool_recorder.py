@@ -132,6 +132,9 @@ class SharedIndexSpoolRecorder:
     # the fsynced spool until the existing crash-safe compaction protocol.
     PRODUCTION_CHECKPOINT_INTERVAL_SECONDS = 0.25
     DEFAULT_CHECKPOINT_MAX_FRAMES = 512
+    # Independent historical materialization SLO. This is telemetry, never
+    # an ACK deadline, a retention timer, or permission to drop a frame.
+    HISTORICAL_MATERIALIZATION_BUDGET_NS = 500_000_000
     # Only time-triggered background cursor fsync may yield briefly to a
     # live durable append. Frame bounds and forced checkpoints never yield.
     CHECKPOINT_APPEND_YIELD_SECONDS = 0.025
@@ -308,6 +311,11 @@ class SharedIndexSpoolRecorder:
             "storage_pressure_slow_checkpoint_count": 0,
             "commit_empty_tail_read_skips": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
+            "historical_materialization_count": 0,
+            "historical_materialization_ingress_timestamp_count": 0,
+            "historical_materialization_over_budget_count": 0,
+            "historical_materialization_clock_invalid_count": 0,
+            "historical_materialization_max_ns": 0,
             "sqlite_commit_cpu_total_ns": 0, "sqlite_commit_cpu_max_ns": 0,
             "checkpoint_sync_total_ns": 0, "checkpoint_sync_max_ns": 0,
             "checkpoint_sync_cpu_total_ns": 0, "checkpoint_sync_cpu_max_ns": 0,
@@ -1328,6 +1336,13 @@ class SharedIndexSpoolRecorder:
                     continue
                 with self._lock:
                     collection_wait = self._effective_commit_wait_locked()
+                # The historical worker may coalesce only while the oldest
+                # durable observation has headroom. Never extend the live
+                # receipt or wait for a larger prefix when storage is behind.
+                oldest_received = frames[0][2].get("received_at_ns")
+                if (type(oldest_received) is int
+                        and time_ns() - oldest_received >= self.HISTORICAL_MATERIALIZATION_BUDGET_NS // 2):
+                    collection_wait = 0.
                 # Expanded backlog batches never wait to fill beyond the
                 # original batch size or the remaining checkpoint frame budget.
                 collection_limit = min(batch_limit, self._batch_size)
@@ -1400,12 +1415,36 @@ class SharedIndexSpoolRecorder:
                 commit_cpu_elapsed = max(0, thread_time_ns() - commit_cpu_started)
                 if len(results) != len(frames):
                     raise RuntimeError("SQLite recorder returned incomplete batch acknowledgements")
+                # Measure each frame once at confirmed SQLite commit, before
+                # checkpoint/retirement I/O. Persisted wall timestamps survive
+                # process restart; clock regressions are invalid evidence.
+                commit_wall_ns = time_ns()
+                ages = []
+                ingress_timestamp_count = 0
+                for _start, _end, payload in frames:
+                    ingress_wall_ns = payload["record"].get("received_at_wall_ns")
+                    if type(ingress_wall_ns) is int and ingress_wall_ns > 0:
+                        ingress_timestamp_count += 1
+                    else:
+                        # Old spool formats may lack a broker receipt time.
+                        # Expose fallback count; qualification requires full
+                        # ingress timestamp coverage on its fresh workload.
+                        ingress_wall_ns = payload["received_at_ns"]
+                    ages.append(commit_wall_ns - ingress_wall_ns)
+                valid_ages = [age for age in ages if age >= 0]
+                over_budget = sum(age > self.HISTORICAL_MATERIALIZATION_BUDGET_NS for age in valid_ages)
                 # The in-memory read cursor advances only after the entire
                 # SQLite batch commits. Disk recovery may lag; all those
                 # bytes remain durable in the spool and replay is idempotent.
                 next_offset = frames[-1][1]
                 with self._lock:
                     self._cursor = next_offset
+                    self._metrics["historical_materialization_count"] += len(ages)
+                    self._metrics["historical_materialization_ingress_timestamp_count"] += ingress_timestamp_count
+                    self._metrics["historical_materialization_over_budget_count"] += over_budget
+                    self._metrics["historical_materialization_clock_invalid_count"] += len(ages) - len(valid_ages)
+                    self._metrics["historical_materialization_max_ns"] = max(
+                        self._metrics["historical_materialization_max_ns"], max(valid_ages, default=0))
                     self._observe_storage_pressure_locked(commit_elapsed, phase="commit")
                     self._checkpoint_dirty_frames += len(frames)
                     self._wal_dirty_frames += len(frames)

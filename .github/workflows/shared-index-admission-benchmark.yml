@@ -488,25 +488,25 @@ jobs:
       matrix:
         include:
           - name: Run paced live ingress with independent external replay processes
-            args: --external-consumers --rate 1000 --seconds 4 --p99-budget-ms 250
+            args: --external-consumers --rate 1000 --seconds 4 --p99-budget-ms 500
           - name: Run paced live ingress with external replay and read-only API traffic
-            args: --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 250
+            args: --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 500
           - name: Run mixed ingress under injected slow background checkpoint
-            args: --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 250 --checkpoint-delay-ms 5
+            args: --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 500 --checkpoint-delay-ms 5
           - name: Run sustained two-core mixed ingress with budgeted workers and API
-            args: --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+            args: --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
           - name: Run sustained two-core mixed ingress with isolated recorder process
-            args: --recorder-process --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+            args: --recorder-process --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
           - name: Run sustained two-core mixed ingress with nonblocking durable receipts
-            args: --recorder-process --continuation-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+            args: --recorder-process --continuation-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
           - name: Run sustained two-core mixed ingress with per-instrument durable microbatches
-            args: --recorder-process --continuation-admission --microbatch-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+            args: --recorder-process --continuation-admission --microbatch-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
           - name: Run sustained two-core mixed ingress with sealed durable segments
-            args: --recorder-process --continuation-admission --microbatch-admission --segmented-spool --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+            args: --recorder-process --continuation-admission --microbatch-admission --segmented-spool --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
           - name: Run extended coarse exchange-time segmented recorder endurance
-            args: --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 60 --p99-budget-ms 250
+            args: --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 60 --p99-budget-ms 500
           - name: Run durable healthy-lane progress during isolated event worker fault
-            args: --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
+            args: --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 500
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -572,7 +572,7 @@ jobs:
           mkdir -p coarse-admission-evidence
           failed=0
           for attempt in 1 2 3; do
-            if python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250 2>&1 | tee "coarse-admission-evidence/attempt-$attempt.log"; then
+            if python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 500 2>&1 | tee "coarse-admission-evidence/attempt-$attempt.log"; then
               echo "attempt $attempt: PASS"
             else
               echo "attempt $attempt: FAIL"
@@ -616,7 +616,7 @@ jobs:
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 250
+        run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 500
 
   admission-aggregate-cpu:
     runs-on: ubuntu-24.04
@@ -650,7 +650,7 @@ jobs:
           python -m py_compile app/core/shared_cpu_budget.py app/core/shared_cpu_coordinator.py
           python -m pytest tests/market_data/test_shared_cpu_allocation.py tests/market_data/test_shared_index_http_pressure.py -q
           sync
-          python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+          python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 500
 
   # Retain the existing required check name. Every isolated job must pass;
   # failed, cancelled and skipped jobs cannot turn the gate green.

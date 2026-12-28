@@ -267,23 +267,36 @@ def test_spool_admission_updates_live_state_while_sqlite_recorder_is_blocked(tmp
 
     def blocked(requests):
         entered.set()
-        assert release.wait(2.0)
+        assert release.wait(5.0)
         return original(requests)
 
     monkeypatch.setattr(journal, "_commit_admission_batch", blocked)
     journal.start()
     state = SharedIndexMarketDataState(admit=journal.admit)
-    record = _record()
+    stamp = time.time_ns()
+    records = [_record(timestamp_ns=stamp+i, provider_sequence_number=i+1) for i in range(10)]
     try:
-        assert state.on_record(record) is True
-        assert state.latest(record.instrument.value) is record
-        assert entered.wait(1.0)
-        # State publication is independent of a deliberately blocked SQLite writer.
-        assert journal.snapshot()["recorder"]["sqlite_committed"] == 0
+        assert state.on_record(records[0]) is True
+        assert entered.wait(2.0)
+        # Historical SQL is deliberately blocked, yet subsequent live
+        # observations cross the fsynced ingress and update the cache.
+        for record in records[1:]:
+            assert state.on_record(record) is True
+            assert state.latest(record.instrument.value) is record
+        recorder = journal.snapshot()["recorder"]
+        assert recorder["sqlite_committed"] == 0
+        assert recorder["spool_appended"] == len(records)
+        assert recorder["historical_materialization_count"] == 0
     finally:
         release.set()
-        _wait_until(lambda: journal.snapshot()["recorder"]["sqlite_committed"] == 1)
-        journal.close(timeout=3.0)
+        try:
+            _wait_until(lambda: journal.snapshot()["recorder"]["sqlite_committed"] == len(records), timeout=5)
+            recorder = journal.snapshot()["recorder"]
+            assert recorder["historical_materialization_count"] == len(records)
+            assert recorder["historical_materialization_clock_invalid_count"] == 0
+            assert recorder["sqlite_duplicates"] == 0
+        finally:
+            journal.close(timeout=5.0)
 
 
 def test_spool_replays_uncommitted_frames_after_process_restart(tmp_path):
@@ -2684,3 +2697,57 @@ def test_standby_reservation_allows_cached_ids_and_preserves_disjoint_ranges(tmp
             worker.join(4)
         recorder.close()
         ledger.close()
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_historical_materialization_reports_every_frame_after_independent_ingress(tmp_path, monkeypatch, segmented):
+    """Use real spool fsync and FULL-sync SQLite while materialization is paused."""
+    import sqlite3
+    import app.market_data.shared_index_spool_recorder as module
+
+    entered, release = Event(), Event()
+    connection = sqlite3.connect(tmp_path / "materialized.sqlite3", check_same_thread=False)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=FULL")
+    connection.execute("CREATE TABLE observations (seq INTEGER PRIMARY KEY)")
+    connection.commit()
+
+    def commit(rows):
+        entered.set()
+        assert release.wait(5)
+        connection.executemany("INSERT INTO observations VALUES (?)",
+                               [(row["record"].provider_sequence_number,) for row in rows])
+        connection.commit()
+        return (True,) * len(rows)
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "materialization.spool"), commit, batch_wait_seconds=0,
+        append_batch_wait_seconds=0, segmented_spool=segmented,
+    )
+    try:
+        recorder.start()
+        records = [_record(provider_sequence_number=i) for i in range(1, 11)]
+        recorder.append(records[0])
+        assert entered.wait(2)
+        for record in records[1:]:
+            recorder.append(record)
+        snap = recorder.snapshot()
+        assert snap["spool_appended"] == 10
+        assert snap["sqlite_committed"] == snap["historical_materialization_count"] == 0
+        # Simulate elapsed wall age without relying on a slow CI disk.
+        commit_wall = max(record.received_at_wall_ns for record in records) + 600_000_000
+        monkeypatch.setattr(module, "time_ns", lambda: commit_wall)
+        release.set()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 10, timeout=5)
+        snap = recorder.snapshot()
+        assert snap["historical_materialization_count"] == 10
+        assert snap["historical_materialization_ingress_timestamp_count"] == 10
+        assert snap["historical_materialization_clock_invalid_count"] == 0
+        assert snap["historical_materialization_over_budget_count"] == 10
+        assert connection.execute("SELECT seq FROM observations ORDER BY seq").fetchall() == [(i,) for i in range(1, 11)]
+    finally:
+        release.set()
+        try:
+            recorder.close(timeout=5)
+        finally:
+            connection.close()

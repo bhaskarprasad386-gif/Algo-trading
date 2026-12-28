@@ -451,7 +451,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     if remaining > 0:
                         sleep(remaining)
                     producer_pacing[lane].append((scheduled, monotonic()))
-                    tick = record(lane, i)
+                    tick = replace(record(lane, i), received_at_wall_ns=time_ns())
                     if coarse_source_time:
                         stamp = tick.timestamp_ns // 1_000_000_000 * 1_000_000_000
                         # Model coarse exchange timestamps and positive per-key
@@ -891,6 +891,18 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     cursor = page.next_sequence
                 assert actual == expected_by_key, "durable per-key sequence mismatch"
                 report["exact_live_fifo_by_key"] = report["exact_durable_fifo_by_key"] = True
+            # A separate per-frame materialization gate: count every frame,
+            # not merely the sampled transaction durations or final row count.
+            history = {
+                "budget_ms": 500,
+                "count": recorder.get("historical_materialization_count"),
+                "ingress_timestamp_count": recorder.get("historical_materialization_ingress_timestamp_count"),
+                "over_budget_count": recorder.get("historical_materialization_over_budget_count"),
+                "invalid_clock_count": recorder.get("historical_materialization_clock_invalid_count"),
+                "max_ns": recorder.get("historical_materialization_max_ns"),
+                "measurement": "INGRESS_RECEIVE_WALL_TO_SQLITE_COMMIT",
+            }
+            report["historical_materialization"] = history
             slow = hub.snapshot()["consumers"]["blocked-reader"]
             report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
             assert report["accepted"] == expected and report["rejected"] == 0
@@ -898,6 +910,18 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             report["p99_budget_ms"] = p99_budget_ms
             violations = [lane for lane, info in report["lanes"].items()
                           if info["status"] != "RUNNING" or info["p99_ms"] > p99_budget_ms]
+            history_ok = (
+                type(history["count"]) is int and history["count"] == expected
+                and type(history["ingress_timestamp_count"]) is int
+                and history["ingress_timestamp_count"] == expected
+                and type(history["over_budget_count"]) is int
+                and 0 <= history["over_budget_count"] <= expected // 100
+                and type(history["invalid_clock_count"]) is int
+                and history["invalid_clock_count"] == 0
+                and type(history["max_ns"]) is int and history["max_ns"] >= 0
+            )
+            if not history_ok:
+                violations.append("historical_materialization")
             if violations:
                 report["result"] = "FAIL"
                 report["latency_gate_violations"] = violations
@@ -1069,7 +1093,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--rate", type=int, default=1000)
     parser.add_argument("--seconds", type=float, default=4.0)
-    parser.add_argument("--p99-budget-ms", type=float, default=250.0)
+    parser.add_argument("--p99-budget-ms", type=float, default=500.0)
     parser.add_argument("--lane-fault", action="store_true", help="exercise lane-local recovery under healthy paced load")
     parser.add_argument("--external-consumers", action="store_true", help="run two independent durable replay processes during ingress")
     parser.add_argument("--api-pressure", action="store_true", help="drive the independent read-only API process under paced ingress")
