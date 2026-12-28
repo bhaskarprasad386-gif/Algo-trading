@@ -104,13 +104,16 @@ def test_new_socket_generation_fences_queued_old_generation_events(keyed_dispatc
 
 
 @pytest.mark.parametrize("keyed_dispatch", [False, True])
-def test_lane_overflow_is_visible_and_fails_closed_until_restart(keyed_dispatch):
-    entered, release = Event(), Event()
-    def handler(_event):
-        entered.set()
-        release.wait(2.0)
+def test_lane_saturation_rejects_new_callbacks_without_discarding_accepted_fifo(keyed_dispatch):
+    entered, release, seen = Event(), Event(), []
+    def handler(event):
+        if event.record.instrument.token == "S1":
+            entered.set()
+            release.wait(2.0)
+        seen.append(event.record.instrument.token)
 
-    transport = SharedIndexEventTransport(handler, keyed_dispatch=keyed_dispatch, capacity_per_lane=1, partitions_per_lane=1)
+    transport = SharedIndexEventTransport(handler, keyed_dispatch=keyed_dispatch,
+                                          capacity_per_lane=1, partitions_per_lane=1)
     transport.start()
     try:
         assert transport.enqueue(_record("S1", InstrumentType.INDEX, 1))
@@ -119,13 +122,17 @@ def test_lane_overflow_is_visible_and_fails_closed_until_restart(keyed_dispatch)
         assert transport.enqueue(_record("S3", InstrumentType.INDEX, 3)) is False
         assert transport.enqueue(_record("S4", InstrumentType.INDEX, 4)) is False
         lane = transport.snapshot()["lanes"]["spot"]
-        assert lane["status"] == "DEGRADED_OVERFLOW"
-        assert lane["overflow_events"] == 1
-        assert lane["overflow_rejected"] == 1
+        assert lane["status"] != "DEGRADED_OVERFLOW"
+        assert lane["overflow_events"] == 2
+        assert lane["overflow_rejected"] == 2
+        release.set()
+        assert _wait(lambda: seen == ["S1", "S2"])
+        assert transport.enqueue(_record("S5", InstrumentType.INDEX, 5))
+        assert _wait(lambda: seen == ["S1", "S2", "S5"])
     finally:
         release.set()
         assert transport.stop(timeout=2.0)
-    assert transport.snapshot()["lanes"]["spot"]["overflow_discarded"] == 1
+    assert transport.snapshot()["lanes"]["spot"]["overflow_discarded"] == 0
 
 
 def test_transport_strips_undefined_index_sequence_metadata_before_journaling():
