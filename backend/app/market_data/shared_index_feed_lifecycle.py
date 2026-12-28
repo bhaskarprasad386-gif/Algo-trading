@@ -12,6 +12,7 @@ from typing import Callable, Iterable
 from .common_strategy_feed import CommonStrategyMarketFeed
 from .contracts import InstrumentKey
 from .registry import InstrumentDescriptor
+from .shared_index_expiry import locked_option_expiry_type_allowed
 from .shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 
 
@@ -85,11 +86,8 @@ class SharedIndexFeedLifecycle:
                 raise ValueError("option strike must be finite and positive")
             if not descriptor.expiry or not str(descriptor.expiry).strip():
                 raise ValueError("option expiry is required")
-            required_expiry_type = "WEEKLY" if descriptor.underlying == "NIFTY" else "MONTHLY"
-            if str(descriptor.expiry_type or "").strip().upper() != required_expiry_type:
-                raise ValueError(
-                    f"{descriptor.underlying} options must use {required_expiry_type} expiry"
-                )
+            if not locked_option_expiry_type_allowed(descriptor.underlying, str(descriptor.expiry_type or "").strip().upper()):
+                raise ValueError(f"{descriptor.underlying} options have an unsupported expiry family")
             if not descriptor.symbol or not str(descriptor.symbol).strip():
                 raise ValueError("option symbol is required")
             by_underlying[descriptor.underlying].append(descriptor)
@@ -110,6 +108,8 @@ class SharedIndexFeedLifecycle:
             expiries = {str(d.expiry).strip() for d in group}
             if len(expiries) != 1:
                 raise ValueError(f"{name} option expiry must be uniform")
+            if len({d.expiry_type for d in group}) != 1:
+                raise ValueError(f"{name} option expiry family must be uniform")
             pairs = {(float(d.strike), d.option_type) for d in group}
             if len(pairs) != len(group) or any((strike, side) not in pairs for strike in strikes for side in ("CE", "PE")):
                 raise ValueError(f"{name} requires exactly one CE and PE per strike")
@@ -536,3 +536,4 @@ class SharedIndexFeedLifecycle:
                 "options_consumer": self.OPTIONS_CONSUMER,
                 "shared_websocket": self._spot_feed.health_snapshot() if lightweight_transport else self._spot_feed.snapshot(),
             }
+

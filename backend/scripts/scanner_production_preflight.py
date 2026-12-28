@@ -174,7 +174,7 @@ def read_receipt(path, day):
             or data.get("authorizes_signals") is not False):
         raise ValueError("receipt provenance")
     universe = data["universe"]
-    if universe["underlying"] != symbol or universe["expiry_type"] != expiry_type:
+    if universe["underlying"] != symbol or universe["expiry_type"] not in ({"WEEKLY", "MONTHLY"} if symbol == "NIFTY" else {"MONTHLY"}):
         raise ValueError("receipt universe")
     def ident(row):
         return (row["token"], row["expiry"], row["strike"], row["option_type"])

@@ -110,8 +110,8 @@ def _rows():
 def _locked_option_descriptors(rows):
     from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
 
-    selected_expiries = {"NIFTY": "03DEC2026", "BANKNIFTY": "24DEC2026"}
-    expiry_types = {"NIFTY": "WEEKLY", "BANKNIFTY": "MONTHLY"}
+    selected_expiries = {"NIFTY": "26NOV2026", "BANKNIFTY": "24DEC2026"}
+    expiry_types = {"NIFTY": "MONTHLY", "BANKNIFTY": "MONTHLY"}
     descriptors = []
     strike_windows = {"NIFTY": 13, "BANKNIFTY": 11}
     candidates = {name: [] for name in strike_windows}
@@ -168,9 +168,9 @@ def _bounded_analytics_cpu_pressure_handler(payload):
     return {"iterations": iterations, "checksum": value}
 
 
-def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
+def test_nifty_chooses_front_expiry_and_banknifty_next_month_last_listed():
     rows = _rows()
-    assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-12-03"
+    assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-11-26"
     assert choose_locked_expiry(rows, "BANKNIFTY", today=date(2026, 11, 22)) == "2026-12-24"
     assert SharedIndexMarketDataRunner.choose_nearest_future(rows, "NIFTY", today=date(2026, 11, 22))["expiry"] == "2026-11-26"
     assert SharedIndexMarketDataRunner.choose_nearest_future(rows, "BANKNIFTY", today=date(2026, 11, 22))["expiry"] == "2026-12-24"
@@ -1290,8 +1290,8 @@ def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
     assert started["enabled"] is True
 
     initial = runner.health_snapshot()
-    assert initial["option_expiry_selection"]["NIFTY"]["selected_expiry"] == "2026-12-03"
-    assert initial["option_expiry_selection"]["NIFTY"]["expiry_type"] == "WEEKLY"
+    assert initial["option_expiry_selection"]["NIFTY"]["selected_expiry"] == "2026-11-26"
+    assert initial["option_expiry_selection"]["NIFTY"]["expiry_type"] == "MONTHLY"
     assert initial["option_expiry_selection"]["BANKNIFTY"]["selected_expiry"] == "2026-12-24"
     assert initial["option_expiry_selection"]["BANKNIFTY"]["expiry_type"] == "MONTHLY"
     assert initial["spot_freshness"]["NIFTY"]["status"] == "WAITING_FOR_TICK"
@@ -2435,3 +2435,92 @@ def test_inactive_ingress_owner_explicitly_rejects_without_enqueue(monkeypatch):
     monkeypatch.setattr(runner._event_transport, "enqueue_result", forbidden)
     assert runner._on_record(object()) is NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED
     assert runner._callbacks_inflight == 0
+
+
+
+def test_first_spot_frames_during_subscribe_survive_core_roster_commit():
+    """One initial frame per index is sufficient, even with no later ticks."""
+    rows = _rows()
+
+    class ImmediateSpotManager(RunnerManager):
+        def subscribe(self, consumer, keys, mode=1):
+            super().subscribe(consumer, keys, mode)
+            if consumer.endswith(":spot"):
+                for key in keys:
+                    descriptor = self.registry.get(key)
+                    result = self.callbacks[consumer](MarketDataRecord(
+                        instrument=key, symbol=descriptor.symbol,
+                        underlying=descriptor.underlying, instrument_type=InstrumentType.INDEX,
+                        timestamp_ns=time.time_ns(),
+                        ltp=22000.0 if descriptor.underlying == "NIFTY" else 48000.0,
+                    ))
+                    assert result is None
+
+    manager = ImmediateSpotManager()
+    admitted = []
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows), manager=manager,
+        admit=lambda record: admitted.append(record) is None,
+    )
+    try:
+        assert runner.start(rows)["enabled"] is True
+        assert _wait_until(lambda: runner.health_snapshot()["initial_option_bootstrap_done"])
+        assert set(runner._spot_records_snapshot()) == {"NIFTY", "BANKNIFTY"}
+        assert len(manager.registry.subscriptions()) == 52
+        assert {r.underlying for r in admitted} == {"NIFTY", "BANKNIFTY"}
+    finally:
+        runner.stop()
+
+
+def test_startup_frame_never_admitted_if_core_subscription_rolls_back():
+    rows = _rows()
+
+    class FailingFutureManager(RunnerManager):
+        def subscribe(self, consumer, keys, mode=1):
+            if consumer.endswith(":futures"):
+                raise RuntimeError("injected futures subscribe failure")
+            super().subscribe(consumer, keys, mode)
+            if consumer.endswith(":spot"):
+                key = keys[0]
+                descriptor = self.registry.get(key)
+                assert self.callbacks[consumer](MarketDataRecord(
+                    instrument=key, symbol=descriptor.symbol,
+                    underlying=descriptor.underlying, instrument_type=InstrumentType.INDEX,
+                    timestamp_ns=time.time_ns(), ltp=22000.0,
+                )) is None
+
+    admitted = []
+    manager = FailingFutureManager()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows), manager=manager,
+        admit=lambda record: admitted.append(record) is None,
+    )
+    try:
+        status = runner.start(rows)
+        assert status["enabled"] is False
+        assert "injected futures subscribe failure" in status["last_error"]
+        assert not admitted
+        assert not runner._spot_records_snapshot()
+        assert not manager.registry.subscriptions()
+        assert runner._on_record(object()) is NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED
+    finally:
+        runner.stop()
+
+
+def test_nifty_current_month_end_kept_until_actual_1530_close():
+    rows = [
+        {"exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "OPTIDX", "expiry": expiry}
+        for expiry in ("22DEC2026", "29DEC2026", "05JAN2027", "26JAN2027")
+    ] + [
+        {"exch_seg": "NFO", "name": "BANKNIFTY", "instrumenttype": "OPTIDX", "expiry": expiry}
+        for expiry in ("29DEC2026", "26JAN2027")
+    ]
+    tz = ZoneInfo("Asia/Kolkata")
+    before = RealDateTime(2026, 12, 29, 15, 29, 59, tzinfo=tz)
+    at = RealDateTime(2026, 12, 29, 15, 30, tzinfo=tz)
+    before_selection = SharedIndexMarketDataRunner._build_option_expiry_selection(rows, now=before)
+    after_selection = SharedIndexMarketDataRunner._build_option_expiry_selection(rows, now=at)
+    assert (before_selection["NIFTY"]["selected_expiry"], before_selection["NIFTY"]["expiry_type"]) == ("2026-12-29", "MONTHLY")
+    assert (after_selection["NIFTY"]["selected_expiry"], after_selection["NIFTY"]["expiry_type"]) == ("2027-01-05", "WEEKLY")
+    assert before_selection["BANKNIFTY"]["selected_expiry"] == "2026-12-29"
+    assert after_selection["BANKNIFTY"]["selected_expiry"] == "2027-01-26"

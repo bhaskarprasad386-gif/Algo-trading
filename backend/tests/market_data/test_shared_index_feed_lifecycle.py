@@ -379,8 +379,8 @@ def test_locked_options_reject_wrong_expiry_family_before_registry_mutation():
     from dataclasses import replace
 
     for underlying, wrong_type, expected_message in (
-        ("NIFTY", "MONTHLY", "NIFTY options must use WEEKLY expiry"),
-        ("BANKNIFTY", "WEEKLY", "BANKNIFTY options must use MONTHLY expiry"),
+        ("NIFTY", "MONTHLY", "NIFTY option expiry family must be uniform"),
+        ("BANKNIFTY", "WEEKLY", "BANKNIFTY options have an unsupported expiry family"),
     ):
         manager = StubManager()
         lifecycle = SharedIndexFeedLifecycle(manager=manager)

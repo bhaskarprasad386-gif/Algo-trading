@@ -5,6 +5,8 @@ scans. Only bounded scalar serialization on this daemon thread.
 """
 from __future__ import annotations
 
+from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
+
 import logging
 from pathlib import Path
 from threading import Event, Thread
@@ -27,7 +29,7 @@ def compact_chain(symbol, view):
         return {"status": status if status in {"WAITING", "DETACHED", "BUSY"} else "WAITING"}
     universe = view["universe"]
     contracts = universe.contracts
-    if (universe.underlying != symbol or universe.expiry_type != expiry_type
+    if (universe.underlying != symbol or not locked_option_expiry_type_allowed(symbol, universe.expiry_type)
             or len(contracts) != max_contracts):
         return {"status": "INVALID_ROSTER"}
     roster = {str(c.token): c for c in contracts}
@@ -45,7 +47,7 @@ def compact_chain(symbol, view):
             "volume")})
     if len(samples)>max_contracts:
         return {"status": "INVALID_ROSTER"}
-    return {"status":"CAPTURED", "expiry":universe.expiry, "expiry_type":expiry_type,
+    return {"status":"CAPTURED", "expiry":universe.expiry, "expiry_type":universe.expiry_type,
             "atm":universe.atm_strike, "strike_step":universe.strike_step,
             "contracts":[{"token":str(c.token),"strike":c.strike,"side":c.option_type}
                          for c in contracts], "samples":samples}

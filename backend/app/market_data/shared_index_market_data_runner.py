@@ -6,6 +6,7 @@ It publishes latest tick state for future strategy consumers. Application lifesp
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time
 from threading import Condition, Event, RLock, Thread
 from typing import Any, Callable, Iterable
@@ -22,7 +23,7 @@ from .shared_index_option_selection import (
 )
 from .shared_index_spot_resolver import resolve_locked_index_spot_descriptors
 from .shared_index_option_selection import _parse_expiry
-from .shared_index_expiry import classify_index_expiry_dates
+from .shared_index_expiry import classify_index_expiry_dates, listed_index_option_expiries as _expiry_candidates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
 from .shared_index_event_transport import (
@@ -368,28 +369,6 @@ def _fence_reported_readiness(snapshot: dict, *, generation_current: bool) -> di
     return snapshot
 
 
-def _expiry_candidates(rows: Iterable[dict], underlying: str) -> list[date]:
-    # An option master repeats each expiry once per strike and option side.
-    # Collect distinct source strings first so a spot-triggered rotation parses
-    # only the small expiry set, never every contract row.
-    expiry_values = set()
-    for row in rows:
-        if (str(row.get("exch_seg", "")).strip().upper() != "NFO"
-                or str(row.get("name", "")).strip().upper() != underlying
-                or str(row.get("instrumenttype", "")).strip().upper() != "OPTIDX"):
-            continue
-        value = str(row.get("expiry") or "").strip().upper()
-        if value:
-            expiry_values.add(value)
-
-    dates = set()
-    for value in expiry_values:
-        try:
-            dates.add(_parse_expiry(value))
-        except (ValueError, TypeError):
-            continue
-    return sorted(dates)
-
 
 def choose_locked_expiry(
     rows: Iterable[dict],
@@ -420,14 +399,21 @@ def choose_locked_expiry(
     # promote a remaining weekly expiry to monthly for NIFTY.
     classification = classify_index_expiry_dates(symbol, all_dates)
     if symbol == "NIFTY":
-        weekly = sorted(expiry for expiry in future_dates if classification.get(expiry) == "WEEKLY")
-        if not weekly:
-            raise LookupError("no future NIFTY weekly expiry in listed master")
-        return weekly[0].isoformat()
+        # The month-end contract is also the nearest tradable expiry during
+        # its expiry week. Do not jump to the next month merely for a label.
+        return future_dates[0].isoformat()
     monthly = sorted(expiry for expiry in future_dates if classification.get(expiry) == "MONTHLY")
     if not monthly:
         raise LookupError("no future BANKNIFTY monthly expiry in listed master")
     return monthly[0].isoformat()
+
+
+@dataclass
+class _StartupIngressGate:
+    """One startup epoch; workers may dequeue but not mutate until commit."""
+    generation: int
+    decided: Event = field(default_factory=Event)
+    committed: bool = False
 
 
 class SharedIndexMarketDataRunner:
@@ -503,6 +489,7 @@ class SharedIndexMarketDataRunner:
         self._callback_condition = Condition(self._lock)
         self._ingress_condition = Condition(RLock())
         self._ingress_generation: int | None = None
+        self._startup_ingress: _StartupIngressGate | None = None
         self._callbacks_inflight = 0
         self._ingress_drain_timeout_seconds = 5.0
         self._stopping = False
@@ -589,10 +576,11 @@ class SharedIndexMarketDataRunner:
         for underlying in LOCKED:
             try:
                 selected = choose_locked_expiry(rows, underlying, now=selected_at)
+                family = classify_index_expiry_dates(underlying, _expiry_candidates(rows, underlying))[_parse_expiry(selected)]
                 result[underlying] = {
                     "status": "SELECTED",
                     "selected_expiry": selected,
-                    "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+                    "expiry_type": family,
                     "selection_date": selected_at.date().isoformat(),
                     "source": "ANGEL_ONE_INSTRUMENT_MASTER",
                     "spot_required": False,
@@ -601,7 +589,7 @@ class SharedIndexMarketDataRunner:
                 result[underlying] = {
                     "status": "UNAVAILABLE",
                     "selected_expiry": None,
-                    "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+                    "expiry_type": None,
                     "selection_date": selected_at.date().isoformat(),
                     "source": "ANGEL_ONE_INSTRUMENT_MASTER",
                     "spot_required": False,
@@ -659,7 +647,7 @@ class SharedIndexMarketDataRunner:
                 status = "READY_FOR_BOOTSTRAP" if spot_available else "WAITING_FOR_SPOT_DATA"
             result[underlying] = {
                 "status": status,
-                "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+                "expiry_policy": "NEAREST_LISTED" if underlying == "NIFTY" else "MONTHLY",
                 "signals_allowed": False,
                 "attempts": attempts,
                 "last_error": last_error,
@@ -790,6 +778,7 @@ class SharedIndexMarketDataRunner:
                         completed.append(underlying)
             if completed:
                 self._sync_state_universe()
+                self._option_expiry_selection = self._build_option_expiry_selection(self._rows, now=now)
             return tuple(completed)
 
     def _check_futures_rollover(self) -> tuple[str, ...]:
@@ -872,6 +861,7 @@ class SharedIndexMarketDataRunner:
             descriptors = []
             for underlying in LOCKED:
                 expiry = choose_locked_expiry(rows, underlying, now=datetime.now(IST))
+                family = classify_index_expiry_dates(underlying, _expiry_candidates(rows, underlying))[_parse_expiry(expiry)]
                 selected = select_locked_index_options(
                     rows, underlying=underlying, expiry=expiry,
                     spot_price=spot_prices[underlying],
@@ -881,7 +871,7 @@ class SharedIndexMarketDataRunner:
                     instrument_type="option", segment="NFO", expiry=contract.expiry,
                     strike=contract.strike, option_type=contract.option_type,
                     lot_size=contract.lot_size, underlying=contract.underlying,
-                    expiry_type="WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+                    expiry_type=family,
                 ) for contract in selected.contracts)
             with self._lock:
                 if not self._running or generation != self._run_generation or not self._bootstrap_inflight:
@@ -890,6 +880,7 @@ class SharedIndexMarketDataRunner:
                 self._sync_state_universe()
                 self._start_error = None
                 self._bootstrap_options_done = True
+                self._option_expiry_selection = self._build_option_expiry_selection(rows)
                 self._bootstrap_inflight = False
                 self._bootstrap_last_error = None
                 self._bootstrap_completed_at = datetime.now(IST).isoformat()
@@ -944,7 +935,12 @@ class SharedIndexMarketDataRunner:
         with self._ingress_condition:
             generation = self._ingress_generation
             if generation is None:
-                return NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED
+                gate = self._startup_ingress
+                if gate is None or gate.decided.is_set():
+                    return NormalizedCallbackDisposition.OWNER_INACTIVE_REJECTED
+                # The existing bounded transport owns these first frames.
+                # Admission is non-blocking even if subscribe calls inline.
+                generation = gate.generation
             self._callbacks_inflight += 1
         try:
             # The event transport preserves one FIFO per instrument while
@@ -966,8 +962,20 @@ class SharedIndexMarketDataRunner:
                 if self._callbacks_inflight == 0:
                     self._ingress_condition.notify_all()
 
+    def _startup_ingress_committed(self, generation: int) -> bool:
+        # Do not hold ingress, transport, or lifecycle locks while waiting.
+        # The gate is installed before subscribing, and cannot be replaced
+        # until all workers from the previous epoch have drained.
+        gate = self._startup_ingress
+        if gate is None or gate.generation != generation:
+            return True
+        gate.decided.wait()
+        return gate.committed
+
     def _process_market_data_event(self, event: MarketDataEvent) -> bool | DeferredAdmission:
         """Run the existing state/journal semantics on the instrument partition worker."""
+        if not self._startup_ingress_committed(event.owner_generation):
+            return False
         admission = self.state.begin_record(event.record)
         if isinstance(admission, DeferredAdmission):
             def resume(fence_reason: str | None) -> bool:
@@ -976,6 +984,8 @@ class SharedIndexMarketDataRunner:
         return self._finish_market_data_event(event, admission)
 
     def _process_market_data_batch(self, events: tuple[MarketDataEvent, ...]) -> tuple[bool, ...] | DeferredBatchAdmission:
+        if events and not self._startup_ingress_committed(events[0].owner_generation):
+            return (False,) * len(events)
         admission = self.state.begin_batch(tuple(event.record for event in events))
         if isinstance(admission, DeferredBatchAdmission):
             def resume_one(index: int, fence_reason: str | None) -> bool:
@@ -1293,6 +1303,7 @@ class SharedIndexMarketDataRunner:
             self.rotation.trigger.reset()
             with self._ingress_condition:
                 self._spot_records.clear()
+                self._startup_ingress = None
             self._futures_expiries.clear()
             self._futures_selection_date = None
             self._futures_selection_cache.clear()
@@ -1340,6 +1351,11 @@ class SharedIndexMarketDataRunner:
                 self._master_refresh_started_at = __import__("time").monotonic()
                 self._control_worker_stopped.clear()
                 self._control_worker.start(generation)
+                # Broker callbacks can run synchronously during subscription.
+                # Queue them under this epoch, but fence all state/durable
+                # admission until the complete initial core roster is installed.
+                with self._ingress_condition:
+                    self._startup_ingress = _StartupIngressGate(generation)
                 self.lifecycle.start_spot(spots)
                 self.lifecycle.start_futures(tuple(futures))
                 # Publish the initial core subscription universe immediately.
@@ -1354,12 +1370,14 @@ class SharedIndexMarketDataRunner:
                     underlying: self.choose_nearest_future(rows, underlying, today=self._futures_selection_date)
                     for underlying in LOCKED
                 }
-                # Commit ingress only after the initial core universe is
-                # installed. Pre-commit callbacks cannot enter a partially
-                # started/rollback generation; subsequent live frames will
-                # seed the published roster.
+                # Commit only after the roster/dictionary is installed. Wake
+                # queued workers in existing FIFO order, preserving first ticks.
                 with self._ingress_condition:
                     self._ingress_generation = generation
+                    gate = self._startup_ingress
+                    gate.committed = True
+                    gate.decided.set()
+                    self._startup_ingress = None
             return self.snapshot()
         except Exception as exc:
             with self._callback_condition:
@@ -1369,6 +1387,9 @@ class SharedIndexMarketDataRunner:
                 self._running = False
                 with self._ingress_condition:
                     self._ingress_generation = None
+                    gate = self._startup_ingress
+                    if gate is not None and gate.generation == generation:
+                        gate.decided.set()  # rejected startup, never persist its queued frames
                     self._spot_records.clear()
                 self._bootstrap_options_done = False
                 self._bootstrap_inflight = False
@@ -2096,3 +2117,4 @@ class SharedIndexMarketDataRunner:
 
 
 __all__ = ["SharedIndexMarketDataRunner", "choose_locked_expiry"]
+

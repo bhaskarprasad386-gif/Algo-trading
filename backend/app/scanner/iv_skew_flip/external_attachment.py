@@ -5,6 +5,8 @@ a current mailbox capture, not the attachment decisions of past journal rows.
 """
 from __future__ import annotations
 
+from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
+
 from dataclasses import dataclass
 from threading import Lock
 
@@ -191,8 +193,10 @@ def bind_historical_iv_page(page, dictionary) -> tuple[HistoricalIVBinding, ...]
                 or descriptor.strike != record.strike or descriptor.option_type != record.option_type.value
                 or descriptor.symbol != record.symbol or descriptor.lot_size != record.lot_size
                 or descriptor.tick_size != record.tick_size
-                or descriptor.expiry_type != ("WEEKLY" if record.underlying == "NIFTY" else "MONTHLY")):
+                or not locked_option_expiry_type_allowed(record.underlying, descriptor.expiry_type)
+                or (record.expiry_type is not None and record.expiry_type != descriptor.expiry_type)):
             raise ExternalReplayUnavailable("historical IV contract metadata mismatch")
         bindings.append(HistoricalIVBinding(observation.sequence, descriptor, stamp.epoch,
                                            stamp.revision, stamp.descriptor_sha256))
     return tuple(bindings)
+

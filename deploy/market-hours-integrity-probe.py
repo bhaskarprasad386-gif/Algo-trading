@@ -433,7 +433,7 @@ def extract(payload):
         option = item["option_feed"]
         underlying, expiry_type = name.split("_", 1)
         checks[name + "_scope"] = (chain.get("enabled") is True and item["universe_tokens"] == expected
-            and chain.get("symbol") == underlying and chain.get("expiry_type") == expiry_type
+            and chain.get("symbol") == underlying and chain.get("expiry_type") in ({"WEEKLY", "MONTHLY"} if underlying == "NIFTY" else {"MONTHLY"})
             and feed.get("underlying") == underlying
             and option["expected_contracts"] == expected and expiry is not None and expiry == selected
             and item["roster_sha256"] is not None and observed_day is not None

@@ -26,7 +26,7 @@ def test_locked_universe_has_exact_three_preferred_lanes():
 
 
 def test_wrong_expiry_family_and_other_indices_are_not_assigned_to_locked_lanes():
-    assert descriptor("option", "NIFTY", "MONTHLY").preferred_socket_lane is None
+    assert descriptor("option", "NIFTY", "MONTHLY").preferred_socket_lane == 0
     assert descriptor("option", "BANKNIFTY", "WEEKLY").preferred_socket_lane is None
     for symbol in ("FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
         assert descriptor("index", symbol).preferred_socket_lane is None

@@ -5,6 +5,8 @@ Only the existing Telegram worker performs DB operations or Telegram I/O.
 """
 from __future__ import annotations
 
+from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
+
 from datetime import datetime, time
 from math import isfinite
 import json
@@ -72,7 +74,7 @@ def readiness_proof(stream, window, now_ns, universe, spot, quotes, sampler_snap
         return None, "WAITING_FOR_ALERT_EVALUATION"
     if not _stamp(getattr(spot, "timestamp_ns", None), start, now_ns):
         return None, "WAITING_FOR_SESSION_SPOT"
-    if (universe is None or universe.underlying != symbol or universe.expiry_type != expiry_type
+    if (universe is None or universe.underlying != symbol or not locked_option_expiry_type_allowed(symbol, universe.expiry_type)
             or len(universe.contracts) != count or len(quotes) != count
             or evaluated.get("expiry") != universe.expiry):
         return None, "WAITING_FOR_LOCKED_ROSTER"
@@ -113,7 +115,7 @@ def readiness_proof(stream, window, now_ns, universe, spot, quotes, sampler_snap
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None, "INVALID_READINESS_INPUT"
     return {
-        "kind": "SESSION_LIVE", "stream": stream, "underlying": symbol, "expiry_type": expiry_type,
+        "kind": "SESSION_LIVE", "stream": stream, "underlying": symbol, "expiry_type": universe.expiry_type,
         "session_date": day, "expiry": str(universe.expiry), "expected_contracts": count,
         "quote_contracts": count, "native_iv_contracts": len(native), "matched_pairs": pairs,
         "atm_strike": atm, "spot": float(spot.price), "observed_at_ns": now_ns,

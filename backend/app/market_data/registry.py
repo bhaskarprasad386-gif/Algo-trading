@@ -27,7 +27,7 @@ class InstrumentDescriptor:
     def preferred_socket_lane(self) -> int | None:
         """Stable lane affinity for the explicitly locked NIFTY/BANKNIFTY universe.
 
-        0 = NIFTY spot/weekly options; 1 = BANKNIFTY spot/monthly options;
+        0 = NIFTY spot/front-expiry options; 1 = BANKNIFTY spot/monthly options;
         2 = NIFTY and BANKNIFTY index futures. Other instruments are not
         assigned to these dedicated lanes.
         """
@@ -53,7 +53,7 @@ class InstrumentDescriptor:
         if kind == "index":
             return {"NIFTY": 0, "BANKNIFTY": 1}.get(underlying)
         if kind == "option":
-            if underlying == "NIFTY" and expiry_type == "WEEKLY":
+            if underlying == "NIFTY" and expiry_type in {"WEEKLY", "MONTHLY"}:
                 return 0
             if underlying == "BANKNIFTY" and expiry_type == "MONTHLY":
                 return 1
@@ -283,3 +283,4 @@ class InstrumentRegistry:
                         self._consumers.pop(key, None)
                         self._consumer_modes.pop(key, None)
         return removed
+
