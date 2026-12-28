@@ -282,6 +282,8 @@ class SharedIndexSpoolRecorder:
             "legacy_compaction_cpu_total_ns": 0, "legacy_compaction_cpu_max_ns": 0,
             "spool_segment_reclaims": 0, "spool_maintenance_total_ns": 0, "spool_maintenance_max_ns": 0,
             "record_serialize_count": 0, "record_serialize_total_ns": 0, "record_serialize_max_ns": 0,
+            "exclusive_identity_reservation_count": 0, "exclusive_identity_reservation_total_ns": 0,
+            "exclusive_identity_reservation_max_ns": 0,
             "append_ack_count": 0, "append_ack_total_ns": 0, "append_ack_max_ns": 0,
             "append_pressure_collection_batches": 0, "append_pressure_collection_records": 0,
             "append_ack_timeout_count": 0, "append_late_durable_count": 0,
@@ -705,7 +707,16 @@ class SharedIndexSpoolRecorder:
                     serialize_count += 1
                     serialize_total += elapsed
                     serialize_max = max(serialize_max, elapsed)
-            identities = self._reserve_receive_identities(count)
+            identity_started_ns = monotonic_ns()
+            try:
+                identities = self._reserve_receive_identities(count)
+            finally:
+                identity_elapsed_ns = monotonic_ns() - identity_started_ns
+                with self._append_condition:
+                    self._metrics["exclusive_identity_reservation_count"] += 1
+                    self._metrics["exclusive_identity_reservation_total_ns"] += identity_elapsed_ns
+                    self._metrics["exclusive_identity_reservation_max_ns"] = max(
+                        self._metrics["exclusive_identity_reservation_max_ns"], identity_elapsed_ns)
             payloads = [{"record": row, "received_at_ns": time_ns(), "receive_identity_ns": identity}
                         for row, identity in zip(serialized, identities)]
             with self._append_condition:
