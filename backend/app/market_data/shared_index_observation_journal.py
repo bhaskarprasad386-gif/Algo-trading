@@ -23,6 +23,7 @@ from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
 from app.market_data.daily_shard_catalog import _record_date, shard_path
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+from app.market_data.shared_index_admission_continuation import AdmissionTicket
 from app.market_data.shared_replay_roster import ROSTER_VERSION, identity as roster_identity, ReplayRosterError
 
 
@@ -860,6 +861,22 @@ class SharedIndexObservationJournal:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closing or closed")
         self._spool_recorder.append_records(records)
+
+    def submit_admission(self, record: Any) -> AdmissionTicket:
+        """Embedded receipt path; same spool and durability as synchronous admission."""
+        return self.submit_batch_admission((record,))
+
+    def submit_batch_admission(self, records: tuple[Any, ...]) -> AdmissionTicket:
+        if self._spool_recorder is None:
+            raise RuntimeError("spooled admission is required")
+        if not 1 <= len(records) <= 64:
+            raise ValueError("admission group must contain 1..64 records")
+        for record in records:
+            self._validate_admission_record(record)
+        self._claim_write_mode("spooled")
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        return self._spool_recorder.submit_records(records)
 
     def admit_with_sequence(self, record: Any) -> tuple[bool, int | None]:
         """Durably admit one callback and return its exact journal arrival sequence.

@@ -29,7 +29,9 @@ from .arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 from app.market_data.contracts import (
     InstrumentKey, InstrumentType, MarketDataRecord, OptionType,
 )
-from .shared_index_admission_continuation import OPTIONS_BACKLOG
+from .shared_index_admission_continuation import (
+    OPTIONS_BACKLOG, AdmissionTicket, notify_admission_wakeups,
+)
 from .shared_index_durable_spool import SharedIndexDurableSpool, SpoolFullError
 from .shared_index_segmented_spool import SharedIndexSegmentedSpool
 from .shared_index_event_transport import PRODUCTION_SYNC_PARTITION_COUNTS
@@ -247,6 +249,8 @@ class SharedIndexSpoolRecorder:
         self._append_flushing = False
         self._last_durable_append_at: float | None = None
         self._append_thread: Thread | None = None
+        self._append_watchdog_thread: Thread | None = None
+        self._append_watchdog_deadline_ns: int | None = None
         self._append_batch_wait_seconds = float(append_batch_wait_seconds)
         self._append_pressure_active = False
         self._append_pressure_fast_groups = 0
@@ -578,6 +582,38 @@ class SharedIndexSpoolRecorder:
             raise ValueError("durable append group must contain 1..64 records")
         if self._exclusive_append:
             return self._append_exclusive(records)
+        requests, ack_started_ns, deadline_ns = self._enqueue_append_records(records)
+        for request in requests:
+            if not request["event"].wait(max(0, (deadline_ns - monotonic_ns()) / 1e9)):
+                with self._append_condition:
+                    if not request["terminal"]:
+                        self._fence_append_deadline_locked()
+        with self._append_condition:
+            self._record_append_ack_locked(len(requests), ack_started_ns)
+        for request in requests:
+            if request["error"] is not None:
+                raise request["error"]
+        return tuple(int(request["offset"]) for request in requests)
+
+    def submit_records(self, records: tuple[MarketDataRecord, ...]) -> AdmissionTicket:
+        """Enqueue once; one terminal receipt for the entire ordered group.
+
+        The existing writer exclusively owns append/fsync. No lane worker
+        waits on disk; a single deadline watchdog fences a blocked syscall.
+        """
+        if not 1 <= len(records) <= 64:
+            raise ValueError("durable append group must contain 1..64 records")
+        if self._exclusive_append:
+            raise RuntimeError("exclusive writer requires its parent IPC receipt owner")
+        ticket = AdmissionTicket()
+        self._enqueue_append_records(records, ticket=ticket)
+        return ticket
+
+    def _enqueue_append_records(self, records: tuple[MarketDataRecord, ...], *,
+                                ticket: AdmissionTicket | None = None) -> tuple[list[dict[str, Any]], int, int]:
+        # A group must remain indivisible at the physical fsync boundary.
+        group = ({"ticket": ticket, "count": len(records), "remaining": len(records),
+                  "terminal": False, "started_ns": 0} if ticket is not None else None)
         requests = []
         serialize_count = serialize_total = serialize_max = 0
         try:
@@ -593,7 +629,9 @@ class SharedIndexSpoolRecorder:
                 requests.append({
                     "record_payload": record_payload,
                     "delayed_option": OPTIONS_BACKLOG.get() and record.instrument_type == InstrumentType.OPTION,
-                    "event": Event(),
+                    "event": Event() if group is None else None,
+                    "terminal": False,
+                    "group": group,
                     "offset": None,
                     "error": None,
                     "enqueued_at_monotonic_ns": 0,
@@ -604,6 +642,8 @@ class SharedIndexSpoolRecorder:
             raise
         ack_started_ns = monotonic_ns()
         deadline_ns = ack_started_ns + int(self._append_ack_timeout_seconds * 1_000_000_000)
+        if group is not None:
+            group["started_ns"] = ack_started_ns
         for request in requests:
             request["enqueued_at_monotonic_ns"] = ack_started_ns
             request["deadline_ns"] = deadline_ns
@@ -624,6 +664,8 @@ class SharedIndexSpoolRecorder:
                 raise SpoolRecorderError(
                     "spool append queue is full; callback admission rejected"
                 )
+            if group is not None:
+                self._ensure_append_watchdog_locked()
             previous_pending = len(self._append_pending)
             self._append_pending.extend(requests)
             self._append_queue_high_watermark = max(
@@ -635,8 +677,8 @@ class SharedIndexSpoolRecorder:
             except Exception as exc:
                 for request in requests:
                     self._append_pending.remove(request)
-                    request["error"] = exc
-                    request["event"].set()
+                self._settle_append_requests_locked(requests, error=exc)
+                self._append_condition.notify_all()
                 raise
             # The sole collector waits for work or its oldest request's
             # fixed deadline. Subthreshold arrivals cannot change that deadline.
@@ -644,31 +686,78 @@ class SharedIndexSpoolRecorder:
             target = self._effective_append_target_locked(pressure)
             first_delayed = (pressure and any(r["delayed_option"] for r in requests)
                              and not any(self._append_pending[i]["delayed_option"] for i in range(previous_pending)))
-            if (first_delayed
+            wake_watchdog = (group is not None and (self._append_watchdog_deadline_ns is None
+                             or deadline_ns < self._append_watchdog_deadline_ns))
+            if (wake_watchdog or first_delayed
                     or _append_collector_needs_wake(previous_pending, len(self._append_pending), target)
                     or (self._append_batch_wait_seconds == self.DEFAULT_APPEND_BATCH_WAIT_SECONDS
                         and _embedded_append_ready(self._append_pending, target, pressured=pressure))):
                 self._append_condition.notify_all()
 
-        for request in requests:
-            if not request["event"].wait(max(0, (deadline_ns - monotonic_ns()) / 1e9)):
-                with self._append_condition:
-                    # The writer also enforces the same deadline, including
-                    # when the waiting partition is descheduled during fsync.
-                    if not request["event"].is_set():
-                        self._fence_append_deadline_locked()
-        ack_duration_ns = max(0, monotonic_ns() - ack_started_ns)
+        return requests, ack_started_ns, deadline_ns
+
+    def _record_append_ack_locked(self, count: int, started_ns: int) -> None:
+        duration = max(0, monotonic_ns() - started_ns)
+        self._metrics["append_ack_count"] += count
+        self._metrics["append_ack_total_ns"] += duration * count
+        self._metrics["append_ack_max_ns"] = max(self._metrics["append_ack_max_ns"], duration)
+        self._append_ack_samples_ns.append(duration)
+
+    def _settle_append_requests_locked(self, requests, *, error=None) -> None:
+        wakeups = []
+        for item in requests:
+            if item["terminal"]:
+                continue
+            item["terminal"] = True
+            if item["error"] is None:
+                item["error"] = error
+            group = item["group"]
+            if group is None:
+                item["event"].set()
+                continue
+            group["remaining"] -= 1
+            if not group["terminal"] and (item["error"] is not None or not group["remaining"]):
+                group["terminal"] = True
+                self._record_append_ack_locked(group["count"], group["started_ns"])
+                wakeup = group["ticket"]._settle(item["error"])
+                if wakeup is not None:
+                    wakeups.append(wakeup)
+        # Only lane-scheduler notifications run here, never state handlers.
+        # The scheduler never calls the recorder while holding its queue lock.
+        notify_admission_wakeups(wakeups)
+
+    def _ensure_append_watchdog_locked(self) -> None:
+        if self._append_watchdog_thread is not None and self._append_watchdog_thread.is_alive():
+            return
+        worker = Thread(target=self._run_append_watchdog,
+                        name="shared-index-embedded-receipt-deadline", daemon=True)
+        self._append_watchdog_thread = worker
+        try:
+            worker.start()
+        except Exception:
+            self._append_watchdog_thread = None
+            raise
+
+    def _run_append_watchdog(self) -> None:
+        # Condition-driven, no periodic polling and no disk access. A timeout
+        # must settle even if the sole writer is blocked in identity I/O/fsync.
         with self._append_condition:
-            self._metrics["append_ack_count"] += len(requests)
-            self._metrics["append_ack_total_ns"] += ack_duration_ns * len(requests)
-            self._metrics["append_ack_max_ns"] = max(
-                self._metrics["append_ack_max_ns"], ack_duration_ns
-            )
-            self._append_ack_samples_ns.append(ack_duration_ns)
-        for request in requests:
-            if request["error"] is not None:
-                raise request["error"]
-        return tuple(int(request["offset"]) for request in requests)
+            while True:
+                outstanding = self._append_active_requests + self._append_pending
+                deadlines = [item["deadline_ns"] for item in outstanding
+                             if item["group"] is not None and not item["terminal"]]
+                if deadlines:
+                    self._append_watchdog_deadline_ns = min(deadlines)
+                    remaining = (self._append_watchdog_deadline_ns - monotonic_ns()) / 1e9
+                    if self._failed_error is not None or remaining <= 0:
+                        self._fence_append_deadline_locked()
+                        continue
+                    self._append_condition.wait(remaining)
+                else:
+                    self._append_watchdog_deadline_ns = None
+                    if self._closing and not outstanding:
+                        return
+                    self._append_condition.wait()
 
     def _record_serialize_metrics_locked(self, count: int, total: int, maximum: int) -> None:
         self._metrics["record_serialize_count"] += count
@@ -682,10 +771,7 @@ class SharedIndexSpoolRecorder:
             self._metrics["append_ack_timeout_count"] += 1
             self._metrics["recorder_errors"] += 1
         error = SpoolRecorderError(self._failed_error)
-        for item in self._append_active_requests:
-            if not item["event"].is_set():
-                item["error"] = error
-                item["event"].set()
+        self._settle_append_requests_locked(self._append_active_requests, error=error)
         self._reject_pending_locked()
         self._append_condition.notify_all()
         self._wake.set()
@@ -854,9 +940,7 @@ class SharedIndexSpoolRecorder:
                     # performs no further work after releasing this condition;
                     # a rapid recovery must not enqueue on a dying worker.
                     self._append_thread = None
-                    for item in failed:
-                        item["error"] = error
-                        item["event"].set()
+                    self._settle_append_requests_locked(failed, error=error)
                     self._append_condition.notify_all()
                     # A clean, caught-up recorder no longer polls. Wake it
                     # explicitly so it observes the newly latched writer fault.
@@ -952,9 +1036,7 @@ class SharedIndexSpoolRecorder:
         """Fail unstarted writes without pretending that any frame was durable."""
         error = SpoolRecorderError(self._failed_error or "durable recorder fenced")
         self._metrics["append_cancelled_before_write_count"] += len(self._append_pending)
-        for item in self._append_pending:
-            item["error"] = error
-            item["event"].set()
+        self._settle_append_requests_locked(self._append_pending, error=error)
         self._append_pending.clear()
 
     def _observe_append_pressure_locked(self, elapsed_ns: int) -> None:
@@ -1040,8 +1122,15 @@ class SharedIndexSpoolRecorder:
                     self._append_flushing = False
                     self._append_condition.notify_all()
                     return
-                batch = self._append_pending[:64]
-                del self._append_pending[:len(batch)]
+                end = min(64, len(self._append_pending))
+                # Do not cut through an asynchronous receipt's group.
+                if end < len(self._append_pending):
+                    boundary = self._append_pending[end]["group"]
+                    if boundary is not None:
+                        while end and self._append_pending[end - 1]["group"] is boundary:
+                            end -= 1
+                batch = self._append_pending[:end]
+                del self._append_pending[:end]
                 if pressured_collection:
                     self._metrics["append_pressure_collection_batches"] += 1
                     self._metrics["append_pressure_collection_records"] += len(batch)
@@ -1075,10 +1164,7 @@ class SharedIndexSpoolRecorder:
                     self._fence_append_deadline_locked()
                 if self._failed_error is not None:
                     error = SpoolRecorderError(self._failed_error)
-                    for item in batch:
-                        if not item["event"].is_set():
-                            item["error"] = error
-                            item["event"].set()
+                    self._settle_append_requests_locked(batch, error=error)
                     self._metrics["append_cancelled_before_write_count"] += len(batch)
                     self._append_in_flight -= len(batch)
                     self._append_active_requests = []
@@ -1124,9 +1210,7 @@ class SharedIndexSpoolRecorder:
                         self._failed_error = str(error)[:300]
                         self._metrics["recorder_errors"] += 1
                     self._append_flushing = False
-                    for item in failed:
-                        item["error"] = error
-                        item["event"].set()
+                    self._settle_append_requests_locked(failed, error=error)
                     self._append_condition.notify_all()
                     if not capacity_rejection:
                         self._wake.set()
@@ -1172,7 +1256,7 @@ class SharedIndexSpoolRecorder:
                         self._metrics["append_late_durable_count"] += 1
                     else:
                         item["offset"] = offset
-                    item["event"].set()
+                self._settle_append_requests_locked(batch)
                 self._append_condition.notify_all()
                 self._wake.set()
 
@@ -1504,6 +1588,7 @@ class SharedIndexSpoolRecorder:
                 with self._lock:
                     self._failed_error = f"{type(exc).__name__}: {exc}"[:300]
                     self._metrics["recorder_errors"] += 1
+                    self._append_condition.notify_all()
                 return
 
     def _compact_legacy_prefix(self, next_offset: int, frame_count: int) -> int:
@@ -1575,10 +1660,14 @@ class SharedIndexSpoolRecorder:
                 due = max(due, self._last_durable_append_at + self.CHECKPOINT_APPEND_YIELD_SECONDS)
         return due
 
-    def _maybe_wal_checkpoint(self) -> None:
+    def _maybe_wal_checkpoint(self, *, force: bool = False) -> None:
         """Schedule a single-flight WAL maintenance job; never wait on I/O."""
         with self._lock:
             due = self._wal_checkpoint_due_at_locked()
+            if (force and self._wal_checkpoint is not None
+                    and not self._wal_checkpoint_inflight and not self._stop.is_set()
+                    and not self._closing):
+                due = monotonic()
             if due is None or monotonic() < due:
                 if (self._wal_checkpoint is not None
                         and self._wal_dirty_frames >= self.WAL_CHECKPOINT_THRESHOLD_FRAMES
@@ -1726,6 +1815,7 @@ class SharedIndexSpoolRecorder:
                 "append_ready_group_size": self.APPEND_READY_GROUP_SIZE,
                 "append_ack_timeout_seconds": self._append_ack_timeout_seconds,
                 "append_worker_alive": bool(self._append_thread and self._append_thread.is_alive()),
+                "append_receipt_watchdog_alive": bool(self._append_watchdog_thread and self._append_watchdog_thread.is_alive()),
                 "append_execution": "EXCLUSIVE_IPC_OWNER" if self._exclusive_append else "BACKGROUND_APPEND_WORKER",
                 "append_queue_depth": len(self._append_pending),
                 "append_in_flight": self._append_in_flight,
@@ -1790,6 +1880,13 @@ class SharedIndexSpoolRecorder:
             append_thread.join(timeout=max(0.0, deadline - monotonic()))
             if append_thread.is_alive():
                 raise TimeoutError("spool append worker did not drain before shutdown timeout")
+        watchdog = self._append_watchdog_thread
+        if watchdog is not None:
+            with self._append_condition:
+                self._append_condition.notify_all()
+            watchdog.join(timeout=max(0., deadline - monotonic()))
+            if watchdog.is_alive():
+                raise TimeoutError("append receipt watchdog did not retire before shutdown timeout")
         with self._append_condition:
             self._stop.set()
         self._wake.set()

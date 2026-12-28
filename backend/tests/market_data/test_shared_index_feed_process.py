@@ -138,6 +138,10 @@ def test_destination_and_owner_configuration_refuse_unsafe_modes(tmp_path):
         validate_configuration(settings, path)
     settings.SHARED_INDEX_RECORDER_PROCESS_ENABLED = True
     validate_configuration(settings, path)
+    settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED = True
+    with pytest.raises(ValueError, match="cannot be combined with isolated recorder"):
+        validate_configuration(settings, path)
+    settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED = False
     seg_dir = Path(settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB + ".spool.segments")
     seg_dir.mkdir()
     with pytest.raises(ValueError, match="overlaps segmented spool"):

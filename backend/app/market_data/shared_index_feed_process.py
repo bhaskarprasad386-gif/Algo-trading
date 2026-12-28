@@ -95,6 +95,9 @@ def validate_configuration(settings, snapshot_path: Path, *, roster_dictionary_d
     if (getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)
             and not getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)):
         raise ValueError("microbatch admission requires continuation admission")
+    if (getattr(settings, "SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED", False)
+            and getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)):
+        raise ValueError("embedded receipt qualification cannot be combined with isolated recorder")
     if (getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)
             and not getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)):
         raise ValueError("continuation admission requires isolated recorder")
@@ -126,10 +129,12 @@ async def _serve_production(settings, path: Path, *, roster_dictionary_directory
         from .admission_roster_dictionary import AdmissionRosterDictionary
         dictionary = AdmissionRosterDictionary(roster_dictionary_directory)
     journal = create_shared_index_observation_journal(settings, external_replay_enabled=True, dedicated_owner=True)
+    embedded_receipts = (not getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)
+                         and getattr(settings, "SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED", False))
     runner = SharedIndexMarketDataRunner(
         admit=journal.admit_with_sequence,
-        submit_admission=journal.submit_admission if getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) else None,
-        submit_batch_admission=journal.submit_batch_admission if getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False) else None,
+        submit_admission=journal.submit_admission if embedded_receipts or getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) else None,
+        submit_batch_admission=journal.submit_batch_admission if embedded_receipts or getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False) else None,
         capture_admission_roster=dictionary is not None,
         admission_roster_dictionary=dictionary,
     )

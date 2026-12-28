@@ -134,6 +134,21 @@ def test_spool_full_recovery_without_permanent_fencing(tmp_path: Path):
         recorder.close(timeout=5.0)
 
 
+def _await_independent_wal_checkpoint(journal):
+    recorder = journal._spool_recorder
+    before = recorder.snapshot()["wal_checkpoint_count"]
+    recorder._maybe_wal_checkpoint(force=True)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        snapshot = recorder.snapshot()
+        if snapshot["wal_checkpoint_count"] > before and not snapshot["wal_checkpoint_inflight"]:
+            assert snapshot["wal_checkpoint_execution"] == "INDEPENDENT_PASSIVE_CONNECTION"
+            assert not snapshot["wal_checkpoint_error_count"]
+            return
+        time.sleep(0.005)
+    pytest.fail("independent WAL checkpoint did not complete")
+
+
 def test_isolated_wal_checkpoint_and_pipeline_observability_fields(tmp_path: Path):
     """Verify isolated WAL checkpointing, transport latency percentiles, and observability snapshot."""
     journal = SharedIndexObservationJournal(
@@ -162,8 +177,9 @@ def test_isolated_wal_checkpoint_and_pipeline_observability_fields(tmp_path: Pat
                 break
             time.sleep(0.01)
 
-        journal._spool_recorder._maybe_wal_checkpoint(force=True)
+        _await_independent_wal_checkpoint(journal)
         j_snap = journal.snapshot()
+        assert j_snap["recorder"]["sqlite_committed"] == 20
         t_snap = transport.snapshot()
         obs = _pipeline_observability_snapshot(
             {
@@ -201,8 +217,8 @@ def test_isolated_wal_checkpoint_and_pipeline_observability_fields(tmp_path: Pat
         journal.close(timeout=5.0)
 
 
-def test_wal_autocheckpoint_8192_bounds_wal_and_never_starves_readers(tmp_path: Path):
-    """Verify wal_autocheckpoint=8192 is configured and read_only readers never starve during writes."""
+def test_independent_wal_checkpoint_bounds_wal_and_never_starves_readers(tmp_path: Path):
+    """Verify the owning writer uses FULL-sync WAL, independent maintenance and read-only readers."""
     from app.backtesting.historical_catalog import HistoricalCatalog
 
     journal = SharedIndexObservationJournal(
@@ -214,7 +230,7 @@ def test_wal_autocheckpoint_8192_bounds_wal_and_never_starves_readers(tmp_path: 
     )
     journal.start()
     try:
-        assert journal.repository.catalog._wal_autocheckpoint == 8192
+        assert journal.repository.catalog._wal_autocheckpoint == 0
         for i in range(1, 51):
             journal.admit(_make_record(i, token="88888", symbol="BANKNIFTY26DEC", kind=InstrumentType.FUTURE))
 
@@ -225,6 +241,12 @@ def test_wal_autocheckpoint_8192_bounds_wal_and_never_starves_readers(tmp_path: 
             time.sleep(0.01)
         assert journal.snapshot()["recorder"]["sqlite_committed"] == 50
 
+        writers = journal.repository.catalog._opened_catalogs()
+        assert writers
+        for writer in writers:
+            assert writer._db.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+            assert writer._db.execute("PRAGMA synchronous").fetchone()[0] == 2
+            assert writer._db.execute("PRAGMA journal_size_limit").fetchone()[0] == 67108864
         shard_files = sorted(tmp_path.glob("wal_bound_*.sqlite3"))
         assert shard_files, "expected daily SQLite shard file"
         reader = HistoricalCatalog(str(shard_files[0]), read_only=True)
@@ -234,7 +256,7 @@ def test_wal_autocheckpoint_8192_bounds_wal_and_never_starves_readers(tmp_path: 
         finally:
             reader.close()
 
-        journal._spool_recorder._maybe_wal_checkpoint(force=True)
+        _await_independent_wal_checkpoint(journal)
         wal_path = Path(f"{shard_files[0]}-wal")
         if wal_path.exists():
             assert wal_path.stat().st_size < 36 * 1024 * 1024

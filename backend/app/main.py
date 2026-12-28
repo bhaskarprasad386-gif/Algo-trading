@@ -117,9 +117,22 @@ def _admit_shared_index_record(record) -> tuple[bool, int | None]:
         return False, None
     return journal.admit_with_sequence(record)
 
+def _submit_shared_index_batch(records):
+    journal = shared_index_observation_journal
+    if journal is None:
+        raise RuntimeError("durable shared-index journal unavailable")
+    return journal.submit_batch_admission(records)
+
+
+def _submit_shared_index_record(record):
+    return _submit_shared_index_batch((record,))
+
+
 shared_index_market_data_runner = SharedIndexMarketDataRunner(
     instrument_master=instrument_master,
     admit=_admit_shared_index_record,
+    submit_admission=_submit_shared_index_record if settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED else None,
+    submit_batch_admission=_submit_shared_index_batch if settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED else None,
 )
 shared_index_lifecycle_worker = SerializedLifecycleWorker()
 

@@ -330,8 +330,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         raise ValueError("coarse source-time qualification requires microbatch admission")
     if microbatch_admission and not continuation_admission:
         raise ValueError("microbatch admission requires continuation admission")
-    if continuation_admission and not recorder_process:
-        raise ValueError("continuation admission requires isolated recorder")
+    if continuation_admission and not external_consumers:
+        raise ValueError("continuation qualification requires external FIFO verification")
     if ((api_min_cpu_fraction is not None and api_cpu_fraction is None)
             or (external_min_cpu_fraction is not None and external_cpu_fraction is None)):
         raise ValueError("adaptive pacing requires its configured CPU ceiling")
@@ -623,7 +623,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "physical_fsync_evidence": {key: (recorder_status.get("spool") or {}).get(key)
                         for key in ("fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
                                     "fsync_over_100ms_count", "fsync_over_250ms_count")},
-                    "recorder_process": recorder_process, "continuation_admission": continuation_admission,
+                    "recorder_process": recorder_process, "embedded_receipts": continuation_admission and not recorder_process, "continuation_admission": continuation_admission,
                     "microbatch_admission": microbatch_admission, "segmented_spool": segmented_spool,
                     "lanes": {lane: {key: info.get(key) for key in (
                         "status", "queue_capacity", "queue_high_watermark", "overflow_events",
@@ -677,6 +677,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "healthy_consumer_delivered": len(fast), "durable_committed": expected,
                 "checkpoint_delay_ms": checkpoint_delay_ms,
                 "recorder_process": recorder_process,
+                "embedded_receipts": continuation_admission and not recorder_process,
                 "continuation_admission": continuation_admission,
                 "microbatch_admission": microbatch_admission,
                 "coarse_source_time": coarse_source_time,
@@ -1139,9 +1140,9 @@ if __name__ == "__main__":
         parser.error("coarse source-time requires --microbatch-admission")
     if args.microbatch_admission and not args.continuation_admission:
         parser.error("microbatch admission requires --continuation-admission")
-    if args.continuation_admission and not args.recorder_process:
-        parser.error("continuation admission requires --recorder-process")
-    if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None or args.external_min_cpu_fraction is not None or args.api_min_cpu_fraction is not None or args.aggregate_cpu_bps is not None or args.synthetic_shared_pressure):
+    if args.continuation_admission and not args.external_consumers:
+        parser.error("continuation qualification requires --external-consumers")
+    if args.lane_fault and (args.recorder_process or args.continuation_admission or args.microbatch_admission or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None or args.external_min_cpu_fraction is not None or args.api_min_cpu_fraction is not None or args.aggregate_cpu_bps is not None or args.synthetic_shared_pressure):
         parser.error("select one fault/stress mode")
     if os.environ.get("GITHUB_ACTIONS") == "true":
         print("RUNNER_SETUP_IO=" + json.dumps(settle_runner_setup(), sort_keys=True), flush=True)

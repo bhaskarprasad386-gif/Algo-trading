@@ -17,6 +17,8 @@ def create_shared_index_observation_journal(
             and not getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)):
         raise ValueError("microbatch admission requires continuation admission")
     isolated = getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)
+    if isolated and getattr(settings, "SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED", False):
+        raise ValueError("embedded receipt qualification cannot be combined with isolated recorder")
     if getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) and not isolated:
         raise ValueError("continuation admission requires isolated recorder")
     if isolated and (not dedicated_owner or not external_replay_enabled):

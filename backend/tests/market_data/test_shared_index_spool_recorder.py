@@ -2907,3 +2907,158 @@ def test_real_passive_wal_checkpoint_reports_pinned_reader_without_losing_ticks(
         assert writer.execute("PRAGMA journal_size_limit").fetchone()[0] == 67108864
     finally:
         journal.close()
+
+
+def test_embedded_receipts_keep_group_boundaries_and_ack_after_fsync(tmp_path, monkeypatch):
+    """Use one writer for mixed groups, never split a receipt, never publish early."""
+    entered, release = Event(), Event()
+    writes = []
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "embedded.spool"), lambda rows: (True,) * len(rows),
+        append_batch_wait_seconds=0, append_ack_timeout_seconds=5,
+    )
+    original = recorder.spool.append_many
+
+    def blocked_first(payloads):
+        writes.append(tuple(row["record"]["provider_sequence_number"] for row in payloads))
+        if len(writes) == 1:
+            entered.set()
+            assert release.wait(4)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked_first)
+    recorder.start()
+    try:
+        first = recorder.submit_records((_record(provider_sequence_number=1),))
+        assert entered.wait(2)
+        second = recorder.submit_records(tuple(_record(provider_sequence_number=i) for i in range(2, 42)))
+        third = recorder.submit_records(tuple(_record(provider_sequence_number=i) for i in range(42, 82)))
+        assert not first.done() and not second.done() and not third.done()
+        release.set()
+        for receipt in (first, second, third):
+            assert receipt.result(4) == (True, None)
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 81, timeout=4)
+        assert writes == [(1,), tuple(range(2, 42)), tuple(range(42, 82))]
+        assert recorder.snapshot()["append_ack_count"] == 81
+    finally:
+        release.set()
+        recorder.close()
+
+
+def test_embedded_receipt_deadline_fences_blocked_writer_and_preserves_late_frames(tmp_path, monkeypatch):
+    """No synchronous waiter is needed to fence a stalled physical writer."""
+    entered, release = Event(), Event()
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "timeout.spool"), lambda rows: (True,) * len(rows),
+        append_batch_wait_seconds=0, append_ack_timeout_seconds=.15,
+    )
+    original = recorder.spool.append_many
+
+    def blocked(payloads):
+        entered.set()
+        assert release.wait(4)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked)
+    try:
+        first = recorder.submit_records((_record(provider_sequence_number=1),))
+        assert entered.wait(2)
+        second = recorder.submit_records((_record(provider_sequence_number=2),))
+        wakeups = []
+        first._notify_when_done(lambda: wakeups.append("first"))
+        second._notify_when_done(lambda: wakeups.append("second"))
+        # Let the independent watchdog settle both without any caller wait.
+        _wait_until(lambda: len(wakeups) == 2, timeout=2)
+        for receipt in (first, second):
+            with pytest.raises(SpoolRecorderError, match="deadline exceeded"):
+                receipt.result(0)
+        with pytest.raises(SpoolRecorderError, match="writer fenced"):
+            recorder.submit_records((_record(provider_sequence_number=3),))
+        release.set()
+        _wait_until(lambda: recorder.snapshot()["append_late_durable_count"] == 1)
+        assert recorder.snapshot()["spool_appended"] == 1
+        assert recorder.snapshot()["append_ack_timeout_count"] == 1
+        assert wakeups == ["first", "second"]
+        assert len(list(recorder.spool.replay_with_offsets())) == 1
+    finally:
+        release.set()
+        recorder.close()
+
+
+def test_embedded_state_receipt_gates_live_publication_independently_of_materialization(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "market.sqlite3"), spool_path=str(tmp_path / "market.spool"),
+        spool_append_batch_wait_seconds=0,
+    )
+    recorder = journal._spool_recorder
+    entered, release = Event(), Event()
+    original = recorder.spool.append_many
+
+    def blocked(payloads):
+        entered.set()
+        assert release.wait(4)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked)
+    state = SharedIndexMarketDataState(
+        admit=journal.admit_with_sequence,
+        submit_admission=journal.submit_admission,
+        submit_batch_admission=journal.submit_batch_admission,
+    )
+    try:
+        records = tuple(_record(provider_sequence_number=i) for i in range(1, 5))
+        # A common key with strictly increasing source timestamps.
+        admission = state.begin_batch(records)
+        assert entered.wait(2)
+        assert not admission.ticket.done()
+        assert state.snapshot()["accepted_ticks"] == 0
+        release.set()
+        assert admission.ticket.result(3) == (True, None)
+        # History materializer has not even started, yet physical spool
+        # durability is established. Only the keyed lane can publish now.
+        assert recorder.snapshot()["sqlite_committed"] == 0
+        for i in range(len(records)):
+            assert admission.resume_one(i, None)
+        assert state.snapshot()["accepted_ticks"] == 4
+        journal.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 4, timeout=4)
+    finally:
+        release.set()
+        journal.close()
+
+
+def test_embedded_receipts_share_record_capacity_and_close_drains_without_early_ack(tmp_path, monkeypatch):
+    """No hidden second queue; capacity and shutdown remain fail-closed."""
+    entered, release = Event(), Event()
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "bounded.spool"), lambda rows: (True,) * len(rows),
+        max_pending_append_requests=3, append_batch_wait_seconds=0,
+        append_ack_timeout_seconds=5,
+    )
+    original = recorder.spool.append_many
+    def blocked(rows):
+        entered.set()
+        assert release.wait(4)
+        return original(rows)
+    monkeypatch.setattr(recorder.spool, "append_many", blocked)
+    try:
+        receipt = recorder.submit_records(tuple(_record(provider_sequence_number=i) for i in (1, 2)))
+        assert entered.wait(2)
+        pending = recorder.submit_records((_record(provider_sequence_number=3),))
+        with pytest.raises(SpoolRecorderError, match="queue is full"):
+            recorder.submit_records((_record(provider_sequence_number=4),))
+        assert not receipt.done() and not pending.done()
+        assert recorder.snapshot()["append_queue_high_watermark"] == 3
+        with pytest.raises(TimeoutError, match="append worker did not drain"):
+            recorder.close(timeout=.01)
+        with pytest.raises(RuntimeError, match="closing"):
+            recorder.submit_records((_record(provider_sequence_number=5),))
+        release.set()
+        assert receipt.result(3) == (True, None)
+        assert pending.result(3) == (True, None)
+        assert len(list(recorder.spool.replay())) == 3
+    finally:
+        release.set()
+        recorder.close()
+    assert not recorder._append_watchdog_thread.is_alive()
+
