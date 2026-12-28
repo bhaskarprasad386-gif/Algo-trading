@@ -2612,3 +2612,36 @@ def test_embedded_group_pressure_survives_fast_append_while_sqlite_stalled(monke
     recorder._observe_storage_pressure_locked(440_000_000, phase="commit")
     assert not recorder._embedded_collection_pressured_locked()
     assert recorder._effective_append_wait_locked() == .001
+
+
+@pytest.mark.parametrize("segmented", [True, False])
+def test_full_pressured_backlog_commits_one_ready_checkpoint_prefix(tmp_path, segmented, monkeypatch):
+    import app.market_data.shared_index_spool_recorder as module
+    committed, checkpoints, sizes = [], [], []
+    def commit(rows):
+        sizes.append(len(rows))
+        committed.extend(row["record"].provider_sequence_number for row in rows)
+        return (True,) * len(rows)
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "pressure-prefix.spool"), commit, checkpoint_interval_seconds=.25,
+        segmented_spool=segmented, append_batch_wait_seconds=0)
+    persist = recorder._persist_checkpoint
+    def checkpoint(offset):
+        persist(offset)
+        checkpoints.append(len(committed))
+    monkeypatch.setattr(recorder, "_persist_checkpoint", checkpoint)
+    monkeypatch.setattr(module, "monotonic", lambda: 100.)
+    try:
+        stamp = time.time_ns()
+        for start in range(1, 1025, 64):
+            recorder.append_records(tuple(_record(timestamp_ns=stamp+i, provider_sequence_number=i)
+                                          for i in range(start, start+64)))
+        with recorder._lock:
+            recorder._observe_storage_pressure_locked(100_000_000, phase="commit")
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1024, timeout=5)
+        assert sizes == [256, 256, 512]
+        assert checkpoints == [512, 1024]
+        assert committed == list(range(1, 1025))
+    finally:
+        recorder.close()

@@ -208,3 +208,22 @@ def test_ipc_pressured_mixed_synchronous_cohort_keeps_bounded_target(tmp_path):
             proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize("increments,expected,settled", [
+    ([0, 50000, 0, 0, 0], 5, True),
+    ([25000] * 30, 30, False),
+    ([None], 1, False),
+])
+def test_runner_setup_is_bounded_and_never_rejects_busy_host(monkeypatch, increments, expected, settled):
+    from benchmarks import benchmark_shared_index_production_paced as paced
+    from itertools import accumulate
+    samples = iter([0] + list(accumulate(increments)))
+    def pressure():
+        total = next(samples)
+        return {"io": None if total is None else {"total_us": total}}
+    monkeypatch.setattr(paced, "host_pressure_evidence", pressure)
+    monkeypatch.setattr(paced, "sleep", lambda seconds: None)
+    evidence = paced.settle_runner_setup()
+    assert evidence["samples"] == expected
+    assert evidence["settled"] is settled

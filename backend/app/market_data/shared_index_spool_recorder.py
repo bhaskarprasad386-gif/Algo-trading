@@ -411,6 +411,13 @@ class SharedIndexSpoolRecorder:
         pressure = (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                     and self._storage_pressure_recent_locked())
         target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full or pressure else self._batch_size
+        # When a full transaction and recent slow I/O coincide, read one
+        # ready checkpoint prefix in a single transaction. Only start at a
+        # clean production watermark. No wait to fill the larger prefix.
+        if (pressure and self._previous_commit_full and not self._checkpoint_dirty_frames
+                and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES):
+            target = self.DEFAULT_CHECKPOINT_MAX_FRAMES
         return min(target, remaining)
 
     def _effective_commit_wait_locked(self) -> float:

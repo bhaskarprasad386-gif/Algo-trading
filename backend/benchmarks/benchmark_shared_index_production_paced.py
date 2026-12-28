@@ -105,6 +105,29 @@ def host_pressure_evidence():
     return result
 
 
+def settle_runner_setup():
+    """Bound pre-ingress setup interference. Always run the full workload once."""
+    before = host_pressure_evidence()["io"]
+    previous = before
+    quiet = 0
+    started = monotonic()
+    samples = 0
+    # Sample fresh PSI deltas, not the rolling average of pip/checkout.
+    # Missing PSI or a persistently busy device still runs every gate.
+    while previous is not None and quiet < 3 and samples < 30:
+        sleep(1)
+        current = host_pressure_evidence()["io"]
+        samples += 1
+        if current is None:
+            previous = None
+            break
+        delta = current["total_us"] - previous["total_us"]
+        quiet = quiet + 1 if 0 <= delta < 10_000 else 0
+        previous = current
+    return {"before": before, "after": previous, "samples": samples,
+            "elapsed_seconds": round(monotonic() - started, 3), "settled": quiet == 3}
+
+
 def paired_tail_evidence(samples, budget_ms):
     """Post-drain attribution for the exact events in the total-latency tail.
 
@@ -1088,6 +1111,8 @@ if __name__ == "__main__":
         parser.error("continuation admission requires --recorder-process")
     if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None or args.external_min_cpu_fraction is not None or args.api_min_cpu_fraction is not None or args.aggregate_cpu_bps is not None or args.synthetic_shared_pressure):
         parser.error("select one fault/stress mode")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print("RUNNER_SETUP_IO=" + json.dumps(settle_runner_setup(), sort_keys=True), flush=True)
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
               else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, external_min_cpu_fraction=args.external_min_cpu_fraction, api_min_cpu_fraction=args.api_min_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool, aggregate_cpu_bps=args.aggregate_cpu_bps, synthetic_shared_pressure=args.synthetic_shared_pressure))
     print(json.dumps(result, sort_keys=True))
