@@ -35,6 +35,7 @@ class OptionOIFilter:
         # {(symbol, expiry, token): deque([(oi_ts_ns, oi), ...], maxlen=OI_WINDOW_SAMPLES)}
         self.baselines: dict[tuple[str, str, str], deque[tuple[int, float]]] = {}
         self.ltp_series: dict[tuple[str, str, str], deque[tuple[int, float]]] = {}
+        self.ambiguous_quote_ns: dict[tuple[str, str, str], int] = {}
         self.latest_summary: dict[str, dict] = {}
         self.contexts = {}
 
@@ -42,6 +43,7 @@ class OptionOIFilter:
         self.contexts.clear()
         self.baselines.clear()
         self.ltp_series.clear()
+        self.ambiguous_quote_ns.clear()
         self.latest_summary.clear()
 
     def observe_frame(self, expected_generation: str | None, *, now_ns=None) -> None:
@@ -85,7 +87,7 @@ class OptionOIFilter:
                 continue
             context = (expiry, atm, step)
             if self.contexts.get(symbol) != context:
-                for history in (self.baselines, self.ltp_series):
+                for history in (self.baselines, self.ltp_series, self.ambiguous_quote_ns):
                     for key in tuple(history):
                         if key[0] == symbol:
                             del history[key]
@@ -147,11 +149,19 @@ class OptionOIFilter:
                     l_series = self.ltp_series.get(key)
                     if l_series is None:
                         l_series = self.ltp_series[key] = deque(maxlen=OI_WINDOW_SAMPLES)
-                    if not l_series or src_ts > l_series[-1][0]:
-                        l_series.append((src_ts, ltp))
-                    if len(l_series) >= 2 and src_ts == l_series[-1][0] and src_ts - l_series[0][0] <= 12 * QUOTE_AGE_NS:
-                        pct = (l_series[-1][1] - l_series[0][1]) / l_series[0][1]
-                        (ce_ltp_pcts if side == "CE" else pe_ltp_pcts).append(pct)
+                    conflict_ns = self.ambiguous_quote_ns.get(key, -1)
+                    if src_ts > conflict_ns:
+                        if not l_series or src_ts > l_series[-1][0]:
+                            l_series.append((src_ts, ltp))
+                        elif src_ts == l_series[-1][0] and ltp != l_series[-1][1]:
+                            # No provider ordering proof: conflicting quotes
+                            # cannot justify a directional veto.
+                            self.ambiguous_quote_ns[key] = src_ts
+                            l_series.clear()
+                        if (len(l_series) >= 2 and src_ts == l_series[-1][0]
+                                and src_ts - l_series[0][0] <= 12 * QUOTE_AGE_NS):
+                            pct = (l_series[-1][1] - l_series[0][1]) / l_series[0][1]
+                            (ce_ltp_pcts if side == "CE" else pe_ltp_pcts).append(pct)
             ce_ltp_avg = sum(ce_ltp_pcts) / len(ce_ltp_pcts) if ce_ltp_pcts else 0.0
             pe_ltp_avg = sum(pe_ltp_pcts) / len(pe_ltp_pcts) if pe_ltp_pcts else 0.0
             ltp_bias = "NEUTRAL"
