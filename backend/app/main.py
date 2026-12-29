@@ -1169,6 +1169,7 @@ def _start_iv_skew_flip_runtime():
             # started historical replay/checkpoint worker feeds live signals.
             observation_journal=None,
             durable_iv_attachment_factory=_configured_durable_iv_attachment_factory(),
+            oi_memory_path=settings.IV_OI_MEMORY_PATH,
         )
         runtime.set_page_update_callback(
             lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {

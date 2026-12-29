@@ -85,7 +85,8 @@ class IVEarlyEntryAlertEngine:
                  frame_capture=None, research_observer=None, ai_shadow_lane=None,
                  max_iv_age_ns: int | None = None,
                  max_iv_comparison_interval_ns: int | None = None,
-                 require_combined_futures: bool = False) -> None:
+                 require_combined_futures: bool = False,
+                 oi_memory_lane=None) -> None:
         self.store = store
         self._require_combined_futures = require_combined_futures
         self._max_iv_age_ns = max_iv_age_ns
@@ -100,7 +101,8 @@ class IVEarlyEntryAlertEngine:
             "BANKNIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
         }
         self._last_results: dict[str, dict[str, Any]] = {}
-        self._oi_memory = OISessionMemory()
+        self._oi_memory_lane = oi_memory_lane
+        self._oi_memory = OISessionMemory() if oi_memory_lane is None else None
         # Restore durable history once per underlying for the first authoritative
         # WebSocket snapshot after a process restart, even before a new signal.
         self._history_loaded: set[str] = set()
@@ -249,8 +251,16 @@ class IVEarlyEntryAlertEngine:
         # Advisory only: OI session memory never joins any signal condition.
         # Degrade diagnostics independently if an observation cannot be processed.
         try:
-            oi_intelligence = self._oi_memory.observe(
-                underlying, live_rows.values(), window=window, now_ns=now_ns)
+            # Production receives raw accepted quote observations separately
+            # in the runtime, even if broker IV is unavailable. Alert logic
+            # only reads the latest advisory snapshot and never waits for it.
+            oi_intelligence = (self._oi_memory_lane.snapshot(underlying, window=window, now_ns=now_ns)
+                               if self._oi_memory_lane is not None else self._oi_memory.observe(
+                                   underlying, live_rows.values(), window=window, now_ns=now_ns))
+            if self._oi_memory_lane is not None:
+                # Full per-contract intelligence is exposed once by the runtime.
+                # Do not duplicate dozens of rows in each alert diagnostic.
+                oi_intelligence = {key: value for key, value in oi_intelligence.items() if key != "contracts"}
         except Exception as exc:
             oi_intelligence = {"status": "UNAVAILABLE", "authorization": "OBSERVATION_ONLY",
                                "error": type(exc).__name__}

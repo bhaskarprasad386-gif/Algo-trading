@@ -85,6 +85,7 @@ class _DisabledIVFutureContextFeed:
         return None
 from .alerts import AlertCooldownStore, IVEarlyEntryAlertEngine
 from .alerts.data_adapter import contract_identity
+from .alerts.oi_memory_lane import OIMemoryLane, OIQuoteObservation
 from app.market_data.shared_index_market_data_runner import choose_locked_expiry
 from app.market_data.shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 from .universe import resolve_option_universe, resolve_shared_option_universe
@@ -150,6 +151,7 @@ class IVSkewFlipRuntime:
         ai_shadow_lane: Any | None = None,
         research_capture: Any | None = None,
         durable_iv_attachment_factory: Callable[[str, IVOneSecondSampler], Any] | None = None,
+        oi_memory_path: str | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -298,10 +300,19 @@ class IVSkewFlipRuntime:
         self._early_move: dict[str, dict[str, Any]] = {}
         self.ai_shadow_lane = ai_shadow_lane
         self.research_capture = research_capture
+        self._oi_memory_lane = None
+        self._oi_memory_init_error = None
+        if oi_memory_path:
+            try:
+                self._oi_memory_lane = OIMemoryLane(oi_memory_path, clock_ns=clock_ns)
+            except (ValueError, TypeError) as exc:
+                # Advisory configuration must never block native IV startup.
+                self._oi_memory_init_error = type(exc).__name__
         self._early_entry_alerts = IVEarlyEntryAlertEngine(
             AlertCooldownStore(SessionLocal, cooldown_seconds=600), ai_shadow_lane=ai_shadow_lane,
             frame_capture=research_capture,
             require_combined_futures=True,
+            oi_memory_lane=self._oi_memory_lane,
             max_iv_age_ns=getattr(broker_iv_cache, "max_age_ns", None),
             max_iv_comparison_interval_ns=getattr(broker_iv_cache, "max_momentum_interval_ns", None))
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal, enforce_session_identity=shared_runner is not None)
@@ -403,6 +414,11 @@ class IVSkewFlipRuntime:
                     "IV spot/future-feed startup failed and cleanup is pending; retry stop before starting again"
                 ) from exc
             raise
+        if self._oi_memory_lane is not None:
+            try:
+                self._oi_memory_lane.start()
+            except Exception as exc:
+                self._oi_memory_init_error = type(exc).__name__
         try:
             self.model_iv_lane.start()
         except Exception:
@@ -1302,6 +1318,54 @@ class IVSkewFlipRuntime:
         ):
             self._telegram_wakeup.set()
 
+    def _oi_memory_snapshot(self) -> dict:
+        lane = self._oi_memory_lane
+        if lane is None:
+            return {}
+        try:
+            window, now_ns = session_window(self.clock_datetime()), self.clock_ns()
+            return {symbol: lane.snapshot(symbol, window=window, now_ns=now_ns)
+                    for symbol in ("NIFTY", "BANKNIFTY")}
+        except Exception:
+            return {}
+
+    def _offer_oi_memory_quotes(self, symbol, feed, coverage, quotes, *, window, now_ns):
+        """Use the already accepted raw option quote snapshot; no new subscription."""
+        lane = self._oi_memory_lane
+        if lane is None or window is None or not isinstance(coverage, dict):
+            return False
+        try:
+            if coverage.get("status") not in {"LIVE", "PARTIAL", "LAST_KNOWN"}:
+                return False
+            universe = feed.resolved_universe()
+            if (universe is None or universe.underlying != symbol
+                    or not locked_option_expiry_type_allowed(symbol, universe.expiry_type)):
+                return False
+            expected = {(str(c.token), symbol, str(c.expiry), float(c.strike),
+                         str(c.option_type).upper()) for c in universe.contracts}
+            actual = {contract_identity(q) for q in quotes}
+            expected_count = 2 * LOCKED_OPTION_STRIKE_COUNTS[symbol]
+            strikes = {item[3] for item in expected}
+            if (len(universe.contracts) != expected_count or len(expected) != expected_count
+                    or coverage.get("expected_contracts", expected_count) != expected_count
+                    or coverage.get("available_contracts", len(quotes)) != len(quotes)
+                    or len(actual) != len(quotes) or not actual or not actual <= expected
+                    or len({item[0] for item in expected}) != expected_count
+                    or len(strikes)*2 != expected_count
+                    or {(item[3], item[4]) for item in expected}
+                       != {(strike, side) for strike in strikes for side in ("CE", "PE")}
+                    or any(not item[0] or item[2] != universe.expiry
+                           or not math.isfinite(item[3]) or item[3] <= 0 for item in expected)):
+                return False
+            observations = tuple(OIQuoteObservation(
+                str(q.token), symbol, str(q.expiry), float(q.strike), str(q.option_type).upper(),
+                q.timestamp_ns, q.oi, q.oi_timestamp_ns) for q in quotes if q.token is not None)
+            return lane.offer(symbol, observations, window=window, now_ns=now_ns,
+                              roster_complete=actual == expected and len(observations) == expected_count)
+        except Exception:
+            # Any malformed advisory input must not suppress the native scanner.
+            return False
+
     def _evaluate_early_move(self, now_ns: int) -> tuple[dict, dict]:
         """Run the short-window alert path and capture bounded readiness evidence."""
         notice_proofs, notice_reasons = {}, {}
@@ -1327,6 +1391,8 @@ class IVSkewFlipRuntime:
                 # Full-chain consumers still require complete coverage.
                 # Pair-local alerts can evaluate a verified partial roster below.
                 coverage, quotes = self._option_signal_inputs(feed, now_ns)
+                self._offer_oi_memory_quotes(config.symbol, feed, coverage, quotes,
+                                             window=window, now_ns=now_ns)
                 if coverage is None:
                     self.model_iv_lane.invalidate(stream_id, "WAITING_FOR_OPTION_COVERAGE")
                     self._early_move[stream_id] = {
@@ -2577,6 +2643,9 @@ class IVSkewFlipRuntime:
                 model_iv_requested=self.model_iv_lane.requested,
                 model_iv_configured=self.model_iv_lane.configured),
             "model_iv": self.model_iv_lane.snapshot(),
+            "oi_memory_lane": (self._oi_memory_lane.health() if self._oi_memory_lane is not None else
+                               {"checkpoint_status": "PROCESS_MEMORY_ONLY",
+                                "checkpoint_error": self._oi_memory_init_error}),
             "market_data_connection": (
                 {
                     "isolation": "SHARED_INDEX_MARKET_DATA_RUNNER",
@@ -2604,6 +2673,7 @@ class IVSkewFlipRuntime:
             "last_evaluation_ns": last_evaluation,
             "signals": signals,
             "early_move": early_move,
+            "oi_intelligence_by_underlying": self._oi_memory_snapshot(),
             "early_entry_alerts": self._early_entry_alerts.snapshot("NIFTY"),
             "early_entry_alerts_by_underlying": self._early_entry_alerts.snapshot_all(),
             "telegram_delivery": {**self._telegram_delivery,
@@ -2785,6 +2855,12 @@ class IVSkewFlipRuntime:
         if self.broker_iv_cache is not None:
             stop_resource("broker_iv", self.broker_iv_cache)
         stop_resource("model_iv", self.model_iv_lane)
+        if self._oi_memory_lane is not None:
+            try:
+                if not self._oi_memory_lane.stop():
+                    cleanup_errors["oi_memory_lane"] = "OI_MEMORY_WORKER_STOP_TIMEOUT"
+            except Exception as exc:
+                cleanup_errors["oi_memory_lane"] = type(exc).__name__
         if self.ai_shadow_lane is not None:
             try:
                 self.ai_shadow_lane.stop()

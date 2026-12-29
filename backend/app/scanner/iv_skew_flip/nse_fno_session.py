@@ -124,6 +124,17 @@ class NSEFnoSessionPolicy:
             return None
         return (self.open_time, self.close_time)
 
+    def session_window_ns(self, day: date) -> tuple[str, int, int] | None:
+        """Return only an explicitly verified session's exact IST bounds."""
+        if self._calendar_error is not None:
+            return None
+        bounds = self._session_bounds_for_day(day)
+        if bounds is None:
+            return None
+        return (day.isoformat(),
+                int(datetime.combine(day, bounds[0], IST).timestamp()) * 1_000_000_000,
+                int(datetime.combine(day, bounds[1], IST).timestamp()) * 1_000_000_000)
+
     def previous_session_date(self, day: date) -> str | None:
         """Previous calendar-verified F&O trading date; never guess a missing year."""
         if self._calendar_error is not None or day.year not in self.verified_years:

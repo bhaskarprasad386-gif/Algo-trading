@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     # explicitly configured after target-host isolation certification.
     # Absolute private directory, provisioned before enabling; empty disables capture.
     IV_NATIVE_HISTORY_DIR: str = ""
+    # Compact scanner state only; not a historical archive or backup.
+    # Empty disables persistence and retains observation-only process memory.
+    IV_OI_MEMORY_PATH: str = "/var/lib/algo-iv-oi-memory/session-state.json"
     IV_MODEL_IV_ENABLED: bool = True
     IV_MODEL_IV_SERVER_UID: int | None = None
     IV_MODEL_IV_SOCKET_PATH: str = "/run/algo-analytics/ingress.sock"
