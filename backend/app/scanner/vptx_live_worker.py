@@ -930,12 +930,15 @@ class LiveScanner:
                             if prior is not None and prior["status"] == "ARMED":
                                 c.update({k: prior[k] for k in ("status", "stage", "signal_id", "anchor",
                                           "entry_at_ms", "entry_price", "entry_pressure", "started_ms", "armed_at_ms")})
+                                if "armed_retest" in prior:
+                                    c["armed_retest"] = prior["armed_retest"]
                             else:
                                 suffix = ":SPOT_CONFLICT" if veto_reason == "SPOT_DIRECTIONAL_CONFLICT" else ":OPTION_CONFLICT"
                                 c.update(status="WATCH", stage="WATCH", anchor=None, armed_at_ms=None,
                                          entry_at_ms=None, entry_price=None, entry_pressure=None,
                                          signal_id=suppressed_id + suffix)
                             c.update(trigger_ready=False, lifecycle_reason=veto_reason,
+                                     mfe_points=None, mae_points=None,
                                      entry_blockers=[veto_reason], entry_cross_market=audit)
                             if oi_audit is not None:
                                 c["option_oi_context"] = oi_audit

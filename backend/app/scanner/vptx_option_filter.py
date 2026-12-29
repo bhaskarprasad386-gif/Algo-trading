@@ -1,6 +1,7 @@
 """Lightweight ATM±2 Option-Chain OI filter for VPT-X; read-only, fail-neutral."""
 from __future__ import annotations
 
+from collections import deque
 from math import isfinite
 from pathlib import Path
 
@@ -10,6 +11,7 @@ OPTION_PATH = Path("/run/algo-vptx-feed/positioning-options.json")
 OPTION_MAX_BYTES = 96 * 1024
 OPTION_SOURCE = "SHARED_RUNNER_IV_PROJECTION"
 ATM_STRIKE_WINDOW = 2
+OI_WINDOW_SAMPLES = 12
 
 
 def _finite_pos(value) -> float | None:
@@ -21,13 +23,13 @@ def _finite_pos(value) -> float | None:
 
 
 class OptionOIFilter:
-    """Tracks ATM±2 CE/PE OI deltas from positioning-options.json without blocking on missing data."""
+    """Tracks recent rolling ATM±2 CE/PE OI deltas from positioning-options.json."""
 
     def __init__(self, path: Path = OPTION_PATH):
         self.path = Path(path)
         self.generation: str | None = None
-        # {(symbol, expiry, token): (first_ts_ns, first_oi, last_ts_ns, last_oi)}
-        self.baselines: dict[tuple[str, str, str], tuple[int, float, int, float]] = {}
+        # {(symbol, expiry, token): deque([(oi_ts_ns, oi), ...], maxlen=OI_WINDOW_SAMPLES)}
+        self.baselines: dict[tuple[str, str, str], deque[tuple[int, float]]] = {}
         self.latest_summary: dict[str, dict] = {}
 
     def reset(self) -> None:
@@ -87,17 +89,14 @@ class OptionOIFilter:
                 if oi is None or type(oi_ts) is not int or oi_ts <= 0:
                     continue
                 key = (symbol, expiry, token)
-                prev = self.baselines.get(key)
-                if prev is None:
-                    self.baselines[key] = (oi_ts, oi, oi_ts, oi)
-                    continue
-                first_ts, first_oi, last_ts, last_oi = prev
-                if oi_ts > last_ts:
-                    self.baselines[key] = (first_ts, first_oi, oi_ts, oi)
-                    last_oi = oi
-                if oi_ts > first_ts:
+                series = self.baselines.get(key)
+                if series is None:
+                    series = self.baselines[key] = deque(maxlen=OI_WINDOW_SAMPLES)
+                if not series or oi_ts > series[-1][0]:
+                    series.append((oi_ts, oi))
+                if len(series) >= 2:
                     observed += 1
-                    delta = last_oi - first_oi
+                    delta = series[-1][1] - series[0][1]
                     if side == "CE":
                         ce_delta += delta
                     else:

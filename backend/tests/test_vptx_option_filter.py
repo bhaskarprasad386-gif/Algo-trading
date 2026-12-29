@@ -65,3 +65,24 @@ def test_option_oi_filter_vetoes_buy_on_heavy_call_writing(tmp_path):
     assert c["option_oi_context"]["bias"] == "BEARISH_OI_WRITING"
     assert not any(e["status"] == "TRIGGERED" and e["pattern"] == "V_REVERSAL"
                    for e in result["recent_alerts"])
+
+
+def test_option_oi_filter_rolling_window_detects_intraday_oi_reversal(tmp_path):
+    path = tmp_path / "options.json"
+    filt = OptionOIFilter(path)
+    # Morning bearish OI buildup (+5000 CE OI, 0 PE OI).
+    for i in range(12):
+        write_snapshot(path, _option_payload("gen:1", 1000 + i * 500, 1000, (i + 1) * 1_000_000_000))
+        filt.observe_frame("gen:1")
+    ok_morning, morning_details = filt.decision("NIFTY", "BUY")
+    assert ok_morning is False and morning_details["bias"] == "BEARISH_OI_WRITING"
+
+    # Afternoon reversal: Call unwinding (-2000 CE OI) + Put writing (+4000 PE OI) over 12 samples.
+    for j in range(12):
+        write_snapshot(
+            path,
+            _option_payload("gen:1", 6500 - j * 200, 1000 + j * 400, (20 + j) * 1_000_000_000),
+        )
+        filt.observe_frame("gen:1")
+    ok_afternoon, afternoon_details = filt.decision("NIFTY", "BUY")
+    assert ok_afternoon is True and afternoon_details["bias"] == "BULLISH_OI_WRITING"
