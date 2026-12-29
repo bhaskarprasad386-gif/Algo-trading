@@ -920,10 +920,11 @@ def test_nifty_weekly_and_banknifty_monthly_keep_tomorrows_expiry_then_roll_afte
     assert created["BANKNIFTY_MONTHLY"].universe.expiry == "2026-11-24"
 
     # After each actual expiry day closes, both streams move to their next
-    # eligible expiry; NIFTY remains weekly while BANKNIFTY remains monthly.
+    # eligible expiry; NIFTY may use the remaining front monthly contract.
     now["value"] = datetime(2026, 11, 24, 15, 31, tzinfo=IST)
     runtime.refresh_once()
-    assert created["NIFTY_WEEKLY"].universe.expiry == "2026-12-03"
+    assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-26"
+    assert created["NIFTY_WEEKLY"].universe.expiry_type == "MONTHLY"
     assert created["BANKNIFTY_MONTHLY"].universe.expiry == "2026-12-29"
     runtime.stop()
 

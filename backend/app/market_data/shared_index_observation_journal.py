@@ -241,9 +241,14 @@ class SharedIndexObservationJournal:
         spool_checkpoint_max_frames: int = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES,
         spool_segmented: bool = False,
         _spool_exclusive_append: bool = False,
+        _spool_live_only: bool = False,
         spool_segment_bytes: int = 16 * 1024 * 1024,
         external_replay_enabled: bool = False,
     ) -> None:
+        if (type(_spool_live_only) is not bool
+                or (_spool_live_only and (not spool_path or not _spool_exclusive_append
+                                         or external_replay_enabled))):
+            raise ValueError("live-only sequence allocation requires exclusive non-replay spool")
         if spool_segmented and (not spool_path or not external_replay_enabled):
             raise ValueError("segmented spool requires durable spool and external replay")
         if not str(path).strip():
@@ -256,6 +261,14 @@ class SharedIndexObservationJournal:
             # SQLite auto-checkpoint otherwise runs synchronously in the very
             # FULL-sync event commit whose latency scanners are qualifying.
             wal_autocheckpoint=0 if spool_path is not None else 1000,
+        )
+        # Committed-prefix external readers and explicitly live-only recorder
+        # children never depend on the exact reservation watermark. Internal
+        # cursor consumers retain their current behavior. No replay is enabled.
+        self._sequence_reservation_block = (
+            1024 if spool_path is not None and (external_replay_enabled or _spool_live_only)
+            and spool_checkpoint_interval_seconds == SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+            else 1
         )
         self._serialized_repository = _SerializedJournalRepository(self.repository)
         self.ingestor = BoundedMarketDataIngestor(
@@ -602,6 +615,7 @@ class SharedIndexObservationJournal:
                 timeframe=self.TIMEFRAME,
                 count=len(requests),
                 operation=commit,
+                reservation_block_size=self._sequence_reservation_block,
             )
             # The ordered SQLite transaction has committed and the allocator
             # lock is released. Only newly inserted rows can advance this hint.

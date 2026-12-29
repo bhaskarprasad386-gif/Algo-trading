@@ -19,6 +19,7 @@ from .contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionTy
 from .registry import InstrumentDescriptor
 from .shared_cache import get_shared_market_data_cache
 from .shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
+from .shared_index_expiry import locked_option_expiry_type_allowed
 
 _EXCHANGE_SEGMENTS = {
     "NSE": "NSE", "NFO": "NFO", "BSE": "BSE",
@@ -78,11 +79,8 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
         if kind == "index" and str(descriptor.symbol).strip().upper() != underlying:
             raise PermissionError("spot descriptor symbol must match its locked underlying")
         if kind == "option":
-            required_expiry_type = "WEEKLY" if underlying == "NIFTY" else "MONTHLY"
-            if str(descriptor.expiry_type or "").strip().upper() != required_expiry_type:
-                raise PermissionError(
-                    f"{underlying} options are restricted to {required_expiry_type} expiry"
-                )
+            if not locked_option_expiry_type_allowed(underlying, str(descriptor.expiry_type or "").strip().upper()):
+                raise PermissionError(f"{underlying} options have an unsupported expiry family")
 
     def register_callback(self, consumer: str, callback) -> None:
         self.validate_consumer(consumer)
@@ -163,7 +161,8 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
             expiries = {str(item.expiry).strip() for item in group}
             pairs = {(float(item.strike), str(item.option_type).upper()) for item in group}
             expected_pairs = {(strike, side) for strike in strikes for side in ("CE", "PE")}
-            if len(expiries) != 1 or pairs != expected_pairs:
+            if (len(expiries) != 1 or len({item.expiry_type for item in group}) != 1
+                    or pairs != expected_pairs):
                 raise ValueError(f"{underlying} option roster requires one CE/PE pair per strike and one expiry")
 
     def subscribe(self, consumer: str, keys, mode: int = 1):
@@ -573,3 +572,4 @@ class CommonStrategyMarketFeed:
 
 
 __all__ = ["CommonStrategyMarketFeed", "replay_cached_snapshots", "shared_common_manager", "close_shared_common_manager"]
+

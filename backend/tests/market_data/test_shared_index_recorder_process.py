@@ -995,7 +995,7 @@ def test_pressure_ready_target_bounded_for_async_and_sync_receipts(tmp_path, cap
             proxy._pending_records = 0
             proxy._pending.append({"synchronous": True, "records": (_record(2),)})
             proxy._pending_records = 1
-            assert proxy._effective_ready_target_locked() == base
+            assert proxy._effective_ready_target_locked() == min(36, capacity)
             proxy._pending.clear()
             proxy._pending_records = 0
     finally:
@@ -1114,6 +1114,95 @@ def test_slow_sync_urgent_core_preserves_absolute_cohort_window(tmp_path):
             assert older["deadline"] == 10.100
             core["synchronous"] = False
             assert proxy._effective_collection_window_locked() == 0.
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(tmp_path):
+    config = SimpleNamespace(
+        SHARED_INDEX_RECORDER_PROCESS_ENABLED=True,
+        SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED=True,
+        SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED=True,
+        SHARED_INDEX_OWNER_LOCK=str(tmp_path / "feed-owner.lock"),
+        SHARED_INDEX_OBSERVATION_JOURNAL_DB=str(tmp_path / "journal.sqlite3"),
+        SHARED_INDEX_OBSERVATION_QUEUE_MAX=10000,
+        SHARED_INDEX_OBSERVATION_BATCH_SIZE=250,
+        SHARED_INDEX_OBSERVATION_FLUSH_SECONDS=.25,
+        SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS=2.,
+    )
+    # Constructor mode is explicit; the production lifespan holds the lease.
+    # Use the real factory and spawned process; do not change global lease
+    # state in the suite (the lifecycle of the feed lock is tested separately).
+    with pytest.raises(ValueError, match="dedicated owner"):
+        create_shared_index_observation_journal(config)
+    config.SHARED_INDEX_OWNER_LOCK = ""
+    with pytest.raises(ValueError, match="exclusive feed owner lease"):
+        create_shared_index_observation_journal(config, embedded_live_only=True)
+    config.SHARED_INDEX_OWNER_LOCK = str(tmp_path / "feed-owner.lock")
+    config.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED = False
+    config.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED = False
+    with pytest.raises(ValueError, match="nonblocking continuation admission"):
+        create_shared_index_observation_journal(config, embedded_live_only=True)
+    config.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED = True
+    config.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED = True
+    config.SHARED_INDEX_SEGMENTED_SPOOL_ENABLED = True
+    with pytest.raises(ValueError, match="does not migrate"):
+        create_shared_index_observation_journal(config, embedded_live_only=True)
+    config.SHARED_INDEX_SEGMENTED_SPOOL_ENABLED = False
+    proxy = create_shared_index_observation_journal(config, embedded_live_only=True)
+    proxy.start()
+    try:
+        assert proxy.recorder_snapshot()["live_only"] is True
+        assert proxy.recorder_snapshot()["process_pid"] != os.getpid()
+        assert proxy.snapshot()["external_replay"]["enabled"] is False
+        assert proxy.try_external_replay_manifest() is None
+        records = tuple(_record(i) for i in range(64))
+        proxy.submit_batch_admission(records).result(8)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 64
+        _wait(lambda: _count_events(tmp_path) == 64)
+        ledger = tmp_path / "journal_arrival_sequence.sqlite3"
+        with sqlite3.connect(f"file:{ledger}?mode=ro", uri=True) as db:
+            assert db.execute(
+                "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+                ("shared-index-runner", "tick"),
+            ).fetchone() == (1024,)
+        old = proxy._process
+        old.kill()
+        old.join(5)
+        _wait(lambda: proxy.recorder_snapshot()["failed"])
+        assert proxy.retry_spool_recorder()
+        _wait(lambda: _count_events(tmp_path) == 64)
+        proxy.submit_batch_admission(tuple(_record(i) for i in range(64, 80))).result(8)
+        _wait(lambda: _count_events(tmp_path) == 80)
+        # The old reserved sequence tail must never be reused after child death.
+        with sqlite3.connect(f"file:{ledger}?mode=ro", uri=True) as db:
+            assert db.execute(
+                "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+                ("shared-index-runner", "tick"),
+            ).fetchone()[0] >= 2048
+        assert proxy.try_external_replay_manifest() is None
+    finally:
+        proxy.close()
+    assert _count_events(tmp_path) == 80
+
+
+def test_pressured_sync_mixed_cohort_does_not_flush_at_healthy_target(tmp_path):
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    try:
+        with proxy._receipt_guard():
+            proxy._collection_pressure.observe(8_000_000)
+            # 12 distinct options and all four core keys: a mixed cohort
+            # must not flush early solely because it reached the healthy 16.
+            rows = [record("options", i) for i in range(12)]
+            rows += [record(lane, i) for lane in ("spot", "futures") for i in range(2)]
+            for row in rows:
+                proxy._pending.append({"synchronous": True, "records": (row,)})
+            proxy._pending_records = len(rows)
+            assert proxy._effective_ready_target_locked() == 36
             proxy._pending.clear()
             proxy._pending_records = 0
     finally:

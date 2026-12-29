@@ -46,6 +46,17 @@ def test_snapshot_canonical_roster_and_fail_closed_reader(tmp_path, monkeypatch)
     monkeypatch.setattr(module, "datetime", FrozenDateTime)
     manager = RunnerManager()
     runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=manager)
+    # Simulate a previous generation's newer cached quote. An owner must not
+    # feed that cache back through ingress as a broker observation. A distinct
+    # delayed exchange frame should remain the exact exported source record.
+    from app.market_data.shared_cache import put_market_data_record, get_shared_market_data_cache
+    cached_key = InstrumentKey("NSE", "NSE", "99001")
+    cached_time = time.time_ns()
+    put_market_data_record(MarketDataRecord(
+        instrument=cached_key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=cached_time, exchange_timestamp_ns=cached_time,
+        underlying="NIFTY", ltp=99999.,
+    ))
     runner.start()
     path = tmp_path / "snapshot.json"
     publisher = FeedProcessSnapshotPublisher(runner, path)
@@ -72,7 +83,11 @@ def test_snapshot_canonical_roster_and_fail_closed_reader(tmp_path, monkeypatch)
         assert frame.processing_ready
         assert len(frame.records) == len(frame.descriptors) == 52
         assert {d.preferred_socket_lane for d in frame.descriptors} == {0, 1, 2}
-        assert all(r.exchange_timestamp_ns == old and not r.payload for r in frame.records)
+        assert {r.instrument.value: r.exchange_timestamp_ns for r in frame.records} == {
+            d.key.value: old for d in frame.descriptors
+        }
+        assert all(not r.payload for r in frame.records)
+        assert next(r for r in frame.records if r.instrument == cached_key).ltp == 22000.
         # The independent API preserves delayed exchange timestamps from
         # the same canonical mailbox, without reading the broker or database.
         from app.market_data.external_projection_api import _build_projection
@@ -114,6 +129,7 @@ def test_snapshot_canonical_roster_and_fail_closed_reader(tmp_path, monkeypatch)
         with pytest.raises(FeedSnapshotUnavailable):
             read_feed_process_snapshot(fifo)
     finally:
+        get_shared_market_data_cache().delete(cached_key.value)
         publisher.stop()
         runner.stop()
 

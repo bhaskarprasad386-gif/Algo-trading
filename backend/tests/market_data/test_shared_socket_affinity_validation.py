@@ -24,7 +24,7 @@ def descriptor(token: str, *, underlying: str, instrument_type: str, expiry_type
 def test_instrument_plan_reports_unlocked_instruments_without_assigning_reserved_lane():
     planner = ConsumerSocketAffinity()
     items = (
-        descriptor("NIFTY-M", underlying="NIFTY", instrument_type="option", expiry_type="MONTHLY"),
+        descriptor("NIFTY-INVALID", underlying="NIFTY", instrument_type="option", expiry_type="INVALID"),
         descriptor("BANK-W", underlying="BANKNIFTY", instrument_type="option", expiry_type="WEEKLY"),
         descriptor("FIN-F", underlying="FINNIFTY", instrument_type="future"),
         descriptor("SENSEX-I", underlying="SENSEX", instrument_type="index"),

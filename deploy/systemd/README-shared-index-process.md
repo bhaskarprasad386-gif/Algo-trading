@@ -561,3 +561,34 @@ Grant accounting is cooperative, not a hard cgroup CPU guarantee. No broker,
 production journal, service installation or live-order access is required.
 Do not activate production allocation without separate target-host and market-hours
 qualification. Keep the existing fixed default and systemd hard limits.
+
+### Embedded live-only recorder (explicit qualification option)
+
+The embedded FastAPI owner can use the existing spawned recorder without
+starting external historical replay consumers. IV consumes bounded accepted
+Shared Runner memory instead of an automatic journal projection. Raw ticks
+still cross the durable spool fsync barrier before publication; the recorder
+child independently materializes the original SQLite daily shards. Native
+Greeks capture and any explicitly provisioned native-IV history spool retain
+their existing configurations. A bounded live sampling window is not a
+replacement for the complete durable raw history.
+
+This mode is **not auto-enabled** by deployment. After the no-replay paced
+qualification and existing admission gates pass, the operator can opt in:
+```dotenv
+SHARED_INDEX_RECORDER_PROCESS_ENABLED=true
+SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED=true
+SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED=true
+SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED=false
+SHARED_INDEX_SEGMENTED_SPOOL_ENABLED=false
+SHARED_INDEX_EXPORT_SNAPSHOT_PATH=
+```
+Keep the existing exclusive feed-owner lock, journal database path and
+observation journal enabled. This is not a disk-format migration. Do not
+enable historical backtesting, replay recovery jobs or archive timers. Stop
+and drain the previous owner before switching. Verify process PID, IPC
+receipts, exact durable counts, queue depths, historical materialization
+latency and all three live scanner health surfaces. A recorder crash fences
+uncertain receipts; restart reopens the existing spool before new admission.
+This does not remove the fsync dependency nor guarantee 500 ms on a stalled
+disk. Do not switch production until qualification passes.

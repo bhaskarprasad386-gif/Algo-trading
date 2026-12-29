@@ -263,3 +263,25 @@ def test_authoritative_roster_matches_iv_midpoint_and_rejects_invalid_metadata(s
     with pytest.raises(LookupError):
         resolve_shared_option_universe((replace(descriptors[0], key=descriptors[1].key), *descriptors[1:]),
                                        underlying=symbol, expiry_type=kind, strike_count=count)
+
+
+def test_front_monthly_roster_uses_existing_nifty_stream_without_mixing_families():
+    from dataclasses import replace
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.market_data.shared_index_option_selection import select_locked_index_options
+    from app.scanner.iv_skew_flip.universe import resolve_shared_option_universe
+
+    selected = select_locked_index_options(master_rows("NIFTY", expiries=("19NOV2026", "26NOV2026")), underlying="NIFTY", expiry="2026-11-26", spot_price=22025)
+    descriptors = tuple(InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", c.token), symbol=c.symbol,
+        instrument_type="option", exchange="NFO", segment="NFO", underlying="NIFTY",
+        expiry_type="MONTHLY", expiry=c.expiry, strike=c.strike, option_type=c.option_type, lot_size=c.lot_size,
+    ) for c in selected.contracts)
+    actual = resolve_shared_option_universe(descriptors, underlying="NIFTY", expiry_type="WEEKLY", strike_count=13)
+    assert actual.expiry_type == "MONTHLY"
+    assert actual.expiry == "2026-11-26"
+    assert len(actual.contracts) == 26
+    with pytest.raises(LookupError):
+        resolve_shared_option_universe((replace(descriptors[0], expiry_type="WEEKLY"), *descriptors[1:]),
+                                       underlying="NIFTY", expiry_type="WEEKLY", strike_count=13)

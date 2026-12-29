@@ -199,14 +199,15 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
 class SharedIndexRecorderProcess:
     """Bounded ticket API over one IPC owner thread and one spawned child.
 
-    This is the data-only feed-owner journal interface. It deliberately has
+    This is the data-only feed-owner journal interface (including explicit
+    embedded live-only mode). It deliberately has
     no synchronous SQLite replay/write or scanner/checkpoint APIs in the
     parent; independent consumers use the committed-prefix external reader.
     """
 
     def __init__(self, path: str, *, spool_path: str, ipc_capacity: int = 4096,
                  ack_timeout_seconds: float = 10., startup_timeout_seconds: float = 30.,
-                 checkpoint_delay_ms: float = 0., _child_target=_recorder_child,
+                 checkpoint_delay_ms: float = 0., live_only: bool = False, _child_target=_recorder_child,
                  **journal_options: Any):
         if not spool_path or not path:
             raise ValueError("recorder requires journal and spool paths")
@@ -217,8 +218,17 @@ class SharedIndexRecorderProcess:
                 raise ValueError("recorder deadlines must be finite and positive")
         if not math.isfinite(checkpoint_delay_ms) or not 0 <= checkpoint_delay_ms <= 100:
             raise ValueError("invalid benchmark checkpoint delay")
-        if journal_options.get("external_replay_enabled", True) is not True:
-            raise ValueError("isolated recorder requires external replay")
+        # The embedded live owner has no historical replay consumers. Permit
+        # this explicit mode without enabling external manifests or changing
+        # the existing spool format. Dedicated shadow qualification is unchanged.
+        external_replay = journal_options.get("external_replay_enabled", not live_only)
+        if type(live_only) is not bool or type(external_replay) is not bool:
+            raise ValueError("recorder modes must be boolean")
+        if live_only and (external_replay or journal_options.get("spool_segmented", False)):
+            raise ValueError("live-only recorder cannot enable external replay or segmented migration")
+        if not live_only and not external_replay:
+            raise ValueError("isolated recorder requires external replay or explicit live-only mode")
+        self._live_only = live_only
         self._path = str(path)
         self._options = {
             **journal_options, "spool_path": str(spool_path),
@@ -226,7 +236,8 @@ class SharedIndexRecorderProcess:
             # A single serial IPC child already owns the group; do not pay
             # another supervisor queue and per-record Event handoff.
             "_spool_exclusive_append": True,
-            "external_replay_enabled": True,
+            "_spool_live_only": live_only,
+            "external_replay_enabled": external_replay,
         }
         self._capacity = ipc_capacity
         self._ready_group_target = min(SharedIndexSpoolRecorder.APPEND_READY_GROUP_SIZE, ipc_capacity)
@@ -471,35 +482,36 @@ class SharedIndexRecorderProcess:
         return self._collection_pressure.window
 
     def _effective_ready_target_locked(self):
-        # Synchronous callers cannot supply further per-key work while
-        # waiting for the prior receipt. Keep their existing ready target and
-        # early core/options release. Continuations, in contrast, can offer
-        # more independent keys: under pressure coalesce up to 32 records
-        # (never beyond the existing 64-record frame or IPC queue capacity).
         count = self._pending_records
         base = self._ready_group_target
-        pressured_target = min(IPC_PRESSURED_READY_RECORDS, self._capacity, MAX_BATCH)
         if not self._collection_pressure.active and count >= base:
             return base
-        # Once the larger target is already met, no need to scan a backlog.
-        if self._collection_pressure.active and count >= pressured_target:
-            return pressured_target
+        pressured_target = min(IPC_PRESSURED_READY_RECORDS, self._capacity, MAX_BATCH)
         synchronous = all(item.get("synchronous") for item in self._pending)
         if not synchronous:
             return max(base, pressured_target) if self._collection_pressure.active else base
-        if count < 4 or count >= base:
-            return base
-        if (self._collection_pressure.active and count < 16
+        # Synchronous workers can offer 32 options + 4 core claims. Choose
+        # their target before the asynchronous 32-record threshold, otherwise
+        # a mixed synchronous cohort is split at 32 into another fsync.
+        target = (min(SharedIndexSpoolRecorder.PRESSURED_APPEND_READY_GROUP_SIZE,
+                      self._capacity, MAX_BATCH)
+                  if self._collection_pressure.active else base)
+        if count >= target or count < 4:
+            return target
+        if (self._collection_pressure.active
+                and count < SharedIndexSpoolRecorder.PRESSURED_APPEND_READY_GROUP_SIZE - 4
                 and self._pending[-1]["records"][-1].instrument_type == InstrumentType.OPTION):
-            return base
+            return target
         if _synchronous_lane_group_ready(
             ((record.instrument_type.value, record.instrument.exchange,
               record.instrument.segment, record.instrument.token)
              for item in self._pending for record in item["records"]),
             pressured=self._collection_pressure.active,
         ):
+            # Full options cohort flushes without waiting for core that may
+            # not be active; preserve the absolute oldest-request deadline.
             return count
-        return base
+        return target
 
     def _claim_ipc_batch_locked(self):
         """Claim a FIFO prefix of whole submission groups under the ACK lock.
@@ -898,6 +910,7 @@ class SharedIndexRecorderProcess:
         oldest = self._active[0] if self._active else (self._pending[0] if self._pending else None)
         return {
             **self._snapshot.get("recorder", {}), **self._metrics,
+            "live_only": self._live_only,
             "enabled": not self._closed,
             "running": bool(process and process.is_alive() and self._ready.is_set() and not self._failed),
             "failed": self._failed is not None,

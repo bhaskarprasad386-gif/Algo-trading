@@ -69,7 +69,7 @@ def _embedded_append_ready(pending: list[dict[str, Any]], target: int, *, pressu
         return True
     if len(pending) < 4:
         return False
-    # Mixed groups under pressure need sixteen distinct option keys.
+    # Mixed groups under pressure need a full distinct options cohort.
     # An option at either edge rules out core-only release in O(1).
     if (pressured and len(pending) < PRODUCTION_SYNC_PARTITION_COUNTS["options"]
             and (pending[-1]["record_payload"].get("instrument_type") == "option"
@@ -108,10 +108,10 @@ class SharedIndexSpoolRecorder:
     # Exclusive IPC owners bypass this collector entirely.
     APPEND_READY_GROUP_SIZE = 16
     # Under shared storage pressure, the synchronous transport can have
-    # sixteen option calls plus two spot and two futures calls in flight.
+    # 32 option calls plus two spot and two futures calls in flight.
     # Use the already bounded append window to collect that cohort instead
     # of flushing at sixteen; never expand the 64-record physical group cap.
-    PRESSURED_APPEND_READY_GROUP_SIZE = 20
+    PRESSURED_APPEND_READY_GROUP_SIZE = PRODUCTION_SYNC_PARTITION_COUNTS["options"] + 4
     DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.002
     PRESSURED_APPEND_BATCH_WAIT_SECONDS = 0.008
     APPEND_PRESSURE_ENTER_NS = 5_000_000
@@ -235,6 +235,9 @@ class SharedIndexSpoolRecorder:
         self._batch_wait_seconds = float(batch_wait_seconds)
         self._previous_commit_full = False
         self._last_storage_pressure_at: float | None = None
+        # Last large completed historical I/O stall; bounded recent evidence,
+        # not an estimate of the next I/O or a change to the 500ms SLO.
+        self._recent_historical_stall: tuple[float, int] | None = None
         self._wake = Event()
         self._stop = Event()
         self._lock = Lock()
@@ -450,8 +453,14 @@ class SharedIndexSpoolRecorder:
         # prediction about the next fsync or alter any durable ACK boundary.
         threshold = self.APPEND_PRESSURE_ENTER_NS if phase == "append" else self.COMMIT_PRESSURE_ENTER_NS
         if elapsed_ns >= threshold:
-            self._last_storage_pressure_at = monotonic()
+            now = monotonic()
+            self._last_storage_pressure_at = now
             self._metrics[f"storage_pressure_slow_{phase}_count"] += 1
+            if phase in ("commit", "checkpoint"):
+                previous = getattr(self, "_recent_historical_stall", None)
+                if (previous is None or now - previous[0] > self.COMMIT_PRESSURE_WINDOW_SECONDS
+                        or elapsed_ns >= previous[1]):
+                    self._recent_historical_stall = (now, elapsed_ns)
 
     def _storage_pressure_recent_locked(self) -> bool:
         last = self._last_storage_pressure_at
@@ -464,8 +473,9 @@ class SharedIndexSpoolRecorder:
         previous successfully committed full batch or recently observed slow
         I/O is evidence to drain the existing durable prefix more efficiently.
         A partial prior batch must not hide an arriving backlog after a slow
-        append or SQLite transaction. Never add a wait to collect a larger
-        group or cross the existing checkpoint frame watermark.
+        append or SQLite transaction. The default pressured worker may finish
+        one bounded transaction across the checkpoint trigger; non-default
+        checkpoint limits remain strict.
         """
         if (self._batch_size != self.DEFAULT_COMMIT_BATCH_SIZE
                 or self._checkpoint_interval_seconds <= 0):
@@ -474,15 +484,22 @@ class SharedIndexSpoolRecorder:
         pressure = (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                     and self._storage_pressure_recent_locked())
         target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full or pressure else self._batch_size
-        # A slow completed I/O can leave an already-fsynced backlog even
-        # before the first SQLite transaction of an interval. Read up to one
-        # complete ready checkpoint prefix in that case, without waiting
-        # beyond the original collection target. Keep the exact production
-        # watermark and all explicit custom policies unchanged.
-        if (pressure and not self._checkpoint_dirty_frames
+        # A slow completed I/O can leave a large already-fsynced backlog at
+        # ANY point in the interval. Drain the whole remaining ready prefix
+        # instead of paying another sequence-ledger + SQLite FULL-sync
+        # transaction merely because a few rows were already committed.
+        # The checkpoint watermark is a recovery cursor, not the source of
+        # durability: SQLite FULL-sync and the original spool frames already
+        # protect every observation. Under measured production pressure, do
+        # not split an available batch into a tiny transaction + checkpoint
+        # + another transaction. Flush the cursor immediately after crossing
+        # the trigger. At most 511 old dirty frames plus 512 new frames can
+        # need idempotent recovery; no extra collection wait is needed.
+        if (pressure
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
-                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES):
-            target = self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                and 0 <= self._checkpoint_dirty_frames < self._checkpoint_max_frames):
+            return self.DEFAULT_CHECKPOINT_MAX_FRAMES
         return min(target, remaining)
 
     def _effective_commit_wait_locked(self) -> float:
@@ -506,6 +523,23 @@ class SharedIndexSpoolRecorder:
                 return min(self.PRESSURED_COMMIT_BATCH_WAIT_SECONDS, remaining)
             return self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS
         return self._batch_wait_seconds
+
+    def _collection_target_locked(self, batch_limit: int) -> int:
+        """Amortize two FULL-sync SQL transactions on a young durable prefix.
+
+        Only the default pressured policy may collect toward the existing
+        backlog target. The pre-existing age/deadline limit still controls
+        *time* spent gathering and the bounded transaction limit controls size.
+        """
+        target = self._batch_size
+        if (batch_limit > target
+                and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+                and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                and self._checkpoint_dirty_since is not None
+                and self._storage_pressure_recent_locked()):
+            target = self.BACKLOG_COMMIT_BATCH_SIZE
+        return min(batch_limit, target)
 
     def _checkpoint_due_at_locked(self) -> float | None:
         """Bound time-only checkpoint deferral during active durable admission."""
@@ -1444,9 +1478,11 @@ class SharedIndexSpoolRecorder:
                     with self._lock:
                         self._metrics["commit_ingress_age_collection_shortened"] += 1
                 collection_wait = age_limited_wait
-                # Expanded backlog batches never wait to fill beyond the
-                # original batch size or the remaining checkpoint frame budget.
-                collection_limit = min(batch_limit, self._batch_size)
+                # Only a young already-durable prefix with pressure and
+                # checkpoint headroom may collect toward the backlog target.
+                # No wait is added after the age budget is exhausted.
+                with self._lock:
+                    collection_limit = self._collection_target_locked(batch_limit)
                 if (len(frames) < collection_limit and collection_wait > 0
                         and not self._stop.is_set()):
                     # The append wake event is usually already set and would
@@ -1628,9 +1664,11 @@ class SharedIndexSpoolRecorder:
         """Use actual earliest ingress, not the later spool-fsync timestamp.
 
         Arrival ordering across lanes need not match receive wall-clock order.
-        Reserve half the unchanged SLO for real SQLite work. Missing legacy
-        clocks fall back to the journal receipt; invalid future clocks cannot
-        justify any optional collection.
+        Reserve at least half the unchanged SLO for real SQLite work. If
+        a recent completed commit/checkpoint took longer, give it that much
+        headroom instead of spending the same fixed budget on collection.
+        Missing legacy clocks fall back to the journal receipt; invalid future
+        clocks cannot justify any optional collection.
         """
         if wait <= 0 or not frames:
             return wait
@@ -1643,7 +1681,12 @@ class SharedIndexSpoolRecorder:
             if type(stamp) is not int or stamp <= 0 or stamp > now:
                 return 0.
             oldest = min(oldest, stamp)
-        remaining = self.HISTORICAL_MATERIALIZATION_BUDGET_NS // 2 - (now - oldest)
+        budget = self.HISTORICAL_MATERIALIZATION_BUDGET_NS
+        reserve = budget // 2
+        recent = getattr(self, "_recent_historical_stall", None)
+        if recent is not None and 0 <= monotonic() - recent[0] <= self.COMMIT_PRESSURE_WINDOW_SECONDS:
+            reserve = max(reserve, min(budget, recent[1]))
+        remaining = budget - reserve - (now - oldest)
         return min(wait, max(0., remaining / 1e9))
 
     def _wal_checkpoint_due_at_locked(self) -> float | None:

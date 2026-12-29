@@ -44,5 +44,5 @@ def test_locked_expiry_selection_parses_distinct_master_expiries_not_each_contra
         for _ in range(40)
     ]
 
-    assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-12-03"
+    assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-11-26"
     assert selection._parse_expiry_text.cache_info().misses == 4

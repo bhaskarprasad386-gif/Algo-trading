@@ -7,6 +7,8 @@ mutated. One replaceable mailbox per stream and one in-flight request bound work
 """
 from __future__ import annotations
 
+from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import isfinite
@@ -66,7 +68,7 @@ def build_request(stream, config, universe, quotes, spot, now, now_ns, native_sa
     """Validate exact stream/roster and derive event-time ACT/365F premiums."""
     if STREAMS.get(stream) != (config.symbol, config.expiry_type):
         raise ValueError("unsupported model IV stream")
-    if (universe is None or universe.underlying != config.symbol or universe.expiry_type != config.expiry_type
+    if (universe is None or universe.underlying != config.symbol or not locked_option_expiry_type_allowed(config.symbol, universe.expiry_type)
             or now.tzinfo is None or _expiry_years(universe.expiry, now) is None):
         raise ValueError("selected expiry unavailable or closed")
     if not _positive(spot.price) or not _stamp(spot.timestamp_ns, now_ns):

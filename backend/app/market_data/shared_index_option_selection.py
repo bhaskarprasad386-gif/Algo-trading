@@ -1,6 +1,6 @@
 """Strict contract selection for the isolated shared index market-data runner.
 
-This module selects only the locked NIFTY weekly and BANKNIFTY monthly option
+This module selects only the locked NIFTY front-expiry and BANKNIFTY monthly option
 windows. It is data-only and deliberately does not create broker connections.
 """
 from __future__ import annotations
@@ -93,8 +93,8 @@ LOCKED_OPTION_STRIKE_COUNTS = {"NIFTY": 13, "BANKNIFTY": 11}
 LOCKED_OPTION_CONTRACT_COUNTS = {name: count * 2 for name, count in LOCKED_OPTION_STRIKE_COUNTS.items()}
 
 _LOCKED_UNIVERSE = {
-    "NIFTY": {"expiry_type": "WEEKLY", "radius": (LOCKED_OPTION_STRIKE_COUNTS["NIFTY"] - 1) // 2},
-    "BANKNIFTY": {"expiry_type": "MONTHLY", "radius": (LOCKED_OPTION_STRIKE_COUNTS["BANKNIFTY"] - 1) // 2},
+    "NIFTY": {"radius": (LOCKED_OPTION_STRIKE_COUNTS["NIFTY"] - 1) // 2},
+    "BANKNIFTY": {"radius": (LOCKED_OPTION_STRIKE_COUNTS["BANKNIFTY"] - 1) // 2},
 }
 
 

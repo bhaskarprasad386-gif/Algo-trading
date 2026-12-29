@@ -1,6 +1,10 @@
 """Opt-in runtime wiring for the isolated IV Skew / IV Flip market-data path."""
 from __future__ import annotations
 
+from app.market_data.shared_index_expiry import (
+    classify_index_expiry_dates, listed_index_option_expiries, locked_option_expiry_type_allowed,
+)
+
 from datetime import date, datetime, time as datetime_time, timedelta
 import json
 import inspect
@@ -273,7 +277,7 @@ class IVSkewFlipRuntime:
         # Instrument rows are immutable per runtime start. Cache only master
         # diagnostics; the Shared Runner roster remains authoritative every cycle.
         self._expiry_candidate_cache: dict[str, tuple[Any, tuple[str, ...]]] = {}
-        self._master_expiry_cache: dict[str, tuple[Any, date, bool, str]] = {}
+        self._master_expiry_cache: dict[str, tuple[Any, date, bool, str, str]] = {}
         self._consumer_recovery: dict[str, dict[str, Any]] = {}
         self._consumer_recovery_attempts: dict[str, int] = {}
         self._consumer_recovery_next_ns: dict[str, int] = {}
@@ -472,7 +476,8 @@ class IVSkewFlipRuntime:
         cached = self._master_expiry_cache.get(stream_id)
         if cached is None or cached[0] is not rows or cached[1:3] != (day, after_close):
             selected = choose_locked_expiry(rows, config.symbol, now=now)
-            cached = (rows, day, after_close, selected)
+            family = classify_index_expiry_dates(config.symbol, listed_index_option_expiries(rows, config.symbol))[date.fromisoformat(selected)]
+            cached = (rows, day, after_close, selected, family)
             self._master_expiry_cache[stream_id] = cached
         return cached[3]
 
@@ -602,8 +607,9 @@ class IVSkewFlipRuntime:
             else:
                 # Isolated/legacy read-only adapters have no authoritative roster API.
                 selected_expiry = self._master_expiry(symbol, config, rows, now)
+                family = self._master_expiry_cache[symbol][4]
                 universe = resolve_option_universe(
-                    rows, underlying=config.symbol, expiry_type=config.expiry_type,
+                    rows, underlying=config.symbol, expiry_type=family,
                     spot=spot.price, today=date.fromisoformat(selected_expiry),
                     strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
                 )
@@ -617,6 +623,7 @@ class IVSkewFlipRuntime:
                     "selection_date": now.astimezone(IST).date().isoformat(),
                     "available_expiries": available_expiries,
                     "selected_expiry": universe.expiry,
+                    "expiry_type": universe.expiry_type,
                     "selector": "SHARED_RUNNER_AUTHORITATIVE",
                 }
                 current_tokens = self._universe_tokens.get(symbol)
@@ -1049,7 +1056,7 @@ class IVSkewFlipRuntime:
         universe_getter = getattr(feed, "resolved_universe", None)
         universe = universe_getter() if callable(universe_getter) else None
         if (universe is None or getattr(universe, "underlying", None) != config.symbol
-                or getattr(universe, "expiry_type", None) != config.expiry_type
+                or not locked_option_expiry_type_allowed(config.symbol, getattr(universe, "expiry_type", None))
                 or getattr(universe, "expiry", None) != sampler.configured_expiry):
             return False
         try:
@@ -1721,6 +1728,7 @@ class IVSkewFlipRuntime:
                         "selection_date": now.astimezone(IST).date().isoformat(),
                         "available_expiries": available_expiries,
                         "selected_expiry": selected_expiry,
+                        "expiry_type": self._master_expiry_cache[stream_id][4],
                         "selector": "SHARED_RUNNER_AUTHORITATIVE",
                     }
             except Exception as exc:
@@ -1854,7 +1862,7 @@ class IVSkewFlipRuntime:
                 stamps = [format_change_time(item.get("quote")) for item in wall_history_times if isinstance(item, dict)]
                 change_time_text += " • Wall history " + ",".join(stamps)
             underlying = str(payload.get("underlying") or "NIFTY").strip().upper()
-            expiry_label = "WEEKLY" if underlying == "NIFTY" else "MONTHLY"
+            expiry_label = str(payload.get("expiry_type") or ("FRONT EXPIRY" if underlying == "NIFTY" else "MONTHLY")).upper()
             calibration_label = " • PILOT THRESHOLDS" if underlying == "BANKNIFTY" else ""
             lines = [
                 f"<b>{SCANNER_NAME.upper()}</b>",
@@ -2642,7 +2650,7 @@ class IVSkewFlipRuntime:
             "option_chains": {
                 stream_id: {
                     "symbol": config.symbol,
-                    "expiry_type": config.expiry_type,
+                    "expiry_type": expiry_diagnostics.get(stream_id, {}).get("expiry_type", config.expiry_type),
                     "enabled": stream_id in {key for key, _ in ACTIVE_CHAIN_CONFIGS},
                     "status": (
                         "DISABLED_BY_SCOPE" if stream_id not in {key for key, _ in ACTIVE_CHAIN_CONFIGS}

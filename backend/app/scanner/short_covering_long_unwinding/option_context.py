@@ -6,6 +6,8 @@ No wall time, synchronization tolerance, or expiry TTL participates in scores.
 """
 from __future__ import annotations
 
+from app.index_expiry_policy import locked_option_expiry_type_allowed
+
 from bisect import bisect_left
 from math import isclose
 from .live_engine import num, clip, _source_day
@@ -150,7 +152,7 @@ def _roster(symbol, chain):
     _, expiry_type, count=STREAMS[symbol]
     expiry=chain.get("expiry")
     if (not isinstance(expiry,str) or not expiry or len(expiry)>32
-            or chain.get("expiry_type")!=expiry_type):
+            or not locked_option_expiry_type_allowed(symbol, chain.get("expiry_type"))):
         raise ValueError("expiry identity")
     atm,step=num(chain.get("atm")),num(chain.get("strike_step"))
     if atm is None or step is None or min(atm,step)<=0:

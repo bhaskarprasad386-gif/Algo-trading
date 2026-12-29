@@ -10,6 +10,8 @@ from datetime import date, datetime
 from math import isfinite
 from typing import Iterable, Mapping
 
+from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
+
 
 @dataclass(frozen=True)
 class ResolvedOptionContract:
@@ -218,6 +220,7 @@ def resolve_shared_option_universe(
         raise ValueError("unsupported shared option roster scope")
     contracts: list[ResolvedOptionContract] = []
     expiries: set[str] = set()
+    families: set[str] = set()
     for descriptor in descriptors:
         if str(getattr(descriptor, "underlying", "")).upper() != symbol:
             continue
@@ -229,7 +232,7 @@ def resolve_shared_option_universe(
         token = str(key.token).strip()
         if (
             str(descriptor.instrument_type).lower() != "option"
-            or str(descriptor.expiry_type).upper() != kind
+            or not locked_option_expiry_type_allowed(symbol, str(descriptor.expiry_type).upper())
             or str(key.exchange).upper() != "NFO" or str(key.segment).upper() != "NFO"
             or str(descriptor.exchange).upper() != "NFO" or str(descriptor.segment).upper() != "NFO"
             or _parse_expiry(expiry) is None
@@ -240,6 +243,7 @@ def resolve_shared_option_universe(
         ):
             raise LookupError("invalid shared option descriptor")
         expiries.add(expiry)
+        families.add(str(descriptor.expiry_type).upper())
         contracts.append(ResolvedOptionContract(
             symbol=str(descriptor.symbol), token=token, exchange="NFO", expiry=expiry,
             strike=float(strike), option_type=side, lot_size=lot,
@@ -247,7 +251,7 @@ def resolve_shared_option_universe(
     strikes = tuple(sorted({contract.strike for contract in contracts}))
     pairs = {(contract.strike, contract.option_type) for contract in contracts}
     if (
-        len(expiries) != 1 or len(strikes) != strike_count
+        len(expiries) != 1 or len(families) != 1 or len(strikes) != strike_count
         or len(contracts) != strike_count * 2
         or len({contract.token for contract in contracts}) != len(contracts)
         or pairs != {(strike, side) for strike in strikes for side in ("CE", "PE")}
@@ -257,8 +261,9 @@ def resolve_shared_option_universe(
     if not steps or steps[0] <= 0 or any(abs(step - steps[0]) > 1e-8 for step in steps):
         raise LookupError("non-uniform shared option strike ladder")
     return ResolvedOptionUniverse(
-        underlying=symbol, expiry_type=kind, expiry=next(iter(expiries)),
+        underlying=symbol, expiry_type=next(iter(families)), expiry=next(iter(expiries)),
         spot_exchange="NSE", option_exchange="NFO", strike_step=steps[0],
         atm_strike=strikes[len(strikes) // 2], strikes=strikes,
         contracts=tuple(sorted(contracts, key=lambda item: (item.strike, item.option_type))),
     )
+

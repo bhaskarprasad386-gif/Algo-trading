@@ -1611,3 +1611,46 @@ def test_scanner_shadow_projection_skip_options_and_keep_legacy_proof_explicit()
     bad = replace(page, after_sequence=2)
     with pytest.raises(ExternalReplayUnavailable, match="predecessor"):
         reduce_spot_future(bad, result)
+
+
+def test_production_spool_sequence_reservation_tail_is_not_replayed_or_reused(tmp_path):
+    from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+
+    path = tmp_path / "journal.sqlite3"
+    mailbox = tmp_path / "feed.json"
+    stamp = time_ns()
+
+    def open_owner():
+        journal = SharedIndexObservationJournal(
+            str(path), spool_path=str(path) + ".spool",
+            external_replay_enabled=True,
+            spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
+        )
+        journal.start()
+        return journal, FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+
+    journal, publisher = open_owner()
+    reader = ExternalFeedReplayReader(path, mailbox)
+    try:
+        _ingest(journal, [_record(i, stamp + i) for i in range(3)])
+        assert _wait(lambda: _manifest_sequence(journal) == 3)
+        assert journal.latest_reserved_sequence() == 1024
+        assert publisher.publish_once()
+        first = reader.proof_page(after_sequence=0)
+        assert [row.sequence for row in first.observations] == [1, 2, 3]
+    finally:
+        publisher.stop()
+        journal.close()
+
+    journal, publisher = open_owner()
+    try:
+        _ingest(journal, [_record(3, stamp + 3)])
+        assert _wait(lambda: _manifest_sequence(journal) == 1025)
+        assert publisher.publish_once()
+        page = reader.proof_page(
+            after_sequence=3, expected_stream=first.stream_id, prior_shards=first.shards)
+        assert [row.sequence for row in page.observations] == [1025]
+        assert page.observations[0].record.timestamp_ns == stamp + 3
+    finally:
+        publisher.stop()
+        journal.close()

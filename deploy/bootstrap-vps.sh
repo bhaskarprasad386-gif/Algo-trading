@@ -128,6 +128,12 @@ log "Installing systemd service"
 install -m 0644 "$SERVICE_SRC" "$SERVICE_DST"
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
+# Model IV is an optional isolated calculation lane; an existing explicitly
+# provisioned service must use this host's actual UID, not a baked-in value.
+# Never block native broker-IV or the Shared Runner on model service health.
+if ! "$VENV_DIR/bin/python" "$APP_DIR/deploy/reconcile-model-iv-service.py"; then
+  log "MODEL_IV_DEPLOY_DEGRADED: native scanner/feed remain independent"
+fi
 systemctl restart "$SERVICE_NAME"
 
 # Optional VPT-X is independently supervised; a failed start must not
@@ -239,6 +245,9 @@ if [[ "$healthy" -ne 1 ]]; then
 fi
 
 log "Deployment verification"
+if ! "$VENV_DIR/bin/python" "$APP_DIR/deploy/reconcile-model-iv-service.py" --verify-backend; then
+  log "MODEL_IV_POST_RESTART_DEGRADED: check isolated service IPC identity"
+fi
 printf 'commit: '
 git rev-parse --short HEAD
 printf 'service: '

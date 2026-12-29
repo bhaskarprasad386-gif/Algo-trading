@@ -6,7 +6,8 @@ from typing import Callable, Iterable, Any
 
 from .contracts import MarketDataRecord, InstrumentType
 from .registry import InstrumentDescriptor
-from .shared_index_option_selection import select_locked_index_options
+from .shared_index_option_selection import select_locked_index_options, _parse_expiry
+from .shared_index_expiry import classify_index_expiry_dates, listed_index_option_expiries
 from .common_strategy_feed import CommonStrategyMarketFeed
 from .shared_index_spot_rotation_trigger import SpotRotationTrigger
 
@@ -74,16 +75,18 @@ class SharedIndexOptionRotationController:
 
     def _rotate_locked(self, underlying: str, spot: float) -> bool:
         try:
+            rows = tuple(self.instrument_rows())
+            expiry = self.expiry_for(underlying)
+            family = classify_index_expiry_dates(underlying, listed_index_option_expiries(rows, underlying))[_parse_expiry(expiry)]
             selection = select_locked_index_options(
-                self.instrument_rows(), underlying=underlying,
-                expiry=self.expiry_for(underlying), spot_price=spot,
+                rows, underlying=underlying, expiry=expiry, spot_price=spot,
             )
             selected_descriptors = tuple(CommonStrategyMarketFeed.descriptor(
                 exchange="NFO", token=contract.token, symbol=contract.trading_symbol,
                 instrument_type="option", segment="NFO", expiry=contract.expiry,
                 strike=contract.strike, option_type=contract.option_type,
                 lot_size=contract.lot_size, underlying=contract.underlying,
-                expiry_type="WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+                expiry_type=family,
             ) for contract in selection.contracts)
             current_descriptors = tuple(
                 descriptor for descriptor in self.lifecycle.option_descriptors()
@@ -120,3 +123,4 @@ class SharedIndexOptionRotationController:
 
 
 __all__ = ["SharedIndexOptionRotationController"]
+

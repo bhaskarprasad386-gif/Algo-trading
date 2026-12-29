@@ -6,6 +6,8 @@ signal. The private directory must be provisioned and retained by the caller.
 """
 from __future__ import annotations
 
+from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
+
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -38,7 +40,7 @@ def encode_capture(session, sequence, stream, generation, universe,
             or not 0 < attempted_at_ns <= captured_at_ns < 2**63):
         raise NativeIVCaptureError("invalid native capture identity")
     underlying, expiry_type, maximum = _SCOPES[stream]
-    if (universe.underlying != underlying or universe.expiry_type != expiry_type
+    if (universe.underlying != underlying or not locked_option_expiry_type_allowed(underlying, universe.expiry_type)
             or not 1 <= len(universe.contracts) <= maximum or len(values) > len(universe.contracts)):
         raise NativeIVCaptureError("invalid native capture roster")
     expected = {(c.token, c.expiry, c.strike, c.option_type): c for c in universe.contracts}

@@ -131,7 +131,7 @@ def test_retired_and_capacity_preflight_no_durable_submission_and_ack_revalidati
         admission.resume_one(1, None)
 
 
-def _pipeline(*, callback=None, stall=15., limit=4, futures_limit=None):
+def _pipeline(*, callback=None, stall=15., limit=4, futures_limit=None, synchronous=False):
     groups = defaultdict(list)
     seen, observations = [], []
 
@@ -140,8 +140,11 @@ def _pipeline(*, callback=None, stall=15., limit=4, futures_limit=None):
         groups[records[0].symbol].append((records, ticket))
         return ticket
 
-    state = SharedIndexMarketDataState(admit=_forbidden, submit_admission=_forbidden, submit_batch_admission=submit,
-                                       observe=lambda record: seen.append((record.symbol, record.ltp, current_thread().name)))
+    state = SharedIndexMarketDataState(
+        admit=_forbidden, submit_admission=None if synchronous else _forbidden,
+        submit_batch_admission=None if synchronous else submit,
+        submit_sync_batch_admission=submit if synchronous else None,
+        observe=lambda record: seen.append((record.symbol, record.ltp, current_thread().name)))
 
     def handle(events):
         result = state.begin_batch(tuple(event.record for event in events))
@@ -162,8 +165,10 @@ def _pipeline(*, callback=None, stall=15., limit=4, futures_limit=None):
 
     transport = SharedIndexEventTransport(
         _forbidden, capacity_per_lane=32, partitions_per_lane=1, keyed_dispatch=True,
-        continuation_limits={"spot": 1, "options": 2, "futures": 2},
-        batch_handler=handle, microbatch_limits={"spot": limit, "options": limit, "futures": futures_limit or limit},
+        continuation_limits=None if synchronous else {"spot": 1, "options": 2, "futures": 2},
+        batch_handler=None if synchronous else handle,
+        synchronous_batch_handler=handle if synchronous else None,
+        microbatch_limits={"spot": limit, "options": limit, "futures": futures_limit or limit},
         handler_stall_seconds=stall,
         on_sequence_observation=lambda key, _session, seq, *_: observations.append((key.token, seq)),
     )
@@ -218,14 +223,15 @@ def test_bounded_claim_groups_and_independent_keys_no_coalescing():
         _cleanup(transport, groups)
 
 
-def test_epoch_change_mid_completion_suppresses_rest_of_durable_group():
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_epoch_change_mid_completion_suppresses_rest_of_durable_group(synchronous):
     entered, release = Event(), Event()
     def callback(event):
         if event.record.ltp == 102:
             entered.set()
             assert release.wait(3)
 
-    state, transport, groups, seen, observations = _pipeline(callback=callback)
+    state, transport, groups, seen, observations = _pipeline(callback=callback, synchronous=synchronous)
     transport.start()
     try:
         old = time_ns() - 100_000_000_000
@@ -249,18 +255,19 @@ def test_epoch_change_mid_completion_suppresses_rest_of_durable_group():
         _wait(lambda: ("A", 6) in observations)
         assert [seq for _, seq in observations] == [1, 2, 6]
         assert state.snapshot()["durable_admitted_ticks"] == 6
-        assert transport.snapshot()["lanes"]["futures"]["deferred_fenced"] == 3
+        assert transport.snapshot()["lanes"]["futures"]["deferred_fenced"] == (0 if synchronous else 3)
     finally:
         release.set()
         _cleanup(transport, groups)
 
 
-def test_callback_error_reconciles_remaining_receipts_and_fences_lane():
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_callback_error_reconciles_remaining_receipts_and_fences_lane(synchronous):
     def callback(event):
         if event.record.ltp == 102:
             raise RuntimeError("synthetic callback fault")
 
-    state, transport, groups, seen, observations = _pipeline(callback=callback)
+    state, transport, groups, seen, observations = _pipeline(callback=callback, synchronous=synchronous)
     transport.start()
     try:
         old = time_ns() - 100_000_000_000
@@ -283,8 +290,9 @@ def test_callback_error_reconciles_remaining_receipts_and_fences_lane():
         _cleanup(transport, groups)
 
 
-def test_recovery_retains_entire_group_until_terminal_ack():
-    state, transport, groups, _, _ = _pipeline(stall=.03)
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_recovery_retains_entire_group_until_terminal_ack(synchronous):
+    state, transport, groups, _, _ = _pipeline(stall=.03, synchronous=synchronous)
     transport.start()
     try:
         old = time_ns() - 100_000_000_000
@@ -303,6 +311,62 @@ def test_recovery_retains_entire_group_until_terminal_ack():
         assert state.snapshot()["journaled_not_live_published_by_reason"]["lane_recovering"] == 4
         assert state.snapshot()["durable_admitted_ticks"] == 5
         assert transport.snapshot()["lanes"]["futures"]["lane_generation"] == 2
+    finally:
+        _cleanup(transport, groups)
+
+
+def test_synchronous_backlog_catches_up_fifo_without_releasing_worker_or_early_ack():
+    state, transport, groups, seen, observations = _pipeline(synchronous=True, futures_limit=16)
+    transport.start()
+    try:
+        old = time_ns() - 100_000_000_000
+        assert transport.enqueue(_record("F", 1, stamp=old+1))
+        _wait(lambda: groups["F"])
+        for i in range(2, 26):
+            assert transport.enqueue(_record("F", i, stamp=old+i))
+        # The worker still owns the futures receipt, but the independent
+        # options lane can finish. No speculative futures callbacks.
+        assert transport.enqueue(_record("O", 1, stamp=old+1, kind=InstrumentType.OPTION))
+        _wait(lambda: groups["O"])
+        groups["O"][0][1]._resolve()
+        _wait(lambda: ("O", 1) in observations)
+        assert len(groups["F"]) == 1
+        assert not any(symbol == "F" for symbol, _, _ in seen)
+        groups["F"][0][1]._resolve()
+        for index, size in ((1, 16), (2, 8)):
+            _wait(lambda: len(groups["F"]) > index)
+            records, ticket = groups["F"][index]
+            assert len(records) == size
+            assert not ticket.done()
+            assert len([item for item in observations if item[0] == "F"]) == (1 if index == 1 else 17)
+            snapshot = transport.snapshot()["lanes"]["futures"]
+            assert snapshot["active_keys"] == 1
+            assert snapshot["active_events"] == size
+            assert snapshot["deferred_admissions"] == 0
+            ticket._resolve()
+        _wait(lambda: len(observations) == 26)
+        _wait(lambda: transport.snapshot()["lanes"]["futures"]["in_flight"] == 0)
+        assert [seq for key, seq in observations if key == "F"] == list(range(1, 26))
+        lane = transport.snapshot()["lanes"]["futures"]
+        assert lane["microbatch_max_size"] == 16
+        assert lane["microbatch_events"] == 25
+        assert lane["deferred_resumed"] == 0
+        assert state.snapshot()["durable_admitted_ticks"] == 26
+    finally:
+        _cleanup(transport, groups)
+
+
+def test_synchronous_receipt_failure_fences_lane_without_live_publication():
+    state, transport, groups, seen, observations = _pipeline(synchronous=True)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("F", 1))
+        _wait(lambda: groups["F"])
+        groups["F"][0][1]._resolve(RuntimeError("synthetic fsync failure"))
+        _wait(lambda: transport.snapshot()["lanes"]["futures"]["status"] == "DEGRADED_HANDLER")
+        assert not seen and not observations
+        assert state.snapshot()["durable_admitted_ticks"] == 0
+        assert state.durable_admission_failed()
     finally:
         _cleanup(transport, groups)
 

@@ -127,7 +127,7 @@ def test_atm_rotation_retains_only_match_and_expiry_rotation_resets():
 @pytest.mark.parametrize("mutation",[
     lambda c:c["contracts"].pop(),
     lambda c:c["contracts"][0].update(side="PE"),
-    lambda c:c.update(expiry_type="MONTHLY"),
+    lambda c:c.update(expiry_type="INVALID"),
     lambda c:c["samples"][0].update(token="foreign"),
     lambda c:c["contracts"][0].update(side=[]),
 ])

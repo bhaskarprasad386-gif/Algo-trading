@@ -166,22 +166,22 @@ def test_pressured_mixed_synchronous_cohort_keeps_ready_target_and_core_only_rel
                                    "segment": kind, "token": token}}
 
     core = [row("index", "a"), row("index", "b"), row("future", "c"), row("future", "d")]
-    options = [row("option", str(i)) for i in range(16)]
+    options = [row("option", str(i)) for i in range(32)]
     assert _embedded_append_ready(core, 16, pressured=True)
     assert _embedded_append_ready(core + options[:1], 16)
     assert not _embedded_append_ready(core + options[:1], 16, pressured=True)
     assert not _embedded_append_ready(core + options[:11], 16, pressured=True)
     assert _embedded_append_ready(core + options[:12], 16, pressured=True)
     assert _embedded_append_ready(options, 16, pressured=True)
-    # Under measured shared-disk pressure, sixteen mixed records no longer
-    # prematurely release a cohort that can contain twenty within the same
-    # eight-millisecond absolute window. Core-only and full options still
-    # have an early-release path.
-    assert not _embedded_append_ready(core + options[:12], 20, pressured=True)
-    assert not _embedded_append_ready(core + options[:15], 20, pressured=True)
-    assert _embedded_append_ready(core + options, 20, pressured=True)
-    assert _embedded_append_ready(core, 20, pressured=True)
-    assert _embedded_append_ready(options, 20, pressured=True)
+    # Neither 16 nor the asynchronous 32-record target splits a mixed
+    # synchronous cohort under pressure. Core-only and a full options
+    # cohort retain early release, and the absolute window stays unchanged.
+    assert not _embedded_append_ready(core + options[:12], 36, pressured=True)
+    assert not _embedded_append_ready(core + options[:28], 36, pressured=True)
+    assert not _embedded_append_ready(core + options[:31], 36, pressured=True)
+    assert _embedded_append_ready(core + options, 36, pressured=True)
+    assert _embedded_append_ready(core, 36, pressured=True)
+    assert _embedded_append_ready(options, 36, pressured=True)
     # Capacity smaller than the normal target still provides immediate release.
     assert _embedded_append_ready(core + options[:1], 5, pressured=True)
 
@@ -202,8 +202,25 @@ def test_ipc_pressured_mixed_synchronous_cohort_keeps_bounded_target(tmp_path):
             assert proxy._effective_ready_target_locked() == 4
             proxy._pending.append({"records": (record("options", 1),), "synchronous": True})
             proxy._pending_records += 1
-            assert proxy._effective_ready_target_locked() == 16
+            # Match the embedded collector's bounded 36-record mixed
+            # cohort under storage pressure. The IPC window is unchanged.
+            assert proxy._effective_ready_target_locked() == 36
             assert proxy._effective_collection_window_locked() == .002
+            for token in range(2, 13):
+                proxy._pending.append({"records": (record("options", token),), "synchronous": True})
+                proxy._pending_records += 1
+            assert proxy._pending_records == 16
+            assert proxy._effective_ready_target_locked() == 36
+            for token in range(13, 29):
+                proxy._pending.append({"records": (record("options", token),), "synchronous": True})
+                proxy._pending_records += 1
+            assert proxy._pending_records == 32
+            assert proxy._effective_ready_target_locked() == 36
+            for token in range(29, 33):
+                proxy._pending.append({"records": (record("options", token),), "synchronous": True})
+                proxy._pending_records += 1
+            assert proxy._pending_records == 36
+            assert proxy._effective_ready_target_locked() == 36
             proxy._pending.clear()
             proxy._pending_records = 0
     finally:
