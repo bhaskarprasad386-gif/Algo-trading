@@ -861,6 +861,8 @@ class LiveScanner:
     # Default live evaluator is unchanged. Detached replay subclasses may
     # substitute a causal research policy without a runtime switch.
     def _entry_candidates(self, ticks):
+        if self.follow_through_filter:
+            return early_candidates(ticks, min_impulse_bps=3.5)
         return early_candidates(ticks)
 
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):

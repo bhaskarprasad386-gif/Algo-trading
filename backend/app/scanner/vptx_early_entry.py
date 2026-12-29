@@ -27,7 +27,7 @@ def _signed_flow(rows, side):
 
 def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICKS,
                      fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS, swing_geometry=None,
-                     calibrator=calibrate_geometry, patterns=None):
+                     calibrator=calibrate_geometry, patterns=None, min_impulse_bps=0.0):
     """Six independent directional setups; O(n) capped to the upstream tape.
 
     All price geometry is oriented so the prior adverse trend points down.
@@ -78,7 +78,7 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
         # Mere lack of trades or a book imbalance cannot establish absorption.
         stalled = (pressure["absorption"] and
                    (pressure["failed_continuation"] or book >= .12 or side_ofi >= .15))
-        min_impulse = max(5 * unit, last["price"] * 3.5 / 10_000)
+        min_impulse = max(5 * unit, last["price"] * min_impulse_bps / 10_000) if min_impulse_bps > 0 else 5 * unit
         adverse = old_net >= .25 and impulse >= min_impulse and old_move >= 3 * unit
 
         # Independent geometry. Swing requires a previous low and a bounce,

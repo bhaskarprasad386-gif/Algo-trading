@@ -253,9 +253,9 @@ def test_paired_flow_window_reuse_matches_independent_direction_pressure():
 
 
 def test_micro_noise_impulse_below_bps_floor_is_blocked():
-    # ~5-point drift on 25,260 NIFTY (~2 bps) is below the 3.5 bps floor even if >= 5*unit.
+    # ~5-point drift on 25,260 NIFTY (~2 bps) is below the 3.5 bps floor when follow_through_filter=True.
     prices = [25260.0 - i * 0.15 for i in range(30)] + [25255.4, 25255.2, 25255.1, 25255.05, 25255.0, 25255.0, 25255.0]
-    result = candidate(LiveScanner(), prices, "V_REVERSAL", "BUY")
+    result = candidate(LiveScanner(follow_through_filter=True), prices, "V_REVERSAL", "BUY")
     assert result["setup_ready"] is False
     assert "ADVERSE_IMPULSE" in result["arm_blockers"]
     assert result["status"] == "WATCH"

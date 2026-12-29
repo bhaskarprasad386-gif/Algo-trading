@@ -149,7 +149,7 @@ def test_candle_context_survives_short_quiet_gap_and_resets_on_long_gap():
     short_gap = ctx.observe(25015.0, 32 * 60_000)
     assert short_gap["ready"] is True
 
-    # >5-minute gap (bucket + 6) should reset warmup.
-    long_gap = ctx.observe(25015.0, 38 * 60_000)
+    # >2-minute gap (bucket + 3) should reset warmup.
+    long_gap = ctx.observe(25015.0, 35 * 60_000)
     assert long_gap["ready"] is False
 

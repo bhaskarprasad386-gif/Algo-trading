@@ -63,7 +63,7 @@ class CandleContext:
         bucket = source_ms // BAR_MS
         if self.bucket is not None and bucket < self.bucket:
             raise ValueError("context requires forward source order")
-        if self.bucket is not None and bucket > self.bucket + 5:
+        if self.bucket is not None and bucket > self.bucket + 2:
             # Multi-minute missing buckets are unknown, not contiguous closes.
             # Keep raw stream processing; re-warm this optional indicator lane.
             self.closes.clear()
