@@ -136,7 +136,7 @@ def test_actual_fsync_stall_counters_are_exact_and_do_not_change_durable_extent(
     try:
         module = segments if segmented else legacy
         clock = [0]
-        durations = iter((25_000_000, 30_000_000, 150_000_000, 251_000_000))
+        durations = iter((25_000_000, 30_000_000, 150_000_000, 251_000_000, 500_000_000, 501_000_000))
         real_fsync = module.os.fsync
         def measured_fsync(fd):
             real_fsync(fd)
@@ -145,15 +145,16 @@ def test_actual_fsync_stall_counters_are_exact_and_do_not_change_durable_extent(
         with monkeypatch.context() as patch:
             patch.setattr(module, "monotonic_ns", lambda: clock[0])
             patch.setattr(module.os, "fsync", measured_fsync)
-            for n in range(4):
+            for n in range(6):
                 spool.append_many([{"n": n}])
         sample = spool.snapshot()
-        assert sample["fsync_count"] == 4
-        assert sample["fsync_over_25ms_count"] == 3
-        assert sample["fsync_over_100ms_count"] == 2
-        assert sample["fsync_over_250ms_count"] == 1
-        assert sample["fsync_max_ns"] == 251_000_000
-        assert [row["n"] for _, row in spool.replay()] == list(range(4))
+        assert sample["fsync_count"] == 6
+        assert sample["fsync_over_25ms_count"] == 5
+        assert sample["fsync_over_100ms_count"] == 4
+        assert sample["fsync_over_250ms_count"] == 3
+        assert sample["fsync_over_500ms_count"] == 1
+        assert sample["fsync_max_ns"] == 501_000_000
+        assert [row["n"] for _, row in spool.replay()] == list(range(6))
     finally:
         spool.close()
 
@@ -244,3 +245,81 @@ def test_runner_setup_is_bounded_and_never_rejects_busy_host(monkeypatch, increm
     evidence = paced.settle_runner_setup()
     assert evidence["samples"] == expected
     assert evidence["settled"] is settled
+
+
+
+def test_segmented_fsync_timing_excludes_metrics_lock_delay(tmp_path, monkeypatch):
+    import app.market_data.shared_index_segmented_spool as segments
+    spool = segments.SharedIndexSegmentedSpool(tmp_path / "physical.spool")
+    try:
+        clock = [0]
+        real_fsync = segments.os.fsync
+        observe = spool._observe_locked
+
+        def measured_fsync(fd):
+            real_fsync(fd)
+            clock[0] += 499_000_000
+
+        def delayed_observe(phase, started, **kwargs):
+            if phase == "fsync":
+                # Simulate a delay between syscall completion and obtaining
+                # the read/metrics lock, not additional physical I/O.
+                clock[0] += 100_000_000
+            return observe(phase, started, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(segments, "monotonic_ns", lambda: clock[0])
+            patch.setattr(segments.os, "fsync", measured_fsync)
+            patch.setattr(spool, "_observe_locked", delayed_observe)
+            spool.append_many([{"n": 1}])
+        sample = spool.snapshot()
+        assert sample["fsync_max_ns"] == 499_000_000
+        assert sample["fsync_over_500ms_count"] == 0
+        assert [row["n"] for _, row in spool.replay()] == [1]
+    finally:
+        spool.close()
+
+
+def test_overdue_checkpoint_blocks_further_batch_expansion(tmp_path):
+    from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "spool.log"),
+        lambda batch: tuple(True for _ in batch),
+        checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
+        checkpoint_max_frames=SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES,
+    )
+    try:
+        with recorder._lock:
+            recorder._previous_commit_full = True
+            recorder._checkpoint_dirty_frames = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES + 100
+            assert recorder._effective_commit_limit_locked() == 1
+    finally:
+        recorder.close()
+
+
+def test_historical_catalog_payload_json_canonical_with_sorted_inner_payload():
+    from app.backtesting.historical_catalog import HistoricalCatalog
+
+    unsorted_inner = {"volume": 1000, "ltp": 100.5, "oi": 50000}
+    sorted_inner = {k: unsorted_inner[k] for k in sorted(unsorted_inner)}
+    base = {key: 1 for key in HistoricalCatalog._JOURNAL_RECORD_KEYS}
+    payload_unsorted = {**base, "payload": unsorted_inner}
+    payload_sorted = {**base, "payload": sorted_inner}
+    assert HistoricalCatalog._payload_json(payload_sorted) == HistoricalCatalog._payload_json(payload_unsorted)
+
+
+def test_single_aged_frame_preserves_materialization_headroom(tmp_path):
+    from time import time_ns
+    from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "spool.log"),
+        lambda batch: tuple(True for _ in batch),
+    )
+    try:
+        age_300ms = time_ns() - 300_000_000
+        frames = [(0, 1, {"record": {"received_at_wall_ns": age_300ms}, "received_at_ns": age_300ms})]
+        assert recorder._limit_collection_by_ingress_age(frames, 0.024) == 0.0
+    finally:
+        recorder.close()

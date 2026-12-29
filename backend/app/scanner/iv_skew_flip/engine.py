@@ -36,6 +36,9 @@ class OptionQuote:
     broker_iv_change_points: float | None = None
     broker_iv_interval_seconds: float | None = None
     native_iv_capture_digest: str | None = None
+    # Advisory proof only; never changes mark or native IV eligibility.
+    depth_same_level_verified: bool = False
+    day_volume_counter_verified: bool = False
 
     @property
     def mark(self) -> float | None:

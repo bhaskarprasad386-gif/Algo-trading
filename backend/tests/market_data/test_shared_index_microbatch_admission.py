@@ -445,3 +445,130 @@ def test_state_and_transport_reject_oversized_microbatches():
         SharedIndexEventTransport(_forbidden, keyed_dispatch=True,
             continuation_limits={"spot":4,"options":4,"futures":4},
             batch_handler=_forbidden, microbatch_limits={"spot":8,"options":8,"futures":17})
+
+
+def test_production_option_burst_reserve_and_catchup_preserve_durable_fifo():
+    from app.market_data.shared_index_event_transport import (
+        PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS,
+        PRODUCTION_MICROBATCH_LIMITS,
+    )
+
+    first = AdmissionTicket()
+    submitted, seen = [], []
+
+    def submit(records):
+        submitted.append((records[0].symbol, len(records)))
+        if records[0].symbol == "BURST" and records[0].provider_sequence_number == 1:
+            return first
+        ticket = AdmissionTicket()
+        ticket._resolve()
+        return ticket
+
+    state = SharedIndexMarketDataState(
+        admit=_forbidden, submit_admission=_forbidden, submit_batch_admission=submit,
+        observe=lambda record: seen.append((record.symbol, record.provider_sequence_number)),
+    )
+    transport = SharedIndexEventTransport(
+        _forbidden, keyed_dispatch=True, partition_counts=PRODUCTION_PARTITION_COUNTS,
+        continuation_limits=PRODUCTION_CONTINUATION_LIMITS,
+        batch_handler=lambda events: state.begin_batch(tuple(event.record for event in events)),
+        microbatch_limits=PRODUCTION_MICROBATCH_LIMITS,
+    )
+    stamp = time_ns()
+    transport.start()
+    try:
+        assert transport.enqueue(_record("BURST", 1, kind=InstrumentType.OPTION, stamp=stamp))
+        _wait(lambda: transport.snapshot()["lanes"]["options"]["deferred_in_flight"] == 1)
+        # One unresolved durable receipt holds this key, not the other lanes.
+        for sequence in range(2, 4098):
+            assert transport.enqueue(_record("BURST", sequence, kind=InstrumentType.OPTION, stamp=stamp))
+        assert not transport.enqueue(_record("BURST", 4098, kind=InstrumentType.OPTION, stamp=stamp))
+        lanes = transport.snapshot()["lanes"]
+        options = lanes["options"]
+        assert options["queue_depth"] == options["queue_capacity"] == 4096
+        assert options["nominal_queue_capacity"] == options["queue_reserve_capacity"] == 2048
+        assert options["queue_reserve_depth"] == options["queue_reserve_high_watermark"] == 2048
+        assert options["local_delivery_loss_events"] == 1
+        assert lanes["spot"]["queue_capacity"] == lanes["futures"]["queue_capacity"] == 2048
+        assert not seen
+        assert transport.enqueue(_record("FUT", 1, stamp=stamp))
+        _wait(lambda: ("FUT", 1) in seen)
+        assert [key for key, _ in seen] == ["FUT"]
+        sleep(.01)
+        first._resolve()
+        _wait(lambda: len(seen) == 4098, timeout=15)
+        assert [seq for key, seq in seen if key == "BURST"] == list(range(1, 4098))
+        assert state.snapshot()["durable_admitted_ticks"] == 4098
+        lanes = transport.snapshot()["lanes"]
+        options = lanes["options"]
+        assert options["queue_depth"] == 0
+        assert options["catchup_claims"] > 0
+        assert max(size for key, size in submitted if key == "BURST") == 16
+        assert options["local_delivery_loss_events"] == 1
+    finally:
+        if not first.done():
+            first._resolve()
+        assert transport.stop(timeout=10)
+
+
+@pytest.mark.parametrize("synchronous", [True, False])
+def test_options_stall_keeps_both_core_lanes_batched_fifo_and_durable_before_publication(synchronous):
+    """Exercise both deployed scheduling profiles without timing disk I/O."""
+    state, transport, groups, seen, _ = _pipeline(
+        synchronous=synchronous, stall=.03, limit=8, futures_limit=16)
+    transport.start()
+    try:
+        old = time_ns() - 100_000_000_000
+        def event(key, seq, kind):
+            return _record(key, seq, stamp=old+seq, kind=kind)
+        assert transport.enqueue(event("O", 1, InstrumentType.OPTION))
+        _wait(lambda: groups["O"])
+        for seq in (2, 3):
+            assert transport.enqueue(event("O", seq, InstrumentType.OPTION))
+        _wait(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER_STALL")
+        initial = transport.snapshot()["lanes"]
+        assert transport.recover_lane("options", timeout=.01)["status"] == "PENDING_OLD_WORKERS"
+        assert not transport.enqueue(event("O", 4, InstrumentType.OPTION))
+
+        for key, kind in (("S", InstrumentType.INDEX), ("F", InstrumentType.FUTURE)):
+            assert transport.enqueue(event(key, 1, kind))
+            _wait(lambda: groups[key])
+            for seq in range(2, 18):
+                assert transport.enqueue(event(key, seq, kind))
+        assert not seen  # no successful durable receipts yet
+        for key in ("S", "F"):
+            groups[key][0][1]._resolve()
+
+        # The held options receipt is still pending; neither healthy key
+        # can publish or release its next group before its own receipt.
+        for key, sizes in (("S", (8, 8)), ("F", (16,))):
+            total = 1
+            for index, size in enumerate(sizes, 1):
+                _wait(lambda: len(groups[key]) > index)
+                records, ticket = groups[key][index]
+                assert len(records) == size and not ticket.done()
+                assert [ltp for symbol, ltp, _ in seen if symbol == key] == list(range(101, 101+total))
+                ticket._resolve()
+                total += size
+        _wait(lambda: len(seen) == 34)
+        assert not groups["O"][0][1].done()
+        assert all([ltp for symbol, ltp, _ in seen if symbol == key] == list(range(101, 118))
+                   for key in ("S", "F"))
+        assert all(symbol != "O" for symbol, _, _ in seen)
+        lanes = transport.snapshot()["lanes"]
+        for lane in ("spot", "futures"):
+            assert lanes[lane]["lane_generation"] == initial[lane]["lane_generation"]
+            assert lanes[lane]["local_delivery_loss_events"] == 0
+        assert lanes["spot"]["microbatch_max_size"] == 8
+        assert lanes["futures"]["microbatch_max_size"] == 16
+        assert state.snapshot()["durable_admitted_ticks"] == 34
+
+        groups["O"][0][1]._resolve()
+        _wait(lambda: transport.snapshot()["lanes"]["options"]["in_flight"] == 0)
+        assert transport.recover_lane("options", timeout=1)["status"] == "RECOVERED"
+        assert state.snapshot()["durable_admitted_ticks"] == 35
+        assert state.snapshot()["journaled_not_live_published_by_reason"]["lane_recovering"] == 1
+        assert transport.snapshot()["lanes"]["options"]["local_delivery_loss_events"] == 4
+        assert not any(symbol == "O" for symbol, _, _ in seen)
+    finally:
+        _cleanup(transport, groups)

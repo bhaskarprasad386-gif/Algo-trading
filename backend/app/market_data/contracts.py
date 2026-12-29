@@ -169,38 +169,43 @@ class MarketDataRecord:
 
     def as_dict(self, *, include_payload: bool = True) -> dict[str, Any]:
         result = {
-            "exchange": self.instrument.exchange,
-            "segment": self.instrument.segment,
-            "token": self.instrument.token,
-            "symbol": self.symbol,
-            "instrument_type": self.instrument_type.value,
-            "timestamp_ns": self.timestamp_ns,
-            "exchange_timestamp_ns": self.exchange_timestamp_ns,
-            "received_at_monotonic_ns": self.received_at_monotonic_ns,
-            "provider_sequence_number": self.provider_sequence_number,
-            "provider_session_id": self.provider_session_id,
-            "received_at_wall_ns": self.received_at_wall_ns,
-            "timeframe": self.timeframe,
-            "ltp": self.ltp,
-            "bid": self.bid,
             "ask": self.ask,
-            "bid_qty": self.bid_qty,
             "ask_qty": self.ask_qty,
-            "volume": self.volume,
-            "oi": self.oi,
-            "open": self.open,
-            "high": self.high,
-            "low": self.low,
+            "bid": self.bid,
+            "bid_qty": self.bid_qty,
             "close": self.close,
-            "underlying": self.underlying,
+            "exchange": self.instrument.exchange,
+            "exchange_timestamp_ns": self.exchange_timestamp_ns,
             "expiry": self.expiry,
             "expiry_type": self.expiry_type,
-            "strike": self.strike,
-            "option_type": self.option_type.value if self.option_type else None,
+            "high": self.high,
+            "instrument_type": self.instrument_type.value,
             "lot_size": self.lot_size,
-            "tick_size": self.tick_size,
+            "low": self.low,
+            "ltp": self.ltp,
+            "oi": self.oi,
+            "open": self.open,
+            "option_type": self.option_type.value if self.option_type else None,
         }
         if include_payload:
-            result["payload"] = dict(self.payload)
+            inner = self.payload
+            result["payload"] = (
+                {k: inner[k] for k in sorted(inner)}
+                if type(inner) is dict and len(inner) > 1
+                else dict(inner)
+            )
+        result["provider_sequence_number"] = self.provider_sequence_number
+        result["provider_session_id"] = self.provider_session_id
+        result["received_at_monotonic_ns"] = self.received_at_monotonic_ns
+        result["received_at_wall_ns"] = self.received_at_wall_ns
+        result["segment"] = self.instrument.segment
+        result["strike"] = self.strike
+        result["symbol"] = self.symbol
+        result["tick_size"] = self.tick_size
+        result["timeframe"] = self.timeframe
+        result["timestamp_ns"] = self.timestamp_ns
+        result["token"] = self.instrument.token
+        result["underlying"] = self.underlying
+        result["volume"] = self.volume
         return result
 

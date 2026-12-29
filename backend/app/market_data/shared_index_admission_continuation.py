@@ -10,10 +10,17 @@ from typing import Any, Callable
 # amortize one durable receipt over a backlog without another collection wait.
 MAX_FUTURES_MICROBATCH_SIZE = 16
 MAX_OTHER_MICROBATCH_SIZE = 8
+# Only the production options backlog scheduler may request this larger
+# already-queued FIFO prefix; normal/custom option batches remain capped at 8.
+MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE = 16
 
 # Parent-side scheduling hint only. Never persisted, never part of event
 # identity, and never a substitute for the recorder's durable receipt.
+# Only a transport that can drain a same-key prefix may amortize IPC
+# across the longer collection window. A single event can still be a prefix.
+MICROBATCH_DISPATCH: ContextVar[bool] = ContextVar("shared_index_microbatch_dispatch", default=False)
 OPTIONS_BACKLOG: ContextVar[bool] = ContextVar("shared_index_options_backlog", default=False)
+OPTIONS_CATCHUP_BATCH: ContextVar[bool] = ContextVar("shared_index_options_catchup_batch", default=False)
 CORE_ADMISSION_ENQUEUED_NS: ContextVar[int] = ContextVar(
     "shared_index_core_admission_enqueued_ns", default=0)
 

@@ -48,7 +48,8 @@ class HistoricalCatalog:
 
     def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL",
                  shared_replay_receipts: bool = False, read_only: bool = False,
-                 wal_autocheckpoint: int = 1000) -> None:
+                 wal_autocheckpoint: int = 1000,
+                 new_database_page_size: int | None = None) -> None:
         self.path = path
         self.read_only = bool(read_only)
         synchronous = str(synchronous).upper()
@@ -56,6 +57,12 @@ class HistoricalCatalog:
             raise ValueError("synchronous must be NORMAL or FULL")
         if isinstance(wal_autocheckpoint, bool) or not isinstance(wal_autocheckpoint, int) or wal_autocheckpoint < 0:
             raise ValueError("wal_autocheckpoint must be a non-negative integer")
+        if new_database_page_size is not None and (
+            type(new_database_page_size) is not int
+            or not 512 <= new_database_page_size <= 65536
+            or new_database_page_size & (new_database_page_size - 1)
+        ):
+            raise ValueError("new database page size must be a SQLite power of two (512..65536)")
         self.synchronous = synchronous
         self.wal_autocheckpoint = wal_autocheckpoint
         if self.read_only and path != ":memory:":
@@ -73,6 +80,14 @@ class HistoricalCatalog:
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.execute("PRAGMA busy_timeout=5000")
+        # Page size is a creation-time layout choice. An existing shard,
+        # including one opened concurrently, keeps its on-disk format. In
+        # particular, never VACUUM, rewrite or switch an existing live WAL
+        # to rollback-journal mode just to change page size.
+        if new_database_page_size is not None and self._db.execute(
+            "PRAGMA page_count"
+        ).fetchone() == (0,):
+            self._db.execute(f"PRAGMA page_size={new_database_page_size}")
         from time import monotonic, sleep
         deadline = monotonic() + 5.0
         while True:
@@ -113,7 +128,18 @@ class HistoricalCatalog:
         # The PRIMARY KEY starts with source,instrument,timeframe, so range-wide scans by
         # source+timeframe would otherwise walk the primary-key index inefficiently.
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_timeframe_ts ON data_catalog(source, timeframe, timestamp_ns, instrument, sequence)")
-        self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_ts ON data_catalog(source, instrument, timeframe, timestamp_ns, sequence)")
+        # The normal composite PRIMARY KEY already provides exactly the same
+        # ordered B-tree (including the sequence suffix). Do not create a
+        # second copy: it costs index writes and WAL pages on every tick.
+        # Preserve existing named indexes; reopening a large shard must not
+        # trigger an index drop/rebuild. Keep the old creation fallback for
+        # legacy schemas without the expected composite primary key.
+        pk_columns = tuple(row[1] for row in sorted(
+            (row for row in self._db.execute("PRAGMA table_info(data_catalog)") if row[5]),
+            key=lambda row: row[5],
+        ))
+        if pk_columns != ("source", "instrument", "timeframe", "timestamp_ns", "sequence"):
+            self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_ts ON data_catalog(source, instrument, timeframe, timestamp_ns, sequence)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_sequence ON data_catalog(source, instrument, timeframe, sequence)")
         # Live fixed-second identities must be unique even when sequence is NULL (SQLite PRIMARY KEY permits multiple NULLs).
         self._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_data_catalog_live_identity ON data_catalog(source, instrument, timeframe, timestamp_ns, COALESCE(sequence, -1)) WHERE source='angelone-live-1s'")
@@ -196,9 +222,14 @@ class HistoricalCatalog:
         if (
             type(payload) is dict
             and tuple(payload.keys()) == cls._JOURNAL_RECORD_KEYS
-            and not payload.get("payload")
         ):
-            return json.dumps(payload, sort_keys=False, separators=(",", ":"), default=str)
+            inner = payload.get("payload")
+            if not inner or (
+                type(inner) is dict
+                and (len(inner) <= 1 or tuple(inner.keys()) == tuple(sorted(inner.keys())))
+                and not any(type(v) is dict for v in inner.values())
+            ):
+                return json.dumps(payload, sort_keys=False, separators=(",", ":"), default=str)
         target = payload if type(payload) is dict else dict(payload)
         return json.dumps(target, sort_keys=True, separators=(",", ":"), default=str)
 
@@ -379,10 +410,15 @@ class HistoricalCatalog:
         """Insert FIFO identity rows inside the caller's existing transaction.
 
         RETURNING identifies the exact inserted rows, not just a total count.
-        Include provider identity and the rest of the row because an earlier
-        receive-key collision can be ignored while a later candidate wins.
-        SQLite may return rows in arbitrary order; consume each returned row
-        once in input order. Older SQLite keeps the original rowcount path.
+        Return both uniqueness keys: an earlier receive-key collision can be
+        ignored while a later candidate with a different provider key wins.
+        For distinct combined keys, only those keys need to return through
+        SQLite. If two candidates share both keys, retain the full receipt
+        for the whole chunk: even a custom BEFORE INSERT IGNORE trigger can
+        make a later candidate differ from the earlier one. Keep payload
+        hashes and timestamps in all inserted rows. Consume each receipt
+        in input order regardless of SQLite RETURNING order. Older SQLite
+        keeps the original rowcount path.
         """
         prefix = """INSERT OR IGNORE INTO callback_observation_identity
                    (source,instrument,timeframe,timestamp_ns,receive_identity_ns,
@@ -397,17 +433,22 @@ class HistoricalCatalog:
             raise RuntimeError("SQLite variable limit cannot admit one identity row")
         for start in range(0, len(rows), chunk_size):
             chunk = rows[start:start + chunk_size]
+            keys = [row[:7] for row in chunk]
+            full_receipt = len(set(keys)) != len(keys)
+            receipt_rows = chunk if full_receipt else keys
+            returning = (" RETURNING source,instrument,timeframe,timestamp_ns,receive_identity_ns,"
+                         "provider_session_id,provider_sequence_number")
+            if full_receipt:
+                returning += ",payload_hash,committed_at_ns"
             returned = set(self._db.execute(
-                prefix + ",".join(["(?,?,?,?,?,?,?,?,?)"] * len(chunk)) +
-                """ RETURNING source,instrument,timeframe,timestamp_ns,receive_identity_ns,
-                             provider_session_id,provider_sequence_number,payload_hash,committed_at_ns""",
+                prefix + ",".join(["(?,?,?,?,?,?,?,?,?)"] * len(chunk)) + returning,
                 tuple(value for row in chunk for value in row),
             ).fetchall())
-            for row in chunk:
-                present = row in returned
+            for identity in receipt_rows:
+                present = identity in returned
                 accepted.append(present)
                 if present:
-                    returned.remove(row)
+                    returned.remove(identity)
             if returned:
                 raise RuntimeError("unmatched callback identity insert receipt")
         return tuple(accepted)

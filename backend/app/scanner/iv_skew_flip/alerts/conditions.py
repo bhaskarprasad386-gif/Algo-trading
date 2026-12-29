@@ -492,7 +492,12 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
                          pe_wall_history: Sequence[OptionObservation],
                          entry_quote: OptionObservation,
                          direction: str,
-                         max_iv_age_ns: int | None = None) -> StrategyEvaluation:
+                         max_iv_age_ns: int | None = None,
+                         max_iv_comparison_interval_ns: int | None = None,
+                         wall_iv_previous: OptionObservation | None = None,
+                         wall_capture_conflict: bool = False,
+                         current_spot: float | None = None,
+                         current_spot_timestamp_ns: int | None = None) -> StrategyEvaluation:
     """Early OI-wall rejection trigger, before a full reversal is confirmed.
 
     For BULLISH, the PE-OI support wall must persist across three distinct
@@ -518,6 +523,8 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
     event_keys = [(row.source_timestamp_ns, int(row.oi_timestamp_ns or 0)) for row in wall_rows]
     if any(b <= a for a, b in zip(event_keys, event_keys[1:])):
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_WALL_OBSERVATION_ORDER",))
+    if wall_capture_conflict:
+        return StrategyEvaluation(AlertState.WATCH, reasons=("AMBIGUOUS_WALL_CAPTURE",))
     if len({row.strike for row in wall_rows}) != 1:
         return StrategyEvaluation(AlertState.WATCH, reasons=("WALL_NOT_PERSISTENT",))
     latest = wall_rows[-1]
@@ -547,9 +554,49 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_ENTRY_TIMESTAMP",))
     if abs(entry_quote.spot_price-latest.spot_price) > spot_sync_tolerance_points:
         return StrategyEvaluation(AlertState.WATCH, reasons=("UNSYNCHRONIZED_ENTRY_SPOT",))
-    if any(row.oi is None for row in wall_rows) or not (wall_rows[0].oi < wall_rows[1].oi < wall_rows[2].oi):
+    if any(not same_ist_session(row.oi_timestamp_ns, now_ns) for row in wall_rows):
+        return StrategyEvaluation(AlertState.WATCH, reasons=("CROSS_SESSION_WALL_OI",))
+    # Equal quote-carried values confirm only the observed level, not another
+    # exchange OI publication. Permit retained accumulation, not a flat wall
+    # or a wall that is already unwinding. Calibrated magnitude is not yet an
+    # authorization threshold.
+    oi_values = [row.oi for row in wall_rows]
+    if not (oi_values[0] <= oi_values[1] <= oi_values[2] and oi_values[2] > oi_values[0]):
         return StrategyEvaluation(AlertState.WATCH, reasons=("WALL_OI_NOT_RISING",))
-    iv_change = float(wall_rows[-1].iv)-float(wall_rows[-2].iv)
+    prior_iv = wall_rows[-2]
+    if latest.iv_input == "BROKER_NATIVE":
+        # Native IV has a separate response clock. A new quote or a repeated
+        # OI level does not establish a new IV capture.
+        capture = latest.iv_timestamp_ns
+        if not capture <= latest.sampled_at_ns <= now_ns:
+            return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_WALL_IV_CAPTURE_AVAILABILITY",))
+        eligible = [row for row in (*wall_rows[:-1], wall_iv_previous)
+                    if row is not None and _same_contract((latest, row), option_type)
+                    and row.underlying == latest.underlying
+                    and row.iv_input == "BROKER_NATIVE"
+                    and type(row.iv_timestamp_ns) is int
+                    and 0 < row.iv_timestamp_ns <= capture
+                    and 0 < row.source_timestamp_ns <= now_ns
+                    and row.iv_timestamp_ns <= row.sampled_at_ns <= now_ns
+                    and _positive(row.iv)
+                    and valid_alert_iv_input(row.iv_input, row.iv_source, row.iv_timestamp_ns, now_ns)]
+        by_capture = {capture: latest.iv}
+        for row in eligible:
+            if row.iv_timestamp_ns in by_capture and by_capture[row.iv_timestamp_ns] != row.iv:
+                return StrategyEvaluation(AlertState.WATCH, reasons=("AMBIGUOUS_WALL_CAPTURE",))
+            by_capture[row.iv_timestamp_ns] = row.iv
+        prior_iv = max((row for row in eligible if row.iv_timestamp_ns < capture),
+                       key=lambda row: row.iv_timestamp_ns, default=None)
+        if prior_iv is None:
+            return StrategyEvaluation(AlertState.WATCH, reasons=("DISTINCT_NATIVE_IV_BASELINE_MISSING",))
+        if not same_ist_session(prior_iv.iv_timestamp_ns, capture) or not same_ist_session(capture, now_ns):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("CROSS_SESSION_IV_COMPARISON",))
+        if (max_iv_comparison_interval_ns is not None
+                and capture - prior_iv.iv_timestamp_ns > max_iv_comparison_interval_ns):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("EXCESSIVE_IV_COMPARISON_INTERVAL",))
+    elif prior_iv.iv_input != latest.iv_input:
+        return StrategyEvaluation(AlertState.WATCH, reasons=("MIXED_WALL_IV_PROVENANCE",))
+    iv_change = float(latest.iv)-float(prior_iv.iv)
     if iv_change > -0.10:
         return StrategyEvaluation(AlertState.WATCH, reasons=("WALL_IV_NOT_COOLING",))
     bars = tuple(spot_bars[-2:])
@@ -560,6 +607,21 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_PRICE_BAR_ORDER",))
     prior, current = bars
     wall = latest.strike
+    if current_spot is not None:
+        # Live publication must use the latest completed, consecutive minute
+        # rejection and must not resurrect it after the spot breaches the wall.
+        # Legacy standalone fixtures omit the current spot context.
+        minute_ns = 60 * NS
+        if (current.timestamp_ns != now_ns // minute_ns * minute_ns - minute_ns
+                or prior.timestamp_ns != current.timestamp_ns - minute_ns
+                or not same_ist_session(prior.timestamp_ns, now_ns)):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("WALL_REJECTION_BAR_NOT_CURRENT",))
+        if (not _positive(current_spot) or type(current_spot_timestamp_ns) is not int
+                or not current.timestamp_ns + minute_ns <= current_spot_timestamp_ns <= now_ns):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("WALL_REJECTION_SPOT_NOT_CAUSAL",))
+        if ((direction == "BULLISH" and current_spot <= wall)
+                or (direction == "BEARISH" and current_spot >= wall)):
+            return StrategyEvaluation(AlertState.WATCH, reasons=("WALL_ALREADY_BREACHED",))
     if direction == "BEARISH":
         # Probe the CE resistance, reject it and close back below the wall.
         near_wall = current.high >= wall and current.high-wall <= wall_tolerance_points
@@ -585,8 +647,15 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
                             "source_timestamp_ns": entry_quote.source_timestamp_ns},
             "checks": {
                 "persistent_wall": {"required_observations": 3, "actual": len(wall_rows), "strike_history": [row.strike for row in wall_rows], "passed": len(wall_rows) == 3 and len({row.strike for row in wall_rows}) == 1},
-                "wall_oi_rising": {"values": [row.oi for row in wall_rows], "passed": wall_rows[0].oi < wall_rows[1].oi < wall_rows[2].oi},
-                "wall_iv_cooling": {"threshold_max_change_points": -0.10, "actual_change_points": iv_change, "previous_iv": wall_rows[-2].iv, "live_iv": latest.iv, "passed": iv_change <= -0.10},
+                "wall_oi_rising": {"values": oi_values, "passed": True,
+                                   "net_change": oi_values[-1] - oi_values[0],
+                                   "relative_change_pct": (100.0 * (oi_values[-1] - oi_values[0]) / oi_values[0]
+                                                           if oi_values[0] > 0 else None),
+                                   "timestamp_provenance": "QUOTE_CARRIED_NOT_EXCHANGE_OI_CLOCK",
+                                   "magnitude_authorization": "OBSERVATION_ONLY"},
+                "wall_iv_cooling": {"threshold_max_change_points": -0.10, "actual_change_points": iv_change, "previous_iv": prior_iv.iv, "live_iv": latest.iv,
+                                    "previous_iv_timestamp_ns": prior_iv.iv_timestamp_ns,
+                                    "live_iv_timestamp_ns": latest.iv_timestamp_ns, "passed": iv_change <= -0.10},
                 "spot_distance_to_wall": {"threshold_max_points": wall_tolerance_points, "actual_points": (wall-current.low) if direction == "BULLISH" else (current.high-wall), "wall_strike": wall, "passed": near_wall},
                 "initial_rejection_candle": {"open": current.open, "high": current.high, "low": current.low, "close": current.close, "previous_close": prior.close, "passed": rejection},
                 "change_timestamps_ns": {"wall_source": latest.source_timestamp_ns, "wall_oi": latest.oi_timestamp_ns, "wall_spot": latest.spot_timestamp_ns, "entry_quote": entry_quote.source_timestamp_ns, "entry_spot": entry_quote.spot_timestamp_ns, "entry_oi": entry_quote.oi_timestamp_ns, "rejection_candle": current.timestamp_ns},
