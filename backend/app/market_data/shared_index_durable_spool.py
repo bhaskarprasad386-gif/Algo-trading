@@ -20,7 +20,7 @@ from typing import Any, Iterator, Mapping
 # Cumulative exceedance counters for actual append fsync wall time, not the
 # enclosing append group (which also contains encoding and lock waits).
 # These are diagnostics only: no gate, timeout or acknowledgement is changed.
-FSYNC_STALL_THRESHOLDS_MS = (25, 100, 250)
+FSYNC_STALL_THRESHOLDS_MS = (25, 100, 250, 500)
 
 
 def _record_fsync_stalls(metrics: dict[str, int], elapsed_ns: int) -> None:

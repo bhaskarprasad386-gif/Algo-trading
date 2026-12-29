@@ -249,8 +249,8 @@ class SharedIndexSegmentedSpool:
         with self._read_lock:
             return self._segments[0].start
 
-    def _observe_locked(self, phase, started):
-        elapsed = max(0, monotonic_ns() - started)
+    def _observe_locked(self, phase, started, *, finished=None):
+        elapsed = max(0, (monotonic_ns() if finished is None else finished) - started)
         self._metrics[f"{phase}_count"] += 1
         self._metrics[f"{phase}_total_ns"] += elapsed
         self._metrics[f"{phase}_max_ns"] = max(self._metrics[f"{phase}_max_ns"], elapsed)
@@ -318,9 +318,15 @@ class SharedIndexSegmentedSpool:
                 with self._read_lock:
                     self._observe_locked("write", started)
                 started = monotonic_ns()
-                os.fsync(active.fd)
-                with self._read_lock:
-                    self._observe_locked("fsync", started)
+                try:
+                    os.fsync(active.fd)
+                finally:
+                    # Capture the syscall completion before waiting for the
+                    # metrics/read lock. Count attempted physical syncs even
+                    # when they raise, consistently with the legacy spool.
+                    finished = monotonic_ns()
+                    with self._read_lock:
+                        self._observe_locked("fsync", started, finished=finished)
             except BaseException:
                 try:
                     os.ftruncate(active.fd, physical)

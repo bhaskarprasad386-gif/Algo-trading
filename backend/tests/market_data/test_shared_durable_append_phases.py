@@ -136,7 +136,7 @@ def test_actual_fsync_stall_counters_are_exact_and_do_not_change_durable_extent(
     try:
         module = segments if segmented else legacy
         clock = [0]
-        durations = iter((25_000_000, 30_000_000, 150_000_000, 251_000_000))
+        durations = iter((25_000_000, 30_000_000, 150_000_000, 251_000_000, 500_000_000, 501_000_000))
         real_fsync = module.os.fsync
         def measured_fsync(fd):
             real_fsync(fd)
@@ -145,15 +145,16 @@ def test_actual_fsync_stall_counters_are_exact_and_do_not_change_durable_extent(
         with monkeypatch.context() as patch:
             patch.setattr(module, "monotonic_ns", lambda: clock[0])
             patch.setattr(module.os, "fsync", measured_fsync)
-            for n in range(4):
+            for n in range(6):
                 spool.append_many([{"n": n}])
         sample = spool.snapshot()
-        assert sample["fsync_count"] == 4
-        assert sample["fsync_over_25ms_count"] == 3
-        assert sample["fsync_over_100ms_count"] == 2
-        assert sample["fsync_over_250ms_count"] == 1
-        assert sample["fsync_max_ns"] == 251_000_000
-        assert [row["n"] for _, row in spool.replay()] == list(range(4))
+        assert sample["fsync_count"] == 6
+        assert sample["fsync_over_25ms_count"] == 5
+        assert sample["fsync_over_100ms_count"] == 4
+        assert sample["fsync_over_250ms_count"] == 3
+        assert sample["fsync_over_500ms_count"] == 1
+        assert sample["fsync_max_ns"] == 501_000_000
+        assert [row["n"] for _, row in spool.replay()] == list(range(6))
     finally:
         spool.close()
 
@@ -244,3 +245,36 @@ def test_runner_setup_is_bounded_and_never_rejects_busy_host(monkeypatch, increm
     evidence = paced.settle_runner_setup()
     assert evidence["samples"] == expected
     assert evidence["settled"] is settled
+
+
+
+def test_segmented_fsync_timing_excludes_metrics_lock_delay(tmp_path, monkeypatch):
+    import app.market_data.shared_index_segmented_spool as segments
+    spool = segments.SharedIndexSegmentedSpool(tmp_path / "physical.spool")
+    try:
+        clock = [0]
+        real_fsync = segments.os.fsync
+        observe = spool._observe_locked
+
+        def measured_fsync(fd):
+            real_fsync(fd)
+            clock[0] += 499_000_000
+
+        def delayed_observe(phase, started, **kwargs):
+            if phase == "fsync":
+                # Simulate a delay between syscall completion and obtaining
+                # the read/metrics lock, not additional physical I/O.
+                clock[0] += 100_000_000
+            return observe(phase, started, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(segments, "monotonic_ns", lambda: clock[0])
+            patch.setattr(segments.os, "fsync", measured_fsync)
+            patch.setattr(spool, "_observe_locked", delayed_observe)
+            spool.append_many([{"n": 1}])
+        sample = spool.snapshot()
+        assert sample["fsync_max_ns"] == 499_000_000
+        assert sample["fsync_over_500ms_count"] == 0
+        assert [row["n"] for _, row in spool.replay()] == [1]
+    finally:
+        spool.close()

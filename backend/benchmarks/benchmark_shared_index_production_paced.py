@@ -629,7 +629,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "physical_fsync_snapshot_consistent": recorder_status.get("spool_snapshot_consistent"),
                     "physical_fsync_evidence": {key: (recorder_status.get("spool") or {}).get(key)
                         for key in ("fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
-                                    "fsync_over_100ms_count", "fsync_over_250ms_count")},
+                                    "fsync_over_100ms_count", "fsync_over_250ms_count", "fsync_over_500ms_count")},
                     "recorder_process": recorder_process, "embedded_receipts": continuation_admission and not recorder_process, "continuation_admission": continuation_admission,
                     "microbatch_admission": microbatch_admission, "synchronous_backlog_batching": synchronous_backlog_batching, "segmented_spool": segmented_spool,
                     "lanes": {lane: {key: info.get(key) for key in (
@@ -1223,7 +1223,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float, *, recorder_
                         "max_spool_append_batch_size", "sqlite_commit_max_ns", "checkpoint_sync_max_ns")},
                     "physical_fsync_evidence": {key: recorder["spool"].get(key, 0) for key in (
                         "fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
-                        "fsync_over_100ms_count", "fsync_over_250ms_count")},
+                        "fsync_over_100ms_count", "fsync_over_250ms_count", "fsync_over_500ms_count")},
                     "healthy_lanes": {lane: {key: lanes[lane].get(key) for key in (
                         "status", "lane_generation", "local_delivery_loss_events",
                         "queue_high_watermark", "max_queue_lag_ns", "microbatch_events",
