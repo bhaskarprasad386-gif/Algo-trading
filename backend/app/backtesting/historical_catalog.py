@@ -48,7 +48,8 @@ class HistoricalCatalog:
 
     def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL",
                  shared_replay_receipts: bool = False, read_only: bool = False,
-                 wal_autocheckpoint: int = 1000) -> None:
+                 wal_autocheckpoint: int = 1000,
+                 new_database_page_size: int | None = None) -> None:
         self.path = path
         self.read_only = bool(read_only)
         synchronous = str(synchronous).upper()
@@ -56,6 +57,12 @@ class HistoricalCatalog:
             raise ValueError("synchronous must be NORMAL or FULL")
         if isinstance(wal_autocheckpoint, bool) or not isinstance(wal_autocheckpoint, int) or wal_autocheckpoint < 0:
             raise ValueError("wal_autocheckpoint must be a non-negative integer")
+        if new_database_page_size is not None and (
+            type(new_database_page_size) is not int
+            or not 512 <= new_database_page_size <= 65536
+            or new_database_page_size & (new_database_page_size - 1)
+        ):
+            raise ValueError("new database page size must be a SQLite power of two (512..65536)")
         self.synchronous = synchronous
         self.wal_autocheckpoint = wal_autocheckpoint
         if self.read_only and path != ":memory:":
@@ -73,6 +80,14 @@ class HistoricalCatalog:
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.execute("PRAGMA busy_timeout=5000")
+        # Page size is a creation-time layout choice. An existing shard,
+        # including one opened concurrently, keeps its on-disk format. In
+        # particular, never VACUUM, rewrite or switch an existing live WAL
+        # to rollback-journal mode just to change page size.
+        if new_database_page_size is not None and self._db.execute(
+            "PRAGMA page_count"
+        ).fetchone() == (0,):
+            self._db.execute(f"PRAGMA page_size={new_database_page_size}")
         from time import monotonic, sleep
         deadline = monotonic() + 5.0
         while True:

@@ -1167,7 +1167,7 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
             assert db.execute(
                 "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
                 ("shared-index-runner", "tick"),
-            ).fetchone() == (1024,)
+            ).fetchone() == (4096,)
         old = proxy._process
         old.kill()
         old.join(5)
@@ -1181,7 +1181,27 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
             assert db.execute(
                 "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
                 ("shared-index-runner", "tick"),
-            ).fetchone()[0] >= 2048
+            ).fetchone()[0] >= 8192
+        # A larger reservation must not change the materialized FIFO or
+        # permit reuse of a single previously reserved sequence after death.
+        # Unused IDs and IDs burned by idempotent duplicate recovery are
+        # gaps, not missing accepted observations. The checkpoint may or
+        # may not have flushed by the instant of this synthetic child kill.
+        persisted = []
+        for path in tmp_path.glob("journal_????_??_??.sqlite3"):
+            with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+                assert db.execute("PRAGMA page_size").fetchone() == (2048,)
+                persisted.extend(db.execute(
+                    "SELECT sequence, instrument FROM data_catalog WHERE source='shared-index-runner' ORDER BY sequence"
+                ))
+        persisted.sort()
+        sequences = [sequence for sequence, _ in persisted]
+        assert sequences[:64] == list(range(1, 65))
+        assert sequences[64] > 4096
+        assert sequences[64:] == list(range(sequences[64], sequences[64] + 16))
+        assert [instrument for _, instrument in persisted] == [
+            f"NSE:NSE:recorder-{i}" for i in range(80)
+        ]
         assert proxy.try_external_replay_manifest() is None
     finally:
         proxy.close()

@@ -265,8 +265,12 @@ class SharedIndexObservationJournal:
         # Committed-prefix external readers and explicitly live-only recorder
         # children never depend on the exact reservation watermark. Internal
         # cursor consumers retain their current behavior. No replay is enabled.
+        # Use the allocator's existing 4096-ID hard cap for these modes.
+        # This amortizes a separate FULL-sync ledger transaction over four
+        # times as many observations; unused sequence IDs are still burned on
+        # restart/competing reservation, never reused or published as rows.
         self._sequence_reservation_block = (
-            1024 if spool_path is not None and (external_replay_enabled or _spool_live_only)
+            4096 if spool_path is not None and (external_replay_enabled or _spool_live_only)
             and spool_checkpoint_interval_seconds == SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
             else 1
         )

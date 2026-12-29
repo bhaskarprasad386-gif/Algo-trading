@@ -190,7 +190,17 @@ class DailyMarketDataShardCatalog:
             if catalog is None:
                 catalog = HistoricalCatalog(str(path), synchronous=self._synchronous,
                                             shared_replay_receipts=self._shared_replay_receipts,
-                                            wal_autocheckpoint=self._wal_autocheckpoint)
+                                            wal_autocheckpoint=self._wal_autocheckpoint,
+                                            # The managed shared-index WAL touches
+                                            # sparse instrument-index leaves in each
+                                            # FULL-sync batch. Smaller new-shard pages
+                                            # reduce WAL write amplification without
+                                            # changing indexes, receipt semantics or
+                                            # durability. Unmanaged/legacy DBs retain
+                                            # their existing layout.
+                                            new_database_page_size=(
+                                                2048 if self._wal_autocheckpoint == 0 else None
+                                            ))
                 self._catalogs[path] = catalog
                 if self._shared_replay_receipts:
                     self._receipt_floors[path.name] = catalog.shared_replay_proof_floor
