@@ -768,6 +768,7 @@ def test_shared_lane_budget_rejects_new_events_without_fencing_accepted_fifo():
         assert lane["status"] == "RUNNING"
         assert lane["queue_depth"] == 4
         assert lane["overflow_events"] == lane["overflow_rejected"] == 1
+        assert lane["local_delivery_loss_events"] == 1
     finally:
         release.set()
         assert transport.stop(timeout=3.0)

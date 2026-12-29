@@ -265,8 +265,12 @@ class SharedIndexObservationJournal:
         # Committed-prefix external readers and explicitly live-only recorder
         # children never depend on the exact reservation watermark. Internal
         # cursor consumers retain their current behavior. No replay is enabled.
+        # Use the allocator's existing 4096-ID hard cap for these modes.
+        # This amortizes a separate FULL-sync ledger transaction over four
+        # times as many observations; unused sequence IDs are still burned on
+        # restart/competing reservation, never reused or published as rows.
         self._sequence_reservation_block = (
-            1024 if spool_path is not None and (external_replay_enabled or _spool_live_only)
+            4096 if spool_path is not None and (external_replay_enabled or _spool_live_only)
             and spool_checkpoint_interval_seconds == SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
             else 1
         )
@@ -502,6 +506,9 @@ class SharedIndexObservationJournal:
                 provider_session_id = record.get("provider_session_id")
                 instrument_value = f"{record['exchange']}:{record['segment']}:{record['token']}"
                 timestamp_ns = int(record["timestamp_ns"])
+                inner_payload = record["payload"]
+                if type(inner_payload) is dict and len(inner_payload) > 1:
+                    inner_payload = {k: inner_payload[k] for k in sorted(inner_payload)}
                 payload = {
                     "ask": record["ask"],
                     "ask_qty": record["ask_qty"],
@@ -521,7 +528,7 @@ class SharedIndexObservationJournal:
                     "oi": record["oi"],
                     "open": record["open"],
                     "option_type": record["option_type"],
-                    "payload": record["payload"],
+                    "payload": inner_payload,
                     "provider_sequence_number": provider_sequence_number,
                     "provider_session_id": provider_session_id,
                     "received_at_monotonic_ns": record["received_at_monotonic_ns"],
@@ -843,10 +850,11 @@ class SharedIndexObservationJournal:
             timestamp_ns = getattr(record, "timestamp_ns", None)
         if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
             raise ValueError("accepted observation requires instrument identity and source timestamp")
-        try:
-            _record_date(timestamp_ns)
-        except (OverflowError, OSError, ValueError) as exc:
-            raise ValueError("observation timestamp is outside the supported journal date range") from exc
+        if not (1 <= timestamp_ns <= 253_402_300_799_000_000_000):
+            try:
+                _record_date(timestamp_ns)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise ValueError("observation timestamp is outside the supported journal date range") from exc
         if type(record) is MarketDataRecord:
             provider_session_id = record.provider_session_id
             provider_sequence_number = record.provider_sequence_number

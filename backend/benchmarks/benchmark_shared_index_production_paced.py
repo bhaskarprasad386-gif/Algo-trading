@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import replace
 import json
 import multiprocessing
@@ -26,6 +26,7 @@ from benchmarks.shared_index_http_pressure import (
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+from app.market_data.shared_index_admission_continuation import MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE, DeferredBatchAdmission
 from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, production_partition_counts, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
@@ -628,12 +629,13 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "physical_fsync_snapshot_consistent": recorder_status.get("spool_snapshot_consistent"),
                     "physical_fsync_evidence": {key: (recorder_status.get("spool") or {}).get(key)
                         for key in ("fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
-                                    "fsync_over_100ms_count", "fsync_over_250ms_count")},
+                                    "fsync_over_100ms_count", "fsync_over_250ms_count", "fsync_over_500ms_count")},
                     "recorder_process": recorder_process, "embedded_receipts": continuation_admission and not recorder_process, "continuation_admission": continuation_admission,
                     "microbatch_admission": microbatch_admission, "synchronous_backlog_batching": synchronous_backlog_batching, "segmented_spool": segmented_spool,
                     "lanes": {lane: {key: info.get(key) for key in (
-                        "status", "queue_capacity", "queue_high_watermark", "overflow_events",
-                        "overflow_rejected", "overflow_discarded", "local_delivery_loss_events",
+                        "status", "queue_capacity", "queue_high_watermark", "queue_reserve_capacity",
+                        "queue_reserve_high_watermark", "catchup_claims", "catchup_events",
+                        "oldest_queued_age_ns", "overflow_events", "overflow_rejected", "overflow_discarded", "local_delivery_loss_events",
                         "accepted", "processed", "in_flight", "queue_depth")} for lane, info in lane_info.items()},
                 }
                 print("ADMISSION_FAILURE_EVIDENCE=" + json.dumps(evidence, sort_keys=True), flush=True)
@@ -673,7 +675,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     assert info["deferred_highwater"] <= info["active_event_capacity"], info
                     if microbatch_admission:
                         assert info["microbatch_events"] == accepted[lane], info
-                        assert info["microbatch_max_size"] <= PRODUCTION_MICROBATCH_LIMITS[lane], info
+                        limit = PRODUCTION_MICROBATCH_LIMITS[lane]
+                        # Larger claims are legal only for the already-queued
+                        # production option catch-up path, never timed batching.
+                        if lane == "options" and info["catchup_claims"]:
+                            assert info["catchup_events"] > limit, info
+                            assert info["catchup_microbatch_limit"] == MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE, info
+                            limit = MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE
+                        assert info["microbatch_max_size"] <= limit, info
             if synchronous_backlog_batching:
                 for lane, info in lanes.items():
                     assert info["deferred_admissions"] == info["deferred_resumed"] == 0, info
@@ -765,6 +774,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "lanes": {lane: {
                     "status": info["status"],
                     "queue_highwater": info["queue_high_watermark"],
+                    "queue_capacity": info["queue_capacity"],
+                    "queue_reserve_high_watermark": info["queue_reserve_high_watermark"],
+                    "catchup_claims": info.get("catchup_claims", 0),
+                    "catchup_events": info.get("catchup_events", 0),
                     "partitions": info["partitions"], "dispatch_policy": info["dispatch_policy"],
                     "active_key_capacity": info.get("active_key_capacity"),
                     "active_event_capacity": info.get("active_event_capacity"),
@@ -994,17 +1007,39 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             journal.close()
 
 
-def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
-    """Prove healthy-lane durable delivery during old-handler retirement."""
+def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float, *, recorder_process: bool = False) -> dict:
+    """Qualify production admission profiles during old-handler retirement.
+
+    Keep the fault before admission, the same paced load, and the full
+    fsync-before-publication contract. The embedded production fallback uses
+    bounded already-queued microbatches; testing only on_record() here would
+    force one fsync round trip per key per callback, unlike that fallback.
+    The isolated live-only profile additionally exercises the child recorder
+    and continuation receipt path under the identical fault and latency gate.
+    """
     with TemporaryDirectory(prefix="shared-core-lane-fault-") as root:
         db = str(Path(root) / "journal.sqlite3")
-        journal = SharedIndexObservationJournal(
+        journal_cls = SharedIndexObservationJournal
+        extra = {}
+        if recorder_process:
+            from app.market_data.shared_index_recorder_process import SharedIndexRecorderProcess
+            journal_cls = SharedIndexRecorderProcess
+            extra["live_only"] = True
+        profile = ("PRODUCTION_ISOLATED_LIVE_ONLY" if recorder_process
+                   else "PRODUCTION_SYNCHRONOUS_BACKLOG")
+        journal = journal_cls(
             db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
             put_timeout_seconds=2, spool_path=db + ".spool",
             spool_max_bytes=1024 * 1024 * 1024,
             spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
+            external_replay_enabled=False, **extra,
         )
-        state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+        state = SharedIndexMarketDataState(
+            admit=journal.admit_with_sequence,
+            submit_admission=journal.submit_admission if recorder_process else None,
+            submit_batch_admission=journal.submit_batch_admission if recorder_process else None,
+            submit_sync_batch_admission=journal.submit_batch_admission if not recorder_process else None,
+        )
         hub = SharedIndexConsumerHub()
         entered, release = Event(), Event()
         blocker = record("options", 0)
@@ -1013,25 +1048,60 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
         rejected = defaultdict(int)
         errors = []
         producer_threads = []
-        hub.register("healthy-reader", lambda item: delivered.__setitem__(
-            item.instrument_type.value, delivered[item.instrument_type.value] + 1
-        ), capacity=4096)
+        expected_by_key, live_by_key, durable_by_key = defaultdict(list), defaultdict(list), defaultdict(list)
 
-        def handle(event):
-            if event.record is blocker:
+        def identity(item):
+            return (item.timestamp_ns, item.provider_session_id, item.provider_sequence_number,
+                    item.ltp, item.oi, item.volume)
+
+        def consume(item):
+            live_by_key[item.instrument.value].append(identity(item))
+            delivered[item.instrument_type.value] += 1
+
+        hub.register("healthy-reader", consume, capacity=4096)
+
+        def handle(_event):
+            raise RuntimeError("lane-fault qualification must use the production batch handler")
+
+        def handle_batch(events):
+            if any(event.record is blocker for event in events):
+                # The fault still occurs before durable admission, and the
+                # same old worker holds the original key throughout.
+                assert len(events) == 1 and events[0].record is blocker
                 entered.set()
                 if not release.wait(15):
                     raise RuntimeError("fault injection release timed out")
-            if not state.on_record(event.record):
-                raise RuntimeError("state rejected unique observation")
-            hub.publish(event.record, journal_sequence=state.take_admission_sequence(event.record))
-            if event.lane != "options":
-                latencies[event.lane].append((monotonic_ns() - event.enqueued_at_ns) / 1e6)
-            return True
+            admission = state.begin_batch(tuple(event.record for event in events))
+            if not isinstance(admission, DeferredBatchAdmission):
+                raise RuntimeError("unique lane-fault microbatch declined before admission")
+
+            def resume_one(index, fence_reason):
+                event = events[index]
+                accepted = admission.resume_one(index, fence_reason)
+                if fence_reason is not None:
+                    # Retired receipt stays durable but must not publish live.
+                    assert event.record is blocker and not accepted
+                    assert fence_reason == "lane_recovering"
+                    return False
+                if not accepted:
+                    raise RuntimeError("state rejected unique observation")
+                hub.publish(event.record, journal_sequence=state.take_admission_sequence(event.record))
+                if event.lane != "options":
+                    latencies[event.lane].append((monotonic_ns() - event.enqueued_at_ns) / 1e6)
+                return True
+
+            return DeferredBatchAdmission(admission.ticket, admission.admitted, resume_one)
 
         # Production queue capacity; short watchdog threshold only for this
         # deterministic injected failure, not a market-data freshness policy.
-        transport = SharedIndexEventTransport(handle, partition_counts=production_partition_counts(continuation_admission=False), keyed_dispatch=True, handler_stall_seconds=.05)
+        transport = SharedIndexEventTransport(
+            handle, partition_counts=production_partition_counts(continuation_admission=recorder_process),
+            keyed_dispatch=True, handler_stall_seconds=.05,
+            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if recorder_process else None,
+            batch_handler=handle_batch if recorder_process else None,
+            synchronous_batch_handler=handle_batch if not recorder_process else None,
+            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS,
+        )
         journal.start()
         hub.start()
         transport.start()
@@ -1041,6 +1111,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
         post_recovery = 64
         try:
             assert transport.enqueue(blocker)
+            durable_by_key[blocker.instrument.value].append(identity(blocker))
             assert entered.wait(2)
             for i in range(1, queued_fault_events + 1):
                 # Same instrument guarantees these events wait on the same
@@ -1057,8 +1128,12 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                         remaining = start + i * seconds / count - monotonic()
                         if remaining > 0:
                             sleep(remaining)
-                        if not transport.enqueue(record(lane, i)):
+                        item = record(lane, i)
+                        if not transport.enqueue(item):
                             rejected[lane] += 1
+                        else:
+                            expected_by_key[item.instrument.value].append(identity(item))
+                            durable_by_key[item.instrument.value].append(identity(item))
                 except Exception as exc:
                     errors.append(str(exc))
 
@@ -1075,22 +1150,60 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             release.set()
             assert transport.recover_lane("options", timeout=2)["status"] == "RECOVERED"
             for i in range(post_recovery):
-                assert transport.enqueue(record("options", 10_000 + i))
+                item = record("options", 10_000 + i)
+                assert transport.enqueue(item)
+                expected_by_key[item.instrument.value].append(identity(item))
+                durable_by_key[item.instrument.value].append(identity(item))
             for producer in producer_threads:
                 producer.join(seconds + 5)
             assert not errors and not any(producer.is_alive() for producer in producer_threads), errors
             assert not sum(rejected.values()), rejected
             assert wait_for(lambda: delivered["index"] == targets["spot"] and delivered["future"] == targets["futures"])
-            assert wait_for(lambda: delivered["option"] == post_recovery + 1)
+            # The old generation's in-flight receipt must commit but not
+            # publish. All 64 post-recovery observations must still arrive.
+            assert wait_for(lambda: delivered["option"] == post_recovery)
             assert wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected + post_recovery + 1)
+            assert wait_for(lambda: all(
+                lane["queue_depth"] == lane["in_flight"] == 0
+                for lane in transport.snapshot()["lanes"].values()))
+            assert live_by_key == expected_by_key, "lane-fault live FIFO identity mismatch"
+            # Verify exact durable identities after ingress, without starting
+            # any replay/recovery consumer. Count alone misses substitutions.
+            import sqlite3
+            durable_rows = []
+            for shard in Path(root).glob("journal_????_??_??.sqlite3"):
+                with closing(sqlite3.connect(shard.as_uri() + "?mode=ro", uri=True)) as reader:
+                    durable_rows.extend(reader.execute(
+                        "SELECT sequence, instrument, timestamp_ns, payload_json "
+                        "FROM data_catalog WHERE source='shared-index-runner'"))
+            actual = defaultdict(list)
+            for sequence, instrument, stamp, encoded in sorted(durable_rows):
+                payload = json.loads(encoded)
+                actual[instrument].append((stamp, payload.get("provider_session_id"),
+                    payload.get("provider_sequence_number"), payload.get("ltp"),
+                    payload.get("oi"), payload.get("volume")))
+            assert len(durable_rows) == expected + post_recovery + 1
+            assert actual == durable_by_key, "lane-fault durable FIFO identity mismatch"
+            assert journal.try_external_replay_manifest() is None
             lanes = transport.snapshot()["lanes"]
             assert lanes["options"]["recovery_completed"] == 1
             assert lanes["options"]["lane_generation"] == initial["options"]["lane_generation"] + 1
-            assert lanes["options"]["local_delivery_loss_events"] == queued_fault_events + 1
+            # 32 intentionally discarded pending callbacks, one fenced
+            # enqueue, and the one durable-but-not-live retired receipt.
+            assert lanes["options"]["recovery_rejected"] == 1
+            assert lanes["options"]["recovery_discarded"] == queued_fault_events + 1
+            assert lanes["options"]["local_delivery_loss_events"] == queued_fault_events + 2
+            assert state.snapshot()["journaled_not_live_published_by_reason"]["lane_recovering"] == 1
+            assert all(lanes[lane]["microbatch_events"] == targets[lane]
+                       and lanes[lane]["deferred_admissions"] == (targets[lane] if recorder_process else 0)
+                       and lanes[lane]["deferred_resumed"] == (targets[lane] if recorder_process else 0)
+                       and lanes[lane]["microbatch_max_size"] <= PRODUCTION_MICROBATCH_LIMITS[lane]
+                       for lane in targets), lanes
             assert all(lanes[lane]["status"] == "RUNNING" and
                        lanes[lane]["lane_generation"] == initial[lane]["lane_generation"] and
                        lanes[lane]["local_delivery_loss_events"] == 0
                        for lane in targets), lanes
+            assert all(len(latencies[lane]) == targets[lane] for lane in targets)
             healthy_p99 = {lane: percentile(latencies[lane], .99) for lane in targets}
             if any(value > p99_budget_ms for value in healthy_p99.values()):
                 # A lane-local failure does not explain correlated healthy-lane
@@ -1101,16 +1214,20 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                     "result": "FAIL", "scenario": "STALLED_OPTIONS_LANE_RECOVERY",
                     "healthy_p99_ms": healthy_p99, "p99_budget_ms": p99_budget_ms,
                     "healthy_expected": expected, "healthy_delivered": expected,
+                    "admission_profile": profile,
+                    "exact_live_fifo_by_key": True, "exact_durable_fifo_by_key": True,
+                    "retired_receipt_durable_not_live": 1,
                     "durable_committed": recorder.get("sqlite_committed"),
                     "recorder_io": {key: recorder.get(key) for key in (
                         "append_fsync_count", "append_fsync_max_ns", "append_ack_max_ns",
-                        "sqlite_commit_max_ns", "checkpoint_sync_max_ns")},
+                        "max_spool_append_batch_size", "sqlite_commit_max_ns", "checkpoint_sync_max_ns")},
                     "physical_fsync_evidence": {key: recorder["spool"].get(key, 0) for key in (
                         "fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
-                        "fsync_over_100ms_count", "fsync_over_250ms_count")},
+                        "fsync_over_100ms_count", "fsync_over_250ms_count", "fsync_over_500ms_count")},
                     "healthy_lanes": {lane: {key: lanes[lane].get(key) for key in (
                         "status", "lane_generation", "local_delivery_loss_events",
-                        "queue_high_watermark", "max_queue_lag_ns")} for lane in targets},
+                        "queue_high_watermark", "max_queue_lag_ns", "microbatch_events",
+                        "microbatch_multi_claims", "microbatch_max_size")} for lane in targets},
                     "host_pressure": {"scope": "LINUX_HOST_WIDE_NOT_CAUSAL_ATTRIBUTION",
                                       "before": pressure_before, "after": host_pressure_evidence()},
                 }
@@ -1127,6 +1244,11 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                 "options_post_recovery_delivered": post_recovery,
                 "durable_committed_total": expected + post_recovery + 1,
                 "no_overlapping_worker_generation": True,
+                "admission_profile": profile,
+                "exact_live_fifo_by_key": True, "exact_durable_fifo_by_key": True,
+                "retired_receipt_durable_not_live": 1,
+                "append_fsync_count": journal.recorder_snapshot()["append_fsync_count"],
+                "healthy_microbatch_max_size": {lane: lanes[lane]["microbatch_max_size"] for lane in targets},
             }
         finally:
             release.set()
@@ -1185,8 +1307,16 @@ if __name__ == "__main__":
         parser.error("select one fault/stress mode")
     if os.environ.get("GITHUB_ACTIONS") == "true":
         print("RUNNER_SETUP_IO=" + json.dumps(settle_runner_setup(), sort_keys=True), flush=True)
-    result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, external_min_cpu_fraction=args.external_min_cpu_fraction, api_min_cpu_fraction=args.api_min_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool, aggregate_cpu_bps=args.aggregate_cpu_bps, synthetic_shared_pressure=args.synthetic_shared_pressure))
+    if args.lane_fault:
+        # Preserve the full workload and 500ms qualification in both real
+        # admission profiles. No retries, no best-of selection, either failure
+        # fails the entire job. Emit completed evidence before the next run.
+        fallback = run_lane_fault(args.rate, args.seconds, args.p99_budget_ms)
+        print("LANE_FAULT_PROFILE_EVIDENCE=" + json.dumps(fallback, sort_keys=True), flush=True)
+        isolated = run_lane_fault(args.rate, args.seconds, args.p99_budget_ms, recorder_process=True)
+        result = {**fallback, "isolated_live_only": isolated}
+    else:
+        result = run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, external_min_cpu_fraction=args.external_min_cpu_fraction, api_min_cpu_fraction=args.api_min_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool, aggregate_cpu_bps=args.aggregate_cpu_bps, synthetic_shared_pressure=args.synthetic_shared_pressure)
     print(json.dumps(result, sort_keys=True))
 
 

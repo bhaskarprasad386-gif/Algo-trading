@@ -42,6 +42,8 @@ class SourceMinuteAggregator:
         # never erase its prior distinct measurement.
         self._iv_rows: dict[str, dict[int, OptionObservation]] = defaultdict(dict)
         self._iv_keys: dict[str, list[int]] = defaultdict(list)
+        self._iv_conflicts: set[tuple[str, int]] = set()
+        self._oi_conflicts: set[tuple[str, int]] = set()
         self._spots: dict[int, _SpotBucket] = {}
         self._spot_events: dict[int, float] = {}
         self._spot_keys: list[int] = []
@@ -94,6 +96,10 @@ class SourceMinuteAggregator:
                     insort_right(self._oi_keys[row.token], oi_stamp)
                     captures[oi_stamp] = [event_key]
                 else:
+                    first = rows.get(group[0])
+                    if (first is not None and contract_identity(first) == contract_identity(row)
+                            and first.oi != row.oi):
+                        self._oi_conflicts.add((row.token, oi_stamp))
                     idx = bisect_left(group, event_key)
                     if idx == len(group) or group[idx] != event_key:
                         group.insert(idx, event_key)
@@ -105,6 +111,9 @@ class SourceMinuteAggregator:
                 if capture not in captures:
                     insort_right(self._iv_keys[row.token], capture)
                     captures[capture] = row
+                elif (contract_identity(captures[capture]) == contract_identity(row)
+                      and captures[capture].iv != row.iv):
+                    self._iv_conflicts.add((row.token, capture))
 
         self._ingest_spot(spot, now_ns=now_ns)
         self._prune(cutoff)
@@ -154,6 +163,13 @@ class SourceMinuteAggregator:
             if contract_identity(row) == contract_identity(live):
                 return row
         return None
+
+    def wall_capture_conflict(self, rows: tuple[OptionObservation, ...], *,
+                              prior_iv: OptionObservation | None) -> bool:
+        return any((row.token, row.oi_timestamp_ns) in self._oi_conflicts
+                   or (row.token, row.iv_timestamp_ns) in self._iv_conflicts
+                   for row in rows) or (prior_iv is not None and
+                       (prior_iv.token, prior_iv.iv_timestamp_ns) in self._iv_conflicts)
 
     def _remove_oi_key(self, token: str, event_key: tuple[int, int]) -> None:
         captures = self._oi_rows.get(token)
@@ -205,6 +221,10 @@ class SourceMinuteAggregator:
             if not keys:
                 del self._iv_keys[token]
                 del self._iv_rows[token]
+        if self._iv_conflicts:
+            self._iv_conflicts = {key for key in self._iv_conflicts if key[1] >= cutoff}
+        if self._oi_conflicts:
+            self._oi_conflicts = {key for key in self._oi_conflicts if key[1] >= cutoff}
         expired = bisect_left(self._spot_keys, cutoff)
         for stamp in self._spot_keys[:expired]:
             del self._spot_events[stamp]
@@ -282,6 +302,7 @@ class SourceMinuteAggregator:
         predicate: Callable[[OptionObservation], bool] | None = None,
         oi_only: bool = False,
         distinct_quotes: bool = False,
+        oi_before_ns: int | None = None,
     ) -> tuple[OptionObservation, ...]:
         """Read only the latest required prior events, retaining full history for replay."""
         if limit <= 0:
@@ -293,7 +314,10 @@ class SourceMinuteAggregator:
             captures = self._oi_rows.get(str(token), {})
             rows = self._options.get(str(token), {})
             result = []
-            for idx in range(bisect_right(keys, now_ns) - 1, -1, -1):
+            end = bisect_right(keys, now_ns)
+            if oi_before_ns is not None:
+                end = min(end, bisect_left(keys, oi_before_ns))
+            for idx in range(end - 1, -1, -1):
                 for key in captures[keys[idx]]:
                     if key >= before or key[0] > now_ns:
                         break

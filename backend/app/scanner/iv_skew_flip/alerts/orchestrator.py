@@ -7,6 +7,8 @@ from datetime import datetime
 from typing import Any
 from .aggregation import SourceMinuteAggregator
 from .data_adapter import contract_identity, option_observation
+from .oi_memory import OISessionMemory
+from .quant_observation import atm_premium_scale
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
@@ -84,7 +86,8 @@ class IVEarlyEntryAlertEngine:
                  frame_capture=None, research_observer=None, ai_shadow_lane=None,
                  max_iv_age_ns: int | None = None,
                  max_iv_comparison_interval_ns: int | None = None,
-                 require_combined_futures: bool = False) -> None:
+                 require_combined_futures: bool = False,
+                 oi_memory_lane=None) -> None:
         self.store = store
         self._require_combined_futures = require_combined_futures
         self._max_iv_age_ns = max_iv_age_ns
@@ -99,6 +102,8 @@ class IVEarlyEntryAlertEngine:
             "BANKNIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
         }
         self._last_results: dict[str, dict[str, Any]] = {}
+        self._oi_memory_lane = oi_memory_lane
+        self._oi_memory = OISessionMemory() if oi_memory_lane is None else None
         # Restore durable history once per underlying for the first authoritative
         # WebSocket snapshot after a process restart, even before a new signal.
         self._history_loaded: set[str] = set()
@@ -244,6 +249,26 @@ class IVEarlyEntryAlertEngine:
         spot_conflict = aggregator.conflicts_with_spot(live_spot_stamp, live_spot_price)
         bars = aggregator.spot_bars(now_ns=now_ns)
         window = session_window(now)
+        # Advisory only: OI session memory never joins any signal condition.
+        # Degrade diagnostics independently if an observation cannot be processed.
+        try:
+            # Production receives raw accepted quote observations separately
+            # in the runtime, even if broker IV is unavailable. Alert logic
+            # only reads the latest advisory snapshot and never waits for it.
+            oi_intelligence = (self._oi_memory_lane.snapshot(underlying, window=window, now_ns=now_ns)
+                               if self._oi_memory_lane is not None else self._oi_memory.observe(
+                                   underlying, live_rows.values(), window=window, now_ns=now_ns))
+            if self._oi_memory_lane is not None:
+                # Full per-contract intelligence is exposed once by the runtime.
+                # Do not duplicate dozens of rows in each alert diagnostic.
+                oi_intelligence = {key: value for key, value in oi_intelligence.items() if key != "contracts"}
+                if isinstance(oi_intelligence.get("quant_observation"), dict):
+                    oi_intelligence["quant_observation"] = {
+                        key: value for key, value in oi_intelligence["quant_observation"].items()
+                        if key != "contracts"}
+        except Exception as exc:
+            oi_intelligence = {"status": "UNAVAILABLE", "authorization": "OBSERVATION_ONLY",
+                               "error": type(exc).__name__}
         structure = market_structure(bars, window=window, now_ns=now_ns,
                                      spot=live_spot_price, spot_timestamp_ns=live_spot_stamp)
         calibration = (consolidation_shadow(bars, fixed_limit=max_consolidation_points,
@@ -271,6 +296,20 @@ class IVEarlyEntryAlertEngine:
             if row.option_type in {"CE", "PE"} and row.strike in even_strikes([row.strike], strike_step):
                 by_strike.setdefault(float(row.strike), {})[row.option_type] = token
 
+        # Current ATM premium scale is observational, using the existing exact
+        # pair. Neither the fixed nor shadow consolidation gate is changed.
+        premium_scale = {"status": "UNAVAILABLE", "authorization": "OBSERVATION_ONLY"}
+        try:
+            from math import floor
+            atm = floor(live_spot_price/strike_step+.5)*strike_step
+            pair = by_strike.get(float(atm), {})
+            premium_scale = atm_premium_scale(
+                pair=(live_rows.get(pair.get("CE")), live_rows.get(pair.get("PE"))),
+                bars=bars, spot=live_spot_price, spot_timestamp_ns=live_spot_stamp,
+                strike_step=strike_step, expiry=expiry, underlying=underlying,
+                window=window, now_ns=now_ns, fixed_limit_points=max_consolidation_points)
+        except Exception:
+            pass
         pair_coverage = _native_pair_coverage(by_strike, live_rows, now_ns)
         # Compute once per index evaluation, not once per strike or direction.
         futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
@@ -350,16 +389,21 @@ class IVEarlyEntryAlertEngine:
         # is published; all existing condition gates remain mandatory.
         def wall_histories(option_type: str):
             eligible: list[tuple[int, tuple[Any, ...]]] = []
-            for token, live in current.items():
+            for token, live in live_rows.items():
                 if live.option_type != option_type or live.strike not in even_strikes([live.strike], strike_step):
                     continue
+                if live.oi is None or type(live.oi_timestamp_ns) is not int:
+                    continue
+                # Use the actual current wall quote, never the previous
+                # sampled wall. Exclude its OI timestamp from the prior tail,
+                # including carried-forward OI on newer price quotes.
                 recent = aggregator.option_tail(
-                    token, before=before_keys[token], now_ns=now_ns, limit=3,
+                    token, before=before_keys[token], now_ns=now_ns, limit=2,
                     predicate=lambda row: contract_identity(row) == identities[token],
-                    oi_only=True,
+                    oi_only=True, oi_before_ns=live.oi_timestamp_ns,
                 )
-                if len(recent) == 3:
-                    eligible.append((int(recent[-1].oi or 0), recent))
+                if len(recent) == 2:
+                    eligible.append((int(live.oi), (*recent, live)))
             return [history for _, history in sorted(
                 eligible, key=lambda item: (-item[0], float(item[1][-1].strike)))]
 
@@ -383,6 +427,7 @@ class IVEarlyEntryAlertEngine:
                     reason_counts["OI_WALL_REJECTION"][reason] += 1
                     continue
                 wall_evaluations[direction] += 1
+                prior_wall_iv = aggregator.previous_iv_capture(wall_rows[-1], now_ns=now_ns)
                 result = evaluate_strategy_b(
                     now_ns=now_ns, expiry=expiry, spot_bars=bars,
                     ce_wall_history=wall_rows if direction == "BEARISH" else (),
@@ -391,6 +436,11 @@ class IVEarlyEntryAlertEngine:
                     underlying=underlying, wall_tolerance_points=wall_tolerance_points,
                     spot_sync_tolerance_points=spot_sync_tolerance_points,
                     max_iv_age_ns=self._max_iv_age_ns,
+                    max_iv_comparison_interval_ns=self._max_iv_comparison_interval_ns,
+                    wall_iv_previous=prior_wall_iv,
+                    wall_capture_conflict=aggregator.wall_capture_conflict(wall_rows, prior_iv=prior_wall_iv),
+                    current_spot=live_spot_price,
+                    current_spot_timestamp_ns=live_spot_stamp,
                 )
                 if result.candidate is not None:
                     candidates.append(result.candidate)
@@ -534,7 +584,8 @@ class IVEarlyEntryAlertEngine:
                 "spot_timestamp_conflicts": aggregator.spot_timestamp_conflicts,
                 "spot_range_points": (max(b.high for b in bars[-15:]) - min(b.low for b in bars[-15:])) if bars else None,
                 "max_consolidation_points": max_consolidation_points,
-                "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts)},
+                "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts),
+                                           "atm_premium_scale": premium_scale},
                 "market_structure": structure,
                 "futures_positioning_shadow": futures_shadow,
                 "futures_directional_alignment": futures_directional,
@@ -545,6 +596,7 @@ class IVEarlyEntryAlertEngine:
                 "active_option_samples": len(current), "matched_pairs": pair_count,
                 "native_pair_coverage": {**pair_coverage, "ambiguous_strikes": ambiguous_strikes,
                                          "authorization": "DIAGNOSTIC_ONLY"},
+                "oi_intelligence": oi_intelligence,
                 "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
                 "wall_evaluations": wall_evaluations,
                 "qualified_candidates": qualified_count, "publication_candidates": len(candidates),

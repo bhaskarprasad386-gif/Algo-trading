@@ -883,3 +883,31 @@ def test_live_only_reads_accepted_memory_without_sqlite_projection_and_reuses_qu
     finally:
         adapter.stop()
     assert not adapter._live_reference_cache
+
+
+def test_advisory_book_requires_provenance_from_same_raw_level():
+    now = time_ns()
+    universe = make_universe()
+    records = make_records(universe, now)
+    first, second, third = records[2:5]
+    raw = {"best_5_buy_data": [{"price": 11900, "quantity": 100}],
+           "best_5_sell_data": [{"price": 12100, "quantity": 120}],
+           "volume_trade_for_the_day": 1000}
+    first["payload"] = raw
+    second["payload"] = {**raw, "best_5_buy_data": [
+        {"price":11900, "quantity":0}, {"price":11800,"quantity":100}]}
+    third["payload"] = {**raw, "volume_trade_for_the_day": 999}
+    runner = FakeSharedRunner(records, make_descriptors(universe))
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="BANKNIFTY_MONTHLY",
+                                               clock_ns=lambda: now)
+    adapter.start(universe)
+    _, quotes = adapter.signal_inputs(now_ns=now)
+    by_token = {q.token:q for q in quotes}
+    q1,q2,q3 = [by_token[r["token"]] for r in (first,second,third)]
+    assert q1.depth_same_level_verified and q1.day_volume_counter_verified
+    assert not q2.depth_same_level_verified and q2.day_volume_counter_verified
+    assert q3.depth_same_level_verified and not q3.day_volume_counter_verified
+    assert not by_token[records[5]["token"]].depth_same_level_verified
+    assert q1.mark == q2.mark == q3.mark == 120.0
+    assert all(not q.depth_same_level_verified for q in adapter.latest_quotes())
+    adapter.stop()

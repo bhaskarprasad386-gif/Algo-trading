@@ -23,7 +23,8 @@ from typing import Any, Callable
 from .contracts import InstrumentKey, MarketDataRecord
 from .shared_index_admission_continuation import (
     AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission,
-    MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE, CORE_ADMISSION_ENQUEUED_NS, OPTIONS_BACKLOG,
+    MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE, MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE,
+    CORE_ADMISSION_ENQUEUED_NS, MICROBATCH_DISPATCH, OPTIONS_BACKLOG, OPTIONS_CATCHUP_BATCH,
 )
 from .provider_sequence_tracker import ProviderSequenceTracker
 
@@ -52,8 +53,16 @@ PRODUCTION_CONTINUATION_LIMITS = MappingProxyType({"spot": 4, "options": 64, "fu
 PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({
     "spot": 8, "options": 8, "futures": MAX_FUTURES_MICROBATCH_SIZE,
 })
+# Retain the ordinary 2048 pending-record budget for all lanes and custom
+# transports. A production continuation/microbatch options lane has a bounded
+# additional 2048-record burst reserve (about 1.2s at 1700 options/s).
+# This is memory headroom, not an ACK, latency gate or durable acceptance.
+PRODUCTION_PENDING_CAPACITY = 2048
+PRODUCTION_OPTIONS_RESERVE = 2048
+PRODUCTION_OPTIONS_CATCHUP_DEPTH = 512
+OPTION_BACKLOG_AGE_NS = 8_000_000
 # Give ACK reconciliation a head start without starving eligible new claims.
-# Measured in work items (each bounded by the existing microbatch limit).
+# Measured in work items (each bounded by its lane's normal or catch-up limit).
 _COMPLETION_BURST = 4
 LANE_RECOVERY_STATUSES = frozenset({
     "DEGRADED_OVERFLOW", "DEGRADED_HANDLER", "DEGRADED_WORKER_EXIT",
@@ -117,14 +126,31 @@ class MarketDataEvent:
 
 def _invoke_admission_handler(handler, work, *, lane: str, enqueued_ns: int):
     """Keep transport delay hints local to this admission, including nested calls."""
-    delayed = lane == "options" and monotonic_ns() - enqueued_ns >= 8_000_000
-    if lane == "options" and not delayed and not OPTIONS_BACKLOG.get() and not CORE_ADMISSION_ENQUEUED_NS.get():
+    grouped = isinstance(work, tuple)
+    if grouped == MICROBATCH_DISPATCH.get():
+        return _invoke_with_age_hints(handler, work, lane, enqueued_ns)
+    token = MICROBATCH_DISPATCH.set(grouped)
+    try:
+        return _invoke_with_age_hints(handler, work, lane, enqueued_ns)
+    finally:
+        MICROBATCH_DISPATCH.reset(token)
+
+
+def _invoke_with_age_hints(handler, work, lane, enqueued_ns):
+    delayed = lane == "options" and monotonic_ns() - enqueued_ns >= OPTION_BACKLOG_AGE_NS
+    catchup = delayed and isinstance(work, tuple) and len(work) > MAX_OTHER_MICROBATCH_SIZE
+    if (lane == "options" and not delayed and not OPTIONS_BACKLOG.get()
+            and not CORE_ADMISSION_ENQUEUED_NS.get() and not OPTIONS_CATCHUP_BATCH.get()):
         return handler(work)
     option_token = OPTIONS_BACKLOG.set(delayed)
     token = CORE_ADMISSION_ENQUEUED_NS.set(0 if lane == "options" else enqueued_ns)
+    catchup_token = (OPTIONS_CATCHUP_BATCH.set(catchup)
+                     if catchup or OPTIONS_CATCHUP_BATCH.get() else None)
     try:
         return handler(work)
     finally:
+        if catchup_token is not None:
+            OPTIONS_CATCHUP_BATCH.reset(catchup_token)
         CORE_ADMISSION_ENQUEUED_NS.reset(token)
         OPTIONS_BACKLOG.reset(option_token)
 
@@ -196,10 +222,15 @@ class _KeyedLaneQueue:
     ACK completions have bounded priority over eligible new keys.
     """
 
-    def __init__(self, capacity: int, partitions: int, active_limit: int, batch_limit: int = 1):
+    def __init__(self, capacity: int, partitions: int, active_limit: int, batch_limit: int = 1,
+                 *, catchup_batch_limit: int | None = None, catchup_depth: int = 0):
         self._capacity = capacity
         self._active_limit = active_limit
         self._batch_limit = batch_limit
+        self._catchup_batch_limit = catchup_batch_limit or batch_limit
+        self._catchup_depth = catchup_depth
+        self._catchup_claims = 0
+        self._catchup_events = 0
         self._completed: deque[_Resumption | _BatchResumption] = deque()
         self._condition = Condition()
         self._pending: dict[str, deque[MarketDataEvent]] = {}
@@ -276,13 +307,21 @@ class _KeyedLaneQueue:
                 group = [event]
                 # Keep each claim within one owner/provider epoch. A newer
                 # epoch stays queued until the old claim reconciles its ACK.
-                while pending and len(group) < self._batch_limit:
+                limit = self._batch_limit
+                if (self._catchup_batch_limit > limit
+                        and len(self._arrival_order) >= self._catchup_depth
+                        and monotonic_ns() - event.enqueued_at_ns >= OPTION_BACKLOG_AGE_NS):
+                    limit = self._catchup_batch_limit
+                while pending and len(group) < limit:
                     candidate = pending[0]
                     if (candidate.provider_session_id != event.provider_session_id
                             or candidate.owner_generation != event.owner_generation):
                         break
                     group.append(pending.popleft())
                 claimed = tuple(group)
+                if len(claimed) > self._batch_limit:
+                    self._catchup_claims += 1
+                    self._catchup_events += len(claimed)
                 for item in claimed:
                     del self._arrival_order[id(item)]
                     self._partition_depths[item.partition] -= 1
@@ -377,9 +416,12 @@ class _KeyedLaneQueue:
                 "ready_keys": len(self._ready),
                 "active_keys": len(self._active),
                 "active_key_capacity": self._active_limit,
-                "active_event_capacity": self._active_limit * self._batch_limit,
+                "active_event_capacity": self._active_limit * self._catchup_batch_limit,
                 "active_events": sum(len(work) if isinstance(work, tuple) else 1 for work in self._active.values()),
                 "microbatch_limit": self._batch_limit,
+                "catchup_microbatch_limit": self._catchup_batch_limit,
+                "catchup_claims": self._catchup_claims,
+                "catchup_events": self._catchup_events,
                 "ready_completions": len(self._completed),
                 "completion_burst_limit": _COMPLETION_BURST,
                 "completion_dispatches": self._completion_dispatches,
@@ -393,7 +435,8 @@ class _KeyedLaneQueue:
 class SharedIndexEventTransport:
     """Three isolated lanes with bounded FIFO dispatch and fixed worker counts.
 
-    Overflow is fail-closed for the affected lane until its old workers retire. Provider
+    Capacity refusals reject only newly offered events, preserving the accepted
+    FIFO. Handler and integrity faults fence the affected lane. Provider
     sequence gaps are sent to a separate bounded control-plane recovery worker;
     duplicate and out-of-order provider sequences are rejected before dispatch.
     """
@@ -478,13 +521,27 @@ class SharedIndexEventTransport:
         self._synchronous_batch_admission = synchronous_batch_handler is not None
         self._microbatch_limits = dict(microbatch_limits) if microbatch_limits is not None else None
         group_limits = self._microbatch_limits or dict.fromkeys(LANES, 1)
+        # Only the existing production continuation profile gets the burst
+        # reserve and catch-up policy. Smaller custom/test configurations and
+        # synchronous or fixed FIFO transports preserve their exact bounds.
+        production_catchup = (capacity_per_lane == PRODUCTION_PENDING_CAPACITY
+                              and keyed_dispatch and self._continuation_limits == PRODUCTION_CONTINUATION_LIMITS
+                              and self._microbatch_limits == PRODUCTION_MICROBATCH_LIMITS
+                              and counts == PRODUCTION_PARTITION_COUNTS)
+        self._lane_capacity = dict.fromkeys(LANES, capacity_per_lane)
+        if production_catchup:
+            self._lane_capacity["options"] += PRODUCTION_OPTIONS_RESERVE
         # Each partition may borrow unused capacity from its own lane. Queue
         # admission under _lock enforces the aggregate bound; workers only
         # remove entries concurrently. A hot instrument must not fence a lane
         # merely because its fixed hash bucket is full while others are empty.
         self._queues = {
-            lane: ((_KeyedLaneQueue(capacity_per_lane, counts[lane], active_limits[lane], group_limits[lane]),) if keyed_dispatch
-                   else tuple(Queue(maxsize=capacity_per_lane) for _ in range(counts[lane])))
+            lane: ((_KeyedLaneQueue(self._lane_capacity[lane], counts[lane], active_limits[lane],
+                                    group_limits[lane],
+                                    catchup_batch_limit=(MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE
+                                                         if production_catchup and lane == "options" else None),
+                                    catchup_depth=PRODUCTION_OPTIONS_CATCHUP_DEPTH),) if keyed_dispatch
+                   else tuple(Queue(maxsize=self._lane_capacity[lane]) for _ in range(counts[lane])))
             for lane in LANES
         }
         self._lock = Lock()
@@ -800,7 +857,7 @@ class SharedIndexEventTransport:
             depth_before = queue.qsize() if self._keyed_dispatch else sum(
                 item.qsize() for item in self._queues[lane])
             exchange_ts = record.exchange_timestamp_ns
-            if (depth_before >= self._capacity_per_lane
+            if (depth_before >= self._lane_capacity[lane]
                     and not self._sequence_tracker.is_nonadvancing_sequence(
                         instrument_key, session_id, sequence, exchange_timestamp_ns=exchange_ts,
                     )):
@@ -1267,8 +1324,10 @@ class SharedIndexEventTransport:
             self._signal_lane_stop(lane)
 
     def _local_loss_locked(self, lane: str) -> int:
+        # overflow_events diagnoses the same capacity refusals already
+        # counted in overflow_rejected. Counting both overstates lost ticks.
         return sum(self._metrics[lane][key] for key in (
-            "overflow_events", "overflow_rejected", "overflow_discarded",
+            "overflow_rejected", "overflow_discarded",
             "handler_errors", "handler_failure_rejected", "handler_failure_discarded",
             "recovery_discarded", "recovery_rejected", "shutdown_discarded",
             "orphaned_claims_discarded",
@@ -1326,7 +1385,11 @@ class SharedIndexEventTransport:
                     ),
                     "last_recovery": dict(self._last_recovery[lane]) if self._last_recovery[lane] else None,
                     "queue_depth": depth,
-                    "queue_capacity": self._capacity_per_lane,
+                    "queue_capacity": self._lane_capacity[lane],
+                    "nominal_queue_capacity": self._capacity_per_lane,
+                    "queue_reserve_capacity": self._lane_capacity[lane] - self._capacity_per_lane,
+                    "queue_reserve_depth": max(0, depth - self._capacity_per_lane),
+                    "queue_reserve_high_watermark": max(0, metrics["queue_high_watermark"] - self._capacity_per_lane),
                     "partition_queue_depths": keyed["partition_queue_depths"] if keyed is not None else depths,
                     "capacity_policy": "SHARED_LANE_BUDGET",
                     "dispatch_policy": "KEYED_READY_FIFO" if self._keyed_dispatch else "FIXED_HASH_FIFO",
@@ -1365,6 +1428,7 @@ class SharedIndexEventTransport:
             snapshot = {
                 "enabled": self._running,
                 "capacity_per_lane": self._capacity_per_lane,
+                "hard_capacity_by_lane": dict(self._lane_capacity),
                 "partitions_per_lane": self._partitions_per_lane,
                 "partition_counts": dict(self._partition_counts),
                 "dispatch_policy": "KEYED_READY_FIFO" if self._keyed_dispatch else "FIXED_HASH_FIFO",

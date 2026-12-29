@@ -310,3 +310,16 @@ def test_distinct_momentum_tail_retains_oi_revisions_without_counting_them():
                          limit=4, distinct_quotes=True)
     assert [x.source_timestamp_ns for x in tail] == [base+i for i in range(4)]
     assert [x.oi_timestamp_ns for x in tail] == [base+12+i*4 for i in range(4)]
+
+
+def test_wall_conflict_survives_same_event_replacement():
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts.data_adapter import option_observation
+    base = 1_800_000_000_000_000_000
+    row = replace(option_observation(Sample(sampled_at_ns=base,
+        source_timestamp_ns=base, spot_timestamp_ns=base, oi_timestamp_ns=base)),
+        iv_input="BROKER_NATIVE", iv_source="ANGEL_ONE", iv_timestamp_ns=base)
+    agg = SourceMinuteAggregator()
+    conflicting = replace(row, iv=12.2, oi=1100)
+    agg.ingest_observations([row, conflicting], None, now_ns=base)
+    assert agg.wall_capture_conflict((conflicting,), prior_iv=None)

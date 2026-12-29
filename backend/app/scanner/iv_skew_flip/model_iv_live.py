@@ -10,6 +10,7 @@ from __future__ import annotations
 from app.market_data.shared_index_expiry import locked_option_expiry_type_allowed
 
 from dataclasses import dataclass
+from copy import deepcopy
 from datetime import datetime, timezone
 from math import isfinite
 from os import geteuid
@@ -21,6 +22,8 @@ from pathlib import PurePosixPath
 from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
 from .engine import ScannerConfig, _expiry_years
 from .iv_provenance import valid_native_iv
+from app.analytics.forward_iv_research import reconcile_forward, AUTHORIZATION, MAX_AGE_NS
+from .forward_observation import RollingRiskReversal, native_alignment
 
 STREAMS = {"NIFTY_WEEKLY": ("NIFTY", "WEEKLY"), "BANKNIFTY_MONTHLY": ("BANKNIFTY", "MONTHLY")}
 MODEL_SOURCE = "BLACK_SCHOLES_MODEL_IV"
@@ -33,6 +36,11 @@ def _stamp(value, now_ns: int) -> bool:
 
 def _positive(value) -> bool:
     return isinstance(value, (float, int)) and not isinstance(value, bool) and isfinite(value) and value > 0
+
+
+def _capture_digest(sample):
+    value = getattr(sample, "native_iv_capture_digest", None)
+    return value if isinstance(value, str) and len(value)==64 and all(c in "0123456789abcdef" for c in value) else None
 
 
 def _identity(value) -> tuple[str, str, float, str, str]:
@@ -57,11 +65,23 @@ class ModelRequest:
     @property
     def pricing_key(self) -> tuple:
         # Native diagnostics can change without a new model pricing frame.
-        return self.key[:-1]
+        return self.key[:-2]  # ignore research-depth and native-only revisions
 
     def payload(self) -> dict:
-        return {"contracts": list(self.contracts), "risk_free_rate": self.config.risk_free_rate,
-                "dividend_yield": self.config.dividend_yield}
+        payload = {"contracts": list(self.contracts), "risk_free_rate": self.config.risk_free_rate,
+                   "dividend_yield": self.config.dividend_yield}
+        # Called on the existing IPC worker, not the live refresh producer.
+        # Common forward time uses the actual accepted spot reference clock.
+        if self.quotes_complete:
+            strikes = sorted({item[2] for item in self.roster})
+            payload["forward_research"] = {
+                "frame_ns": self.now_ns, "reference_ns": self.spot_ns,
+                "spot": self.spot_price, "atm": self.atm,
+                "years": _expiry_years(self.roster[0][1], datetime.fromtimestamp(self.spot_ns/1e9,tz=timezone.utc)),
+                "strike_step": strikes[1]-strikes[0], "expected_contracts": len(self.roster),
+                "roster": [{"strike": k, "option_type": side, "contract_id": token}
+                           for _, _, k, side, token in self.roster]}
+        return payload
 
 
 def build_request(stream, config, universe, quotes, spot, now, now_ns, native_samples=()) -> ModelRequest:
@@ -96,6 +116,7 @@ def build_request(stream, config, universe, quotes, spot, now, now_ns, native_sa
         by_identity[identity] = quote
     native = {}
     ambiguous_native = set()
+    ambiguous_capture = set()
     for sample in native_samples:
         identity = _identity(sample)
         quote = by_identity.get(identity)
@@ -111,10 +132,14 @@ def build_request(stream, config, universe, quotes, spot, now, now_ns, native_sa
         if previous is None or sample.iv_timestamp_ns > previous.iv_timestamp_ns:
             native[identity] = sample
             ambiguous_native.discard(identity)
-        elif sample.iv_timestamp_ns == previous.iv_timestamp_ns and sample.iv != previous.iv:
-            ambiguous_native.add(identity)
+            ambiguous_capture.discard(identity)
+        elif sample.iv_timestamp_ns == previous.iv_timestamp_ns:
+            if sample.iv != previous.iv:
+                ambiguous_native.add(identity)
+            if _capture_digest(sample) != _capture_digest(previous):
+                ambiguous_capture.add(identity)
     atm = min(strikes, key=lambda strike: (abs(strike - spot.price), -strike))
-    contracts, display, fingerprint = [], [], []
+    contracts, display, fingerprint, depth_fingerprint = [], [], [], []
     quote_count = 0
     for identity in roster:
         underlying, expiry, strike, side, token = identity
@@ -137,21 +162,25 @@ def build_request(stream, config, universe, quotes, spot, now, now_ns, native_sa
                  "spot_timestamp_ns": spot.timestamp_ns, "valuation_timestamp_ns": valuation_ns,
                  "premium": premium, "model_iv": None, "model_status": "INVALID_MARK" if valid_ts else "MISSING_QUOTE",
                  "price_error": None, "broker_iv": None, "broker_iv_timestamp_ns": None,
-                 "model_minus_broker_iv_points": None}
+                 "model_minus_broker_iv_points": None, "broker_iv_capture_digest": None}
         prior = native.get(identity)
         if prior is not None and valid_ts and identity not in ambiguous_native:
             entry["broker_iv"] = prior.iv
             entry["broker_iv_timestamp_ns"] = prior.iv_timestamp_ns
+            if identity not in ambiguous_capture:
+                entry["broker_iv_capture_digest"] = _capture_digest(prior)
         if premium is not None and years is not None:
             entry["model_status"] = "PENDING"
             contracts.append({"contract_id": token, "source_timestamp_ns": ts,
                               "option_type": side, "spot": float(spot.price), "strike": strike,
-                              "years_to_expiry": years, "premium": premium})
+                              "years_to_expiry": years, "premium": premium,
+                              "bid": float(bid), "ask": float(ask)})
         fingerprint.append((token, ts if valid_ts else None, premium))
+        depth_fingerprint.append((bid,ask) if premium is not None else (None,None))
         display.append(entry)
-    native_fingerprint = tuple((row["token"], row["broker_iv"], row["broker_iv_timestamp_ns"]) for row in display)
+    native_fingerprint = tuple((row["token"], row["broker_iv"], row["broker_iv_timestamp_ns"], row["broker_iv_capture_digest"]) for row in display)
     key = (roster, spot.timestamp_ns, float(spot.price), tuple(fingerprint),
-           config.risk_free_rate, config.dividend_yield, native_fingerprint)
+           config.risk_free_rate, config.dividend_yield, tuple(depth_fingerprint), native_fingerprint)
     # A spot change during attachment must not silently choose an ATM near
     # the edge of an old roster. Wait for the shared roster's next handover.
     centered = atm == strikes[len(strikes)//2] == float(universe.atm_strike)
@@ -244,6 +273,7 @@ class LiveModelIVLane:
         self._atms = {}
         self._source_watermarks = {}
         self._baseline = {}
+        self._forward_reference = {stream: RollingRiskReversal() for stream in STREAMS}
         self._results = {}
         # Bounded, process-local audit evidence only; never a readiness or
         # signal input. Retain the latest successful full result across new
@@ -282,6 +312,7 @@ class LiveModelIVLane:
             self._rosters.pop(stream, None)
             self._source_watermarks.pop(stream, None)
         self._baseline.pop(stream, None)
+        self._forward_reference[stream].reset()
         self._results[stream] = {"status": "WAITING", "reason": reason, "model_signal_ready": False, "metrics": []}
 
     @staticmethod
@@ -371,9 +402,11 @@ class LiveModelIVLane:
         previous_roster = self._rosters.get(stream)
         if previous_roster != request.roster:
             self._baseline.pop(stream, None)
+            self._forward_reference[stream].reset()
             self._source_watermarks.pop(stream, None)
         if self._atms.get(stream) != request.atm or not request.quotes_complete:
             self._baseline.pop(stream, None)
+            self._forward_reference[stream].reset()
         watermarks = self._source_watermarks.setdefault(stream, {})
         stamps = self._source_stamps(request)
         if any(stamp < watermarks.get(token, 0) for token, stamp in stamps.items()):
@@ -381,6 +414,7 @@ class LiveModelIVLane:
             self._pending.pop(stream, None)
             self._keys.pop(stream, None)
             self._baseline.pop(stream, None)
+            self._forward_reference[stream].reset()
             self._results[stream] = {"status": "WAITING", "reason": "SOURCE_SEQUENCE_REGRESSION", "metrics": [], "model_signal_ready": False}
             return
         watermarks.update(stamps)
@@ -401,6 +435,7 @@ class LiveModelIVLane:
         if not request.contracts:
             self._pending.pop(stream, None)
             self._baseline.pop(stream, None)
+            self._forward_reference[stream].reset()
             self._results[stream] = {**self._results[stream], "status": "NO_VALID_MARKS", "metrics": list(request.display_rows)}
             return
         self._pending[stream] = (generation, request)
@@ -417,6 +452,19 @@ class LiveModelIVLane:
                 row = {**item, **validated.get(item["token"], {})}
                 if row["model_iv"] is not None and row["broker_iv"] is not None:
                     row["model_minus_broker_iv_points"] = round(row["model_iv"] - row["broker_iv"], 4)
+                # Preserve historical raw comparison fields. Independent REST
+                # response clock is NOT an exchange IV observation time.
+                capture, source = row["broker_iv_timestamp_ns"], row["source_timestamp_ns"]
+                if capture is not None and source is not None:
+                    row["native_iv_capture_age_ms"] = (request.now_ns-capture)/1e6
+                    row["native_iv_capture_minus_quote_ms"] = (capture-source)/1e6
+                    row["native_iv_quote_clock_status"] = (
+                        "RESPONSE_CLOCK_NEAR_QUOTE" if request.now_ns-capture<=MAX_AGE_NS
+                        and request.now_ns-source<=MAX_AGE_NS and abs(capture-source)<=MAX_AGE_NS
+                        else "DISTANT_RESPONSE_OR_QUOTE_CLOCK")
+                else:
+                    row["native_iv_capture_age_ms"] = row["native_iv_capture_minus_quote_ms"] = None
+                    row["native_iv_quote_clock_status"] = "UNAVAILABLE"
                 metrics.append(row)
             model_skew, atm_diff, pairs = _surface(request, metrics, "model_iv")
             # Compare only the *same* matched pairs, not two independently
@@ -427,6 +475,13 @@ class LiveModelIVLane:
             model_direction = _direction(model_skew, request.config) if signal_ready else None
             comparison_direction = _direction(comparable_model_skew, request.config)
             native_direction = _direction(broker_skew, request.config)
+            # Reconcile optional worker output independently. No new solve,
+            # transport or authorization on the refresh thread.
+            try:
+                forward = reconcile_forward(request.payload(), value.get("forward_research"))
+                native_alignment(forward, metrics, request.now_ns)
+            except (ArithmeticError, TypeError, ValueError, KeyError, AttributeError):
+                forward = {"authorization": AUTHORIZATION, "status": "RESEARCH_RESULT_INVALID"}
         with self._lock:
             self._drain_deferred_locked()
             stream = request.stream
@@ -436,6 +491,7 @@ class LiveModelIVLane:
             if reason is not None:
                 self._stats["failures"] += 1
                 self._baseline.pop(stream, None)
+                self._forward_reference[stream].reset()
                 self._results[stream] = {**self._results[stream], "status": "UNAVAILABLE",
                     "reason": reason, "model_signal_ready": False, "metrics": []}
                 return reason
@@ -457,7 +513,15 @@ class LiveModelIVLane:
                 agreement = ("AGREE" if comparison_direction == native_direction and comparison_direction is not None
                              else "BOTH_NEUTRAL" if comparison_direction is None and native_direction is None
                              else "MIXED")
+            # Only the generation-qualified completion can train the reference.
+            # Constant-size (<=60 buckets), no filesystem/database access.
+            try:
+                forward["rolling_rr"] = self._forward_reference[stream].observe(forward, baseline_identity)
+            except (ArithmeticError, TypeError, ValueError, OSError):
+                self._forward_reference[stream].reset()
+                forward = {"authorization": AUTHORIZATION, "status": "RESEARCH_RESULT_INVALID"}
             self._results[stream] = {
+                "forward_research": forward,
                 "status": "LIVE" if count == len(request.roster) else "PARTIAL" if count else "NO_VALID_MARKS",
                 "expiry": request.roster[0][1], "expected_contracts": len(request.roster),
                 "valid_contracts": count, "quotes_complete": request.quotes_complete, "model_signal_ready": signal_ready,
@@ -469,6 +533,11 @@ class LiveModelIVLane:
                 "broker_skew_points": round(broker_skew, 4) if broker_skew is not None else None,
                 "comparison_model_skew_points": round(comparable_model_skew, 4) if comparable_model_skew is not None else None,
                 "source_agreement": agreement, "metrics": metrics,
+                "native_iv_clock_summary": {
+                    "basis":"REST_RESPONSE_CLOCK_NOT_EXCHANGE_IV_TIME",
+                    "near_quote_count":sum(r["native_iv_quote_clock_status"]=="RESPONSE_CLOCK_NEAR_QUOTE" for r in metrics),
+                    "distant_clock_count":sum(r["native_iv_quote_clock_status"]=="DISTANT_RESPONSE_OR_QUOTE_CLOCK" for r in metrics),
+                },
                 "risk_free_rate": request.config.risk_free_rate, "dividend_yield": request.config.dividend_yield,
             }
             self._stats["completed"] += 1
@@ -489,6 +558,8 @@ class LiveModelIVLane:
                 self._retry_at = 0.0
             else:
                 self._baseline.clear()
+                for reference in self._forward_reference.values():
+                    reference.reset()
                 # Both streams share this transport. A terminal transport/job
                 # failure revokes previously published model readiness for the
                 # other stream too, even if that stream's quotes did not change.
@@ -507,6 +578,8 @@ class LiveModelIVLane:
                             "model_flip_direction": None, "atm_iv_difference_points": None,
                             "broker_skew_points": None, "comparison_model_skew_points": None,
                             "source_agreement": "UNAVAILABLE",
+                            "forward_research": {"authorization": AUTHORIZATION, "status": "SHARED_ANALYTICS_FAILURE"},
+                            "native_iv_clock_summary": None,
                         }
                 self._failure_streak = min(self._failure_streak + 1, 6)
                 # One global breaker because both streams share one service.
@@ -608,6 +681,11 @@ class LiveModelIVLane:
                 row.update(status="BACKOFF", reason="ANALYTICS_RETRY_BACKOFF",
                            model_signal_ready=False, model_skew_direction=None,
                            model_flip_direction=None)
+            if retry and "forward_research" in row:
+                row["forward_research"] = {"authorization": AUTHORIZATION, "status": "ANALYTICS_RETRY_BACKOFF"}
+            if isinstance(row.get("forward_research"), dict):
+                row["forward_research"] = deepcopy({k:v for k,v in row["forward_research"].items()
+                                                       if not compact or k!="wing_rows"})
             if compact:
                 row.pop("metrics", None)
             else:

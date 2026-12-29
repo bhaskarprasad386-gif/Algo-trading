@@ -19,6 +19,7 @@ _SOURCE_QUOTE = attrgetter(*_SOURCE_QUOTE_FIELDS)
 from .shared_index_admission_continuation import (
     AdmissionTicket, DeferredAdmission, DeferredBatchAdmission,
     MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE,
+    MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE, OPTIONS_CATCHUP_BATCH,
 )
 from .shared_index_spool_recorder import SpoolBackpressureError
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
@@ -302,9 +303,13 @@ class SharedIndexMarketDataState:
     def _preflight_batch(self, records: tuple[Any, ...]) -> tuple[bool, ...]:
         if not isinstance(records, tuple) or not 1 <= len(records) <= MAX_FUTURES_MICROBATCH_SIZE:
             raise ValueError("instrument microbatch must contain 1..16 records")
-        if len(records) > MAX_OTHER_MICROBATCH_SIZE and any(
-                record.instrument_type != InstrumentType.FUTURE for record in records):
-            raise ValueError(f"instrument microbatch must contain 1..{MAX_OTHER_MICROBATCH_SIZE} records")
+        if len(records) > MAX_OTHER_MICROBATCH_SIZE:
+            futures_only = all(record.instrument_type == InstrumentType.FUTURE for record in records)
+            options_catchup = (OPTIONS_CATCHUP_BATCH.get()
+                               and len(records) <= MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE
+                               and all(record.instrument_type == InstrumentType.OPTION for record in records))
+            if not (futures_only or options_catchup):
+                raise ValueError(f"instrument microbatch must contain 1..{MAX_OTHER_MICROBATCH_SIZE} records")
         key = records[0].instrument.value
         if any(record.instrument.value != key for record in records):
             raise ValueError("instrument microbatch must contain exactly one key")

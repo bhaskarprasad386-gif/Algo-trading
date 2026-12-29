@@ -20,7 +20,7 @@ from typing import Any, Iterator, Mapping
 # Cumulative exceedance counters for actual append fsync wall time, not the
 # enclosing append group (which also contains encoding and lock waits).
 # These are diagnostics only: no gate, timeout or acknowledgement is changed.
-FSYNC_STALL_THRESHOLDS_MS = (25, 100, 250)
+FSYNC_STALL_THRESHOLDS_MS = (25, 100, 250, 500)
 
 
 def _record_fsync_stalls(metrics: dict[str, int], elapsed_ns: int) -> None:
@@ -141,15 +141,43 @@ class SharedIndexDurableSpool:
             self._closed = True
             raise
 
+    _FRAME_PAYLOAD_KEYS = ("receive_identity_ns", "received_at_ns", "record")
+    _AS_DICT_KEYS = (
+        "ask", "ask_qty", "bid", "bid_qty", "close", "exchange",
+        "exchange_timestamp_ns", "expiry", "expiry_type", "high",
+        "instrument_type", "lot_size", "low", "ltp", "oi", "open",
+        "option_type", "payload", "provider_sequence_number",
+        "provider_session_id", "received_at_monotonic_ns",
+        "received_at_wall_ns", "segment", "strike", "symbol",
+        "tick_size", "timeframe", "timestamp_ns", "token",
+        "underlying", "volume",
+    )
+
     @staticmethod
-    def _canonical(value: Any) -> bytes:
+    def _canonical(value: Any, *, sort_keys: bool = True) -> bytes:
         return json.dumps(
-            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            value, sort_keys=sort_keys, separators=(",", ":"), ensure_ascii=False,
             allow_nan=False,
         ).encode("utf-8")
 
     @classmethod
     def _frame(cls, payload: Mapping[str, Any]) -> bytes:
+        if type(payload) is dict and tuple(payload.keys()) == cls._FRAME_PAYLOAD_KEYS:
+            record = payload.get("record")
+            if type(record) is dict and tuple(record.keys()) == cls._AS_DICT_KEYS:
+                inner = record.get("payload")
+                if not inner or (
+                    type(inner) is dict
+                    and (len(inner) <= 1 or tuple(inner.keys()) == tuple(sorted(inner.keys())))
+                    and not any(type(v) is dict for v in inner.values())
+                ):
+                    body = {"payload": payload, "version": cls.VERSION}
+                    canonical_body = cls._canonical(body, sort_keys=False)
+                    digest = hashlib.sha256(canonical_body).hexdigest().encode("ascii")
+                    frame = b'{"body":' + canonical_body + b',"sha256":"' + digest + b'"}\n'
+                    if len(frame) > cls.MAX_FRAME_BYTES:
+                        raise ValueError("spool frame exceeds 1 MiB limit")
+                    return frame
         body = {"version": cls.VERSION, "payload": dict(payload)}
         canonical_body = cls._canonical(body)
         digest = hashlib.sha256(canonical_body).hexdigest().encode("ascii")
@@ -161,6 +189,9 @@ class SharedIndexDurableSpool:
             raise ValueError("spool frame exceeds 1 MiB limit")
         return frame
 
+    _ENVELOPE_KEYS = frozenset(("body", "sha256"))
+    _BODY_KEYS = frozenset(("version", "payload"))
+
     @classmethod
     def _decode_frame(cls, raw: bytes, *, proofs: _CanonicalFrameProofs | None = None) -> dict[str, Any]:
         # raw excludes the newline; enforce the same limit as the writer even
@@ -168,12 +199,12 @@ class SharedIndexDurableSpool:
         if len(raw) + 1 > cls.MAX_FRAME_BYTES:
             raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
         try:
-            envelope = json.loads(raw.decode("utf-8"))
-            if not isinstance(envelope, dict) or set(envelope) != {"body", "sha256"}:
+            envelope = json.loads(raw)
+            if not isinstance(envelope, dict) or envelope.keys() != cls._ENVELOPE_KEYS:
                 raise SpoolCorruptionError("invalid spool frame envelope schema")
             body = envelope["body"]
             checksum = envelope["sha256"]
-            if not isinstance(body, dict) or set(body) != {"version", "payload"}:
+            if not isinstance(body, dict) or body.keys() != cls._BODY_KEYS:
                 raise SpoolCorruptionError("invalid spool frame body schema")
             version = body["version"]
             if isinstance(version, bool) or not isinstance(version, int) or version != cls.VERSION:

@@ -859,8 +859,15 @@ class SharedIndexSpoolRecorder:
                     self._metrics["exclusive_identity_reservation_total_ns"] += identity_elapsed_ns
                     self._metrics["exclusive_identity_reservation_max_ns"] = max(
                         self._metrics["exclusive_identity_reservation_max_ns"], identity_elapsed_ns)
-            payloads = [{"record": row, "received_at_ns": time_ns(), "receive_identity_ns": identity}
-                        for row, identity in zip(serialized, identities)]
+            now_wall_ns = time_ns()
+            payloads = [
+                {
+                    "receive_identity_ns": identity,
+                    "received_at_ns": now_wall_ns,
+                    "record": row,
+                }
+                for row, identity in zip(serialized, identities)
+            ]
             with self._append_condition:
                 if self._failed_error is not None:
                     raise SpoolRecorderError(self._failed_error)

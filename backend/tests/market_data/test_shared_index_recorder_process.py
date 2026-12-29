@@ -1167,7 +1167,7 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
             assert db.execute(
                 "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
                 ("shared-index-runner", "tick"),
-            ).fetchone() == (1024,)
+            ).fetchone() == (4096,)
         old = proxy._process
         old.kill()
         old.join(5)
@@ -1181,7 +1181,27 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
             assert db.execute(
                 "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
                 ("shared-index-runner", "tick"),
-            ).fetchone()[0] >= 2048
+            ).fetchone()[0] >= 8192
+        # A larger reservation must not change the materialized FIFO or
+        # permit reuse of a single previously reserved sequence after death.
+        # Unused IDs and IDs burned by idempotent duplicate recovery are
+        # gaps, not missing accepted observations. The checkpoint may or
+        # may not have flushed by the instant of this synthetic child kill.
+        persisted = []
+        for path in tmp_path.glob("journal_????_??_??.sqlite3"):
+            with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+                assert db.execute("PRAGMA page_size").fetchone() == (2048,)
+                persisted.extend(db.execute(
+                    "SELECT sequence, instrument FROM data_catalog WHERE source='shared-index-runner' ORDER BY sequence"
+                ))
+        persisted.sort()
+        sequences = [sequence for sequence, _ in persisted]
+        assert sequences[:64] == list(range(1, 65))
+        assert sequences[64] > 4096
+        assert sequences[64:] == list(range(sequences[64], sequences[64] + 16))
+        assert [instrument for _, instrument in persisted] == [
+            f"NSE:NSE:recorder-{i}" for i in range(80)
+        ]
         assert proxy.try_external_replay_manifest() is None
     finally:
         proxy.close()
@@ -1205,5 +1225,157 @@ def test_pressured_sync_mixed_cohort_does_not_flush_at_healthy_target(tmp_path):
             assert proxy._effective_ready_target_locked() == 36
             proxy._pending.clear()
             proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+def test_pressured_continuation_core_flushes_without_wait_and_prioritizes_core_fifo(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    try:
+        with proxy._receipt_guard():
+            proxy._collection_pressure.observe(8_000_000)
+            now_ns = monotonic_ns()
+            opt1 = record("options", 0)
+            opt2 = record("options", 1)
+            fut1 = record("futures", 0)
+            spot1 = record("spot", 0)
+            for row, is_core in ((opt1, False), (opt2, False), (fut1, True), (spot1, True)):
+                proxy._pending.append({
+                    "synchronous": False,
+                    "is_core": is_core,
+                    "delayed_option": False,
+                    "urgent_core": False,
+                    "enqueued_ns": now_ns,
+                    "ticket": AdmissionTicket(),
+                    "deadline": 1e12,
+                    "records": (row,),
+                })
+            proxy._pending_records = 4
+            assert proxy._effective_collection_window_locked() == 0.002
+            batch, records = proxy._claim_ipc_batch_locked()
+            assert [r.instrument.value for r in records] == [
+                fut1.instrument.value,
+                spot1.instrument.value,
+                opt1.instrument.value,
+                opt2.instrument.value,
+            ]
+            assert len(batch) == 4
+            proxy._active.clear()
+            proxy._active_records = 0
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+def test_core_priority_caps_promoted_core_records_so_options_retains_half_batch(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    try:
+        with proxy._receipt_guard():
+            now_ns = monotonic_ns()
+            opts = tuple(record("options", i) for i in range(40))
+            fut_a = tuple(record("futures", i) for i in range(16))
+            fut_b = tuple(record("futures", i + 16) for i in range(16))
+            fut_c = tuple(record("futures", i + 32) for i in range(16))
+            for grp, is_core in ((opts, False), (fut_a, True), (fut_b, True), (fut_c, True)):
+                proxy._pending.append({
+                    "synchronous": False,
+                    "is_core": is_core,
+                    "delayed_option": False,
+                    "urgent_core": False,
+                    "enqueued_ns": now_ns,
+                    "ticket": AdmissionTicket(),
+                    "deadline": 1e12,
+                    "records": grp,
+                })
+            proxy._pending_records = 88
+            batch, records = proxy._claim_ipc_batch_locked()
+            # Core promotion stops at 32 (fut_a + fut_b), leaving fut_c and opts waiting.
+            assert len(records) == 32
+            assert len(batch) == 2
+            proxy._active.clear()
+            proxy._active_records = 0
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+@pytest.mark.parametrize("sizes,age,selected", [
+    ((8, 24, 16, 8, 8), 0, (1, 0, 3)),
+    ((40, 16, 16, 8, 8), 149, (1, 2)),
+    ((40, 16, 16, 8, 8), 150, (1, 0, 3)),
+    ((64, 16, 16, 8, 8), 150, (0,)),
+])
+def test_promoted_fifo_and_oldest_receipt(tmp_path, monkeypatch, sizes, age, selected):
+    import app.market_data.shared_index_recorder_process as module
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    try:
+        with proxy._receipt_guard():
+            try:
+                now = module.monotonic_ns()
+                monkeypatch.setattr(module, "monotonic_ns", lambda: now)
+                groups = []
+                for i, size in enumerate(sizes):
+                    lane = "options" if i in (0, 3) else "futures"
+                    groups.append({"records": (record(lane, i),) * size,
+                                   "enqueued_ns": now - age * 1_000_000 + i})
+                proxy._pending.extend(groups)
+                proxy._pending_records = sum(sizes)
+                batch, frame = proxy._claim_ipc_batch_locked()
+                assert batch == [groups[i] for i in selected]
+                assert list(proxy._pending) == [g for i, g in enumerate(groups) if i not in selected]
+                assert proxy._oldest_outstanding_locked() is groups[0]
+                assert len(frame) == proxy._active_records == sum(sizes[i] for i in selected)
+                assert proxy._pending_records == sum(sizes) - len(frame)
+            finally:
+                proxy._active.clear()
+                proxy._exchange_head = None
+                proxy._pending.clear()
+                proxy._active_records = proxy._pending_records = 0
+    finally:
+        proxy.close()
+
+
+def test_microbatch_ipc_window_is_scoped_and_urgent_core_still_flushes(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_event_transport import _invoke_admission_handler
+    from app.market_data.shared_index_admission_continuation import MICROBATCH_DISPATCH
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    option = record("options", 0)
+    future = record("futures", 0)
+    proxy.start()
+    try:
+        tickets = []
+        with proxy._condition:
+            def submit(group):
+                assert MICROBATCH_DISPATCH.get()
+                tickets.append(proxy.submit_batch_admission(group))
+
+            _invoke_admission_handler(submit, (option,), lane="options", enqueued_ns=monotonic_ns())
+            assert not MICROBATCH_DISPATCH.get()
+            assert proxy._effective_collection_window_locked() == .008
+            assert proxy._effective_ready_target_locked() == 32
+            deadline = proxy._pending[0]["deadline"]
+            tickets.append(proxy.submit_admission(future))
+            assert proxy._effective_collection_window_locked() == .002
+            _invoke_admission_handler(submit, (record("futures", 1),), lane="futures",
+                                      enqueued_ns=monotonic_ns() - 20_000_000)
+            assert proxy._effective_collection_window_locked() == 0.
+            assert proxy._pending[0]["deadline"] == deadline
+        for ticket in tickets:
+            assert ticket.result(5) == (True, None)
     finally:
         proxy.close()
