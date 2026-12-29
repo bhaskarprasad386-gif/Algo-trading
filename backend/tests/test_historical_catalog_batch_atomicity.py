@@ -138,3 +138,76 @@ def test_historical_catalog_busy_timeout_precedes_wal_and_supports_read_only(tmp
             reader.close()
     finally:
         writer.close()
+
+
+def test_new_shard_uses_primary_key_without_duplicate_index_and_keeps_existing_shard(tmp_path):
+    path = str(tmp_path / "index.sqlite")
+    catalog = HistoricalCatalog(path, synchronous="FULL", wal_autocheckpoint=0)
+    redundant = "idx_data_catalog_source_instrument_timeframe_ts"
+    columns = ("source", "instrument", "timeframe", "timestamp_ns", "sequence")
+    try:
+        indexes = catalog._db.execute("PRAGMA index_list(data_catalog)").fetchall()
+        assert redundant not in {row[1] for row in indexes}
+        pk = next(row[1] for row in indexes if row[3] == "pk")
+        assert tuple(row[2] for row in catalog._db.execute(f'PRAGMA index_info("{pk}")')) == columns
+        rows = [HistoricalRecord("provider", "NFO:101", "tick", stamp, {"ltp": seq}, sequence=seq)
+                for seq, stamp in enumerate((100, 100, 101), 1)]
+        assert catalog.ingest(rows) == 3
+        assert catalog.records(source="provider", instrument="NFO:101", timeframe="tick") == tuple(rows)
+        # Existing shards are not rebuilt or migrated on open.
+        catalog._db.execute(f"CREATE INDEX {redundant} ON data_catalog({','.join(columns)})")
+        catalog._db.commit()
+    finally:
+        catalog.close()
+    reopened = HistoricalCatalog(path, synchronous="FULL", wal_autocheckpoint=0)
+    try:
+        assert redundant in {row[1] for row in reopened._db.execute("PRAGMA index_list(data_catalog)")}
+        assert reopened.records(source="provider", instrument="NFO:101", timeframe="tick") == tuple(rows)
+        assert reopened._db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+    finally:
+        reopened.close()
+
+
+def test_minimal_identity_receipts_preserve_first_winner_for_both_unique_keys(tmp_path):
+    catalog = HistoricalCatalog(str(tmp_path / "identities.sqlite"), synchronous="FULL",
+                                shared_replay_receipts=True)
+    try:
+        def item(sequence, timestamp, receive, provider, price):
+            return (HistoricalRecord("shared-index-runner", "NFO:101", "tick", timestamp,
+                                     {"ltp": price}, sequence=sequence),
+                    receive, "session", provider, sequence + 1000)
+        # First identity establishes a provider key. A different receive key
+        # with that provider is ignored, leaving a later candidate free to
+        # insert using the same receive key but a new provider identity.
+        rows = [item(1, 100, 101, 1, 10),
+                item(2, 101, 102, 1, 20),
+                item(3, 101, 102, 2, 30),
+                item(4, 101, 102, 2, 40),
+                item(5, 102, 103, 3, 50)]
+        assert catalog.ingest_observations_if_identity_absent_batch(rows) == (True, False, True, False, True)
+        assert [row.sequence for row in catalog.iter_records_by_sequence(
+            source="shared-index-runner", instrument="NFO:101", timeframe="tick",
+            after_sequence=0, limit=10)] == [1, 3, 5]
+        assert catalog._db.execute("SELECT sequence,previous_sequence FROM shared_replay_receipts ORDER BY sequence").fetchall() == [(1, 0), (3, 1), (5, 3)]
+        assert catalog.ingest_observations_if_identity_absent_batch(rows) == (False,) * 5
+        assert catalog._db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+    finally:
+        catalog.close()
+
+
+def test_identity_receipts_for_repeated_keys_keep_exact_trigger_winner(tmp_path):
+    catalog = HistoricalCatalog(str(tmp_path / "trigger.sqlite"), synchronous="FULL")
+    try:
+        catalog._db.execute(
+            "CREATE TRIGGER ignore_first_identity BEFORE INSERT ON callback_observation_identity "
+            "WHEN NEW.committed_at_ns=1001 BEGIN SELECT RAISE(IGNORE); END"
+        )
+        catalog._db.commit()
+        def item(sequence):
+            return (HistoricalRecord("shared-index-runner", "NFO:101", "tick", 100,
+                                     {"ltp": sequence}, sequence=sequence),
+                    101, "session", 1, sequence + 1000)
+        assert catalog.ingest_observations_if_identity_absent_batch([item(1), item(2)]) == (False, True)
+        assert catalog.records(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == (item(2)[0],)
+    finally:
+        catalog.close()
