@@ -562,7 +562,7 @@ production journal, service installation or live-order access is required.
 Do not activate production allocation without separate target-host and market-hours
 qualification. Keep the existing fixed default and systemd hard limits.
 
-### Embedded live-only recorder (explicit qualification option)
+### Embedded live-only recorder (production isolation profile)
 
 The embedded FastAPI owner can use the existing spawned recorder without
 starting external historical replay consumers. IV consumes bounded accepted
@@ -573,8 +573,12 @@ Greeks capture and any explicitly provisioned native-IV history spool retain
 their existing configurations. A bounded live sampling window is not a
 replacement for the complete durable raw history.
 
-This mode is **not auto-enabled** by deployment. After the no-replay paced
-qualification and existing admission gates pass, the operator can opt in:
+The backend systemd unit selects `SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE=true`
+at its next approved deployment. The profile selects the qualified existing
+spawned recorder, continuation admission and ordered microbatch mode; it
+refuses replay/export, disabled journaling, missing owner lease and incompatible
+spool modes. It does not alter archive or backup timers. Non-systemd callers
+have the profile OFF by default. Equivalent explicit qualification flags:
 ```dotenv
 SHARED_INDEX_RECORDER_PROCESS_ENABLED=true
 SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED=true
@@ -592,3 +596,15 @@ latency and all three live scanner health surfaces. A recorder crash fences
 uncertain receipts; restart reopens the existing spool before new admission.
 This does not remove the fsync dependency nor guarantee 500 ms on a stalled
 disk. Do not switch production until qualification passes.
+
+
+The experimental secondary `.ingress_overflow` buffer is deliberately not
+used: its early publication and pre-ACK reclamation cannot protect accepted
+records against owner/power failure. Any nonempty or nonregular secondary
+spool from an experimental run fences recorder startup, preserving every byte
+for explicit manual inventory. No automatic import, deletion or backtest.
+A live event can wait for its sole canonical spool's durable acknowledgement,
+but its lane worker is released by the continuation scheduler; no SQLite
+commit, historical analysis or external replay checkpoint is required to
+publish. Unlimited live progress during a total disk failure and zero loss
+cannot both be guaranteed; affected lanes fail closed on uncertain receipts.

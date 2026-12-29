@@ -31,17 +31,25 @@ def test_identity_insert_preserves_provider_and_receive_collision_winners(tmp_pa
 
 
 @pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 35, 0), reason="RETURNING unavailable")
-def test_identity_insert_uses_bounded_sql_statements(tmp_path):
+@pytest.mark.parametrize("variable_limit,expected_inserts", [(576, 9), (4096, 3)])
+def test_identity_insert_uses_bounded_sql_statements(tmp_path, variable_limit, expected_inserts):
     catalog = HistoricalCatalog(str(tmp_path / "events.db"), synchronous="FULL")
     try:
+        # 9 bind variables per identity; cap stays at 256 even with ample SQLite capacity.
+        catalog._db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
+        assert catalog._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) == variable_limit
         statements = []
         catalog._db.set_trace_callback(statements.append)
-        observations = [item(n, n) for n in range(1, 129)]
-        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 128
+        observations = [item(n, n) for n in range(1, 531)]
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 530
         inserts = [s for s in statements if s.lstrip().upper().startswith(
             "INSERT OR IGNORE INTO CALLBACK_OBSERVATION_IDENTITY")]
-        assert len(inserts) == 2
+        assert len(inserts) == expected_inserts
         assert all("RETURNING" in s for s in inserts)
+        assert catalog.records(source="shared", instrument="NFO:NFO:123", timeframe="tick") == tuple(
+            row[0] for row in observations
+        )
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 530
     finally:
         catalog.close()
 

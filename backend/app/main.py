@@ -151,6 +151,15 @@ def _shared_index_runner_health_snapshot() -> dict:
     journal = shared_index_observation_journal
     if journal is not None:
         snapshot["observation_journal"] = journal.snapshot()
+    snapshot["admission_contract"] = {
+        "live_only_isolation_profile": settings.SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE,
+        "durable_before_live_publication": True,
+        "sqlite_commit_before_live_publication_required": False,
+        "nonblocking_continuation_configured": settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED,
+        "dedicated_recorder_configured": settings.SHARED_INDEX_RECORDER_PROCESS_ENABLED,
+        "external_replay_configured": bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
+        "secondary_ingress_spool_enabled": False,
+    }
     return snapshot
 
 configure_shared_index_runner_snapshot(shared_index_market_data_runner.snapshot)
@@ -2004,3 +2013,4 @@ def _health_check_sync():
         "database": "Connected",
         "database_pool": database_pool_snapshot(),
     }
+

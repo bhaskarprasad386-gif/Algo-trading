@@ -83,6 +83,9 @@ class Settings(BaseSettings):
     # Optional shadow mailbox for qualification of the external read-only
     # interface. Disabled by default; never changes broker ownership.
     SHARED_INDEX_EXPORT_SNAPSHOT_PATH: str = ""
+    # Explicit systemd production profile. Never implicitly enable replay,
+    # migrate the spool format, or bypass the sole durable admission boundary.
+    SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE: bool = False
     # Opt-in isolated child owns the sole spool/SQLite writer. Embedded live-only
     # mode requires the existing feed lease and continuation admission; no replay.
     SHARED_INDEX_RECORDER_PROCESS_ENABLED: bool = False
@@ -159,6 +162,20 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_security_config(self):
+        if self.SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE:
+            if not self.SHARED_INDEX_OWNER_LOCK.strip():
+                raise ValueError("live-only isolation requires the exclusive owner lease")
+            if not self.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
+                raise ValueError("live-only isolation requires durable observation journaling")
+            if self.SHARED_INDEX_EXPORT_SNAPSHOT_PATH.strip():
+                raise ValueError("live-only isolation cannot start an external replay publisher")
+            if self.BACKTESTING_ENABLED or self.BACKTEST_CONTRACT_MASTER_AUTO_SYNC:
+                raise ValueError("live-only isolation cannot enable automated historical work")
+            if self.SHARED_INDEX_SEGMENTED_SPOOL_ENABLED or self.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED:
+                raise ValueError("live-only isolation requires the existing single-spool format and exclusive recorder")
+            self.SHARED_INDEX_RECORDER_PROCESS_ENABLED = True
+            self.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED = True
+            self.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED = True
         if self.environment.strip().lower() != "development":
             if len(self.SECRET_KEY) < 32:
                 raise ValueError("SECRET_KEY must be set and at least 32 characters in non-development environments")
@@ -200,4 +217,5 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
 
