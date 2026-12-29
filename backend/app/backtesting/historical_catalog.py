@@ -222,9 +222,14 @@ class HistoricalCatalog:
         if (
             type(payload) is dict
             and tuple(payload.keys()) == cls._JOURNAL_RECORD_KEYS
-            and not payload.get("payload")
         ):
-            return json.dumps(payload, sort_keys=False, separators=(",", ":"), default=str)
+            inner = payload.get("payload")
+            if not inner or (
+                type(inner) is dict
+                and (len(inner) <= 1 or tuple(inner.keys()) == tuple(sorted(inner.keys())))
+                and not any(type(v) is dict for v in inner.values())
+            ):
+                return json.dumps(payload, sort_keys=False, separators=(",", ":"), default=str)
         target = payload if type(payload) is dict else dict(payload)
         return json.dumps(target, sort_keys=True, separators=(",", ":"), default=str)
 

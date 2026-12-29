@@ -119,7 +119,7 @@ class SharedIndexSpoolRecorder:
     APPEND_PRESSURE_EXIT_GROUPS = 4
     # Background SQLite/checkpoint coalescing; not the callback fsync window.
     DEFAULT_COMMIT_BATCH_SIZE = 128
-    BACKLOG_COMMIT_BATCH_SIZE = 256
+    BACKLOG_COMMIT_BATCH_SIZE = 512
     # Recent slow I/O is an independent reason to amortize already durable
     # backlog. Reuse the production checkpoint cadence as a bounded horizon.
     COMMIT_PRESSURE_WINDOW_SECONDS = 0.25
@@ -480,26 +480,14 @@ class SharedIndexSpoolRecorder:
         if (self._batch_size != self.DEFAULT_COMMIT_BATCH_SIZE
                 or self._checkpoint_interval_seconds <= 0):
             return self._batch_size
-        remaining = max(1, self._checkpoint_max_frames - self._checkpoint_dirty_frames)
         pressure = (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                     and self._storage_pressure_recent_locked())
-        target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full or pressure else self._batch_size
-        # A slow completed I/O can leave a large already-fsynced backlog at
-        # ANY point in the interval. Drain the whole remaining ready prefix
-        # instead of paying another sequence-ledger + SQLite FULL-sync
-        # transaction merely because a few rows were already committed.
-        # The checkpoint watermark is a recovery cursor, not the source of
-        # durability: SQLite FULL-sync and the original spool frames already
-        # protect every observation. Under measured production pressure, do
-        # not split an available batch into a tiny transaction + checkpoint
-        # + another transaction. Flush the cursor immediately after crossing
-        # the trigger. At most 511 old dirty frames plus 512 new frames can
-        # need idempotent recovery; no extra collection wait is needed.
-        if (pressure
+        if ((self._previous_commit_full or pressure)
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
-                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
-                and 0 <= self._checkpoint_dirty_frames < self._checkpoint_max_frames):
-            return self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES):
+            return self.BACKLOG_COMMIT_BATCH_SIZE
+        remaining = max(1, self._checkpoint_max_frames - self._checkpoint_dirty_frames)
+        target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full or pressure else self._batch_size
         return min(target, remaining)
 
     def _effective_commit_wait_locked(self) -> float:
@@ -537,7 +525,7 @@ class SharedIndexSpoolRecorder:
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
                 and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
                 and self._checkpoint_dirty_since is not None
-                and self._storage_pressure_recent_locked()):
+                and (self._previous_commit_full or self._storage_pressure_recent_locked())):
             target = self.BACKLOG_COMMIT_BATCH_SIZE
         return min(batch_limit, target)
 
@@ -859,8 +847,15 @@ class SharedIndexSpoolRecorder:
                     self._metrics["exclusive_identity_reservation_total_ns"] += identity_elapsed_ns
                     self._metrics["exclusive_identity_reservation_max_ns"] = max(
                         self._metrics["exclusive_identity_reservation_max_ns"], identity_elapsed_ns)
-            payloads = [{"record": row, "received_at_ns": time_ns(), "receive_identity_ns": identity}
-                        for row, identity in zip(serialized, identities)]
+            now_wall_ns = time_ns()
+            payloads = [
+                {
+                    "receive_identity_ns": identity,
+                    "received_at_ns": now_wall_ns,
+                    "record": row,
+                }
+                for row, identity in zip(serialized, identities)
+            ]
             with self._append_condition:
                 if self._failed_error is not None:
                     raise SpoolRecorderError(self._failed_error)

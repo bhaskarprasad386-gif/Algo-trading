@@ -278,3 +278,32 @@ def test_segmented_fsync_timing_excludes_metrics_lock_delay(tmp_path, monkeypatc
         assert [row["n"] for _, row in spool.replay()] == [1]
     finally:
         spool.close()
+
+
+def test_spool_commit_limit_does_not_collapse_above_checkpoint_max_frames(tmp_path):
+    from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "spool.log"),
+        lambda batch: tuple(True for _ in batch),
+        checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
+        checkpoint_max_frames=SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES,
+    )
+    try:
+        with recorder._lock:
+            recorder._previous_commit_full = True
+            recorder._checkpoint_dirty_frames = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES + 100
+            assert recorder._effective_commit_limit_locked() == SharedIndexSpoolRecorder.BACKLOG_COMMIT_BATCH_SIZE
+    finally:
+        recorder.close()
+
+
+def test_historical_catalog_payload_json_canonical_with_sorted_inner_payload():
+    from app.backtesting.historical_catalog import HistoricalCatalog
+
+    unsorted_inner = {"volume": 1000, "ltp": 100.5, "oi": 50000}
+    sorted_inner = {k: unsorted_inner[k] for k in sorted(unsorted_inner)}
+    base = {key: 1 for key in HistoricalCatalog._JOURNAL_RECORD_KEYS}
+    payload_unsorted = {**base, "payload": unsorted_inner}
+    payload_sorted = {**base, "payload": sorted_inner}
+    assert HistoricalCatalog._payload_json(payload_sorted) == HistoricalCatalog._payload_json(payload_unsorted)

@@ -477,7 +477,8 @@ class SharedIndexRecorderProcess:
         # can exceed the interarrival period even on healthy storage. Never
         # apply the longer options-only collection window to a core receipt.
         if self._collection_pressure.active and any(
-                item.get("delayed_option") or self._has_core_records(item["records"]) for item in self._pending):
+                item.get("delayed_option") or item.get("is_core") or self._has_core_records(item["records"])
+                for item in self._pending):
             return IPC_APPEND_COLLECTION_SECONDS
         return self._collection_pressure.window
 
@@ -514,27 +515,77 @@ class SharedIndexRecorderProcess:
         return target
 
     def _claim_ipc_batch_locked(self):
-        """Claim a FIFO prefix of whole submission groups under the ACK lock.
+        """Claim a bounded batch of whole submission groups under the ACK lock.
 
-        Build the outgoing frame in the same pass as the dequeue. Keep queue
-        age measured at claim start, and do not allocate a second per-group
-        timing list or walk the claimed groups again to flatten records.
+        Prioritize core (spot/futures) groups ahead of options groups while
+        preserving relative FIFO order within each class, unless the head
+        options group has already waited >= 150ms. Build the outgoing frame
+        in the same pass as the dequeue.
         """
         claimed_ns = monotonic_ns()
         batch = []
         records = []
         count = weighted_wait = max_wait = 0
-        while self._pending:
-            item = self._pending[0]
-            size = len(item["records"])
-            if count + size > MAX_BATCH:
-                break
-            batch.append(self._pending.popleft())
-            records.extend(item["records"])
-            count += size
-            wait = max(0, claimed_ns - item["enqueued_ns"])
-            weighted_wait += wait * size
-            max_wait = max(max_wait, wait)
+        head = self._pending[0] if self._pending else None
+        prioritize_core = (
+            head is not None
+            and not (head.get("is_core") if "is_core" in head else self._has_core_records(head["records"]))
+            and any(item.get("is_core") if "is_core" in item else self._has_core_records(item["records"])
+                    for item in self._pending)
+        )
+        if prioritize_core:
+            deferred_options = deque()
+            while self._pending:
+                item = self._pending.popleft()
+                size = len(item["records"])
+                if item.get("is_core"):
+                    if count + size <= MAX_BATCH:
+                        batch.append(item)
+                        records.extend(item["records"])
+                        count += size
+                        wait = max(0, claimed_ns - item["enqueued_ns"])
+                        weighted_wait += wait * size
+                        max_wait = max(max_wait, wait)
+                    else:
+                        deferred_options.appendleft(item)
+                        break
+                else:
+                    deferred_options.append(item)
+            if deferred_options and count < MAX_BATCH:
+                still_pending = deque()
+                while deferred_options:
+                    item = deferred_options.popleft()
+                    size = len(item["records"])
+                    if not item.get("is_core") and count + size <= MAX_BATCH:
+                        batch.append(item)
+                        records.extend(item["records"])
+                        count += size
+                        wait = max(0, claimed_ns - item["enqueued_ns"])
+                        weighted_wait += wait * size
+                        max_wait = max(max_wait, wait)
+                    else:
+                        still_pending.append(item)
+                        still_pending.extend(deferred_options)
+                        break
+                if self._pending:
+                    still_pending.extend(self._pending)
+                self._pending = still_pending
+            elif deferred_options:
+                if self._pending:
+                    deferred_options.extend(self._pending)
+                self._pending = deferred_options
+        else:
+            while self._pending:
+                item = self._pending[0]
+                size = len(item["records"])
+                if count + size > MAX_BATCH:
+                    break
+                batch.append(self._pending.popleft())
+                records.extend(item["records"])
+                count += size
+                wait = max(0, claimed_ns - item["enqueued_ns"])
+                weighted_wait += wait * size
+                max_wait = max(max_wait, wait)
         if not batch:
             raise RuntimeError("recorder cannot claim pending submission group")
         self._metrics["ipc_group_capacity_unused_records"] += MAX_BATCH - count
@@ -806,14 +857,16 @@ class SharedIndexRecorderProcess:
                 raise SpoolBackpressureError("bounded recorder IPC queue full")
             previous_pending = self._pending_records
             enqueued_ns = monotonic_ns()
+            is_core = self._has_core_records(records)
             core_enqueued_ns = CORE_ADMISSION_ENQUEUED_NS.get()
             urgent_core = (core_enqueued_ns > 0
                            and enqueued_ns - core_enqueued_ns >= IPC_URGENT_CORE_QUEUE_AGE_NS
-                           and self._has_core_records(records))
-            delayed_option = synchronous and OPTIONS_BACKLOG.get() and not self._has_core_records(records)
+                           and is_core)
+            delayed_option = synchronous and OPTIONS_BACKLOG.get() and not is_core
             shorten_window = (delayed_option and self._collection_pressure.active
                               and not any(item.get("delayed_option") for item in self._pending))
             self._pending.append({"records": records, "delayed_option": delayed_option,
+                                  "is_core": is_core,
                                   "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
                                   "enqueued_ns": enqueued_ns, "synchronous": synchronous,
                                   "urgent_core": urgent_core})

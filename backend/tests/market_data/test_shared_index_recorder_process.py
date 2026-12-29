@@ -1227,3 +1227,46 @@ def test_pressured_sync_mixed_cohort_does_not_flush_at_healthy_target(tmp_path):
             proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+def test_pressured_continuation_core_flushes_without_wait_and_prioritizes_core_fifo(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    try:
+        with proxy._receipt_guard():
+            proxy._collection_pressure.observe(8_000_000)
+            now_ns = monotonic_ns()
+            opt1 = record("options", 0)
+            opt2 = record("options", 1)
+            fut1 = record("futures", 0)
+            spot1 = record("spot", 0)
+            for row, is_core in ((opt1, False), (opt2, False), (fut1, True), (spot1, True)):
+                proxy._pending.append({
+                    "synchronous": False,
+                    "is_core": is_core,
+                    "delayed_option": False,
+                    "urgent_core": False,
+                    "enqueued_ns": now_ns,
+                    "ticket": AdmissionTicket(),
+                    "deadline": 1e12,
+                    "records": (row,),
+                })
+            proxy._pending_records = 4
+            assert proxy._effective_collection_window_locked() == 0.002
+            batch, records = proxy._claim_ipc_batch_locked()
+            assert [r.instrument.value for r in records] == [
+                fut1.instrument.value,
+                spot1.instrument.value,
+                opt1.instrument.value,
+                opt2.instrument.value,
+            ]
+            assert len(batch) == 4
+            proxy._active.clear()
+            proxy._active_records = 0
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
