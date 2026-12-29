@@ -70,6 +70,8 @@ class EarlyImpulseHealth:
                     condition = "NO_CALCULATION_PROGRESS"
                 elif not isinstance(row.get("current_evaluation"), dict):
                     condition = "CALCULATION_RESULT_UNAVAILABLE"
+                elif row.get("confirmation_only_enabled") is True and row.get("prior_structure_available") is False:
+                    condition = "PRIOR_STRUCTURE_UNAVAILABLE"
                 elif not state["seen_progress"]:
                     condition = "STARTING"
                 else:

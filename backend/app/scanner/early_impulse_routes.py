@@ -5,9 +5,10 @@ from threading import RLock
 from time import time_ns
 from typing import List
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from app.brokers.real_owner_auth import require_real_owner_access
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
 from app.scanner.common_daily_context import optional_status_context
 from app.scanner.early_impulse_hub_adapter import EarlyImpulseHubAdapter
@@ -77,7 +78,9 @@ def status() -> dict:
     adapter = _current_adapter()
     if isinstance(adapter, EarlyImpulseAutoRuntime):
         states = adapter.page_states()
-        indices = {name: _status_from_snapshot(snap, history, daily_context=False)
+        prior_ok = getattr(adapter, "_prior_structure_available", None)
+        indices = {name: {**_status_from_snapshot(snap, history, daily_context=False),
+                          "prior_structure_available": prior_ok}
                    for name, (snap, history) in states.items()}
         return _aggregate_status(indices, _aggregate_history(states), adapter.telegram_snapshot(), daily_context=True)
     snapshot = adapter.snapshot()
@@ -277,7 +280,7 @@ def page_snapshot() -> dict:
 
 
 @router.post("/runner/config")
-def configure_runner(request: RunnerConfig) -> dict:
+def configure_runner(request: RunnerConfig, _: int = Depends(require_real_owner_access)) -> dict:
     try:
         return _current_adapter().configure_roles(request.roles)
     except (TypeError, ValueError, RuntimeError) as exc:
@@ -285,7 +288,7 @@ def configure_runner(request: RunnerConfig) -> dict:
 
 
 @router.post("/runner/start")
-def start_runner() -> dict:
+def start_runner(_: int = Depends(require_real_owner_access)) -> dict:
     try:
         return _current_adapter().start()
     except (TypeError, ValueError, RuntimeError) as exc:
@@ -293,7 +296,7 @@ def start_runner() -> dict:
 
 
 @router.post("/runner/recover")
-def recover_runner() -> dict:
+def recover_runner(_: int = Depends(require_real_owner_access)) -> dict:
     try:
         return _current_adapter().recover(max_attempts=3)
     except (TypeError, ValueError, RuntimeError) as exc:
@@ -301,7 +304,7 @@ def recover_runner() -> dict:
 
 
 @router.post("/runner/stop")
-def stop_runner() -> dict:
+def stop_runner(_: int = Depends(require_real_owner_access)) -> dict:
     return _current_adapter().stop()
 
 

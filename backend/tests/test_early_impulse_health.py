@@ -83,3 +83,19 @@ def test_input_observation_count_alone_never_claims_calculation_is_working():
     assert len(nifty) == 1 and banknifty == []
     assert "CALCULATION_RESULT_UNAVAILABLE" in nifty[0]
     assert h.snapshot()["indices"]["BANKNIFTY"]["status"] == "HEALTHY"
+
+
+def test_missing_prior_structure_warns_when_confirmation_only_enabled():
+    messages = []
+    now = [0.]
+    h = EarlyImpulseHealth(lambda m: messages.append(m) or True,
+                           clock=lambda: now[0], startup_grace=0, confirm_seconds=0)
+    for i in range(3):
+        now[0] = float(i)
+        h.observe({
+            "NIFTY": {**row(i), "confirmation_only_enabled": True, "prior_structure_available": False},
+            "BANKNIFTY": {**row(i), "confirmation_only_enabled": True, "prior_structure_available": True},
+        }, market_open=True)
+    assert h.snapshot()["indices"]["NIFTY"]["status"] == "PRIOR_STRUCTURE_UNAVAILABLE"
+    assert h.snapshot()["indices"]["BANKNIFTY"]["status"] == "HEALTHY"
+    assert any("PRIOR_STRUCTURE_UNAVAILABLE" in m for m in messages if "NIFTY" in m)
