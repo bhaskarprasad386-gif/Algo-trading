@@ -34,7 +34,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, submit_sync_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, capture_admission_roster: bool = False):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, submit_sync_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, capture_admission_roster: bool = False, decouple_live_from_durable: bool = False, historical_ingress: Any | None = None):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -46,7 +46,7 @@ class SharedIndexMarketDataState:
         # Once the runner publishes its owned universe, late ticks for retired
         # contracts are rejected instead of repopulating the cache after rotation.
         self._allowed_keys: set[str] | None = None
-        if type(capture_admission_roster) is not bool or (capture_admission_roster and admit is None):
+        if type(capture_admission_roster) is not bool or (capture_admission_roster and admit is None and historical_ingress is None):
             raise ValueError("roster capture requires explicit durable admission")
         self._capture_admission_roster = capture_admission_roster
         self._roster_epoch = uuid4().hex if capture_admission_roster else None
@@ -65,6 +65,8 @@ class SharedIndexMarketDataState:
         self._admit = admit
         self._submit_admission = submit_admission
         self._submit_batch_admission = submit_batch_admission if submit_sync_batch_admission is None else submit_sync_batch_admission
+        self._decouple_live_from_durable = bool(decouple_live_from_durable)
+        self._historical_ingress = historical_ingress
         self._admission_errors = 0
         self._transient_backpressure_errors = 0
         self._admission_failed = False
@@ -399,6 +401,14 @@ class SharedIndexMarketDataState:
         return False
 
     def on_record(self, record: Any) -> bool:
+        if self._decouple_live_from_durable:
+            journal_record = self._prepare_record_for_admission(record)
+            if journal_record is None:
+                return False
+            live_ok = self._complete_record(record, True, skip_durable_check=True)
+            if live_ok and self._historical_ingress is not None:
+                self._historical_ingress.enqueue(journal_record)
+            return live_ok
         try:
             journal_record = self._prepare_record_for_admission(record)
             if journal_record is None:
@@ -412,7 +422,7 @@ class SharedIndexMarketDataState:
 
     def begin_record(self, record: Any) -> bool | DeferredAdmission:
         """Preflight and submit; the transport owns the key until reconciliation."""
-        if self._submit_admission is None:
+        if self._decouple_live_from_durable or self._submit_admission is None:
             return self.on_record(record)
         try:
             journal_record = self._prepare_record_for_admission(record)
@@ -439,6 +449,22 @@ class SharedIndexMarketDataState:
 
     def begin_batch(self, records: tuple[Any, ...]) -> tuple[bool, ...] | DeferredBatchAdmission:
         """Plan privately, submit atomically, and apply each record only after ACK."""
+        if self._decouple_live_from_durable:
+            admitted, journal_records = self._prepare_batch_for_admission(records)
+            if not any(admitted):
+                return admitted
+            results = tuple(
+                self._complete_record(record, True, skip_durable_check=True) if valid else False
+                for record, valid in zip(records, admitted)
+            )
+            if self._historical_ingress is not None:
+                live_outcomes = [res for res, valid in zip(results, admitted) if valid]
+                to_record = tuple(
+                    jr for jr, ok in zip(journal_records, live_outcomes) if ok
+                )
+                if to_record:
+                    self._historical_ingress.enqueue_batch(to_record)
+            return results
         if self._submit_batch_admission is None:
             raise RuntimeError("microbatch admission is not configured")
         admitted, journal_records = self._prepare_batch_for_admission(records)
@@ -473,12 +499,12 @@ class SharedIndexMarketDataState:
 
         return DeferredBatchAdmission(ticket, admitted, resume_one)
 
-    def _complete_record(self, record: Any, admission, *, fence_reason: str | None = None) -> bool:
+    def _complete_record(self, record: Any, admission, *, fence_reason: str | None = None, skip_durable_check: bool = False) -> bool:
         # The durable ACK and live-state publication remain distinct milestones.
         key, ts = record.instrument.value, record.timestamp_ns
         durable_admitted = False
         journal_sequence = None
-        if self._admit is not None:
+        if self._admit is not None and not skip_durable_check:
             try:
                 if isinstance(admission, tuple):
                     admitted, journal_sequence = admission

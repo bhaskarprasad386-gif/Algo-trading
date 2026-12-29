@@ -37,7 +37,7 @@ def create_shared_index_observation_journal(
         elif not dedicated_owner or not external_replay_enabled:
             raise ValueError("isolated recorder requires dedicated owner and external replay; embedded journal is not migrated")
     journal_type = SharedIndexRecorderProcess if isolated else SharedIndexObservationJournal
-    process_options = {"live_only": embedded_live_only} if isolated else {}
+    process_options = {"live_only": embedded_live_only, "pipeline_appends": True} if isolated else {}
     return journal_type(
         settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB,
         queue_capacity=settings.SHARED_INDEX_OBSERVATION_QUEUE_MAX,
@@ -49,5 +49,7 @@ def create_shared_index_observation_journal(
         spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
         external_replay_enabled=external_replay_enabled,
         spool_segmented=getattr(settings, "SHARED_INDEX_SEGMENTED_SPOOL_ENABLED", False),
+        spool_async_checkpoint=True,
+        spool_fsynced_cache=True,
         **process_options,
     )

@@ -244,6 +244,8 @@ class SharedIndexObservationJournal:
         _spool_live_only: bool = False,
         spool_segment_bytes: int = 16 * 1024 * 1024,
         external_replay_enabled: bool = False,
+        spool_async_checkpoint: bool = False,
+        spool_fsynced_cache: bool = False,
     ) -> None:
         if (type(_spool_live_only) is not bool
                 or (_spool_live_only and (not spool_path or not _spool_exclusive_append
@@ -417,6 +419,8 @@ class SharedIndexObservationJournal:
                 segment_bytes=spool_segment_bytes,
                 hydrate_record=False,
                 wal_checkpoint=self.repository.catalog.checkpoint_live_wal_passive,
+                async_checkpoint=bool(spool_async_checkpoint),
+                fsynced_cache=bool(spool_fsynced_cache),
             )
         else:
             self._spool_recorder = None
@@ -875,6 +879,19 @@ class SharedIndexObservationJournal:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closing or closed")
         self._spool_recorder.append_records(records)
+
+    def admit_spool_coalesced_batch(self, records: tuple[Any, ...]) -> None:
+        """Pipelined IPC child admission: validate and durably append up to 512 records in one fsync."""
+        if self._spool_recorder is None:
+            raise RuntimeError("spooled admission is required")
+        if not 1 <= len(records) <= 512:
+            raise ValueError("coalesced admission group must contain 1..512 records")
+        for record in records:
+            self._validate_admission_record(record)
+        self._claim_write_mode("spooled")
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        self._spool_recorder.append_records_coalesced(records)
 
     def submit_admission(self, record: Any) -> AdmissionTicket:
         """Embedded receipt path; same spool and durability as synchronous admission."""

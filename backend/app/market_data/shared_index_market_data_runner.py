@@ -31,6 +31,7 @@ from .shared_index_event_transport import (
     MarketDataEvent, SharedIndexEventTransport, TransportAdmission,
 )
 from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
+from .independent_historical_ingress import IndependentHistoricalIngress
 from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
 from .shared_index_recovery_health import degraded_event_transport_lanes
@@ -432,12 +433,41 @@ class SharedIndexMarketDataRunner:
                  clock=None,
                  recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None,
                  capture_admission_roster: bool = False,
-                 admission_roster_dictionary=None):
+                 admission_roster_dictionary=None,
+                 decouple_live_from_durable: bool = False,
+                 historical_overflow_spool_path: str | None = None):
         if admission_roster_dictionary is not None and not capture_admission_roster:
             raise ValueError("descriptor dictionary requires admission roster capture")
         self._admission_roster_dictionary = admission_roster_dictionary
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission, submit_sync_batch_admission=submit_sync_batch_admission, capture_admission_roster=capture_admission_roster)
+        self._decouple_live_from_durable = bool(decouple_live_from_durable)
+        has_durable_sink = (
+            submit_batch_admission is not None
+            or submit_sync_batch_admission is not None
+            or submit_admission is not None
+            or admit is not None
+        )
+        self._historical_ingress = (
+            IndependentHistoricalIngress(
+                submit_batch_admission=submit_batch_admission or submit_sync_batch_admission,
+                submit_admission=submit_admission,
+                admit=admit,
+                overflow_spool_path=historical_overflow_spool_path,
+            )
+            if self._decouple_live_from_durable and has_durable_sink
+            else None
+        )
+        self.state = SharedIndexMarketDataState(
+            publish=publish,
+            observe=observe,
+            admit=admit,
+            submit_admission=submit_admission,
+            submit_batch_admission=submit_batch_admission,
+            submit_sync_batch_admission=submit_sync_batch_admission,
+            capture_admission_roster=capture_admission_roster,
+            decouple_live_from_durable=self._decouple_live_from_durable,
+            historical_ingress=self._historical_ingress,
+        )
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         # Reuse the existing shared Angel auth session for read-only FULL quote
@@ -460,14 +490,16 @@ class SharedIndexMarketDataRunner:
         )
         # Canonical records leave the socket callback quickly and enter three
         # bounded, lane-isolated keyed worker pools before touching live state.
+        use_continuation = (not self._decouple_live_from_durable) and (submit_admission is not None)
+        use_microbatch = (not self._decouple_live_from_durable) and (submit_batch_admission is not None)
         self._event_transport = SharedIndexEventTransport(
             self._process_market_data_event,
-            partition_counts=production_partition_counts(continuation_admission=submit_admission is not None),
+            partition_counts=production_partition_counts(continuation_admission=use_continuation or self._decouple_live_from_durable),
             keyed_dispatch=True,
-            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if submit_admission is not None else None,
-            batch_handler=self._process_market_data_batch if submit_batch_admission is not None else None,
-            synchronous_batch_handler=self._process_market_data_batch if submit_sync_batch_admission is not None else None,
-            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if (submit_batch_admission is not None or submit_sync_batch_admission is not None) else None,
+            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if use_continuation else None,
+            batch_handler=self._process_market_data_batch if use_microbatch else None,
+            synchronous_batch_handler=self._process_market_data_batch if (not self._decouple_live_from_durable and submit_sync_batch_admission is not None) else None,
+            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if (use_microbatch or (not self._decouple_live_from_durable and submit_sync_batch_admission is not None)) else None,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )
@@ -1345,6 +1377,8 @@ class SharedIndexMarketDataRunner:
                 if generation != self._run_generation:
                     return self.snapshot()
                 self._rows = rows
+                if self._historical_ingress is not None:
+                    self._historical_ingress.start()
                 self._instrument_recovery.start()
                 self._consumer_hub.start()
                 self._event_transport.start()
@@ -1502,6 +1536,8 @@ class SharedIndexMarketDataRunner:
             self._consumer_hub.stop(timeout=5.0, drain=True)
             if transport_drained and recovery_drained else False
         )
+        if self._historical_ingress is not None:
+            self._historical_ingress.stop(timeout=15.0)
         lifecycle_error = None
         try:
             # The recovery worker must be drained before stopping subscriptions;
@@ -1910,6 +1946,11 @@ class SharedIndexMarketDataRunner:
                 "completed_at": bootstrap_completed_at,
             },
             "state": state,
+            "historical_ingress": (
+                self._historical_ingress.snapshot()
+                if getattr(self, "_historical_ingress", None) is not None
+                else None
+            ),
             "lifecycle": lifecycle,
             "latest_spots": latest_spots,
             "feed_health_by_group": feed_groups,

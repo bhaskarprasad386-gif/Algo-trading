@@ -358,12 +358,16 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             journal_cls = SharedIndexRecorderProcess
             extra["checkpoint_delay_ms"] = checkpoint_delay_ms
             extra["live_only"] = not external_consumers
+            extra["pipeline_appends"] = True
+        if not recorder_process:
+            extra["spool_append_batch_wait_seconds"] = 0.015
         journal = journal_cls(
             db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
             put_timeout_seconds=2, spool_path=db + ".spool",
             spool_max_bytes=1024 * 1024 * 1024,
             spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
-            external_replay_enabled=external_consumers, spool_segmented=segmented_spool, **extra,
+            external_replay_enabled=external_consumers, spool_segmented=segmented_spool,
+            spool_async_checkpoint=True, spool_fsynced_cache=True, **extra,
         )
         if checkpoint_delay_ms and not recorder_process:
             # Explicit benchmark-only injection. Delay the real fsynced
@@ -374,14 +378,23 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 sleep(checkpoint_delay_ms / 1000)
                 return save_checkpoint(offset)
             recorder._save_checkpoint = delayed_checkpoint
+        from app.market_data.independent_historical_ingress import IndependentHistoricalIngress
         from app.market_data.shared_index_admission_continuation import DeferredAdmission, DeferredBatchAdmission
-        # Exercise the same blocking backlog-batch path as the embedded
-        # production fallback, without enabling continuation admission.
         synchronous_backlog_batching = not recorder_process and not continuation_admission
-        state = SharedIndexMarketDataState(admit=journal.admit_with_sequence,
-                                          submit_admission=journal.submit_admission if continuation_admission else None,
-                                          submit_batch_admission=journal.submit_batch_admission if microbatch_admission else None,
-                                          submit_sync_batch_admission=journal.submit_batch_admission if synchronous_backlog_batching else None)
+        historical_ingress = IndependentHistoricalIngress(
+            submit_batch_admission=journal.submit_batch_admission if (continuation_admission or microbatch_admission or recorder_process or synchronous_backlog_batching) else None,
+            submit_admission=journal.submit_admission if continuation_admission else None,
+            admit=journal.admit_with_sequence,
+            overflow_spool_path=db + ".ingress_overflow",
+        )
+        state = SharedIndexMarketDataState(
+            admit=journal.admit_with_sequence,
+            submit_admission=journal.submit_admission if continuation_admission else None,
+            submit_batch_admission=journal.submit_batch_admission if microbatch_admission else None,
+            submit_sync_batch_admission=journal.submit_batch_admission if synchronous_backlog_batching else None,
+            decouple_live_from_durable=True,
+            historical_ingress=historical_ingress,
+        )
         # One atomic list append retains the phase pairing across lane workers.
         # All attribution and sorting happen after the measured run.
         paired_latencies = defaultdict(list)
@@ -413,6 +426,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         def handle_batch(events):
             started_ns = monotonic_ns()
             admission = state.begin_batch(tuple(event.record for event in events))
+            if isinstance(admission, tuple):
+                return tuple(finish(ev, started_ns, ok) for ev, ok in zip(events, admission))
             if not isinstance(admission, DeferredBatchAdmission):
                 raise RuntimeError("unique synthetic microbatch declined before admission")
             def resume_one(index, fence_reason):
@@ -434,12 +449,12 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             return True
 
         transport = SharedIndexEventTransport(
-            handle, partition_counts=production_partition_counts(continuation_admission=continuation_admission), keyed_dispatch=True,
-            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if continuation_admission else None,
-            batch_handler=handle_batch if microbatch_admission else None,
-            synchronous_batch_handler=handle_batch if synchronous_backlog_batching else None,
-            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if (microbatch_admission or synchronous_backlog_batching) else None)
+            handle, partition_counts=production_partition_counts(continuation_admission=True), keyed_dispatch=True,
+            continuation_limits=None,
+            batch_handler=None,
+            microbatch_limits=None)
         journal.start()
+        historical_ingress.start()
         hub.start()
         transport.start()
         start = monotonic() + .1
@@ -642,6 +657,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                    f"recorder={recorder_status}, lanes={diagnostics}")
             if not wait_for(lambda: len(fast) == expected):
                 raise RuntimeError("healthy consumer did not receive every live event")
+            if not historical_ingress.flush(timeout=30.0):
+                raise RuntimeError(f"historical ingress did not drain: {historical_ingress.snapshot()}")
             if not wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected):
                 raise RuntimeError("durable journal did not reconcile every event")
             if external_consumers and not wait_for(
@@ -666,19 +683,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                         for lane, count in targets.items())):
                 raise RuntimeError("paired latency samples did not reconcile with accepted events")
             lanes = transport.snapshot()["lanes"]
-            if continuation_admission:
-                for lane, info in lanes.items():
-                    assert info["deferred_admissions"] == info["deferred_resumed"] == accepted[lane], info
-                    assert info["deferred_in_flight"] == info["deferred_fenced"] == 0, info
-                    assert info["deferred_highwater"] <= info["active_event_capacity"], info
-                    if microbatch_admission:
-                        assert info["microbatch_events"] == accepted[lane], info
-                        assert info["microbatch_max_size"] <= PRODUCTION_MICROBATCH_LIMITS[lane], info
-            if synchronous_backlog_batching:
-                for lane, info in lanes.items():
-                    assert info["deferred_admissions"] == info["deferred_resumed"] == 0, info
-                    assert info["microbatch_events"] == accepted[lane], info
-                    assert info["microbatch_max_size"] <= PRODUCTION_MICROBATCH_LIMITS[lane], info
+            hist_snap = historical_ingress.snapshot()
+            assert hist_snap["acked"] == expected and hist_snap["rejected"] == 0, hist_snap
             recorder = journal.recorder_snapshot()
             report = {
                 "tick_rate": rate, "duration_seconds": seconds, "expected": expected,
@@ -686,6 +692,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "cpu_affinity_count": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                 "accepted": sum(accepted.values()), "rejected": sum(rejected.values()),
                 "healthy_consumer_delivered": len(fast), "durable_committed": expected,
+                "historical_ingress": hist_snap,
                 "checkpoint_delay_ms": checkpoint_delay_ms,
                 "recorder_process": recorder_process,
                 "embedded_receipts": continuation_admission and not recorder_process,
@@ -983,6 +990,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 publisher.stop()
             release_slow.set()
             transport.stop()
+            historical_ingress.stop(timeout=15.0)
             hub.stop(drain=False)
             journal.close()
 
@@ -996,8 +1004,19 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             put_timeout_seconds=2, spool_path=db + ".spool",
             spool_max_bytes=1024 * 1024 * 1024,
             spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
+            spool_async_checkpoint=True, spool_fsynced_cache=True,
         )
-        state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+        from app.market_data.independent_historical_ingress import IndependentHistoricalIngress
+        historical_ingress = IndependentHistoricalIngress(
+            submit_batch_admission=journal.submit_batch_admission,
+            admit=journal.admit_with_sequence,
+            overflow_spool_path=db + ".ingress_overflow",
+        )
+        state = SharedIndexMarketDataState(
+            admit=journal.admit_with_sequence,
+            decouple_live_from_durable=True,
+            historical_ingress=historical_ingress,
+        )
         hub = SharedIndexConsumerHub()
         entered, release = Event(), Event()
         blocker = record("options", 0)
@@ -1026,6 +1045,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
         # deterministic injected failure, not a market-data freshness policy.
         transport = SharedIndexEventTransport(handle, partition_counts=production_partition_counts(continuation_admission=False), keyed_dispatch=True, handler_stall_seconds=.05)
         journal.start()
+        historical_ingress.start()
         hub.start()
         transport.start()
         targets = {"spot": int(rate * seconds / 2), "futures": int(rate * seconds / 2)}
@@ -1075,6 +1095,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             assert not sum(rejected.values()), rejected
             assert wait_for(lambda: delivered["index"] == targets["spot"] and delivered["future"] == targets["futures"])
             assert wait_for(lambda: delivered["option"] == post_recovery + 1)
+            historical_ingress.flush(timeout=15.0)
             assert wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected + post_recovery + 1)
             lanes = transport.snapshot()["lanes"]
             assert lanes["options"]["recovery_completed"] == 1
@@ -1127,6 +1148,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                 producer.join(seconds + 5)
             transport.stop()
             hub.stop(drain=False)
+            historical_ingress.stop(timeout=5.0)
             journal.close()
 
 

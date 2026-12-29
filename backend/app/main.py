@@ -143,6 +143,8 @@ shared_index_market_data_runner = SharedIndexMarketDataRunner(
         settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED or
         settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED or
         settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED) else None,
+    decouple_live_from_durable=True,
+    historical_overflow_spool_path=f"{settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB}.ingress_overflow",
 )
 shared_index_lifecycle_worker = SerializedLifecycleWorker()
 

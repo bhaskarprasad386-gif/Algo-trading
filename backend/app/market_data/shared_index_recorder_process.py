@@ -155,9 +155,66 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
             return snapshot, manifest
 
         _send(pipe, ("ready", status()))
+
+        incoming: deque[tuple[str, Any]] = deque()
+        in_cond = Condition()
+        reader_done = False
+        reader_error: list[BaseException] = []
+
+        def _read_pipe() -> None:
+            nonlocal reader_done
+            try:
+                while True:
+                    msg = _receive(pipe)
+                    with in_cond:
+                        incoming.append(msg)
+                        in_cond.notify()
+            except (EOFError, BrokenPipeError, OSError):
+                with in_cond:
+                    reader_done = True
+                    in_cond.notify()
+            except BaseException as exc:
+                with in_cond:
+                    reader_error.append(exc)
+                    reader_done = True
+                    in_cond.notify()
+
+        Thread(target=_read_pipe, name="recorder-child-pipe-reader", daemon=True).start()
+
         last_status = monotonic()
         while True:
-            command, data = _receive(pipe)
+            with in_cond:
+                while not incoming and not reader_done:
+                    in_cond.wait()
+                if reader_error:
+                    raise reader_error[0]
+                if not incoming and reader_done:
+                    return
+                command, data = incoming.popleft()
+                append_batches = None
+                if command == "append":
+                    append_batches = [data]
+                    total_records = len(data) if isinstance(data, tuple) else 0
+                    segmented = bool(options.get("spool_segmented", False))
+                    max_target = 64 if segmented else 256
+                    max_combined = 64 if segmented else 512
+                    coalesce_deadline = monotonic() + (0.0 if segmented else 0.020)
+                    while total_records < max_target and not reader_done:
+                        while incoming and incoming[0][0] == "append":
+                            next_data = incoming[0][1]
+                            next_len = len(next_data) if isinstance(next_data, tuple) else 0
+                            if total_records + next_len > max_combined:
+                                break
+                            incoming.popleft()
+                            append_batches.append(next_data)
+                            total_records += next_len
+                        if total_records >= max_target or (incoming and incoming[0][0] != "append"):
+                            break
+                        remaining = coalesce_deadline - monotonic()
+                        if remaining <= 0:
+                            break
+                        in_cond.wait(remaining)
+
             if command == "close":
                 journal.close()
                 journal = None
@@ -167,22 +224,28 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
                 _send(pipe, ("status", status()))
                 last_status = monotonic()
                 continue
-            if command != "append" or not isinstance(data, tuple) or not 1 <= len(data) <= MAX_BATCH:
+            if command != "append" or not append_batches:
                 raise ValueError("invalid recorder IPC command")
-            if any(not isinstance(record, MarketDataRecord) for record in data):
-                raise TypeError("invalid recorder IPC record")
-            # The entire group is validated before submission. A response is
-            # sent only after the original spool fsync fence acknowledges it.
-            journal.admit_spool_batch(data)
-            if monotonic() - last_status >= STATUS_INTERVAL:
-                # Publish the completed fsync receipt before diagnostic work.
-                # The parent drains the following status before sending any
-                # new command, so a failed sample still fences later admission.
-                _send(pipe, ("ack_status_pending", (len(data), None)))
-                _send(pipe, ("status", status()))
-                last_status = monotonic()
+            for batch_data in append_batches:
+                if not isinstance(batch_data, tuple) or not 1 <= len(batch_data) <= MAX_BATCH:
+                    raise ValueError("invalid recorder IPC command")
+                if any(not isinstance(record, MarketDataRecord) for record in batch_data):
+                    raise TypeError("invalid recorder IPC record")
+            if len(append_batches) == 1:
+                journal.admit_spool_batch(append_batches[0])
             else:
-                _send(pipe, ("ack", (len(data), None)))
+                combined = tuple(rec for batch_data in append_batches for rec in batch_data)
+                journal.admit_spool_coalesced_batch(combined)
+            now = monotonic()
+            send_status = now - last_status >= STATUS_INTERVAL
+            for idx, batch_data in enumerate(append_batches):
+                is_last = idx == len(append_batches) - 1
+                if is_last and send_status:
+                    _send(pipe, ("ack_status_pending", (len(batch_data), None)))
+                    _send(pipe, ("status", status()))
+                    last_status = monotonic()
+                else:
+                    _send(pipe, ("ack", (len(batch_data), None)))
     except (EOFError, BrokenPipeError):
         pass
     except BaseException as exc:
@@ -207,7 +270,8 @@ class SharedIndexRecorderProcess:
 
     def __init__(self, path: str, *, spool_path: str, ipc_capacity: int = 4096,
                  ack_timeout_seconds: float = 10., startup_timeout_seconds: float = 30.,
-                 checkpoint_delay_ms: float = 0., live_only: bool = False, _child_target=_recorder_child,
+                 checkpoint_delay_ms: float = 0., live_only: bool = False,
+                 pipeline_appends: bool = False, _child_target=_recorder_child,
                  **journal_options: Any):
         if not spool_path or not path:
             raise ValueError("recorder requires journal and spool paths")
@@ -248,11 +312,16 @@ class SharedIndexRecorderProcess:
         self._child_target = _child_target
         self._lifecycle = Lock()
         self._condition = Condition()
+        self._pipeline_appends = bool(pipeline_appends)
         self._pending = deque()
         self._active = []
+        self._active_batches = deque()
         self._pending_records = self._active_records = 0
         self._process = None
         self._io = None
+        self._reader = None
+        self._status_inflight = False
+        self._close_acked = False
         self._watchdog = None
         self._watchdog_stop = Event()
         self._pipe = None
@@ -550,7 +619,197 @@ class SharedIndexRecorderProcess:
         self._ipc_queue_wait_samples_ns.append(max_wait)
         return batch, tuple(records)
 
+    def _run_ipc_reader(self) -> None:
+        try:
+            while True:
+                recv_started, recv_cpu = monotonic_ns(), thread_time_ns()
+                kind, result = _receive(self._pipe)
+                recv_done, recv_cpu_done = monotonic_ns(), thread_time_ns()
+                wakeups = []
+                with self._receipt_guard():
+                    self._check_locked(check_process=False)
+                    if self._failed:
+                        return
+                    if kind == "error":
+                        raise SpoolRecorderError(str(result))
+                    self._last_reply = monotonic()
+                    if kind in ("ack", "ack_status_pending"):
+                        if not self._active_batches:
+                            raise RuntimeError("unexpected durable recorder ACK")
+                        batch, count, sent_ns, send_ns, send_cpu = self._active_batches.popleft()
+                        receive_ns = max(0, recv_done - sent_ns)
+                        receive_cpu = max(0, recv_cpu_done - recv_cpu)
+                        self._observe_ipc_locked("send", send_ns, cpu_ns=send_cpu)
+                        self._observe_ipc_locked("receive", receive_ns, cpu_ns=receive_cpu)
+                        status_pending = kind == "ack_status_pending"
+                        if (not isinstance(result, tuple) or len(result) != 2
+                                or type(result[0]) is not int or result[0] != count
+                                or (status_pending and result[1] is not None)):
+                            raise RuntimeError("incomplete durable recorder ACK")
+                        self._collection_pressure.observe(send_ns + receive_ns)
+                        self._ipc_rtt_samples_ns.append(send_ns + receive_ns)
+                        self._metrics["ipc_acked"] += count
+                        self._metrics["ipc_batches"] += 1
+                        self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], count)
+                        batch_ids = {id(req) for req in batch}
+                        self._active = [req for req in self._active if id(req) not in batch_ids]
+                        self._active_records = max(0, self._active_records - count)
+                        resolve_started, resolve_cpu = monotonic_ns(), thread_time_ns()
+                        for request in batch:
+                            wakeup = request["ticket"]._settle()
+                            if wakeup is not None:
+                                wakeups.append(wakeup)
+                        self._observe_ipc_locked("receipt_resolution", monotonic_ns() - resolve_started,
+                                                 cpu_ns=thread_time_ns() - resolve_cpu)
+                        if result[1] is not None:
+                            self._apply_status_locked(result[1])
+                        if not self._active_batches and not self._failed:
+                            self._ipc_phase = "POST_ACK_STATUS" if status_pending else "IDLE"
+                        self._condition.notify_all()
+                    elif kind == "status":
+                        self._status_inflight = False
+                        self._apply_status_locked(result)
+                        if not self._active_batches and not self._failed:
+                            self._ipc_phase = "IDLE"
+                        self._condition.notify_all()
+                    elif kind == "closed":
+                        self._manifest = None
+                        self._close_acked = True
+                        self._condition.notify_all()
+                        return
+                    else:
+                        raise RuntimeError(f"invalid recorder IPC response: {kind}")
+                if wakeups:
+                    notify_started, notify_cpu = monotonic_ns(), thread_time_ns()
+                    notify_admission_wakeups(wakeups)
+                    with self._condition:
+                        self._observe_ipc_locked("receipt_notification", monotonic_ns() - notify_started,
+                                                 cpu_ns=thread_time_ns() - notify_cpu)
+        except BaseException as exc:
+            with self._receipt_guard():
+                self._fence_locked(f"{type(exc).__name__}: {exc}")
+                self._condition.notify_all()
+
+    def _run_ipc_pipelined(self) -> None:
+        reader = None
+        try:
+            kind, sample = _receive(self._pipe)
+            if kind != "ready":
+                raise SpoolRecorderError(str(sample))
+            with self._receipt_guard():
+                self._last_reply = monotonic()
+                self._apply_status_locked(sample)
+                self._status_inflight = False
+                self._close_acked = False
+                self._active_batches.clear()
+                self._ready.set()
+            reader = Thread(target=self._run_ipc_reader, name="shared-index-recorder-ipc-reader", daemon=True)
+            self._reader = reader
+            reader.start()
+            while True:
+                with self._receipt_guard():
+                    if not self._pending and not self._closing and not self._failed:
+                        self._condition.wait_for(
+                            lambda: bool(self._pending) or self._closing or self._failed is not None,
+                            timeout=min(STATUS_INTERVAL, self._ack_timeout / 4),
+                        )
+                    if self._failed:
+                        return
+                    if self._pending:
+                        oldest = self._pending[0]
+                        window = 0.0
+                        deadline = _ipc_dispatch_deadline(oldest, window)
+                        if self._pending_records < self._effective_ready_target_locked() and not self._closing and not self._failed:
+                            remaining = deadline - monotonic()
+                            if remaining > 0:
+                                collect_started, collect_cpu = monotonic_ns(), thread_time_ns()
+                                while remaining > 0 and self._pending_records < self._effective_ready_target_locked() and not self._closing and not self._failed:
+                                    self._condition.wait(remaining)
+                                    window = min(window, self._effective_collection_window_locked())
+                                    deadline = min(deadline, _ipc_dispatch_deadline(oldest, window))
+                                    remaining = deadline - monotonic()
+                                self._observe_ipc_locked("collection_wait", monotonic_ns() - collect_started,
+                                                         cpu_ns=thread_time_ns() - collect_cpu)
+                        self._check_locked(check_process=False)
+                        if self._failed:
+                            return
+                        exit_reason = _ipc_collection_exit(
+                            self._pending_records, self._effective_ready_target_locked(),
+                            self._closing, monotonic(), oldest, window)
+                        if exit_reason is None:
+                            raise RuntimeError("recorder collector exited before readiness")
+                        self._metrics[f"ipc_collection_exit_{exit_reason}"] += 1
+                        if any(item.get("urgent_core", False) for item in self._pending):
+                            self._metrics["ipc_urgent_core_flush_batches"] += 1
+                        prior_active = self._active
+                        prior_active_records = self._active_records
+                        batch, data = self._claim_ipc_batch_locked()
+                        self._active = prior_active + batch
+                        self._active_records = prior_active_records + len(data)
+                        if self._collection_pressure.active:
+                            self._metrics["ipc_pressured_collection_batches"] += 1
+                            self._metrics["ipc_pressured_collection_records"] += len(data)
+                        command = "append"
+                        self._ipc_phase = "APPEND_EXCHANGE"
+                    elif self._closing:
+                        if self._active_batches or self._status_inflight:
+                            self._condition.wait_for(
+                                lambda: (not self._active_batches and not self._status_inflight) or self._failed is not None,
+                                timeout=self._ack_timeout,
+                            )
+                            if self._failed:
+                                return
+                        command = "close"
+                        data = None
+                        self._ipc_phase = "CLOSE_EXCHANGE"
+                    else:
+                        if self._active_batches or self._status_inflight:
+                            continue
+                        command = "status"
+                        data = None
+                        self._status_inflight = True
+                        self._ipc_phase = "STATUS_EXCHANGE"
+
+                send_started, send_cpu_started = monotonic_ns(), thread_time_ns()
+                if command == "append":
+                    with self._condition:
+                        entry = [batch, len(data), 0, 0, 0]
+                        self._active_batches.append(entry)
+                    _send(self._pipe, ("append", data))
+                    send_done, send_cpu_done = monotonic_ns(), thread_time_ns()
+                    entry[2] = send_done
+                    entry[3] = max(0, send_done - send_started)
+                    entry[4] = max(0, send_cpu_done - send_cpu_started)
+                elif command == "status":
+                    _send(self._pipe, ("status", None))
+                    with self._condition:
+                        self._condition.wait_for(
+                            lambda: not self._status_inflight or self._failed is not None,
+                            timeout=self._ack_timeout,
+                        )
+                        if self._failed:
+                            return
+                else:
+                    _send(self._pipe, ("close", None))
+                    with self._condition:
+                        self._condition.wait_for(
+                            lambda: self._close_acked or self._failed is not None,
+                            timeout=self._ack_timeout,
+                        )
+                    return
+        except BaseException as exc:
+            with self._receipt_guard():
+                self._fence_locked(f"{type(exc).__name__}: {exc}")
+                self._condition.notify_all()
+        finally:
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=2.0)
+            if self._pipe is not None:
+                self._pipe.close()
+
     def _run_ipc(self) -> None:
+        if self._pipeline_appends:
+            return self._run_ipc_pipelined()
         try:
             kind, sample = _receive(self._pipe)
             if kind != "ready":
@@ -853,7 +1112,7 @@ class SharedIndexRecorderProcess:
         return self.admit_with_sequence(record)[0]
 
     def _retire_locked(self, deadline: float, *, force: bool) -> None:
-        process, worker, watchdog = self._process, self._io, self._watchdog
+        process, worker, reader, watchdog = self._process, self._io, self._reader, self._watchdog
         if process is not None:
             if force and process.is_alive():
                 process.kill()
@@ -864,6 +1123,10 @@ class SharedIndexRecorderProcess:
             worker.join(max(0, deadline - monotonic()))
             if worker.is_alive():
                 raise TimeoutError("old recorder IPC owner has not retired")
+        if reader is not None and reader.ident is not None:
+            reader.join(max(0, deadline - monotonic()))
+            if reader.is_alive():
+                raise TimeoutError("old recorder IPC reader has not retired")
         self._watchdog_stop.set()
         if watchdog is not None and watchdog.ident is not None:
             watchdog.join(max(0, deadline - monotonic()))
@@ -873,7 +1136,8 @@ class SharedIndexRecorderProcess:
             if not self._condition.wait_for(lambda: self._fault_dispatches_inflight == 0 and not self._fault_wakeups,
                                             timeout=max(0, deadline - monotonic())):
                 raise TimeoutError("old recorder fault notifications have not retired")
-            self._process = self._io = self._pipe = self._watchdog = None
+            self._process = self._io = self._reader = self._pipe = self._watchdog = None
+            self._active_batches.clear()
             self._ready.clear()
             self._manifest = None
         if process is not None:

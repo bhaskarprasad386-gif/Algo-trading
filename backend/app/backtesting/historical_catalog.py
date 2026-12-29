@@ -113,7 +113,6 @@ class HistoricalCatalog:
         # The PRIMARY KEY starts with source,instrument,timeframe, so range-wide scans by
         # source+timeframe would otherwise walk the primary-key index inefficiently.
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_timeframe_ts ON data_catalog(source, timeframe, timestamp_ns, instrument, sequence)")
-        self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_ts ON data_catalog(source, instrument, timeframe, timestamp_ns, sequence)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_sequence ON data_catalog(source, instrument, timeframe, sequence)")
         # Live fixed-second identities must be unique even when sequence is NULL (SQLite PRIMARY KEY permits multiple NULLs).
         self._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_data_catalog_live_identity ON data_catalog(source, instrument, timeframe, timestamp_ns, COALESCE(sequence, -1)) WHERE source='angelone-live-1s'")
@@ -391,9 +390,10 @@ class HistoricalCatalog:
         if sqlite3.sqlite_version_info < (3, 35, 0):
             return tuple(bool(self._db.execute(prefix + "(?,?,?,?,?,?,?,?,?)", row).rowcount)
                          for row in rows)
+        chunk_size = 256 if sqlite3.sqlite_version_info >= (3, 32, 0) else 64
         accepted = []
-        for start in range(0, len(rows), 64):
-            chunk = rows[start:start + 64]
+        for start in range(0, len(rows), chunk_size):
+            chunk = rows[start:start + chunk_size]
             returned = set(self._db.execute(
                 prefix + ",".join(["(?,?,?,?,?,?,?,?,?)"] * len(chunk)) +
                 """ RETURNING source,instrument,timeframe,timestamp_ns,receive_identity_ns,
@@ -465,6 +465,7 @@ class HistoricalCatalog:
         inserted: list[bool] = []
         event_rows = []
         watermark_maxima: dict[tuple[str, str, str], int] = {}
+        chunk_size = 256 if sqlite3.sqlite_version_info >= (3, 32, 0) else 64
         try:
             self._db.execute("BEGIN IMMEDIATE")
             accepted_identity = self._insert_callback_identity_rows(identity_rows)
@@ -487,10 +488,9 @@ class HistoricalCatalog:
             if event_rows:
                 # Bounded multi-row INSERT reduces SQLite VM invocations while
                 # retaining arrival order, row-level receipt triggers and the
-                # existing all-or-nothing transaction. 64 * 8 binds fits
-                # even the legacy default 999-variable limit.
-                for offset in range(0, len(event_rows), 64):
-                    chunk = event_rows[offset:offset + 64]
+                # existing all-or-nothing transaction.
+                for offset in range(0, len(event_rows), chunk_size):
+                    chunk = event_rows[offset:offset + chunk_size]
                     self._db.execute(
                         """INSERT INTO data_catalog
                            (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)

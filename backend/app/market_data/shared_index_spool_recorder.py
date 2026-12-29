@@ -140,12 +140,12 @@ class SharedIndexSpoolRecorder:
     # Only time-triggered background cursor fsync may yield briefly to a
     # live durable append. Frame bounds and forced checkpoints never yield.
     CHECKPOINT_APPEND_YIELD_SECONDS = 0.025
-    WAL_CHECKPOINT_THRESHOLD_FRAMES = 4096
+    WAL_CHECKPOINT_THRESHOLD_FRAMES = 1024
     # Count committed observations (not physical SQLite WAL pages). A
-    # passive checkpoint runs at idle after 4k or under sustained ingress
-    # after 8k even if the sender never goes idle. Pinned readers can still
+    # passive checkpoint runs at idle after 1k or under sustained ingress
+    # after 2k even if the sender never goes idle. Pinned readers can still
     # prevent completion, so retry at a bounded cadence.
-    WAL_CHECKPOINT_MAX_DEFER_FRAMES = 8192
+    WAL_CHECKPOINT_MAX_DEFER_FRAMES = 2048
     WAL_CHECKPOINT_RETRY_SECONDS = .25
     WAL_CHECKPOINT_ERROR_RETRY_SECONDS = 1.
 
@@ -170,6 +170,8 @@ class SharedIndexSpoolRecorder:
         segment_bytes: int = SharedIndexSegmentedSpool.DEFAULT_SEGMENT_BYTES,
         hydrate_record: bool = True,
         wal_checkpoint: Callable[[], Any] | None = None,
+        async_checkpoint: bool = False,
+        fsynced_cache: bool = False,
     ) -> None:
         if not callable(commit_batch):
             raise TypeError("commit_batch must be callable")
@@ -226,6 +228,13 @@ class SharedIndexSpoolRecorder:
         self._wal_checkpoint_inflight = False
         self._wal_checkpoint_retry_at = 0.
         self._wal_checkpoint_error: str | None = None
+        self._async_checkpoint = bool(async_checkpoint)
+        self._fsynced_cache = bool(fsynced_cache)
+        self._fsynced_ring: deque[tuple[int, dict[str, Any]]] = deque(maxlen=4096)
+        self._fsynced_ring_base: int | None = None
+        self._checkpoint_thread: Thread | None = None
+        self._checkpoint_inflight = False
+        self._checkpoint_error: Exception | None = None
         self._direct_started_ns = 0
         self.spool = (SharedIndexSegmentedSpool(spool_path, max_bytes=max_spool_bytes, segment_bytes=segment_bytes)
                       if segmented_spool else SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes))
@@ -351,6 +360,8 @@ class SharedIndexSpoolRecorder:
                 next(iterator, None)
             finally:
                 iterator.close()
+            if self._fsynced_cache and not self._segmented_spool:
+                self._fsynced_ring_base = self.spool.published_durable_bytes()
             if self._identity_coordinator is not None:
                 # Include every still-spooled frame, not just the uncheckpointed
                 # suffix: compaction and checkpoint resets must not lower the seed.
@@ -497,12 +508,20 @@ class SharedIndexSpoolRecorder:
         # need idempotent recovery; no extra collection wait is needed.
         if (pressure
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
-                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
-                and 0 <= self._checkpoint_dirty_frames < self._checkpoint_max_frames):
-            return self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES):
+            if getattr(self, "_async_checkpoint", False):
+                return 1024 if (self._previous_commit_full or pressure) else self.DEFAULT_CHECKPOINT_MAX_FRAMES
+            if 0 <= self._checkpoint_dirty_frames < self._checkpoint_max_frames:
+                return self.DEFAULT_CHECKPOINT_MAX_FRAMES
+        if getattr(self, "_async_checkpoint", False):
+            if self._previous_commit_full or pressure:
+                return 1024
+            return target
         return min(target, remaining)
 
     def _effective_commit_wait_locked(self) -> float:
+        if getattr(self, "_async_checkpoint", False) and self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE:
+            return 0.012 if self._exclusive_append else 0.008
         # Background journal collection only. The spool has already been
         # fsynced, and live callbacks do not wait for this SQLite transaction.
         # Keep caller-specified non-default windows and the frame cap intact.
@@ -531,6 +550,8 @@ class SharedIndexSpoolRecorder:
         backlog target. The pre-existing age/deadline limit still controls
         *time* spent gathering and the bounded transaction limit controls size.
         """
+        if getattr(self, "_async_checkpoint", False):
+            return min(batch_limit, 320)
         target = self._batch_size
         if (batch_limit > target
                 and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
@@ -556,7 +577,21 @@ class SharedIndexSpoolRecorder:
         return nominal
 
     def _flush_checkpoint_if_due(self, *, force: bool = False) -> None:
+        thread_to_join = None
         with self._lock:
+            if getattr(self, "_checkpoint_error", None) is not None:
+                exc = self._checkpoint_error
+                self._checkpoint_error = None
+                raise exc
+            if force and getattr(self, "_checkpoint_inflight", False) and getattr(self, "_checkpoint_thread", None) is not None:
+                thread_to_join = self._checkpoint_thread
+        if thread_to_join is not None:
+            thread_to_join.join()
+        with self._lock:
+            if getattr(self, "_checkpoint_error", None) is not None:
+                exc = self._checkpoint_error
+                self._checkpoint_error = None
+                raise exc
             deadline = self._checkpoint_due_at_locked()
             offset = self._cursor
             now = monotonic()
@@ -564,8 +599,28 @@ class SharedIndexSpoolRecorder:
             if (deadline is not None and not due and
                     now >= self._checkpoint_dirty_since + self._checkpoint_interval_seconds):
                 self._metrics["checkpoint_append_pressure_deferrals"] += 1
-        if due:
-            self._persist_checkpoint(offset)
+            if not due:
+                return
+            if getattr(self, "_async_checkpoint", False) and not force:
+                if getattr(self, "_checkpoint_inflight", False):
+                    return
+                self._checkpoint_inflight = True
+                self._checkpoint_dirty_frames = 0
+                self._checkpoint_dirty_since = None
+                def _run_bg_checkpoint() -> None:
+                    try:
+                        self._persist_checkpoint(offset)
+                    except Exception as exc:
+                        with self._lock:
+                            self._checkpoint_error = exc
+                    finally:
+                        with self._lock:
+                            self._checkpoint_inflight = False
+                bg = Thread(target=_run_bg_checkpoint, name="shared-index-spool-checkpoint", daemon=True)
+                self._checkpoint_thread = bg
+                bg.start()
+                return
+        self._persist_checkpoint(offset)
 
     @staticmethod
     def _record(payload: dict[str, Any]) -> MarketDataRecord:
@@ -628,6 +683,14 @@ class SharedIndexSpoolRecorder:
             if request["error"] is not None:
                 raise request["error"]
         return tuple(int(request["offset"]) for request in requests)
+
+    def append_records_coalesced(self, records: tuple[MarketDataRecord, ...]) -> tuple[int, ...]:
+        """Coalesced exclusive-child durable append for pipelined IPC batches."""
+        if not self._exclusive_append:
+            raise RuntimeError("coalesced append requires exclusive writer mode")
+        if not 1 <= len(records) <= 512:
+            raise ValueError("coalesced durable append group must contain 1..512 records")
+        return self._append_exclusive(records)
 
     def submit_records(self, records: tuple[MarketDataRecord, ...]) -> AdmissionTicket:
         """Enqueue once; one terminal receipt for the entire ordered group.
@@ -875,6 +938,16 @@ class SharedIndexSpoolRecorder:
                 if len(offsets) != count:
                     raise RuntimeError("durable spool returned incomplete append offsets")
                 durable = True
+                if self._fsynced_cache and not self._segmented_spool:
+                    end_total = self.spool.published_durable_bytes()
+                    with self._lock:
+                        if self._fsynced_ring_base is not None:
+                            n_off = len(offsets)
+                            for i, (start_off, pl) in enumerate(zip(offsets, payloads)):
+                                end_off = offsets[i + 1] if i + 1 < n_off else end_total
+                                if len(self._fsynced_ring) == self._fsynced_ring.maxlen:
+                                    self._fsynced_ring_base = self._fsynced_ring.popleft()[1]
+                                self._fsynced_ring.append((start_off, end_off, pl))
             finally:
                 append_duration = monotonic_ns() - phase
         except BaseException as exc:
@@ -1146,8 +1219,9 @@ class SharedIndexSpoolRecorder:
                         break
                     self._append_condition.wait(remaining)
                 check_ns = monotonic_ns()
+                max_group = 256 if getattr(self, "_fsynced_cache", False) else 64
                 if self._append_pending and any(
-                    item["deadline_ns"] <= check_ns for item in self._append_pending[:64]
+                    item["deadline_ns"] <= check_ns for item in self._append_pending[:max_group]
                 ):
                     self._fence_append_deadline_locked()
                 if self._failed_error is not None:
@@ -1156,7 +1230,7 @@ class SharedIndexSpoolRecorder:
                     self._append_flushing = False
                     self._append_condition.notify_all()
                     return
-                end = min(64, len(self._append_pending))
+                end = min(max_group, len(self._append_pending))
                 # Do not cut through an asynchronous receipt's group.
                 if end < len(self._append_pending):
                     boundary = self._append_pending[end]["group"]
@@ -1214,6 +1288,16 @@ class SharedIndexSpoolRecorder:
                 offsets = self.spool.append_many(payloads)
                 if len(offsets) != len(batch):
                     raise RuntimeError("durable spool returned incomplete append offsets")
+                if self._fsynced_cache and not self._segmented_spool:
+                    end_total = self.spool.published_durable_bytes()
+                    with self._lock:
+                        if self._fsynced_ring_base is not None:
+                            n_off = len(offsets)
+                            for i, (start_off, pl) in enumerate(zip(offsets, payloads)):
+                                end_off = offsets[i + 1] if i + 1 < n_off else end_total
+                                if len(self._fsynced_ring) == self._fsynced_ring.maxlen:
+                                    self._fsynced_ring_base = self._fsynced_ring.popleft()[1]
+                                self._fsynced_ring.append((start_off, end_off, pl))
             except Exception as exc:
                 append_duration_ns = max(0, monotonic_ns() - append_started_ns)
                 capacity_rejection = isinstance(exc, SpoolFullError)
@@ -1355,6 +1439,8 @@ class SharedIndexSpoolRecorder:
             self._cursor = self._checkpoint_cursor
             self._checkpoint_dirty_frames = 0
             self._checkpoint_dirty_since = None
+            self._fsynced_ring.clear()
+            self._fsynced_ring_base = None
             self._failed_error = None
             self._stop.clear()
             worker = Thread(
@@ -1378,10 +1464,34 @@ class SharedIndexSpoolRecorder:
         if after_offset is None:
             with self._lock:
                 after_offset = self._cursor
+        target = self._batch_size if limit is None else limit
+        if self._fsynced_cache and not self._segmented_spool:
+            with self._lock:
+                if self._fsynced_ring_base is not None:
+                    while self._fsynced_ring and self._fsynced_ring[0][1] <= self._cursor:
+                        self._fsynced_ring_base = self._fsynced_ring.popleft()[1]
+                    if after_offset >= self._fsynced_ring_base:
+                        frames = []
+                        matched = after_offset == self._fsynced_ring_base
+                        for start_off, end_off, pl in self._fsynced_ring:
+                            if not matched:
+                                if end_off == after_offset:
+                                    matched = True
+                                continue
+                            frames.append((start_off, end_off, pl))
+                            if len(frames) >= target:
+                                break
+                        if matched:
+                            if frames:
+                                self._metrics["replay_pages_read"] += 1
+                                self._metrics["replay_frames_read"] += len(frames)
+                            return frames
+                    self._fsynced_ring.clear()
+                    self._fsynced_ring_base = None
         read_started_ns, cpu_started = monotonic_ns(), thread_time_ns()
         iterator = self.spool.replay_with_offsets(after_offset=after_offset)
         try:
-            frames = list(islice(iterator, self._batch_size if limit is None else limit))
+            frames = list(islice(iterator, target))
         finally:
             iterator.close()
         elapsed = max(0, monotonic_ns() - read_started_ns)
@@ -1633,6 +1743,12 @@ class SharedIndexSpoolRecorder:
         reclaimed = 0
         completed = False
         try:
+            cp_thread = None
+            with self._lock:
+                if self._checkpoint_inflight and self._checkpoint_thread is not None:
+                    cp_thread = self._checkpoint_thread
+            if cp_thread is not None:
+                cp_thread.join()
             # Confirm checkpoint zero BEFORE changing the physical file.
             self._persist_checkpoint(0)
             with self._lock:
@@ -1946,6 +2062,11 @@ class SharedIndexSpoolRecorder:
             wal_thread.join(timeout=max(0., deadline - monotonic()))
             if wal_thread.is_alive():
                 raise TimeoutError("WAL checkpoint worker did not retire before shutdown timeout")
+        cp_thread = self._checkpoint_thread
+        if cp_thread is not None:
+            cp_thread.join(timeout=max(0., deadline - monotonic()))
+            if cp_thread.is_alive():
+                raise TimeoutError("spool checkpoint worker did not retire before shutdown timeout")
         self.spool.close()
         with self._append_condition:
             self._closed = True

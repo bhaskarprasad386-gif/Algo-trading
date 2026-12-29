@@ -141,6 +141,8 @@ async def _serve_production(settings, path: Path, *, roster_dictionary_directory
             or getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)) else None,
         capture_admission_roster=dictionary is not None,
         admission_roster_dictionary=dictionary,
+        decouple_live_from_durable=True,
+        historical_overflow_spool_path=f"{settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB}.ingress_overflow",
     )
     publisher = FeedProcessSnapshotPublisher(runner, path, logger=app_logger, journal=journal)
     stopped = asyncio.Event()

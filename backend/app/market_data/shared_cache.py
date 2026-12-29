@@ -24,8 +24,10 @@ _IMMUTABLE_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
 def _copy_cache_value(value: dict[str, Any]) -> dict[str, Any]:
     # Canonical normalized snapshots are flat scalar dictionaries. Retain
     # defensive deep copies for nested/mutable values or custom subclasses.
-    if type(value) is dict and all(type(key) is str and type(item) in _IMMUTABLE_SCALAR_TYPES
-                                   for key, item in value.items()):
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str or type(item) not in _IMMUTABLE_SCALAR_TYPES:
+                return deepcopy(value)
         return value.copy()
     return deepcopy(value)
 
@@ -77,8 +79,8 @@ class BoundedMarketDataCache:
             self._entries.pop(key, None)
         self._expired += len(expired)
 
-    def put(self, key: str, value: dict[str, Any], *, timestamp_ns: int | None = None) -> None:
-        key = str(key).strip()
+    def put(self, key: str, value: dict[str, Any], *, timestamp_ns: int | None = None, _copy: bool = True) -> None:
+        key = key.strip() if type(key) is str else str(key).strip()
         if not key:
             raise ValueError("cache key is required")
         if not isinstance(value, dict):
@@ -87,7 +89,8 @@ class BoundedMarketDataCache:
         timestamp = time.time_ns() if timestamp_ns is None else int(timestamp_ns)
         if timestamp < 0:
             raise ValueError("timestamp_ns cannot be negative")
-        entry = CacheEntry(_copy_cache_value(value), timestamp, now + self.ttl_seconds)
+        stored = _copy_cache_value(value) if _copy else value
+        entry = CacheEntry(stored, timestamp, now + self.ttl_seconds)
         with self._lock:
             self._purge_expired_locked(now)
             current = self._entries.get(key)
@@ -165,9 +168,11 @@ def put_market_data_record(record: Any, cache: MarketDataCache | None = None) ->
         raise TypeError("record.as_dict() must return a dict")
     # Raw provider payload is diagnostic-only; keep the normalized fields.
     payload.pop("payload", None)
-    (cache or get_shared_market_data_cache()).put(
-        key, payload, timestamp_ns=int(record.timestamp_ns)
-    )
+    target_cache = cache or get_shared_market_data_cache()
+    if type(record) is MarketDataRecord and type(target_cache) is BoundedMarketDataCache:
+        target_cache.put(key, payload, timestamp_ns=int(record.timestamp_ns), _copy=False)
+    else:
+        target_cache.put(key, payload, timestamp_ns=int(record.timestamp_ns))
     return key
 
 
