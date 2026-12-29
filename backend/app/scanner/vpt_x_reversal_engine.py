@@ -148,6 +148,8 @@ def _metrics(ticks: Sequence[Mapping[str, float]]) -> dict[str, float | bool]:
         "range": price_range, "ref_low": ref_low, "ref_high": ref_high,
         "buy_invalidation": buy_invalidation, "sell_invalidation": sell_invalidation,
         "low": min(prices), "high": max(prices), "price": latest["price"],
+        "buy_pivot_break": _pivot_break(ticks, "BUY"),
+        "sell_pivot_break": _pivot_break(ticks, "SELL"),
     }
 
 
@@ -186,6 +188,9 @@ def _score(direction: str, metrics: Mapping[str, Any], pattern: str) -> tuple[in
 
 
 def _pivot_break_for_metrics(direction: str, metrics: Mapping[str, Any]) -> bool:
+    key = "buy_pivot_break" if direction == "BUY" else "sell_pivot_break"
+    if key in metrics:
+        return bool(metrics[key])
     displacement = metrics["normalized_displacement"]
     return abs(displacement) >= 0.04 and (displacement > 0 if direction == "BUY" else displacement < 0)
 

@@ -73,3 +73,18 @@ def test_simultaneous_conflicting_warnings_are_neutral_not_entries():
     s._notify_transitions("NIFTY", [a, b], set(), 1, 1, "event1")
     assert a["warning_delivery_reason"] == b["warning_delivery_reason"] == "OPPOSING_STRUCTURE_ACTIVE"
     assert not s.notification_events
+
+
+def test_suppressed_warning_pruned_from_recent_alerts():
+    from collections import deque
+    s = LiveScanner()
+    a = candidate(identity="a")
+    s.recent_alerts["NIFTY"] = deque([{"signal_id": "a"}])
+    s._notify_transitions("NIFTY", [a], set(), 1, 1, "event1")
+    assert len(s.recent_alerts["NIFTY"]) == 1
+
+    c = candidate(identity="c", price=97, invalidation=95, limit=100)
+    s.recent_alerts["NIFTY"].append({"signal_id": "c"})
+    s._notify_transitions("NIFTY", [c], {"a"}, 2, 2, "event2")
+    assert c["warning_delivery_reason"] == "OVERLAPPING_STRUCTURAL_EPISODE"
+    assert [e["signal_id"] for e in s.recent_alerts["NIFTY"]] == ["a"]

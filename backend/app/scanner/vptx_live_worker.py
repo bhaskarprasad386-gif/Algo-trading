@@ -577,6 +577,10 @@ class LiveScanner:
                 reason = warning_delivery_reason(anchor, previous, other in active)
                 c["warning_delivery_reason"] = reason
                 if reason != "NEW_STRUCTURAL_EPISODE":
+                    history = self.recent_alerts.get(symbol)
+                    if history is not None:
+                        self.recent_alerts[symbol] = deque((e for e in history if e["signal_id"] != c["signal_id"]),
+                                                           maxlen=MAX_RECENT_ALERTS)
                     continue
                 # First pattern in canonical evaluator order represents the
                 # episode; all qualified same-event warnings still publish.
@@ -666,6 +670,7 @@ class LiveScanner:
             # Reset only the affected setup, not observations or calculations.
             # A clock gap alone never resets any setup.
             self.states.pop(symbol, None)
+            self.warning_episodes.pop(symbol, None)
             self.futures_pressure.pop(symbol, None)
             self.advanced_context.pop(symbol,None)
             self.advanced_daily.pop(symbol,None)
