@@ -395,7 +395,7 @@ class SharedIndexRecorderProcess:
         # While the exchange is active the pre-claim head is still outstanding,
         # even if promotion left it pending or moved it behind a core group.
         if self._active:
-            return self._exchange_head
+            return self._exchange_head if self._exchange_head is not None else self._active[0]
         return self._pending[0] if self._pending else None
 
     def _check_locked(self, *, check_process: bool = True) -> None:
@@ -890,7 +890,7 @@ class SharedIndexRecorderProcess:
                                              effective_target)
                     or effective_target < self._ready_group_target
                     or urgent_core or shorten_window
-                    or (self._collection_pressure.active and self._has_core_records(records))):
+                    or (self._collection_pressure.active and is_core)):
                 self._condition.notify()
         return ticket
 
