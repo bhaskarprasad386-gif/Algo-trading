@@ -355,6 +355,38 @@ class DailyMarketDataShardCatalog:
             )
         return inserted
 
+    def _note_callback_commit(self, path: Path, records: Iterable[HistoricalRecord]) -> None:
+        """Register one successful shard transaction, then invalidate its topology.
+
+        WAL debt belongs to the shard that actually committed, not the outer
+        batch. A later day may fail, or a different day may contain duplicates
+        only. Keep the generation update and both cache changes under one lock.
+        The caller already resolved the exact day path; do not reconstruct it
+        once per observation when the instrument/shard presence is cached.
+        """
+        with self._catalog_lock:
+            if self._wal_autocheckpoint == 0:
+                self._callback_wal_generation += 1
+                self._callback_wal_paths[path] = self._callback_wal_generation
+            if not self._instrument_cache and not self._instrument_shard_cache:
+                return
+            checked: set[tuple[str, str, str]] = set()
+            for record in records:
+                identity = (record.source, record.timeframe, record.instrument)
+                if identity in checked:
+                    continue
+                checked.add(identity)
+                key = identity[:2]
+                cached = self._instrument_cache.get(key)
+                if cached is not None and record.instrument not in cached:
+                    self._instrument_cache.pop(key, None)
+                presence = self._instrument_shard_cache.get(key)
+                if presence is not None and not any(
+                    Path(catalog.path) == path
+                    for catalog in presence.get(record.instrument, ())
+                ):
+                    self._instrument_shard_cache.pop(key, None)
+
     def ingest_observation_if_identity_absent(
         self,
         record: HistoricalRecord,
@@ -376,8 +408,7 @@ class DailyMarketDataShardCatalog:
             ingested_at_ns=ingested_at_ns,
         )
         if inserted:
-            self._invalidate_instrument_cache_for_records((record,))
-            self._invalidate_instrument_shard_cache_for_records((record,))
+            self._note_callback_commit(path, (record,))
         return inserted
 
     def ingest_observations_if_identity_absent_batch(
@@ -406,6 +437,15 @@ class DailyMarketDataShardCatalog:
             if day not in paths:
                 paths[day] = shard_path(self.base_path, day)
             return paths[day]
+        def commit_run(day, batch):
+            path = path_for(day)
+            accepted = self._open(path).ingest_observations_if_identity_absent_batch(batch)
+            if any(accepted):
+                self._note_callback_commit(
+                    path, (item[0] for item, inserted in zip(batch, accepted) if inserted)
+                )
+            results.extend(accepted)
+
         for item in items:
             record = item[0]
             if not isinstance(record, HistoricalRecord):
@@ -415,27 +455,13 @@ class DailyMarketDataShardCatalog:
                 dates[stamp] = _record_date(stamp)
             item_date = dates[stamp]
             if run and item_date != run_date:
-                results.extend(
-                    self._open(path_for(run_date))
-                    .ingest_observations_if_identity_absent_batch(run)
-                )
+                commit_run(run_date, run)
                 run = []
             if not run:
                 run_date = item_date
             run.append(item)
         if run:
-            results.extend(
-                self._open(path_for(run_date))
-                .ingest_observations_if_identity_absent_batch(run)
-            )
-        if any(results):
-            if self._wal_autocheckpoint == 0:
-                with self._catalog_lock:
-                    self._callback_wal_generation += 1
-                    for path in paths.values():
-                        self._callback_wal_paths[path] = self._callback_wal_generation
-            self._invalidate_instrument_cache_for_records(item[0] for item in items)
-            self._invalidate_instrument_shard_cache_for_records(item[0] for item in items)
+            commit_run(run_date, run)
         return tuple(results)
 
     def ingest_if_absent(self, record: HistoricalRecord, *, ingested_at_ns: int = 0) -> int:

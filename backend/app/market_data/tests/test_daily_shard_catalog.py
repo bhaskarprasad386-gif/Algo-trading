@@ -163,3 +163,105 @@ def test_managed_new_daily_shard_reduces_wal_bytes_without_changing_observations
     # This is deterministic WAL write amplification for equivalent rows
     # and FULL-sync transactions, not a host timing threshold.
     assert wal_bytes[1] < wal_bytes[0], wal_bytes
+
+
+def _callback(day, sequence, instrument="NSE:NSE:NIFTY"):
+    stamp = _ns(day, 1)
+    record = HistoricalRecord("shared-index-runner", instrument, "tick", stamp,
+                              {"ltp": 25000 + sequence}, sequence)
+    return (record, stamp + sequence, "socket-session", sequence, stamp + sequence)
+
+
+def test_managed_single_callback_marks_actual_wal_debt(tmp_path):
+    manager = DailyMarketDataShardCatalog(tmp_path / "journal.sqlite3",
+                                         synchronous="FULL", wal_autocheckpoint=0)
+    day = date(2026, 12, 29)
+    path = shard_path(manager.base_path, day)
+    try:
+        writer = manager._open(path)
+        writer._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        record, receive, session, sequence, ingested = _callback(day, 1)
+        assert manager.ingest_observation_if_identity_absent(
+            record, receive_identity_ns=receive, provider_session_id=session,
+            provider_sequence_number=sequence, ingested_at_ns=ingested)
+        assert set(manager._callback_wal_paths) == {path}
+        busy, frames, done = manager.checkpoint_live_wal_passive()
+        assert not busy and frames > 0 and done == frames
+        assert not manager._callback_wal_paths
+        assert writer.count() == 1
+    finally:
+        manager.close()
+
+
+def test_managed_multiday_partial_failure_keeps_committed_wal_and_cache_visible(tmp_path):
+    manager = DailyMarketDataShardCatalog(tmp_path / "journal.sqlite3",
+                                         synchronous="FULL", wal_autocheckpoint=0)
+    day1, day2 = date(2026, 12, 28), date(2026, 12, 29)
+    path1, path2 = (shard_path(manager.base_path, day) for day in (day1, day2))
+    stream = {"source": "shared-index-runner", "timeframe": "tick"}
+    try:
+        for path in (path1, path2):
+            manager._open(path)._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        assert manager.instruments(**stream) == ()
+        assert list(manager.iter_all_records_by_sequence(**stream)) == []
+        first = _callback(day1, 1)
+        second = _callback(day2, 2, "NSE:NSE:BANKNIFTY")
+        invalid = (second[0], 0, *second[2:])
+        with pytest.raises(ValueError, match="receive_identity_ns"):
+            manager.ingest_observations_if_identity_absent_batch((first, invalid))
+        # The first FULL-sync transaction was real even though the later
+        # shard failed. Do not lose its maintenance debt or hide its record
+        # behind a pre-existing empty instrument/shard presence cache.
+        assert set(manager._callback_wal_paths) == {path1}
+        assert manager.instruments(**stream) == (first[0].instrument,)
+        assert [r.sequence for r in manager.iter_all_records_by_sequence(**stream)] == [1]
+        busy, frames, done = manager.checkpoint_live_wal_passive()
+        assert not busy and frames > 0 and done == frames
+        assert manager._open(path2).count() == 0
+        assert manager.ingest_observations_if_identity_absent_batch((first, second)) == (False, True)
+        assert [r.sequence for r in manager.iter_all_records_by_sequence(**stream)] == [1, 2]
+    finally:
+        manager.close()
+
+
+def test_managed_duplicate_only_day_does_not_reschedule_clean_wal(tmp_path):
+    manager = DailyMarketDataShardCatalog(tmp_path / "journal.sqlite3",
+                                         synchronous="FULL", wal_autocheckpoint=0)
+    day1, day2 = date(2026, 12, 28), date(2026, 12, 29)
+    try:
+        first, second = _callback(day1, 1), _callback(day2, 2, "NSE:NSE:BANKNIFTY")
+        assert manager.ingest_observations_if_identity_absent_batch((first, second)) == (True, True)
+        busy, frames, done = manager.checkpoint_live_wal_passive()
+        assert not busy and frames > 0 and done == frames
+        third = _callback(day2, 3, "NSE:NSE:BANKNIFTY")
+        assert manager.ingest_observations_if_identity_absent_batch((first, third)) == (False, True)
+        assert set(manager._callback_wal_paths) == {shard_path(manager.base_path, day2)}
+        assert manager.count() == 3
+    finally:
+        manager.close()
+
+
+def test_cached_callback_run_resolves_day_path_only_once(tmp_path, monkeypatch):
+    import app.market_data.daily_shard_catalog as module
+    manager = DailyMarketDataShardCatalog(tmp_path / "journal.sqlite3",
+                                         synchronous="FULL", wal_autocheckpoint=0)
+    day = date(2026, 12, 29)
+    stream = {"source": "shared-index-runner", "timeframe": "tick"}
+    try:
+        assert manager.ingest_observations_if_identity_absent_batch((_callback(day, 1),)) == (True,)
+        instruments = manager.instruments(**stream)
+        presence = manager._instrument_shards(**stream)
+        original = module.shard_path
+        calls = []
+        def counted(base, when):
+            calls.append(when)
+            return original(base, when)
+        monkeypatch.setattr(module, "shard_path", counted)
+        batch = tuple(_callback(day, i) for i in range(2, 130))
+        assert manager.ingest_observations_if_identity_absent_batch(batch) == (True,) * 128
+        assert calls == [day]  # the known run path, not one path per callback
+        assert manager.instruments(**stream) is instruments
+        assert manager._instrument_shards(**stream) is presence
+        assert [r.sequence for r in manager.iter_all_records_by_sequence(**stream)] == list(range(1, 130))
+    finally:
+        manager.close()
