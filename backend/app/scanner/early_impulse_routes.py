@@ -166,6 +166,7 @@ def _status_from_snapshot(snapshot: dict, history: dict, *, daily_context: bool 
             {"score": last_result["score"], "grade": last_result.get("grade"),
              "direction": last_result.get("direction"), "eligible": last_result.get("eligible") is True,
              **({"decision_policy": last_result["decision_policy"],
+                 "setup_kind": last_result.get("setup_kind"),
                  "confirmation_gates": last_result.get("confirmation_gates", {}),
                  "noise_floor": last_result.get("noise_floor")} if "decision_policy" in last_result else {}),
              "publication_ready": last_result.get("publication_ready", last_result.get("eligible")) is True,
