@@ -1359,7 +1359,11 @@ class IVSkewFlipRuntime:
                 return False
             observations = tuple(OIQuoteObservation(
                 str(q.token), symbol, str(q.expiry), float(q.strike), str(q.option_type).upper(),
-                q.timestamp_ns, q.oi, q.oi_timestamp_ns) for q in quotes if q.token is not None)
+                q.timestamp_ns, q.oi, q.oi_timestamp_ns,
+                bid=q.bid, ask=q.ask, bid_qty=q.bid_qty, ask_qty=q.ask_qty,
+                ltp=q.ltp, volume=q.volume,
+                depth_same_level_verified=q.depth_same_level_verified,
+                day_volume_counter_verified=q.day_volume_counter_verified) for q in quotes if q.token is not None)
             return lane.offer(symbol, observations, window=window, now_ns=now_ns,
                               roster_complete=actual == expected and len(observations) == expected_count)
         except Exception:

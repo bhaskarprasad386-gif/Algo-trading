@@ -158,7 +158,9 @@ def test_runtime_raw_quote_offer_does_not_require_native_iv_or_order_access(tmp_
                                contracts=contracts)
     feed = SimpleNamespace(resolved_universe=lambda: universe)
     quotes = tuple(OptionQuote("NIFTY", c.expiry, c.strike, c.option_type, stamp,
-                         100., oi=100000, token=c.token, oi_timestamp_ns=stamp)
+                         100., bid=99., ask=101., bid_qty=900., ask_qty=100., volume=5000,
+                         oi=100000, token=c.token, oi_timestamp_ns=stamp,
+                         depth_same_level_verified=True, day_volume_counter_verified=True)
                    for c in contracts)
     lane.start()
     try:
@@ -168,6 +170,9 @@ def test_runtime_raw_quote_offer_does_not_require_native_iv_or_order_access(tmp_
         data = lane.snapshot("NIFTY", window=window(day), now_ns=stamp)
         assert len(data["contracts"]) == 26
         assert data["roster_complete"]
+        assert data["quant_observation"]["authorization"] == "OBSERVATION_ONLY"
+        assert len(data["quant_observation"]["contracts"]) == 26
+        assert data["quant_observation"]["summary"]["CE"]["valid_books"] == 13
         assert all(q.broker_iv is None for q in quotes)
         assert not runtime._offer_oi_memory_quotes("NIFTY", feed, {"status": "LIVE"},
                   (*quotes, quotes[0]), window=window(day), now_ns=stamp)
@@ -206,3 +211,23 @@ def test_write_failure_preserves_existing_checkpoint_and_stop_flushes(tmp_path, 
         assert restarted.stop()
     assert path.read_bytes() != original
     assert restarted.health()["checkpointed_batches"] == 1
+
+
+def test_quant_research_failure_cannot_suppress_valid_oi_memory(tmp_path, monkeypatch):
+    from app.scanner.iv_skew_flip.alerts.quant_observation import QuantObservation
+    day = "2026-12-21"
+    t = ns(day, 9, 15)
+    def broken(*args, **kwargs):
+        raise ValueError("synthetic research failure")
+    monkeypatch.setattr(QuantObservation, "observe", broken)
+    lane = OIMemoryLane(tmp_path/"state.json", clock_ns=lambda: t, checkpoint_seconds=.05)
+    lane.start()
+    try:
+        assert lane.offer("NIFTY", [row(t, 123456)], window=window(day), now_ns=t)
+        wait_for(lambda: lane.health()["processed_batches"] == 1)
+        result = lane.snapshot("NIFTY", window=window(day), now_ns=t)
+        assert result["contracts"][0]["current_oi"] == 123456
+        assert result["quant_observation"]["status"] == "UNAVAILABLE"
+        assert result["quant_observation"]["authorization"] == "OBSERVATION_ONLY"
+    finally:
+        assert lane.stop()

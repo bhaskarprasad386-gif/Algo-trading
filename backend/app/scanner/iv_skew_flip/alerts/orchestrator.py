@@ -8,6 +8,7 @@ from typing import Any
 from .aggregation import SourceMinuteAggregator
 from .data_adapter import contract_identity, option_observation
 from .oi_memory import OISessionMemory
+from .quant_observation import atm_premium_scale
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
@@ -261,6 +262,10 @@ class IVEarlyEntryAlertEngine:
                 # Full per-contract intelligence is exposed once by the runtime.
                 # Do not duplicate dozens of rows in each alert diagnostic.
                 oi_intelligence = {key: value for key, value in oi_intelligence.items() if key != "contracts"}
+                if isinstance(oi_intelligence.get("quant_observation"), dict):
+                    oi_intelligence["quant_observation"] = {
+                        key: value for key, value in oi_intelligence["quant_observation"].items()
+                        if key != "contracts"}
         except Exception as exc:
             oi_intelligence = {"status": "UNAVAILABLE", "authorization": "OBSERVATION_ONLY",
                                "error": type(exc).__name__}
@@ -291,6 +296,20 @@ class IVEarlyEntryAlertEngine:
             if row.option_type in {"CE", "PE"} and row.strike in even_strikes([row.strike], strike_step):
                 by_strike.setdefault(float(row.strike), {})[row.option_type] = token
 
+        # Current ATM premium scale is observational, using the existing exact
+        # pair. Neither the fixed nor shadow consolidation gate is changed.
+        premium_scale = {"status": "UNAVAILABLE", "authorization": "OBSERVATION_ONLY"}
+        try:
+            from math import floor
+            atm = floor(live_spot_price/strike_step+.5)*strike_step
+            pair = by_strike.get(float(atm), {})
+            premium_scale = atm_premium_scale(
+                pair=(live_rows.get(pair.get("CE")), live_rows.get(pair.get("PE"))),
+                bars=bars, spot=live_spot_price, spot_timestamp_ns=live_spot_stamp,
+                strike_step=strike_step, expiry=expiry, underlying=underlying,
+                window=window, now_ns=now_ns, fixed_limit_points=max_consolidation_points)
+        except Exception:
+            pass
         pair_coverage = _native_pair_coverage(by_strike, live_rows, now_ns)
         # Compute once per index evaluation, not once per strike or direction.
         futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
@@ -565,7 +584,8 @@ class IVEarlyEntryAlertEngine:
                 "spot_timestamp_conflicts": aggregator.spot_timestamp_conflicts,
                 "spot_range_points": (max(b.high for b in bars[-15:]) - min(b.low for b in bars[-15:])) if bars else None,
                 "max_consolidation_points": max_consolidation_points,
-                "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts)},
+                "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts),
+                                           "atm_premium_scale": premium_scale},
                 "market_structure": structure,
                 "futures_positioning_shadow": futures_shadow,
                 "futures_directional_alignment": futures_directional,

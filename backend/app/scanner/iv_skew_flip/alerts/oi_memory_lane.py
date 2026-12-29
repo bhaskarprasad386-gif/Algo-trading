@@ -22,6 +22,7 @@ from typing import Callable, Iterable
 
 from .models import OptionObservation
 from .oi_memory import MINUTE_NS, OISessionMemory
+from .quant_observation import BOOK_GAP_NS, QuantObservation
 
 MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_BATCH_ROWS = 64
@@ -38,6 +39,16 @@ class OIQuoteObservation:
     source_timestamp_ns: int
     oi: int | None
     oi_timestamp_ns: int | None
+    # Already available on the accepted OptionQuote. No IV or price-mark
+    # substitution, no broker/extra depth subscriptions, no lot inference.
+    bid: float | None = None
+    ask: float | None = None
+    bid_qty: float | None = None
+    ask_qty: float | None = None
+    ltp: float | None = None
+    volume: int | None = None
+    depth_same_level_verified: bool = False
+    day_volume_counter_verified: bool = False
 
 
 def _canonical(payload: dict) -> bytes:
@@ -210,6 +221,7 @@ class OIMemoryLane:
                     "LAGGING" if health["processed_batches"] < health["accepted_batches"] else "CURRENT")
         return {**base, **result, "persistence": "ASYNC_LOCAL_CHECKPOINT",
                 "delivery_status": delivery,
+                "quant_delivery_status": ("STALE_ADVISORY" if age_ns > BOOK_GAP_NS else delivery),
                 "data_age_ms": age_ns/1e6, "lane": health}
 
     def observe(self, underlying: str, rows: Iterable[OptionObservation | OIQuoteObservation], *,
@@ -228,6 +240,7 @@ class OIMemoryLane:
             # Constructing the memory can read a configured calendar. That also
             # happens only on this worker in production, never on the hot path.
             memory = self._factory()
+            quant = QuantObservation()
             write_enabled = True
             try:
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -271,12 +284,24 @@ class OIMemoryLane:
                                     side: {"status": "OBSERVATION_GAP"} for side in ("CE", "PE")}
                             failed_batches[symbol] = 0
                             dirty = True
+                            try:
+                                result["quant_observation"] = quant.observe(
+                                    symbol, rows, result, window=window, now_ns=now_ns, gap=bool(gap))
+                            except Exception as exc:
+                                # Quant research can never suppress valid OI
+                                # memory or delay native signal publication.
+                                quant.reset(symbol)
+                                result["quant_observation"] = {
+                                    "status": "UNAVAILABLE", "authorization": "OBSERVATION_ONLY",
+                                    "error": type(exc).__name__}
                         else:
+                            quant.reset(symbol)
                             failed_batches[symbol] = gap
                         result = {**result, "data_as_of_ns": now_ns}
                         with self._guard:
                             self._results[symbol] = result
                     except Exception as exc:
+                        quant.reset(symbol)
                         failed_batches[symbol] = gap+1
                         with self._guard:
                             self._results[symbol] = {

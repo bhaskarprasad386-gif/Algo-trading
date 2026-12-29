@@ -14,6 +14,7 @@ from time import time_ns
 from typing import Any, Callable
 
 from .engine import OptionQuote
+from .quote_provenance import quote_provenance
 from .basis import IndexFutureContract
 from .sampler import SpotSnapshot
 from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
@@ -821,7 +822,7 @@ class IVSharedRunnerOptionFeedAdapter:
             return ()
         return tuple(result)
 
-    def _capture_latest_quotes(self):
+    def _capture_latest_quotes(self, *, quant_provenance=False):
         with self._lock:
             universe = self._universe
             started = self._started
@@ -860,6 +861,9 @@ class IVSharedRunnerOptionFeedAdapter:
                     self._oi_timestamp_by_token[token] = timestamp
                 oi_value = self._oi_by_token.get(token)
                 oi_timestamp_ns = self._oi_timestamp_by_token.get(token)
+            # Only signal-input captures need advisory proof; the history/UI
+            # sampling hot path and shared normalizer remain unchanged.
+            depth_verified, volume_verified = (quote_provenance(row) if quant_provenance else (False, False))
             result.append(OptionQuote(
                 underlying=universe.underlying,
                 expiry=universe.expiry,
@@ -875,6 +879,8 @@ class IVSharedRunnerOptionFeedAdapter:
                 token=token,
                 bid_qty=row.get("bid_qty"),
                 ask_qty=row.get("ask_qty"),
+                depth_same_level_verified=depth_verified,
+                day_volume_counter_verified=volume_verified,
             ))
         if not self._attachment_is_current(universe, generation):
             return None, ()
@@ -891,7 +897,7 @@ class IVSharedRunnerOptionFeedAdapter:
         same generation/identity/runner checks as latest_quotes(). Age only
         describes the observation; it never removes a valid old quote.
         """
-        universe, quotes = self._capture_latest_quotes()
+        universe, quotes = self._capture_latest_quotes(quant_provenance=True)
         if universe is None:
             return {"status": "WAITING_FOR_SHARED_RUNNER",
                     "expected_contracts": 0, "available_contracts": 0}, ()
