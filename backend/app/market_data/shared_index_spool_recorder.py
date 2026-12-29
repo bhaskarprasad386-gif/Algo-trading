@@ -360,6 +360,8 @@ class SharedIndexSpoolRecorder:
             "wal_checkpoint_partial_count": 0, "wal_checkpoint_error_count": 0,
             "wal_checkpoint_last_log_frames": 0, "wal_checkpoint_last_completed_frames": 0,
             "commit_ingress_age_collection_shortened": 0,
+            "commit_late_ingress_recovery_batches": 0,
+            "commit_late_ingress_recovery_frames": 0,
             "wal_checkpoint_total_ns": 0, "wal_checkpoint_max_ns": 0,
             "wal_checkpoint_last_ns": 0,
         }
@@ -1623,12 +1625,22 @@ class SharedIndexSpoolRecorder:
                 if age_limited_wait < collection_wait:
                     with self._lock:
                         self._metrics["commit_ingress_age_collection_shortened"] += 1
-                collection_wait = age_limited_wait
-                # Only a young already-durable prefix with pressure and
-                # checkpoint headroom may collect toward the backlog target.
-                # No wait is added after the age budget is exhausted.
+                # A stale core callback may have spent more than the whole
+                # history budget in the *transport*, before append fsync. If
+                # every such callback forces a tiny SQLite FULL-sync commit,
+                # it takes disk bandwidth from incoming healthy callbacks
+                # and prevents recovery. Only under observed pressure and
+                # the production policy, give newly durable, already-late
+                # frames a bounded recovery collection opportunity. The
+                # original ingress timestamp and gate accounting never change.
+                recovery_wait = 0.
                 with self._lock:
                     collection_limit = self._collection_target_locked(batch_limit)
+                    if (age_limited_wait == 0. and len(frames) < collection_limit
+                            and self._independent_checkpoint
+                            and self._storage_pressure_recent_locked()):
+                        recovery_wait = self._late_ingress_recovery_wait(frames, collection_wait)
+                collection_wait = max(age_limited_wait, recovery_wait)
                 if (len(frames) < collection_limit and collection_wait > 0
                         and not self._stop.is_set()):
                     # The append wake event is usually already set and would
@@ -1657,6 +1669,9 @@ class SharedIndexSpoolRecorder:
                             collection_wait > self._batch_wait_seconds)
                         self._metrics["commit_coalesced_batches"] += 1
                         self._metrics["commit_coalesced_frames"] += len(tail)
+                        if recovery_wait:
+                            self._metrics["commit_late_ingress_recovery_batches"] += 1
+                            self._metrics["commit_late_ingress_recovery_frames"] += len(tail)
                         if (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                                 and collection_wait > self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS):
                             self._metrics["commit_pressure_collection_batches"] += 1
@@ -1840,6 +1855,39 @@ class SharedIndexSpoolRecorder:
             reserve = max(reserve, min(budget, recent[1]))
         remaining = budget - reserve - (now - oldest)
         return min(wait, max(0., remaining / 1e9))
+
+    def _late_ingress_recovery_wait(self, frames, wait: float) -> float:
+        """Bound late-only recovery collection by actual append receipt age.
+
+        Only already-breached ingress may use its spool receipt for this
+        scheduling decision. Never do so for a frame that can still meet the
+        unchanged 500ms SLO, and never restart the normal 12ms collection
+        window for an old spool backlog. Both clocks must be valid. This
+        does not change ingress-to-commit latency measurement.
+        """
+        if wait <= 0 or not frames:
+            return 0.
+        now = time_ns()
+        budget = self.HISTORICAL_MATERIALIZATION_BUDGET_NS
+        cap = int(self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS * 1e9)
+        remaining = min(cap, int(wait * 1e9))
+        late = False
+        reserve = budget // 2
+        recent = self._recent_historical_stall
+        if recent is not None and 0 <= monotonic() - recent[0] <= self.COMMIT_PRESSURE_WINDOW_SECONDS:
+            reserve = max(reserve, min(budget, recent[1]))
+        for _start, _end, payload in frames:
+            ingress = payload["record"].get("received_at_wall_ns")
+            receipt = payload.get("received_at_ns")
+            if (type(ingress) is not int or type(receipt) is not int
+                    or not 0 < ingress <= receipt <= now):
+                return 0.
+            if now - ingress > budget:
+                late = True
+                remaining = min(remaining, cap - (now - receipt))
+            else:
+                remaining = min(remaining, budget - reserve - (now - ingress))
+        return max(0., remaining / 1e9) if late else 0.
 
     def _wal_checkpoint_due_at_locked(self) -> float | None:
         if (getattr(self, "_wal_checkpoint", None) is None or self._wal_checkpoint_inflight

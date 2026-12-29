@@ -134,11 +134,12 @@ async def _serve_production(settings, path: Path, *, roster_dictionary_directory
     runner = SharedIndexMarketDataRunner(
         admit=journal.admit_with_sequence,
         submit_admission=journal.submit_admission if embedded_receipts or getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) else None,
-        submit_batch_admission=journal.submit_batch_admission if embedded_receipts or getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False) else None,
+        submit_batch_admission=journal.submit_batch_admission if embedded_receipts or getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) else None,
         submit_sync_batch_admission=journal.submit_batch_admission if not (
-            getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)
-            or embedded_receipts or getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)
+            embedded_receipts or getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)
             or getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)) else None,
+        backlog_batch_only=(getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)
+                            and not getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)),
         capture_admission_roster=dictionary is not None,
         admission_roster_dictionary=dictionary,
     )

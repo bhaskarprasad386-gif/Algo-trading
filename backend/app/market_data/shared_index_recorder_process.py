@@ -468,17 +468,15 @@ class SharedIndexRecorderProcess:
                    for record in records)
 
     def _effective_collection_window_locked(self):
-        # An already delayed core claim must not pay another optional
-        # collection wait. Flush the existing FIFO prefix, including any
-        # earlier options, without changing its durable receipt deadline.
+        # An aged core-only claim should leave immediately when healthy.
+        # Do not force a stream of undersized fsyncs merely because every
+        # core key is catching up. Mixed cohorts, and pressure in either
+        # synchronous or continuation mode, keep the existing short
+        # absolute window. It is anchored to the oldest IPC enqueue, so an
+        # already-aged group never waits anew and no ACK deadline changes.
         if any(item.get("urgent_core", False) for item in self._pending):
-            # Synchronous lane workers release their next claims only after
-            # this exchange. Under slow exchanges, immediate tiny core-only
-            # fsyncs can trap options behind a repeating series of small
-            # batches. Keep the original unpressured 2ms absolute group cap
-            # for synchronous cohorts; no fresh wait on an already aged group.
-            if self._collection_pressure.active and all(
-                    item.get("synchronous") for item in self._pending):
+            mixed = any(not self._group_is_core(item) for item in self._pending)
+            if self._collection_pressure.active or mixed:
                 return IPC_APPEND_COLLECTION_SECONDS
             return 0.
         # Only same-key microbatch workers can recover multiple arrivals

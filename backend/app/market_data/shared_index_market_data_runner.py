@@ -427,6 +427,7 @@ class SharedIndexMarketDataRunner:
                  submit_admission: Callable[[Any], AdmissionTicket] | None = None,
                  submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None,
                  submit_sync_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None,
+                 backlog_batch_only: bool = False,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
@@ -468,6 +469,7 @@ class SharedIndexMarketDataRunner:
             batch_handler=self._process_market_data_batch if submit_batch_admission is not None else None,
             synchronous_batch_handler=self._process_market_data_batch if submit_sync_batch_admission is not None else None,
             microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if (submit_batch_admission is not None or submit_sync_batch_admission is not None) else None,
+            backlog_batch_only=backlog_batch_only,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )

@@ -1055,8 +1055,10 @@ def test_aged_core_wakes_existing_fifo_group_without_changing_durable_ack(tmp_pa
                 CORE_ADMISSION_ENQUEUED_NS.reset(token)
             assert [request["records"][0] for request in proxy._pending] == [option, future]
             assert proxy._pending[0]["deadline"] == original_deadline
-            assert proxy._effective_collection_window_locked() == 0.
-            assert _ipc_dispatch_deadline(proxy._pending[0], 0.) <= monotonic()
+            # A mixed cohort retains the normal absolute 2ms cap rather
+            # than issuing an immediate undersized fsync on every aged core.
+            assert proxy._effective_collection_window_locked() == .002
+            assert _ipc_dispatch_deadline(proxy._pending[0], .002) <= original_deadline
             assert not first.done() and not second.done()
         assert first.result(5)[0] is True and second.result(5)[0] is True
         _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 2)
@@ -1095,7 +1097,7 @@ def test_delayed_synchronous_options_keep_normal_collection_window(tmp_path):
         proxy.close()
 
 
-def test_slow_sync_urgent_core_preserves_absolute_cohort_window(tmp_path):
+def test_urgent_core_preserves_absolute_short_cohort_window(tmp_path):
     from benchmarks.benchmark_shared_index_production_paced import record
     from app.market_data.shared_index_recorder_process import _ipc_dispatch_deadline
     proxy = _new(tmp_path)
@@ -1107,12 +1109,17 @@ def test_slow_sync_urgent_core_preserves_absolute_cohort_window(tmp_path):
         with proxy._receipt_guard():
             proxy._pending.extend((older, core))
             proxy._pending_records = 2
-            assert proxy._effective_collection_window_locked() == 0.
+            assert proxy._effective_collection_window_locked() == .002
             proxy._collection_pressure.observe(9_000_000)
             assert proxy._effective_collection_window_locked() == .002
             assert _ipc_dispatch_deadline(older, .002) == pytest.approx(10.002)
             assert older["deadline"] == 10.100
             core["synchronous"] = False
+            assert proxy._effective_collection_window_locked() == .002
+            proxy._pending.popleft()
+            proxy._pending_records = 1
+            assert proxy._effective_collection_window_locked() == .002
+            proxy._collection_pressure.active = False
             assert proxy._effective_collection_window_locked() == 0.
             proxy._pending.clear()
             proxy._pending_records = 0
@@ -1190,7 +1197,7 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
         persisted = []
         for path in tmp_path.glob("journal_????_??_??.sqlite3"):
             with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-                assert db.execute("PRAGMA page_size").fetchone() == (2048,)
+                assert db.execute("PRAGMA page_size").fetchone() == (1024,)
                 persisted.extend(db.execute(
                     "SELECT sequence, instrument FROM data_catalog WHERE source='shared-index-runner' ORDER BY sequence"
                 ))
@@ -1373,7 +1380,7 @@ def test_microbatch_ipc_window_is_scoped_and_urgent_core_still_flushes(tmp_path)
             assert proxy._effective_collection_window_locked() == .002
             _invoke_admission_handler(submit, (record("futures", 1),), lane="futures",
                                       enqueued_ns=monotonic_ns() - 20_000_000)
-            assert proxy._effective_collection_window_locked() == 0.
+            assert proxy._effective_collection_window_locked() == .002
             assert proxy._pending[0]["deadline"] == deadline
         for ticket in tickets:
             assert ticket.result(5) == (True, None)

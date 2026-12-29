@@ -376,12 +376,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 return save_checkpoint(offset)
             recorder._save_checkpoint = delayed_checkpoint
         from app.market_data.shared_index_admission_continuation import DeferredAdmission, DeferredBatchAdmission
-        # Exercise the same blocking backlog-batch path as the embedded
-        # production fallback, without enabling continuation admission.
-        synchronous_backlog_batching = not recorder_process and not continuation_admission
+        # Exercise the production fallback in both recorder modes. Isolated
+        # legacy profiles group only already-aged backlog; fresh work keeps
+        # its single-event admission path.
+        synchronous_backlog_batching = not continuation_admission
+        backlog_batch_only = recorder_process and not microbatch_admission
         state = SharedIndexMarketDataState(admit=journal.admit_with_sequence,
                                           submit_admission=journal.submit_admission if continuation_admission else None,
-                                          submit_batch_admission=journal.submit_batch_admission if microbatch_admission else None,
+                                          submit_batch_admission=journal.submit_batch_admission if (continuation_admission and (microbatch_admission or backlog_batch_only)) else None,
                                           submit_sync_batch_admission=journal.submit_batch_admission if synchronous_backlog_batching else None)
         # One atomic list append retains the phase pairing across lane workers.
         # All attribution and sorting happen after the measured run.
@@ -437,9 +439,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         transport = SharedIndexEventTransport(
             handle, partition_counts=production_partition_counts(continuation_admission=continuation_admission), keyed_dispatch=True,
             continuation_limits=PRODUCTION_CONTINUATION_LIMITS if continuation_admission else None,
-            batch_handler=handle_batch if microbatch_admission else None,
+            batch_handler=handle_batch if (continuation_admission and (microbatch_admission or backlog_batch_only)) else None,
             synchronous_batch_handler=handle_batch if synchronous_backlog_batching else None,
-            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if (microbatch_admission or synchronous_backlog_batching) else None)
+            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if (microbatch_admission or synchronous_backlog_batching or backlog_batch_only) else None,
+            backlog_batch_only=backlog_batch_only)
         journal.start()
         hub.start()
         transport.start()
@@ -631,7 +634,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                         for key in ("fsync_count", "fsync_max_ns", "fsync_over_25ms_count",
                                     "fsync_over_100ms_count", "fsync_over_250ms_count", "fsync_over_500ms_count")},
                     "recorder_process": recorder_process, "embedded_receipts": continuation_admission and not recorder_process, "continuation_admission": continuation_admission,
-                    "microbatch_admission": microbatch_admission, "synchronous_backlog_batching": synchronous_backlog_batching, "segmented_spool": segmented_spool,
+                    "microbatch_admission": microbatch_admission, "synchronous_backlog_batching": synchronous_backlog_batching, "backlog_batch_only": backlog_batch_only, "segmented_spool": segmented_spool,
                     "lanes": {lane: {key: info.get(key) for key in (
                         "status", "queue_capacity", "queue_high_watermark", "queue_reserve_capacity",
                         "queue_reserve_high_watermark", "catchup_claims", "catchup_events",
@@ -673,12 +676,12 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     assert info["deferred_admissions"] == info["deferred_resumed"] == accepted[lane], info
                     assert info["deferred_in_flight"] == info["deferred_fenced"] == 0, info
                     assert info["deferred_highwater"] <= info["active_event_capacity"], info
-                    if microbatch_admission:
+                    if microbatch_admission or backlog_batch_only:
                         assert info["microbatch_events"] == accepted[lane], info
                         limit = PRODUCTION_MICROBATCH_LIMITS[lane]
                         # Larger claims are legal only for the already-queued
                         # production option catch-up path, never timed batching.
-                        if lane == "options" and info["catchup_claims"]:
+                        if microbatch_admission and lane == "options" and info["catchup_claims"]:
                             assert info["catchup_events"] > limit, info
                             assert info["catchup_microbatch_limit"] == MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE, info
                             limit = MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE
@@ -701,6 +704,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "continuation_admission": continuation_admission,
                 "microbatch_admission": microbatch_admission,
                 "synchronous_backlog_batching": synchronous_backlog_batching,
+                "backlog_batch_only": backlog_batch_only,
                 "coarse_source_time": coarse_source_time,
                 "segmented_spool": segmented_spool,
                 "recorder_process_pid": recorder.get("process_pid"),

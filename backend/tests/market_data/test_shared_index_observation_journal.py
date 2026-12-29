@@ -739,7 +739,7 @@ def test_journal_batch_transaction_rolls_back_all_identity_and_event_rows(tmp_pa
         catalog.close()
 
 
-def test_arrival_sequence_allocator_reuses_one_full_sync_connection(tmp_path, monkeypatch):
+def test_arrival_sequence_allocator_reuses_two_isolated_full_sync_connections(tmp_path, monkeypatch):
     import app.market_data.arrival_sequence_coordinator as coordinator_module
 
     statements = []
@@ -766,21 +766,33 @@ def test_arrival_sequence_allocator_reuses_one_full_sync_connection(tmp_path, mo
             operation=lambda sequences: sequences,
         ) == (2, 3)
         assert coordinator.reserve_range(source="shared-index-receive-identity", timeframe="tick", count=2) == (1, 2)
-        assert len(connections) == 1
-        assert statements.count("PRAGMA synchronous=FULL") == 1
-        assert statements.count("BEGIN IMMEDIATE") == 4
-        assert connections[0].execute("PRAGMA synchronous").fetchone()[0] == 2
-        assert not connections[0].in_transaction
+        # The receive namespace must use a separate reusable connection,
+        # not a new connection per reservation or a shared writer mutex.
+        assert coordinator.reserve_range(source="shared-index-receive-identity", timeframe="tick", count=2) == (3, 4)
+        assert coordinator.run_serialized_batch(
+            source="shared-index-runner", timeframe="tick", count=2,
+            operation=lambda sequences: sequences,
+        ) == (4, 5)
+        assert connections == [coordinator._connection, coordinator._receive_connection]
+        assert statements.count("PRAGMA synchronous=FULL") == 2
+        assert statements.count("BEGIN IMMEDIATE") == 6
+        for connection in connections:
+            assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
+            assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+            assert not connection.in_transaction
     finally:
         coordinator.close()
         coordinator.close()
     import sqlite3
     import pytest
-    with pytest.raises(sqlite3.ProgrammingError):
-        connections[0].execute("SELECT 1")
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
     with pytest.raises(RuntimeError, match="closed"):
         coordinator.reserve_range(source="shared-index-runner", timeframe="tick", count=1)
 
+    with pytest.raises(RuntimeError, match="closed"):
+        coordinator.reserve_range(source="shared-index-receive-identity", timeframe="tick", count=1)
 
 def test_reusable_ledger_burns_failed_event_sequence_and_rolls_back_ledger_failure(tmp_path):
     import sqlite3
