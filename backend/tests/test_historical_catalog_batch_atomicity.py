@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalRecord
@@ -28,46 +30,53 @@ def test_conflicting_record_rolls_back_only_the_active_batch(tmp_path):
     ) == 200
 
 
-def test_callback_batch_uses_bounded_event_inserts_and_exact_duplicate_results(tmp_path):
+@pytest.mark.parametrize("variable_limit,expected_inserts", [(512, 9), (4096, 3)])
+def test_callback_batch_uses_bounded_event_inserts_and_exact_duplicate_results(
+    tmp_path, variable_limit, expected_inserts,
+):
     catalog = HistoricalCatalog(str(tmp_path / "callback.sqlite"), synchronous="FULL")
     try:
+        # Exercise both a constrained SQLite build and the 256-row application cap.
+        catalog._db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
+        assert catalog._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) == variable_limit
         observations = [
             (HistoricalRecord("shared-index-runner", "NFO:101", "tick", i + 100,
                               {"ltp": i}, sequence=i + 1), i + 1, None, None, i + 100)
-            for i in range(130)
+            for i in range(530)
         ]
         statements = []
         catalog._db.set_trace_callback(statements.append)
-        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 130
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 530
         event_inserts = [sql for sql in statements if sql.startswith("INSERT INTO data_catalog")]
-        assert len(event_inserts) == 3
+        assert len(event_inserts) == expected_inserts
         assert catalog.records(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == tuple(
             item[0] for item in observations
         )
-        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 130
-        assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 229
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 530
+        assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 629
     finally:
         catalog.close()
 
 
-def test_callback_multirow_insert_conflict_rolls_back_all_chunks_and_identities(tmp_path):
-    import sqlite3
-
+@pytest.mark.parametrize("variable_limit", [512, 4096])
+def test_callback_multirow_insert_conflict_rolls_back_all_chunks_and_identities(tmp_path, variable_limit):
     catalog = HistoricalCatalog(str(tmp_path / "callback-conflict.sqlite"), synchronous="FULL")
     try:
-        existing = HistoricalRecord("shared-index-runner", "NFO:101", "tick", 229, {"ltp": 999}, sequence=130)
+        catalog._db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
+        assert catalog._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) == variable_limit
+        existing = HistoricalRecord("shared-index-runner", "NFO:101", "tick", 629, {"ltp": 999}, sequence=530)
         catalog.ingest(existing)
         observations = [
             (HistoricalRecord("shared-index-runner", "NFO:101", "tick", i + 100,
                               {"ltp": i}, sequence=i + 1), i + 1, None, None, i + 100)
-            for i in range(130)
+            for i in range(530)
         ]
         with pytest.raises(sqlite3.IntegrityError):
             catalog.ingest_observations_if_identity_absent_batch(observations)
         assert catalog.count(source="shared-index-runner", timeframe="tick") == 1
         assert catalog._db.execute("SELECT COUNT(*) FROM callback_observation_identity").fetchone()[0] == 0
-        assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 229
-        assert catalog.ingest_observations_if_identity_absent_batch(observations[:-1]) == (True,) * 129
+        assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 629
+        assert catalog.ingest_observations_if_identity_absent_batch(observations[:-1]) == (True,) * 529
     finally:
         catalog.close()
 
