@@ -104,12 +104,14 @@ def test_managed_new_daily_shard_reduces_wal_bytes_without_changing_observations
         items.append((event, stamp + i, "socket-session", i + 1, stamp + i))
 
     baseline_dir = tmp_path / "baseline"
+    previous_dir = tmp_path / "previous"
     managed_dir = tmp_path / "managed"
     baseline_dir.mkdir()
+    previous_dir.mkdir()
     managed_dir.mkdir()
     wal_bytes = []
     persisted = []
-    for directory, page_size in ((baseline_dir, 4096), (managed_dir, 2048)):
+    for directory, page_size in ((baseline_dir, 4096), (previous_dir, 2048), (managed_dir, 1024)):
         base = directory / "journal.sqlite3"
         manager = DailyMarketDataShardCatalog(
             base, synchronous="FULL", shared_replay_receipts=receipts,
@@ -117,13 +119,13 @@ def test_managed_new_daily_shard_reduces_wal_bytes_without_changing_observations
         )
         try:
             path = shard_path(base, _record_date(stamp))
-            if page_size == 4096:
-                # Emulate an existing default-layout shard; the managed
+            if page_size != 1024:
+                # Emulate an existing default/previous-layout shard; the managed
                 # opener must preserve it instead of rebuilding historical DBs.
                 seed = HistoricalCatalog(str(path), synchronous="FULL",
                                          shared_replay_receipts=receipts,
                                          wal_autocheckpoint=0,
-                                         new_database_page_size=4096)
+                                         new_database_page_size=page_size)
                 seed.close()
             catalog = manager._open(path)
             db = catalog._db
@@ -159,10 +161,10 @@ def test_managed_new_daily_shard_reduces_wal_bytes_without_changing_observations
             assert reopened.count(source=source) == len(items)
         finally:
             reopened.close()
-    assert persisted[0] == persisted[1]
+    assert persisted[0] == persisted[1] == persisted[2]
     # This is deterministic WAL write amplification for equivalent rows
     # and FULL-sync transactions, not a host timing threshold.
-    assert wal_bytes[1] < wal_bytes[0], wal_bytes
+    assert wal_bytes[2] < wal_bytes[1] < wal_bytes[0], wal_bytes
 
 
 def _callback(day, sequence, instrument="NSE:NSE:NIFTY"):

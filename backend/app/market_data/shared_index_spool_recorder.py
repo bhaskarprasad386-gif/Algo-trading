@@ -287,6 +287,7 @@ class SharedIndexSpoolRecorder:
         # to that allocator, including on crash, close, or a new spool owner.
         self._identity_block_size = receive_identity_block_size
         self._identity_refill = Lock()
+        self._identity_prefetch_thread: Thread | None = None
         self._identity_standby = ()
         self._identity_next = 0
         self._identity_end = 0
@@ -330,6 +331,7 @@ class SharedIndexSpoolRecorder:
             "identity_reservation_max_ns": 0,
             "identity_reserved_ids": 0, "identity_consumed_ids": 0,
             "identity_abandoned_ids": 0, "identity_cached_groups": 0,
+            "identity_prefetch_started": 0, "identity_prefetch_errors": 0,
             "replay_frames_read": 0, "replay_pages_read": 0,
             "replay_read_total_ns": 0, "replay_read_max_ns": 0,
             "replay_read_cpu_total_ns": 0, "replay_read_cpu_max_ns": 0,
@@ -1108,6 +1110,43 @@ class SharedIndexSpoolRecorder:
                 self._identity_end = reserved[-1] + 1
             return reserved[:count]
 
+    def _schedule_receive_prefetch(self) -> None:
+        """Single-flight durable refill, never execute ledger I/O on SQL worker."""
+        with self._lock:
+            if (self._identity_coordinator is None or self._stop.is_set()
+                    or self._closing or self._failed_error or self._identity_standby
+                    or self._identity_block_size != self.RECEIVE_IDENTITY_BLOCK_SIZE
+                    or self._checkpoint_interval_seconds != self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+                    or not self._identity_end
+                    or self._identity_end - self._identity_next > self._identity_block_size // 4
+                    or (self._identity_prefetch_thread is not None
+                        and self._identity_prefetch_thread.is_alive())):
+                return
+            worker = Thread(target=self._run_receive_prefetch,
+                            name="shared-index-receive-id-prefetch", daemon=True)
+            self._identity_prefetch_thread = worker
+            try:
+                worker.start()
+            except Exception:
+                self._identity_prefetch_thread = None
+                # The enclosing recorder loop fences on a failed worker start.
+                raise
+            self._metrics["identity_prefetch_started"] += 1
+
+    def _run_receive_prefetch(self) -> None:
+        try:
+            self._prefetch_receive_block()
+        except Exception as exc:
+            # A failed/uncertain durable reservation must not create a second
+            # allocator or turn into successful ACKs. Burn whatever was reserved.
+            with self._append_condition:
+                self._failed_error = f"{type(exc).__name__}: {exc}"[:300]
+                self._metrics["identity_prefetch_errors"] += 1
+                self._metrics["recorder_errors"] += 1
+                self._reject_pending_locked()
+                self._append_condition.notify_all()
+            self._wake.set()
+
     def _prefetch_receive_block(self) -> None:
         """Reserve one disjoint durable range while the writer still has IDs."""
         if (self._identity_coordinator is None or self._stop.is_set()
@@ -1421,7 +1460,9 @@ class SharedIndexSpoolRecorder:
             # A timed-out append can still be inside fsync. Never manufacture a
             # second owner or clear the fence before its outcome is known.
             if (self._append_in_flight or self._append_flushing
-                    or (self._checkpoint_thread is not None and self._checkpoint_thread.is_alive())):
+                    or (self._checkpoint_thread is not None and self._checkpoint_thread.is_alive())
+                    or (self._identity_prefetch_thread is not None
+                        and self._identity_prefetch_thread.is_alive())):
                 return False
             spool_state = self.spool.try_snapshot()
             if spool_state is None:
@@ -1539,7 +1580,7 @@ class SharedIndexSpoolRecorder:
                 # No concurrent append, failure or shutdown wakeup can be lost
                 # between the predicate read and the following idle wait.
                 self._wake.clear()
-                self._prefetch_receive_block()
+                self._schedule_receive_prefetch()
                 with self._lock:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
@@ -1976,6 +2017,8 @@ class SharedIndexSpoolRecorder:
                 "append_queue_capacity": self._append_queue_capacity,
                 "append_queue_high_watermark": self._append_queue_high_watermark,
                 "append_queue_overflows": self._append_queue_overflows,
+                "receive_identity_prefetch_inflight": bool(
+                    self._identity_prefetch_thread and self._identity_prefetch_thread.is_alive()),
                 "receive_identity_standby_ids": len(self._identity_standby),
                 "receive_identity_block_size": self._identity_block_size,
                 "receive_identity_cache_remaining": self._identity_end - self._identity_next,
@@ -2066,6 +2109,11 @@ class SharedIndexSpoolRecorder:
             checkpoint_thread.join(timeout=max(0., deadline - monotonic()))
             if checkpoint_thread.is_alive():
                 raise TimeoutError("spool checkpoint worker did not retire before shutdown timeout")
+        prefetch_thread = self._identity_prefetch_thread
+        if prefetch_thread is not None:
+            prefetch_thread.join(timeout=max(0., deadline - monotonic()))
+            if prefetch_thread.is_alive():
+                raise TimeoutError("receive identity prefetch did not retire before shutdown timeout")
         self.spool.close()
         with self._append_condition:
             self._closed = True
