@@ -1161,6 +1161,13 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
         records = tuple(_record(i) for i in range(64))
         proxy.submit_batch_admission(records).result(8)
         assert proxy.recorder_snapshot()["ipc_acked"] == 64
+        _wait(lambda: _count_events(tmp_path) == 64)
+        ledger = tmp_path / "journal_arrival_sequence.sqlite3"
+        with sqlite3.connect(f"file:{ledger}?mode=ro", uri=True) as db:
+            assert db.execute(
+                "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+                ("shared-index-runner", "tick"),
+            ).fetchone() == (1024,)
         old = proxy._process
         old.kill()
         old.join(5)
@@ -1169,6 +1176,12 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
         _wait(lambda: _count_events(tmp_path) == 64)
         proxy.submit_batch_admission(tuple(_record(i) for i in range(64, 80))).result(8)
         _wait(lambda: _count_events(tmp_path) == 80)
+        # The old reserved sequence tail must never be reused after child death.
+        with sqlite3.connect(f"file:{ledger}?mode=ro", uri=True) as db:
+            assert db.execute(
+                "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+                ("shared-index-runner", "tick"),
+            ).fetchone()[0] >= 2048
         assert proxy.try_external_replay_manifest() is None
     finally:
         proxy.close()

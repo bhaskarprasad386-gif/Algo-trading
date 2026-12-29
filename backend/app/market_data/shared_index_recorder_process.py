@@ -236,6 +236,7 @@ class SharedIndexRecorderProcess:
             # A single serial IPC child already owns the group; do not pay
             # another supervisor queue and per-record Event handoff.
             "_spool_exclusive_append": True,
+            "_spool_live_only": live_only,
             "external_replay_enabled": external_replay,
         }
         self._capacity = ipc_capacity

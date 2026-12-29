@@ -202,8 +202,20 @@ def test_ipc_pressured_mixed_synchronous_cohort_keeps_bounded_target(tmp_path):
             assert proxy._effective_ready_target_locked() == 4
             proxy._pending.append({"records": (record("options", 1),), "synchronous": True})
             proxy._pending_records += 1
-            assert proxy._effective_ready_target_locked() == 16
+            # Match the embedded collector's existing 20-record mixed
+            # cohort under storage pressure. The IPC window is unchanged.
+            assert proxy._effective_ready_target_locked() == 20
             assert proxy._effective_collection_window_locked() == .002
+            for token in range(2, 13):
+                proxy._pending.append({"records": (record("options", token),), "synchronous": True})
+                proxy._pending_records += 1
+            assert proxy._pending_records == 16
+            assert proxy._effective_ready_target_locked() == 20
+            for token in range(13, 17):
+                proxy._pending.append({"records": (record("options", token),), "synchronous": True})
+                proxy._pending_records += 1
+            assert proxy._pending_records == 20
+            assert proxy._effective_ready_target_locked() == 20
             proxy._pending.clear()
             proxy._pending_records = 0
     finally:
