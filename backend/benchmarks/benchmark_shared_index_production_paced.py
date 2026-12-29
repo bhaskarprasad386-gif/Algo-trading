@@ -951,6 +951,13 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             report["p99_budget_ms"] = p99_budget_ms
             violations = [lane for lane, info in report["lanes"].items()
                           if info["status"] != "RUNNING" or info["p99_ms"] > p99_budget_ms]
+            # Production profile qualification: keep the existing P99 gate,
+            # additionally require every measured live-lane completion to fit
+            # the 500 ms budget in the no-replay isolated recorder workload.
+            if recorder_process and continuation_admission and not external_consumers:
+                for lane, info in report["lanes"].items():
+                    if info["max_ms"] > p99_budget_ms:
+                        violations.append(f"{lane}_max")
             history_ok = (
                 type(history["count"]) is int and history["count"] == expected
                 and type(history["ingress_timestamp_count"]) is int
@@ -1181,4 +1188,5 @@ if __name__ == "__main__":
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
               else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, external_min_cpu_fraction=args.external_min_cpu_fraction, api_min_cpu_fraction=args.api_min_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool, aggregate_cpu_bps=args.aggregate_cpu_bps, synthetic_shared_pressure=args.synthetic_shared_pressure))
     print(json.dumps(result, sort_keys=True))
+
 

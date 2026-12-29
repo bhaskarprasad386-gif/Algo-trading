@@ -101,6 +101,8 @@ on:
       - "backend/tests/market_data/test_shared_index_microbatch_admission.py"
       - "backend/tests/market_data/test_shared_index_market_data_state.py"
       - "backend/tests/market_data/test_shared_index_recorder_process.py"
+      - "backend/tests/market_data/test_live_only_isolation_profile.py"
+      - "backend/app/market_data/shared_index_ingress_guard.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/main.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
@@ -233,6 +235,8 @@ on:
       - "backend/tests/market_data/test_shared_index_microbatch_admission.py"
       - "backend/tests/market_data/test_shared_index_market_data_state.py"
       - "backend/tests/market_data/test_shared_index_recorder_process.py"
+      - "backend/tests/market_data/test_live_only_isolation_profile.py"
+      - "backend/app/market_data/shared_index_ingress_guard.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
       - "backend/app/market_data/shared_index_segmented_spool.py"
@@ -364,6 +368,7 @@ jobs:
           tests/market_data/test_shared_index_spool_recorder_fenced_restart.py
           tests/market_data/test_shared_index_spool_worker_safety.py
           tests/market_data/test_shared_index_recorder_process.py
+          tests/market_data/test_live_only_isolation_profile.py
           tests/market_data/test_shared_durable_append_phases.py
           tests/market_data/test_shared_index_admission_benchmark.py
       - name: Run transport, control and recovery regressions
@@ -681,3 +686,4 @@ jobs:
           test "$AGGREGATE_RESULT" = success
           test "$MATRIX_RESULT" = success
           test "$COARSE_RESULT" = success
+

@@ -31,8 +31,20 @@ def shard_path(base_path: str | Path, trading_date: date) -> Path:
     return base.with_name(f"{base.stem}_{trading_date:%Y_%m_%d}{base.suffix or SHARD_SUFFIX}")
 
 
+_LAST_DAY_BOUNDS: tuple[int, int, date] | None = None
+
+
 def _record_date(timestamp_ns: int) -> date:
-    return datetime.fromtimestamp(timestamp_ns / 1_000_000_000, tz=IST).date()
+    global _LAST_DAY_BOUNDS
+    cached = _LAST_DAY_BOUNDS
+    if cached is not None and cached[0] <= timestamp_ns < cached[1]:
+        return cached[2]
+    day = datetime.fromtimestamp(timestamp_ns // 1_000_000_000, tz=IST).date()
+    start_ns = int(datetime(day.year, day.month, day.day, tzinfo=IST).timestamp()) * 1_000_000_000
+    next_day = day + timedelta(days=1)
+    end_ns = int(datetime(next_day.year, next_day.month, next_day.day, tzinfo=IST).timestamp()) * 1_000_000_000
+    _LAST_DAY_BOUNDS = (start_ns, end_ns, day)
+    return day
 
 
 class DailyMarketDataShardCatalog:
@@ -865,3 +877,4 @@ class DailyMarketDataShardCatalog:
             self._instrument_cache.clear()
             self._instrument_shard_cache.clear()
             self._receipt_floors.clear()
+

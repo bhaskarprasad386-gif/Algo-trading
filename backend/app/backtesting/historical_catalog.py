@@ -392,8 +392,11 @@ class HistoricalCatalog:
             return tuple(bool(self._db.execute(prefix + "(?,?,?,?,?,?,?,?,?)", row).rowcount)
                          for row in rows)
         accepted = []
-        for start in range(0, len(rows), 64):
-            chunk = rows[start:start + 64]
+        chunk_size = min(256, self._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 9)
+        if chunk_size < 1:
+            raise RuntimeError("SQLite variable limit cannot admit one identity row")
+        for start in range(0, len(rows), chunk_size):
+            chunk = rows[start:start + chunk_size]
             returned = set(self._db.execute(
                 prefix + ",".join(["(?,?,?,?,?,?,?,?,?)"] * len(chunk)) +
                 """ RETURNING source,instrument,timeframe,timestamp_ns,receive_identity_ns,
@@ -487,10 +490,13 @@ class HistoricalCatalog:
             if event_rows:
                 # Bounded multi-row INSERT reduces SQLite VM invocations while
                 # retaining arrival order, row-level receipt triggers and the
-                # existing all-or-nothing transaction. 64 * 8 binds fits
-                # even the legacy default 999-variable limit.
-                for offset in range(0, len(event_rows), 64):
-                    chunk = event_rows[offset:offset + 64]
+                # existing all-or-nothing transaction. Honor the actual
+                # per-connection SQLite variable limit, not the library version.
+                chunk_size = min(256, self._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 8)
+                if chunk_size < 1:
+                    raise RuntimeError("SQLite variable limit cannot admit one event row")
+                for offset in range(0, len(event_rows), chunk_size):
+                    chunk = event_rows[offset:offset + chunk_size]
                     self._db.execute(
                         """INSERT INTO data_catalog
                            (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)
@@ -763,3 +769,4 @@ def _gaps_from_timestamps(*, instrument: str, timeframe: str, timestamps: tuple[
             interval_ns=interval_ns,
         )
     )
+

@@ -1,6 +1,7 @@
 """Identical durable admission configuration for either feed-owner process."""
 from __future__ import annotations
 
+from .shared_index_ingress_guard import require_no_unreconciled_secondary_spool
 from .shared_index_observation_journal import SharedIndexObservationJournal
 from .shared_index_spool_recorder import SharedIndexSpoolRecorder
 from .shared_index_recorder_process import SharedIndexRecorderProcess
@@ -11,6 +12,9 @@ def create_shared_index_observation_journal(
     embedded_live_only: bool = False,
 ) -> SharedIndexObservationJournal | SharedIndexRecorderProcess:
     """Construct (but do not start) the mandatory owner-side spool/recorder."""
+    # The rejected experimental ingress used a second write-ahead spool.
+    # Never silently ignore, delete or automatically import its pending data.
+    require_no_unreconciled_secondary_spool(settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB)
     if (getattr(settings, "SHARED_INDEX_SEGMENTED_SPOOL_ENABLED", False)
             and not getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)):
         raise ValueError("segmented spool requires microbatch admission")
@@ -51,3 +55,4 @@ def create_shared_index_observation_journal(
         spool_segmented=getattr(settings, "SHARED_INDEX_SEGMENTED_SPOOL_ENABLED", False),
         **process_options,
     )
+
