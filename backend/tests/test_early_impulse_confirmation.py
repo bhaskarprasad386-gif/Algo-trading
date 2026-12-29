@@ -271,3 +271,21 @@ def test_release_with_small_progress_and_new_futures_sequence_can_enter():
     assert not life.evaluate(next_result)
     assert life.reason=="AWAITING_DISTINCT_FUTURES"
     assert life.evaluate(dict(next_result,pressure_sequence=11))
+
+
+def test_professional_volume_dominance_cross_and_oi_thresholds():
+    f,p,oi=sample()
+    base=dict(score=None,features={})
+    # Weak 5% touch-volume dominance (5/100) must fail the volume gate.
+    weak_vol=replace(p,evidence=replace(p.evidence,volume_delta=100,signed_touch_volume_proxy=5))
+    r_vol=evaluate_confirmation(base,f,weak_vol,"NIFTY",oi)
+    assert not r_vol["eligible"] and not r_vol["confirmation_gates"]["volume"]
+
+    # Peer cross index falling by -0.5*noise against BUY must fail the cross gate.
+    r_cross=evaluate_confirmation(base,dict(f,cross_prices=[64000,63980]),p,"NIFTY",oi)
+    assert not r_cross["eligible"] and not r_cross["confirmation_gates"]["cross"]
+
+    # Stale OI snapshot whose reference price is >0.5*noise above current futures must fail oi gate.
+    stale_oi=dict(oi,price=p.evidence.price+7.0)
+    r_oi=evaluate_confirmation(base,f,p,"NIFTY",stale_oi)
+    assert not r_oi["eligible"] and not r_oi["confirmation_gates"]["oi"]
