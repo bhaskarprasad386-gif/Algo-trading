@@ -26,6 +26,7 @@ from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 from app.scanner.vptx_live_advanced import AdvancedEntry, source_day
 from app.scanner.vptx_futures_intelligence import ReversalPressure, apply_reversal_pressure
 from app.scanner.common_futures_projection import pressure_projection
+from app.scanner.vptx_option_filter import OptionOIFilter
 from app.scanner import vptx_candle_checkpoint as candle_checkpoint
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
@@ -203,10 +204,12 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False, futures_intelligence=False, spot_confirmation=False):
+    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False, futures_intelligence=False, spot_confirmation=False, retest_confirmation=False, option_filter=False, option_path=None):
         self.advanced_entry=advanced_entry
         self.futures_intelligence = futures_intelligence
         self.spot_confirmation = spot_confirmation
+        self.retest_confirmation = retest_confirmation
+        self.option_oi = (OptionOIFilter(option_path) if option_path is not None else OptionOIFilter()) if option_filter else None
         self.futures_pressure = {}
         self.advanced_context={}
         self.advanced_daily={}
@@ -332,11 +335,24 @@ class LiveScanner:
         direct_distinct = (not retired or (direct is not None and
             abs(direct["extreme_price"]-retired["extreme_price"]) >= max(direct["unit"],retired["unit"]) and
             abs(direct["micro_pivot"]-retired["micro_pivot"]) >= max(direct["unit"],retired["unit"])))
+        retest_state = None
         if prior and prior["status"] in {"ARMED", "TRIGGERED", "EXPANSION"}:
             anchor = prior["anchor"]
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
             breached = current <= side * anchor["invalidation_price"]
             late = current > side * anchor["entry_limit"]
+            retest_required = self.retest_confirmation and candidate["pattern"] in {"COMPRESSION_REVERSAL", "V_REVERSAL"}
+            retest_ok = True
+            if prior["status"] == "ARMED" and retest_required:
+                retest_state = dict(prior.get("armed_retest") or {"peak_favorable": 0.0, "pullback_seen": False})
+                if transition and event_key != anchor["armed_event_key"]:
+                    favorable = current - side * anchor["extreme_price"]
+                    peak = max(retest_state["peak_favorable"], favorable)
+                    pullback_seen = retest_state["pullback_seen"] or (
+                        peak >= anchor["unit"] and favorable <= peak - 0.35 * anchor["unit"] and favorable > 0
+                    )
+                    retest_state = {"peak_favorable": peak, "pullback_seen": pullback_seen}
+                retest_ok = retest_state["pullback_seen"]
             if breached and transition:
                 state = "INVALIDATED"
                 lifecycle_reason = "STRUCTURAL_INVALIDATION"
@@ -348,7 +364,7 @@ class LiveScanner:
             elif late and transition:
                 state = "MISSED"
                 lifecycle_reason = "NO_CHASE_BOUNDARY"
-            elif (entry_evidence and transition and event_key != anchor["armed_event_key"]
+            elif (retest_ok and entry_evidence and transition and event_key != anchor["armed_event_key"]
                   and (entry_reason := self._armed_entry_reason(candidate, anchor, current, side)) is not None):
                 state = "TRIGGERED"
                 entry_at, entry_price = stamp, candidate["price"]
@@ -474,11 +490,16 @@ class LiveScanner:
         if last_missed is not None:
             item["last_missed_entry"] = last_missed
         if state == "ARMED":
+            if retest_state is None and self.retest_confirmation and candidate["pattern"] in {"COMPRESSION_REVERSAL", "V_REVERSAL"}:
+                retest_state = {"peak_favorable": 0.0, "pullback_seen": False}
+            if retest_state is not None:
+                item["armed_retest"] = retest_state
             item["entry_blockers"] = [reason for reason, passed in (
                 ("CONTROL_TRANSFER", candidate["control_shift"]),
                 ("QUOTE_EVIDENCE", entry_evidence),
                 ("FORWARD_OBSERVATION", transition and event_key != anchor["armed_event_key"]),
                 ("PIVOT_BREAK", current > side * anchor["micro_pivot"] + anchor["pivot_margin"]),
+                ("HIGHER_LOW_RETEST", True if retest_state is None else retest_state["pullback_seen"]),
             ) if not passed]
         if state in {"ARMED", "TRIGGERED"} and (not prior or prior["status"] != state):
             # Keep only actual causal transitions. Snapshots/heartbeats never
@@ -877,7 +898,14 @@ class LiveScanner:
                     history = self.recent_alerts.get(symbol)
                     for c in entries:
                         audit = directional_entry_context(context, c["direction"], c["anchor"]["unit"])
+                        oi_ok, oi_audit = (self.option_oi.decision(symbol, c["direction"])
+                                           if self.option_oi is not None else (True, None))
+                        veto_reason = None
                         if self.spot_confirmation and audit.get("classification") == "DIRECTIONAL_CONFLICT":
+                            veto_reason = "SPOT_DIRECTIONAL_CONFLICT"
+                        elif not oi_ok:
+                            veto_reason = "OPTION_OI_CONFLICT"
+                        if veto_reason is not None:
                             suppressed_id = c["signal_id"]
                             key = (c["pattern"], c["direction"])
                             prior = prior_states.get(key)
@@ -885,11 +913,14 @@ class LiveScanner:
                                 c.update({k: prior[k] for k in ("status", "stage", "signal_id", "anchor",
                                           "entry_at_ms", "entry_price", "entry_pressure", "started_ms", "armed_at_ms")})
                             else:
+                                suffix = ":SPOT_CONFLICT" if veto_reason == "SPOT_DIRECTIONAL_CONFLICT" else ":OPTION_CONFLICT"
                                 c.update(status="WATCH", stage="WATCH", anchor=None, armed_at_ms=None,
                                          entry_at_ms=None, entry_price=None, entry_pressure=None,
-                                         signal_id=suppressed_id + ":SPOT_CONFLICT")
-                            c.update(trigger_ready=False, lifecycle_reason="SPOT_DIRECTIONAL_CONFLICT",
-                                     entry_blockers=["SPOT_DIRECTIONAL_CONFLICT"], entry_cross_market=audit)
+                                         signal_id=suppressed_id + suffix)
+                            c.update(trigger_ready=False, lifecycle_reason=veto_reason,
+                                     entry_blockers=[veto_reason], entry_cross_market=audit)
+                            if oi_audit is not None:
+                                c["option_oi_context"] = oi_audit
                             self.states[symbol][key] = c
                             if history is not None:
                                 self.recent_alerts[symbol] = deque(
@@ -898,9 +929,13 @@ class LiveScanner:
                                 history = self.recent_alerts[symbol]
                             continue
                         c["entry_cross_market"] = audit
+                        if oi_audit is not None:
+                            c["option_oi_context"] = oi_audit
                         for event in reversed(history or ()):
                             if event["signal_id"] == c["signal_id"]:
                                 event["entry_cross_market"] = dict(audit)
+                                if oi_audit is not None:
+                                    event["option_oi_context"] = dict(oi_audit)
                                 break
                 self._notify_transitions(symbol, candidates, prior_ids, now_ms, stamp, event_key)
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
@@ -1008,6 +1043,8 @@ class LiveScanner:
                 self.last_step_idle = True
                 states = self._idle_views(now_ms)
             else:
+                if self.option_oi is not None:
+                    self.option_oi.observe_frame(generation)
                 invalid = invalid_symbols(frame)
                 self.input_status = "PARTIAL_FRAME" if invalid else "OK"
                 self.prior_arrival_cursors = dict(self.recovery.cursors) if self.advanced_entry else {}
@@ -1071,8 +1108,8 @@ def notify_systemd(message: str):
 
 class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
-    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False, spot_confirmation=False):
-        self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence, spot_confirmation=spot_confirmation)
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False, spot_confirmation=False, retest_confirmation=False, option_filter=False, option_path=None):
+        self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence, spot_confirmation=spot_confirmation, retest_confirmation=retest_confirmation, option_filter=option_filter, option_path=option_path)
         self.checkpoint_path = checkpoint_path if advanced_entry else None
         self.checkpoint_next = 0.0
         self.checkpoint_saved = None
@@ -1204,6 +1241,8 @@ def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
                             advanced_entry=os.environ.get("VPTX_ADVANCED_ENTRY") == "1",
                             futures_intelligence=os.environ.get("VPTX_FUTURES_INTELLIGENCE") == "1",
                             spot_confirmation=os.environ.get("VPTX_SPOT_CONFIRMATION") == "1",
+                            retest_confirmation=os.environ.get("VPTX_RETEST_CONFIRMATION") == "1",
+                            option_filter=os.environ.get("VPTX_OPTION_FILTER") == "1",
                             checkpoint_path=candle_checkpoint.PATH)
     while True:
         started = time.monotonic()

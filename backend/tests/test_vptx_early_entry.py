@@ -259,3 +259,29 @@ def test_micro_noise_impulse_below_bps_floor_is_blocked():
     assert result["setup_ready"] is False
     assert "ADVERSE_IMPULSE" in result["arm_blockers"]
     assert result["status"] == "WATCH"
+
+
+def test_retest_confirmation_blocks_first_spike_until_higher_low_pullback():
+    scanner = LiveScanner(retest_confirmation=True)
+    armed = candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
+    assert armed["status"] == "ARMED"
+    assert "HIGHER_LOW_RETEST" in armed["entry_blockers"]
+
+    # First straight-up spike (+0.4, +0.8, +1.2) crosses micro_pivot but has no pullback yet.
+    prices = list(IMPULSE)
+    for shift in (.4, .8, 1.2):
+        prices.append(IMPULSE[-1] + shift)
+        res = candidate(scanner, prices, "V_REVERSAL", "BUY")
+    assert res["status"] == "ARMED"
+    assert res["trigger_ready"] is False
+    assert "HIGHER_LOW_RETEST" in res["entry_blockers"]
+
+    # Pullback holding above extreme_price (higher-low), then second push triggers.
+    prices.append(IMPULSE[-1] + 0.5)
+    pullback = candidate(scanner, prices, "V_REVERSAL", "BUY")
+    assert pullback["armed_retest"]["pullback_seen"] is True
+
+    prices.append(IMPULSE[-1] + 1.4)
+    triggered = candidate(scanner, prices, "V_REVERSAL", "BUY")
+    assert triggered["status"] == "TRIGGERED"
+    assert triggered["trigger_ready"] is True
