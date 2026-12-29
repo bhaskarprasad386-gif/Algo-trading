@@ -197,7 +197,7 @@ _PAGE_STATUS_KEYS = (
     "option_pair_ready", "option_pair_frame_aligned", "option_pair_frame_received_ns",
     "option_fresh_quote_count", "option_invalid_quote_count", "option_rejection_reasons",
     "option_invalidation_reasons", "time_windows", "primary_window_seconds",
-    "current_evaluation", "impulse_lifecycle", "confirmation_only_enabled", "age_policy", "calculation_window_kind", "calculation_window_samples",
+    "prior_structure_available", "current_evaluation", "impulse_lifecycle", "confirmation_only_enabled", "age_policy", "calculation_window_kind", "calculation_window_samples",
     "available_quote_count", "fresh_quote_count", "stale_quote_count", "role_age_seconds",
     "option_available_quote_count",
 )
@@ -258,11 +258,14 @@ def page_snapshot() -> dict:
     adapter = _current_adapter()
     if isinstance(adapter, EarlyImpulseAutoRuntime):
         states = adapter.page_states()
-        indices = {name: _status_from_snapshot(snap, history, daily_context=False)
+        prior_ok = getattr(adapter, "_prior_structure_available", None)
+        indices = {name: {**_status_from_snapshot(snap, history, daily_context=False),
+                          "prior_structure_available": prior_ok}
                    for name, (snap, history) in states.items()}
         history = _aggregate_history(states)
         full = _aggregate_status(indices, history, adapter.telegram_snapshot())
         status_view = _project_status(full)
+        status_view["prior_structure_available"] = prior_ok
         status_view["indices"] = {name: _project_status(value) for name, value in indices.items()}
         status_view["telegram"] = full["telegram"]
     else:

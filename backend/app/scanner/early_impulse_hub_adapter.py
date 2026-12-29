@@ -130,6 +130,7 @@ class EarlyImpulseHubAdapter:
         self._registration = 0
         self._generation = 0
         self._floor_ns = 0
+        self._option_floor_ns = 0
         self._specs: dict[str, tuple[str, str]] = {}
         self._roles: dict[str, str] = {}
         self._plan: _Plan | None = None
@@ -219,7 +220,7 @@ class EarlyImpulseHubAdapter:
 
     def _apply_plan_locked(self, plan: _Plan) -> None:
         self._generation += 1
-        self._floor_ns = monotonic_ns()
+        self._floor_ns = self._option_floor_ns = monotonic_ns()
         self._roles = dict(plan.roles)
         self.signal_runner.configure_roles(self._roles)
         self.signal_runner.set_option_underlying(plan.underlying)
@@ -336,20 +337,25 @@ class EarlyImpulseHubAdapter:
             raise RuntimeError(self._last_error or "Early Impulse recovery failed")
 
     def _apply_option_rollover_locked(self, plan: _Plan) -> None:
-        old_pair_keys = {d[0] for d in (self._plan.pair if self._plan is not None else ())}
-        new_pair_keys = {d[0] for d in plan.pair}
-        self._floor_ns = monotonic_ns()
-        self.signal_runner.set_option_pair_selection(plan.selection)
+        # A breadth-only update must not retire the active pair's session.
+        pair_changed = self._plan.pair != plan.pair
+        rollover_ns = monotonic_ns()
+        if pair_changed:
+            self._option_floor_ns = rollover_ns
+            self.signal_runner.set_option_pair_selection(plan.selection)
         self._identities = {d[0]: d for d in (*plan.identities, *plan.pair)}
         assert self._provider_fence is not None
-        self._provider_fence.rotate_keys(self._identities, reset_keys=old_pair_keys | new_pair_keys)
+        # Session provenance belongs to the feed key, even if a token is reused.
+        self._provider_fence.rotate_keys(self._identities)
+        if pair_changed and self._shadow_enabled:
+            self._start_shadow_locked(plan)
         self._breadth_shadow = None
         if plan.breadth and plan.selection:
             from .early_impulse_option_breadth_shadow import BreadthShadow
             self._breadth_shadow = BreadthShadow(
                 plan.breadth, underlying=plan.underlying,
                 atm=plan.selection["strike"], expiry=plan.selection["expiry"],
-                epoch=plan.epoch, generation=self._generation, floor_ns=self._floor_ns,
+                epoch=plan.epoch, generation=self._generation, floor_ns=rollover_ns,
             )
         self._plan = plan
         self._last_error = None
@@ -418,7 +424,7 @@ class EarlyImpulseHubAdapter:
                 clocks[ingress_status] += 1
                 self._rejected += 1
                 return
-            if received < self._floor_ns:
+            if received < self._floor_ns or (role == "option" and received < self._option_floor_ns):
                 clocks["pre_floor"] += 1
                 self._rejected += 1
                 return

@@ -386,11 +386,19 @@ class HubAdapterTests(TestCase):
         self.assertTrue(self.processed(3))
         before = self.adapter.snapshot()["runner"]
         self.assertTrue(before["core_frame_ready"])
+        from app.scanner.early_impulse_provider_session import SessionDecision
         old_ce, old_pe = self.owner.ce, self.owner.pe
+        fence = self.adapter._provider_fence
+        core_floor = self.adapter._floor_ns
+        self.assertEqual(fence.observe(old_ce.key.value, "A", monotonic_ns()), SessionDecision.ACCEPT)
+        self.assertEqual(fence.observe(old_ce.key.value, "B", monotonic_ns()), SessionDecision.CHANGED)
         self.owner.ce = replace(old_ce, strike=26100, expiry="2026-12-17")
         self.owner.pe = replace(old_pe, strike=26100, expiry="2026-12-17")
         self.owner.spot_price = 26100
         self.adapter.reconcile_active_universe()
+        self.assertEqual(self.adapter._floor_ns, core_floor)
+        self.assertGreater(self.adapter._option_floor_ns, core_floor)
+        self.assertEqual(fence.observe(old_ce.key.value, "A", monotonic_ns()), SessionDecision.REJECT)
         after = self.adapter.snapshot()["runner"]
         self.assertTrue(after["core_frame_ready"])
         self.assertEqual(after["history_sizes"], before["history_sizes"])
