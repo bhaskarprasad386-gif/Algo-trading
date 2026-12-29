@@ -173,3 +173,14 @@ def test_cross_confirmation_bonus_keeps_score_components_normalized(monkeypatch)
         assert candidate["score"] == 100
         assert sum(candidate["components"].values()) == candidate["score"]
         assert candidate["components"]["cross_market_confirmation"] == 2
+
+
+def test_pivot_break_consistency_between_metrics_and_score():
+    import app.scanner.vpt_x_reversal_engine as engine
+    ticks = _ticks([100 + i * .1 for i in range(30)])
+    normalized = engine._normalize_ticks(ticks)
+    metrics = engine._metrics(normalized)
+    assert metrics["buy_pivot_break"] == engine._pivot_break(normalized, "BUY")
+    assert metrics["sell_pivot_break"] == engine._pivot_break(normalized, "SELL")
+    assert engine._pivot_break_for_metrics("BUY", metrics) == engine._pivot_break(normalized, "BUY")
+    assert engine._pivot_break_for_metrics("SELL", metrics) == engine._pivot_break(normalized, "SELL")

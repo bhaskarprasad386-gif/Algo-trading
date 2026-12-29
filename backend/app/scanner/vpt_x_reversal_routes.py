@@ -101,8 +101,10 @@ def evaluate(payload: SnapshotRequest):
                     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now / 1000)),
                     "last_price": latest_price, "scanner_only": True,
                     "order_routing_enabled": False}
-            # Preserve signal identity/time for same live trigger; otherwise create a new event.
-            if prior and prior.get("status") == state and now - int(prior.get("_updated_ms", 0)) <= _DUPLICATE_WINDOW_SECONDS * 1000:
+            # Preserve signal identity/time for an active TRIGGERED episode or within the duplicate window.
+            if prior and prior.get("status") == state and (
+                state == "TRIGGERED" or now - int(prior.get("_updated_ms", 0)) <= _DUPLICATE_WINDOW_SECONDS * 1000
+            ):
                 item["signal_id"] = prior.get("signal_id")
                 item["created_at"] = prior.get("created_at")
             else:

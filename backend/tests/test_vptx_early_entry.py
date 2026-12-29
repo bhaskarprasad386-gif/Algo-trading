@@ -250,3 +250,89 @@ def test_paired_flow_window_reuse_matches_independent_direction_pressure():
         for side in (1,-1):
             assert paired[side]==tuple(flow_window(w,side) for w in (slow,fast,micro))
             assert directional_pressure(slow,fast,micro,side,.5,windows=paired[side])==directional_pressure(slow,fast,micro,side,.5)
+
+
+def test_micro_noise_impulse_below_bps_floor_is_blocked():
+    # ~5-point drift on 25,260 NIFTY (~2 bps) is below the 3.5 bps floor when follow_through_filter=True.
+    prices = [25260.0 - i * 0.15 for i in range(30)] + [25255.4, 25255.2, 25255.1, 25255.05, 25255.0, 25255.0, 25255.0]
+    result = candidate(LiveScanner(follow_through_filter=True), prices, "V_REVERSAL", "BUY")
+    assert result["setup_ready"] is False
+    assert "ADVERSE_IMPULSE" in result["arm_blockers"]
+    assert result["status"] == "WATCH"
+
+
+def test_retest_confirmation_blocks_first_spike_until_higher_low_pullback():
+    scanner = LiveScanner(retest_confirmation=True)
+    armed = candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
+    assert armed["status"] == "ARMED"
+    assert "HIGHER_LOW_RETEST" in armed["entry_blockers"]
+
+    # First straight-up spike (+0.4, +0.8, +1.2) crosses micro_pivot but has no pullback yet.
+    prices = list(IMPULSE)
+    for shift in (.4, .8, 1.2):
+        prices.append(IMPULSE[-1] + shift)
+        res = candidate(scanner, prices, "V_REVERSAL", "BUY")
+    assert res["status"] == "ARMED"
+    assert res["trigger_ready"] is False
+    assert "HIGHER_LOW_RETEST" in res["entry_blockers"]
+
+    # Pullback holding above extreme_price (higher-low), then second push triggers.
+    prices.append(IMPULSE[-1] + 0.5)
+    pullback = candidate(scanner, prices, "V_REVERSAL", "BUY")
+    assert pullback["armed_retest"]["pullback_seen"] is True
+
+    prices.append(IMPULSE[-1] + 1.4)
+    triggered = candidate(scanner, prices, "V_REVERSAL", "BUY")
+    assert triggered["status"] == "TRIGGERED"
+    assert triggered["trigger_ready"] is True
+
+
+def test_follow_through_filter_blocks_heavy_ask_wall_and_tracks_mfe_mae():
+    scanner = LiveScanner(follow_through_filter=True)
+    f, now = replay_frame(IMPULSE)
+    scanner.step(f, now)
+
+    # Heavy ask wall (bid_qty=20, ask_qty=200 -> book_imbalance=-0.818) blocks TRIGGERED.
+    prices = IMPULSE + [IMPULSE[-1] + i for i in (.4, .8, 1.2)]
+    f_wall, now_wall = replay_frame(prices)
+    for r in f_wall["tapes"]["NIFTY"]["future"][-3:]:
+        r["bid_qty"] = 20
+        r["ask_qty"] = 200
+    blocked = next(c for c in state(scanner.step(f_wall, now_wall))["candidates"]
+                   if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert blocked["status"] == "ARMED"
+    assert "FOLLOW_THROUGH_FUEL" in blocked["entry_blockers"]
+
+    # Ask wall clears (bid_qty=180, ask_qty=40) -> TRIGGERED with MFE/MAE tracking.
+    prices2 = prices + [IMPULSE[-1] + 1.3]
+    f_ok, now_ok = replay_frame(prices2)
+    triggered = next(c for c in state(scanner.step(f_ok, now_ok))["candidates"]
+                     if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert triggered["status"] == "TRIGGERED"
+    assert triggered["mfe_points"] == 0.0
+    assert triggered["mae_points"] == 0.0
+
+    # Price moves +2.0 pts above entry -> mfe_points=2.0.
+    f_up, now_up = replay_frame(prices2 + [prices2[-1] + 2.0])
+    moved = next(c for c in state(scanner.step(f_up, now_up))["candidates"]
+                 if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert moved["mfe_points"] == pytest.approx(2.0)
+    assert moved["mae_points"] == 0.0
+
+
+def test_sweep_reclaim_fast_path_triggers_v_reversal_without_pullback():
+    scanner = LiveScanner(retest_confirmation=True)
+    # IMPULSE slow ends at 25008.0; fast sweeps below to 25007.3 then snaps back above 25008.0.
+    armed = candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
+    assert armed["status"] == "ARMED"
+
+    for step_price in (25007.9, 25008.3, 25008.7):
+        prices = list(IMPULSE) + [x for x in (25007.9, 25008.3, 25008.7) if x <= step_price]
+        f, now = replay_frame(prices)
+        for idx, r in enumerate(f["tapes"]["NIFTY"]["future"][-4:]):
+            r["bid_qty"] = 120 + idx * 40
+            r["ask_qty"] = 60 - idx * 10
+        res = next(c for c in state(scanner.step(f, now))["candidates"]
+                   if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert res["status"] == "TRIGGERED"
+    assert res["lifecycle_reason"] == "SWEEP_RECLAIM_FAST_ENTRY"

@@ -168,3 +168,20 @@ def test_expired_signal_requires_fresh_watch_before_retrigger(monkeypatch):
     fresh_trigger = client.post("/api/v1/scanner/vpt-x/evaluate", json={"underlying": "NIFTY"}).json()["candidates"][0]
     assert fresh_trigger["status"] == "TRIGGERED"
     assert fresh_trigger["signal_id"] != expired_rearm["signal_id"]
+
+
+def test_triggered_signal_identity_preserved_beyond_duplicate_window(monkeypatch):
+    import app.scanner.vpt_x_reversal_routes as routes
+    clock = [200_000]
+    monkeypatch.setattr(routes, "_now_ms", lambda: clock[0])
+    monkeypatch.setattr(routes, "evaluate_vptx", lambda snapshot, now_ms=None: _stub_eval(101, True, 99))
+    first = client.post("/api/v1/scanner/vpt-x/evaluate", json={"underlying": "NIFTY"}).json()["candidates"][0]
+    assert first["status"] == "TRIGGERED"
+
+    # Advance past _DUPLICATE_WINDOW_SECONDS (20s) while remaining within _SIGNAL_EXPIRE_SECONDS (45s).
+    clock[0] += 25_000
+    second = client.post("/api/v1/scanner/vpt-x/evaluate", json={"underlying": "NIFTY"}).json()["candidates"][0]
+    assert second["status"] == "TRIGGERED"
+    assert second["signal_id"] == first["signal_id"]
+    assert second["created_at"] == first["created_at"]
+    assert second["invalidation_price"] == 99.0

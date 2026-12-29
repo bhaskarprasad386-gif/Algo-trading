@@ -10,6 +10,12 @@ DynamicUser=yes
 WorkingDirectory=/opt/Algo-Trading/backend
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=VPTX_FUTURES_INTELLIGENCE=1
+Environment=VPTX_DAILY_CONTEXT=1
+Environment=VPTX_SPOT_CONFIRMATION=1
+Environment=VPTX_RETEST_CONFIRMATION=1
+Environment=VPTX_OPTION_FILTER=1
+Environment=VPTX_FOLLOW_THROUGH_FILTER=1
 ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.scanner.vptx_live_worker
 RuntimeDirectory=algo-vptx
 RuntimeDirectoryMode=0755

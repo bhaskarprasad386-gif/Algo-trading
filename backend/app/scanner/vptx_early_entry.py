@@ -9,6 +9,7 @@ from __future__ import annotations
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_pressure import directional_pressure, paired_flow_windows
 from app.scanner.vptx_adaptive_geometry import calibrate_geometry, recent_swing_reference
+from app.scanner.vptx_liquidity_evidence import snapshot_ofi
 
 # Observation-count windows, never elapsed-time rejection. These correspond
 # to the earlier nominal 500ms replay geometry, not time limits.
@@ -26,7 +27,7 @@ def _signed_flow(rows, side):
 
 def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICKS,
                      fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS, swing_geometry=None,
-                     calibrator=calibrate_geometry, patterns=None):
+                     calibrator=calibrate_geometry, patterns=None, min_impulse_bps=0.0):
     """Six independent directional setups; O(n) capped to the upstream tape.
 
     All price geometry is oriented so the prior adverse trend points down.
@@ -69,11 +70,16 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
                 0 < last["bid"] <= last["ask"] and (last["ask"] - last["bid"]) / last["price"] <= .001
                 else 0.0)
         near = current - floor <= 1.5 * unit
+        ofis = [snapshot_ofi(a, b) for a, b in zip(micro[:-1], micro[1:])]
+        side_ofi = (side * sum(ofis) / len(ofis)) if ofis and all(x is not None for x in ofis) else 0.0
+        slow_floor = min(sp)
+        sweep_reclaim = bool(floor < slow_floor - 0.25 * unit and current >= slow_floor)
         # Genuine pre-arm needs measured repeated opposing force losing impact.
         # Mere lack of trades or a book imbalance cannot establish absorption.
         stalled = (pressure["absorption"] and
-                   (pressure["failed_continuation"] or book >= .12))
-        adverse = old_net >= .25 and impulse >= 5 * unit and old_move >= 3 * unit
+                   (pressure["failed_continuation"] or book >= .12 or side_ofi >= .15))
+        min_impulse = max(5 * unit, last["price"] * min_impulse_bps / 10_000) if min_impulse_bps > 0 else 5 * unit
+        adverse = old_net >= .25 and impulse >= min_impulse and old_move >= 3 * unit
 
         # Independent geometry. Swing requires a previous low and a bounce,
         # compression requires an impulse then a narrow terminal range, and
@@ -95,7 +101,7 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
 
         # Freeze the pivot and no-chase budget when PRE-ARM is observed.
         # No waiting for a major swing reclaim or full reversal confirmation.
-        pivot = max(fp[-2:])
+        pivot = max(fp[-4:])
         limit = floor + min(4 * unit, .35 * impulse)
         invalidation = floor - calibration["invalidation_buffer"]
         prior_pivot = max(fp[-3:-1])
@@ -162,12 +168,15 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
                            "entry_geometry": {"available_room_points": budget_room,
                                "trigger_boundary": side * (pivot + pivot_margin),
                                "no_chase_boundary": side * limit,
-                               "minimum_impulse": 5 * unit, "minimum_v_move": 6 * unit,
+                               "minimum_impulse": min_impulse, "minimum_v_move": 6 * unit,
                                "prior_adverse_move": old_move, "feasible": budget_room > 0},
                            "swing_reference": side * prior_low if pattern == "SWING_EXHAUSTION" and prior_low is not None else None,
                            "extreme_price": side * floor, "micro_pivot": side * pivot,
                            "entry_limit": side * limit, "invalidation_price": side * invalidation,
                            "impact_decay": decay, "opposing_flow_share": micro_share,
+                           "book_imbalance": round(book, 4),
+                           "ofi_mean": round(side_ofi, 4),
+                           "sweep_reclaim": sweep_reclaim,
                            "pressure": pressure,
                            "scanner_only": True, "order_routing_enabled": False})
     return result
