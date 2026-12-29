@@ -207,8 +207,13 @@ class OISessionMemory:
         # from a changing roster, and no magnitude-based alert gate.
         rankings = {}
         for side in ("CE", "PE"):
+            # A repeatedly carried OI value is not a fresh observation.
+            # Apply the same one-minute coverage bound as the velocity windows
+            # to the current wall ranking, while retaining the last-known level
+            # and timestamps in per-contract diagnostics and checkpoint state.
             eligible = [item for item in result if item["option_type"] == side
-                        and item["observation_status"] not in {"CONFLICTING_TIMESTAMP", "OUT_OF_ORDER"}]
+                        and item["observation_status"] not in {"CONFLICTING_TIMESTAMP", "OUT_OF_ORDER"}
+                        and 0 <= now_ns-item["oi_observed_at_ns"] <= MINUTE_NS]
             ranked = [item for item in eligible if item["windows"]["5m"]["change"] is not None]
             def compact(item):
                 return {"token": item["token"], "strike": item["strike"], "expiry": item["expiry"],

@@ -218,3 +218,29 @@ def test_migration_does_not_claim_roster_continuity_over_unobserved_gap():
     later = memory.observe("NIFTY", [quote(end, 100000), quote(end, 170000, token="ce2", strike=26050)],
                            window=window(day), now_ns=end)
     assert later["wall_migration_5m"]["CE"]["status"] == "ROSTER_WARMING"
+
+
+def test_current_oi_ranking_excludes_stale_carried_values():
+    memory = OISessionMemory()
+    day = "2026-12-21"
+    first = ns(day, 9, 15)
+    memory.observe("NIFTY", [quote(first, 900000)],
+                   window=window(day), now_ns=first)
+    now = first + 2*MINUTE_NS
+    result = memory.observe("NIFTY", [
+        quote(now, 900000, oi_timestamp_ns=first),
+        quote(now, 100000, token="ce2", strike=26050),
+    ], window=window(day), now_ns=now)
+    assert result["contracts"][0]["current_oi"] == 900000
+    assert result["contracts"][0]["windows"]["1m"]["change"] is None
+    assert result["rankings"]["CE"]["highest_current_oi"]["token"] == "ce2"
+    # Keep the exact existing one-minute coverage tolerance inclusive.
+    boundary = now + MINUTE_NS
+    result = memory.observe("NIFTY", [
+        quote(boundary, 100000, token="ce2", strike=26050, oi_timestamp_ns=now),
+    ], window=window(day), now_ns=boundary)
+    assert result["rankings"]["CE"]["highest_current_oi"]["token"] == "ce2"
+    result = memory.observe("NIFTY", [
+        quote(boundary+1, 100000, token="ce2", strike=26050, oi_timestamp_ns=now),
+    ], window=window(day), now_ns=boundary+1)
+    assert result["rankings"]["CE"]["highest_current_oi"] is None
