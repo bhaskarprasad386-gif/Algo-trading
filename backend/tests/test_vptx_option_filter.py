@@ -126,3 +126,21 @@ def test_oi_alone_never_vetoes_without_directional_prices(tmp_path):
         write_snapshot(path, _option_payload("g", ts * 100, 100, ts))
         filt.observe_frame("g", now_ns=ts)
     assert filt.decision("NIFTY", "BUY")[0]
+
+
+def test_conflicting_same_timestamp_quotes_fail_neutral(tmp_path):
+    path = tmp_path / "options.json"
+    filt = OptionOIFilter(path)
+    def observe(ce, pe, ts, published):
+        payload = _option_payload("gen:1", 1000, 1000, published, ce, pe)
+        for row in payload["chains"]["NIFTY"]["samples"][:2]:
+            row["source_timestamp_ns"] = ts
+        write_snapshot(path, payload)
+        filt.observe_frame("gen:1", now_ns=published)
+        return filt.decision("NIFTY", "BUY")
+    assert observe(100, 100, 1_000_000_000, 1_000_000_000)[0]
+    assert not observe(95, 105, 2_000_000_000, 2_000_000_000)[0]
+    ok, details = observe(105, 95, 2_000_000_000, 2_000_000_001)
+    assert ok and details["bias"] == "NEUTRAL"
+    assert observe(95, 105, 2_000_000_000, 2_000_000_002)[0]
+    assert observe(105, 95, 3_000_000_000, 3_000_000_000)[0]
