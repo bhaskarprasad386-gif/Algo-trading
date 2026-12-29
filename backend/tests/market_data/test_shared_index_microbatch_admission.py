@@ -509,3 +509,66 @@ def test_production_option_burst_reserve_and_catchup_preserve_durable_fifo():
         if not first.done():
             first._resolve()
         assert transport.stop(timeout=10)
+
+
+@pytest.mark.parametrize("synchronous", [True, False])
+def test_options_stall_keeps_both_core_lanes_batched_fifo_and_durable_before_publication(synchronous):
+    """Exercise both deployed scheduling profiles without timing disk I/O."""
+    state, transport, groups, seen, _ = _pipeline(
+        synchronous=synchronous, stall=.03, limit=8, futures_limit=16)
+    transport.start()
+    try:
+        old = time_ns() - 100_000_000_000
+        def event(key, seq, kind):
+            return _record(key, seq, stamp=old+seq, kind=kind)
+        assert transport.enqueue(event("O", 1, InstrumentType.OPTION))
+        _wait(lambda: groups["O"])
+        for seq in (2, 3):
+            assert transport.enqueue(event("O", seq, InstrumentType.OPTION))
+        _wait(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER_STALL")
+        initial = transport.snapshot()["lanes"]
+        assert transport.recover_lane("options", timeout=.01)["status"] == "PENDING_OLD_WORKERS"
+        assert not transport.enqueue(event("O", 4, InstrumentType.OPTION))
+
+        for key, kind in (("S", InstrumentType.INDEX), ("F", InstrumentType.FUTURE)):
+            assert transport.enqueue(event(key, 1, kind))
+            _wait(lambda: groups[key])
+            for seq in range(2, 18):
+                assert transport.enqueue(event(key, seq, kind))
+        assert not seen  # no successful durable receipts yet
+        for key in ("S", "F"):
+            groups[key][0][1]._resolve()
+
+        # The held options receipt is still pending; neither healthy key
+        # can publish or release its next group before its own receipt.
+        for key, sizes in (("S", (8, 8)), ("F", (16,))):
+            total = 1
+            for index, size in enumerate(sizes, 1):
+                _wait(lambda: len(groups[key]) > index)
+                records, ticket = groups[key][index]
+                assert len(records) == size and not ticket.done()
+                assert [ltp for symbol, ltp, _ in seen if symbol == key] == list(range(101, 101+total))
+                ticket._resolve()
+                total += size
+        _wait(lambda: len(seen) == 34)
+        assert not groups["O"][0][1].done()
+        assert all([ltp for symbol, ltp, _ in seen if symbol == key] == list(range(101, 118))
+                   for key in ("S", "F"))
+        assert all(symbol != "O" for symbol, _, _ in seen)
+        lanes = transport.snapshot()["lanes"]
+        for lane in ("spot", "futures"):
+            assert lanes[lane]["lane_generation"] == initial[lane]["lane_generation"]
+            assert lanes[lane]["local_delivery_loss_events"] == 0
+        assert lanes["spot"]["microbatch_max_size"] == 8
+        assert lanes["futures"]["microbatch_max_size"] == 16
+        assert state.snapshot()["durable_admitted_ticks"] == 34
+
+        groups["O"][0][1]._resolve()
+        _wait(lambda: transport.snapshot()["lanes"]["options"]["in_flight"] == 0)
+        assert transport.recover_lane("options", timeout=1)["status"] == "RECOVERED"
+        assert state.snapshot()["durable_admitted_ticks"] == 35
+        assert state.snapshot()["journaled_not_live_published_by_reason"]["lane_recovering"] == 1
+        assert transport.snapshot()["lanes"]["options"]["local_delivery_loss_events"] == 4
+        assert not any(symbol == "O" for symbol, _, _ in seen)
+    finally:
+        _cleanup(transport, groups)
