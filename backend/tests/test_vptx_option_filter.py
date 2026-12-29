@@ -86,3 +86,17 @@ def test_option_oi_filter_rolling_window_detects_intraday_oi_reversal(tmp_path):
         filt.observe_frame("gen:1")
     ok_afternoon, afternoon_details = filt.decision("NIFTY", "BUY")
     assert ok_afternoon is True and afternoon_details["bias"] == "BULLISH_OI_WRITING"
+
+
+def test_option_filter_fast_ltp_shift_when_oi_lags(tmp_path):
+    path = tmp_path / "options.json"
+    filt = OptionOIFilter(path)
+    for idx, (ce_ltp, pe_ltp, ts) in enumerate(((120.0, 100.0, 1_000_000_000), (114.0, 106.0, 2_000_000_000))):
+        payload = _option_payload("gen:1", 5000, 5000, 1_000_000_000)
+        payload["chains"]["NIFTY"]["samples"][0].update({"ltp": ce_ltp, "source_timestamp_ns": ts})
+        payload["chains"]["NIFTY"]["samples"][1].update({"ltp": pe_ltp, "source_timestamp_ns": ts})
+        write_snapshot(path, payload)
+        filt.observe_frame("gen:1")
+    ok, details = filt.decision("NIFTY", "BUY")
+    assert ok is False
+    assert details["bias"] == "BEARISH_OPTION_FLOW"

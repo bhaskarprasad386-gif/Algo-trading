@@ -9,6 +9,7 @@ from __future__ import annotations
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_pressure import directional_pressure, paired_flow_windows
 from app.scanner.vptx_adaptive_geometry import calibrate_geometry, recent_swing_reference
+from app.scanner.vptx_liquidity_evidence import snapshot_ofi
 
 # Observation-count windows, never elapsed-time rejection. These correspond
 # to the earlier nominal 500ms replay geometry, not time limits.
@@ -69,10 +70,14 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
                 0 < last["bid"] <= last["ask"] and (last["ask"] - last["bid"]) / last["price"] <= .001
                 else 0.0)
         near = current - floor <= 1.5 * unit
+        ofis = [snapshot_ofi(a, b) for a, b in zip(micro[:-1], micro[1:])]
+        side_ofi = (side * sum(ofis) / len(ofis)) if ofis and all(x is not None for x in ofis) else 0.0
+        slow_floor = min(sp)
+        sweep_reclaim = bool(floor < slow_floor - 0.25 * unit and current >= slow_floor)
         # Genuine pre-arm needs measured repeated opposing force losing impact.
         # Mere lack of trades or a book imbalance cannot establish absorption.
         stalled = (pressure["absorption"] and
-                   (pressure["failed_continuation"] or book >= .12))
+                   (pressure["failed_continuation"] or book >= .12 or side_ofi >= .15))
         min_impulse = max(5 * unit, last["price"] * 3.5 / 10_000)
         adverse = old_net >= .25 and impulse >= min_impulse and old_move >= 3 * unit
 
@@ -170,6 +175,8 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
                            "entry_limit": side * limit, "invalidation_price": side * invalidation,
                            "impact_decay": decay, "opposing_flow_share": micro_share,
                            "book_imbalance": round(book, 4),
+                           "ofi_mean": round(side_ofi, 4),
+                           "sweep_reclaim": sweep_reclaim,
                            "pressure": pressure,
                            "scanner_only": True, "order_routing_enabled": False})
     return result

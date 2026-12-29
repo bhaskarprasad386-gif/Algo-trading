@@ -318,3 +318,21 @@ def test_follow_through_filter_blocks_heavy_ask_wall_and_tracks_mfe_mae():
                  if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
     assert moved["mfe_points"] == pytest.approx(2.0)
     assert moved["mae_points"] == 0.0
+
+
+def test_sweep_reclaim_fast_path_triggers_v_reversal_without_pullback():
+    scanner = LiveScanner(retest_confirmation=True)
+    # IMPULSE slow ends at 25008.0; fast sweeps below to 25007.3 then snaps back above 25008.0.
+    armed = candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
+    assert armed["status"] == "ARMED"
+
+    for step_price in (25007.9, 25008.3, 25008.7):
+        prices = list(IMPULSE) + [x for x in (25007.9, 25008.3, 25008.7) if x <= step_price]
+        f, now = replay_frame(prices)
+        for idx, r in enumerate(f["tapes"]["NIFTY"]["future"][-4:]):
+            r["bid_qty"] = 120 + idx * 40
+            r["ask_qty"] = 60 - idx * 10
+        res = next(c for c in state(scanner.step(f, now))["candidates"]
+                   if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert res["status"] == "TRIGGERED"
+    assert res["lifecycle_reason"] == "SWEEP_RECLAIM_FAST_ENTRY"

@@ -30,10 +30,12 @@ class OptionOIFilter:
         self.generation: str | None = None
         # {(symbol, expiry, token): deque([(oi_ts_ns, oi), ...], maxlen=OI_WINDOW_SAMPLES)}
         self.baselines: dict[tuple[str, str, str], deque[tuple[int, float]]] = {}
+        self.ltp_series: dict[tuple[str, str, str], deque[tuple[int, float]]] = {}
         self.latest_summary: dict[str, dict] = {}
 
     def reset(self) -> None:
         self.baselines.clear()
+        self.ltp_series.clear()
         self.latest_summary.clear()
 
     def observe_frame(self, expected_generation: str | None) -> None:
@@ -81,6 +83,8 @@ class OptionOIFilter:
             ce_delta = 0.0
             pe_delta = 0.0
             observed = 0
+            ce_ltp_pcts: list[float] = []
+            pe_ltp_pcts: list[float] = []
             for s in samples:
                 if not isinstance(s, dict):
                     continue
@@ -88,36 +92,59 @@ class OptionOIFilter:
                 side = near_tokens.get(token)
                 if side is None:
                     continue
+                key = (symbol, expiry, token)
                 oi = _finite_pos(s.get("oi"))
                 oi_ts = s.get("oi_timestamp_ns")
-                if oi is None or type(oi_ts) is not int or oi_ts <= 0:
-                    continue
-                key = (symbol, expiry, token)
-                series = self.baselines.get(key)
-                if series is None:
-                    series = self.baselines[key] = deque(maxlen=OI_WINDOW_SAMPLES)
-                if not series or oi_ts > series[-1][0]:
-                    series.append((oi_ts, oi))
-                if len(series) >= 2:
-                    observed += 1
-                    delta = series[-1][1] - series[0][1]
-                    if side == "CE":
-                        ce_delta += delta
+                if oi is not None and type(oi_ts) is int and oi_ts > 0:
+                    series = self.baselines.get(key)
+                    if series is None:
+                        series = self.baselines[key] = deque(maxlen=OI_WINDOW_SAMPLES)
+                    if not series or oi_ts > series[-1][0]:
+                        series.append((oi_ts, oi))
+                    if len(series) >= 2:
+                        observed += 1
+                        delta = series[-1][1] - series[0][1]
+                        if side == "CE":
+                            ce_delta += delta
+                        else:
+                            pe_delta += delta
+                ltp = _finite_pos(s.get("ltp"))
+                src_ts = s.get("source_timestamp_ns")
+                if ltp is not None and ltp > 0 and type(src_ts) is int and src_ts > 0:
+                    l_series = self.ltp_series.get(key)
+                    if l_series is None:
+                        l_series = self.ltp_series[key] = deque(maxlen=OI_WINDOW_SAMPLES)
+                    if not l_series or src_ts > l_series[-1][0]:
+                        l_series.append((src_ts, ltp))
+                    if len(l_series) >= 2 and l_series[0][1] > 0:
+                        pct = (l_series[-1][1] - l_series[0][1]) / l_series[0][1]
+                        (ce_ltp_pcts if side == "CE" else pe_ltp_pcts).append(pct)
+            ce_ltp_avg = sum(ce_ltp_pcts) / len(ce_ltp_pcts) if ce_ltp_pcts else 0.0
+            pe_ltp_avg = sum(pe_ltp_pcts) / len(pe_ltp_pcts) if pe_ltp_pcts else 0.0
+            ltp_bias = "NEUTRAL"
+            if ce_ltp_pcts and pe_ltp_pcts:
+                if ce_ltp_avg >= 0.02 and pe_ltp_avg <= -0.02:
+                    ltp_bias = "BULLISH_OPTION_FLOW"
+                elif pe_ltp_avg >= 0.02 and ce_ltp_avg <= -0.02:
+                    ltp_bias = "BEARISH_OPTION_FLOW"
+            if observed > 0 or ltp_bias != "NEUTRAL":
+                if observed > 0:
+                    if ce_delta > 0 and (pe_delta <= 0 or ce_delta >= 2.0 * pe_delta):
+                        bias = "BEARISH_OI_WRITING"
+                    elif pe_delta > 0 and (ce_delta <= 0 or pe_delta >= 2.0 * ce_delta):
+                        bias = "BULLISH_OI_WRITING"
                     else:
-                        pe_delta += delta
-            if observed > 0:
-                if ce_delta > 0 and (pe_delta <= 0 or ce_delta >= 2.0 * pe_delta):
-                    bias = "BEARISH_OI_WRITING"
-                elif pe_delta > 0 and (ce_delta <= 0 or pe_delta >= 2.0 * ce_delta):
-                    bias = "BULLISH_OI_WRITING"
+                        bias = ltp_bias
                 else:
-                    bias = "NEUTRAL"
+                    bias = ltp_bias
                 self.latest_summary[symbol] = {
                     "status": "AVAILABLE",
                     "expiry": expiry,
                     "atm": atm,
                     "ce_oi_delta": round(ce_delta, 2),
                     "pe_oi_delta": round(pe_delta, 2),
+                    "ce_ltp_pct": round(ce_ltp_avg, 4),
+                    "pe_ltp_pct": round(pe_ltp_avg, 4),
                     "bias": bias,
                 }
 
@@ -126,7 +153,8 @@ class OptionOIFilter:
         if not summary:
             return True, {"status": "UNAVAILABLE", "bias": "NEUTRAL"}
         bias = summary["bias"]
-        vetoed = (direction == "BUY" and bias == "BEARISH_OI_WRITING") or (
-            direction == "SELL" and bias == "BULLISH_OI_WRITING"
+        vetoed = (
+            (direction == "BUY" and bias in {"BEARISH_OI_WRITING", "BEARISH_OPTION_FLOW"})
+            or (direction == "SELL" and bias in {"BULLISH_OI_WRITING", "BULLISH_OPTION_FLOW"})
         )
         return not vetoed, {**summary, "vetoed": vetoed}

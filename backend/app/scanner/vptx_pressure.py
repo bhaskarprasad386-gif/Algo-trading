@@ -78,6 +78,13 @@ def directional_pressure(slow, fast, micro, side, unit, *, windows=None):
     fp = [side * t["price"] for t in fast]
     # A bounce must not erase adverse ground reached inside the window.
     adverse_excursion = max(0.0, fp[0] - min(fp))
+    slow_avg_adverse = old["adverse"] / max(1, len(slow))
+    climax_absorbed = bool(
+        new["qualified"] and new["adverse_bursts"] >= 2
+        and slow_avg_adverse > 0 and new["adverse"] >= 1.25 * slow_avg_adverse * len(fast)
+        and adverse_excursion <= 1.5 * unit and new_path <= 1.5 * unit
+    )
+    absorbed = absorbed or climax_absorbed
     failed_continuation = absorbed and adverse_excursion <= 1.5 * unit
     slow_avg_vol = (old["favorable"] + old["adverse"]) / max(1, len(slow))
     micro_avg_vol = (local["favorable"] + local["adverse"]) / max(1, len(micro))
@@ -85,7 +92,8 @@ def directional_pressure(slow, fast, micro, side, unit, *, windows=None):
     return {
         "state": "CONTROL_TRANSFER" if shift else "ABSORPTION" if absorbed
                  else "WITHDRAWAL" if takeover else "ADVERSE_PRESSURE" if measured else "PARTIAL",
-        "absorption": absorbed, "failed_continuation": bool(failed_continuation),
+        "absorption": absorbed, "climax_absorption": climax_absorbed,
+        "failed_continuation": bool(failed_continuation),
         "control_transfer": shift, "withdrawal": takeover,
         "micro_volume_surge": micro_volume_surge,
         "adverse_impact_decay": round(decay, 4) if decay is not None else None,

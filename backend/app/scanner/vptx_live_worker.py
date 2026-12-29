@@ -344,6 +344,7 @@ class LiveScanner:
             late = current > side * anchor["entry_limit"]
             retest_required = self.retest_confirmation and candidate["pattern"] in {"COMPRESSION_REVERSAL", "V_REVERSAL"}
             retest_ok = True
+            fast_sweep_reclaim = False
             if prior["status"] == "ARMED" and retest_required:
                 retest_state = dict(prior.get("armed_retest") or {"peak_favorable": 0.0, "pullback_seen": False})
                 if transition and event_key != anchor["armed_event_key"]:
@@ -353,7 +354,15 @@ class LiveScanner:
                         peak >= anchor["unit"] and favorable <= peak - 0.35 * anchor["unit"] and favorable > 0
                     )
                     retest_state = {"peak_favorable": peak, "pullback_seen": pullback_seen}
-                retest_ok = retest_state["pullback_seen"]
+                p_metrics = candidate.get("pressure") or {}
+                fast_sweep_reclaim = (
+                    candidate["pattern"] == "V_REVERSAL"
+                    and candidate.get("sweep_reclaim") is True
+                    and candidate.get("book_imbalance", 0.0) >= 0.20
+                    and candidate.get("ofi_mean", 0.0) > 0
+                    and p_metrics.get("micro_volume_surge") is True
+                )
+                retest_ok = retest_state["pullback_seen"] or fast_sweep_reclaim
             follow_through_ok = True
             if self.follow_through_filter:
                 p = candidate.get("pressure") or {}
@@ -377,7 +386,9 @@ class LiveScanner:
                   and (entry_reason := self._armed_entry_reason(candidate, anchor, current, side)) is not None):
                 state = "TRIGGERED"
                 entry_at, entry_price = stamp, candidate["price"]
-                if entry_reason != "BASELINE_ARMED":
+                if fast_sweep_reclaim and not retest_state["pullback_seen"]:
+                    lifecycle_reason = "SWEEP_RECLAIM_FAST_ENTRY"
+                elif entry_reason != "BASELINE_ARMED":
                     lifecycle_reason = entry_reason
             else:
                 state = "ARMED"
