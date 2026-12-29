@@ -476,8 +476,9 @@ class LiveScanner:
         if entry_price is not None:
             fav_exc = max(0.0, side * (candidate["price"] - entry_price))
             adv_exc = max(0.0, side * (entry_price - candidate["price"]))
-            mfe_points = round(max((prior.get("mfe_points") if prior else None) or 0.0, fav_exc), 4)
-            mae_points = round(max((prior.get("mae_points") if prior else None) or 0.0, adv_exc), 4)
+            previous_entry = prior if lifecycle_reason != "ADVANCED_DIRECT_ENTRY" else None
+            mfe_points = round(max((previous_entry.get("mfe_points") if previous_entry else None) or 0.0, fav_exc), 4)
+            mae_points = round(max((previous_entry.get("mae_points") if previous_entry else None) or 0.0, adv_exc), 4)
         item = {**candidate, "lifecycle_reason": lifecycle_reason, "retired_anchor": retired_anchor, "entry_pressure": entry_pressure, "status": state, "trigger_ready": state == "TRIGGERED",
                 "underlying": symbol, "anchor": anchor, "entry_at_ms": entry_at,
                 "entry_price": entry_price, "mfe_points": mfe_points, "mae_points": mae_points,
@@ -1083,7 +1084,7 @@ class LiveScanner:
                 states = self._idle_views(now_ms)
             else:
                 if self.option_oi is not None:
-                    self.option_oi.observe_frame(generation)
+                    self.option_oi.observe_frame(generation, now_ns=now_ms * 1_000_000)
                 invalid = invalid_symbols(frame)
                 self.input_status = "PARTIAL_FRAME" if invalid else "OK"
                 self.prior_arrival_cursors = dict(self.recovery.cursors) if self.advanced_entry else {}
