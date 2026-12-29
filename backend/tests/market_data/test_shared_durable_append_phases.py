@@ -280,7 +280,7 @@ def test_segmented_fsync_timing_excludes_metrics_lock_delay(tmp_path, monkeypatc
         spool.close()
 
 
-def test_spool_commit_limit_does_not_collapse_above_checkpoint_max_frames(tmp_path):
+def test_overdue_checkpoint_blocks_further_batch_expansion(tmp_path):
     from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
     recorder = SharedIndexSpoolRecorder(
@@ -293,7 +293,7 @@ def test_spool_commit_limit_does_not_collapse_above_checkpoint_max_frames(tmp_pa
         with recorder._lock:
             recorder._previous_commit_full = True
             recorder._checkpoint_dirty_frames = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES + 100
-            assert recorder._effective_commit_limit_locked() == SharedIndexSpoolRecorder.BACKLOG_COMMIT_BATCH_SIZE
+            assert recorder._effective_commit_limit_locked() == 1
     finally:
         recorder.close()
 
@@ -309,7 +309,7 @@ def test_historical_catalog_payload_json_canonical_with_sorted_inner_payload():
     assert HistoricalCatalog._payload_json(payload_sorted) == HistoricalCatalog._payload_json(payload_unsorted)
 
 
-def test_limit_collection_by_ingress_age_avoids_tiny_commit_thrashing(tmp_path):
+def test_single_aged_frame_preserves_materialization_headroom(tmp_path):
     from time import time_ns
     from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
@@ -320,6 +320,6 @@ def test_limit_collection_by_ingress_age_avoids_tiny_commit_thrashing(tmp_path):
     try:
         age_300ms = time_ns() - 300_000_000
         frames = [(0, 1, {"record": {"received_at_wall_ns": age_300ms}, "received_at_ns": age_300ms})]
-        assert recorder._limit_collection_by_ingress_age(frames, 0.024) == 0.008
+        assert recorder._limit_collection_by_ingress_age(frames, 0.024) == 0.0
     finally:
         recorder.close()
