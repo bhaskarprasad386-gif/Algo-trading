@@ -421,6 +421,12 @@ class SharedIndexObservationJournal:
                 segment_bytes=spool_segment_bytes,
                 hydrate_record=False,
                 wal_checkpoint=self.repository.catalog.checkpoint_live_wal_passive,
+                independent_checkpoint=(
+                    spool_checkpoint_interval_seconds == SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+                    and spool_checkpoint_max_frames == SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES
+                    and spool_batch_size == SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_SIZE
+                    and spool_batch_wait_seconds == SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+                ),
             )
         else:
             self._spool_recorder = None

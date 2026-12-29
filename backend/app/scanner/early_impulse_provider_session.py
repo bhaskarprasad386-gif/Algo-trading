@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 MAX_RETIRED_SESSIONS_PER_KEY = 64
+MAX_TRACKED_CONTRACT_KEYS = 128
 
 
 class SessionDecision(str, Enum):
@@ -47,6 +48,9 @@ class ProviderSessionFence:
                 or (session is not None and (not isinstance(session, str)
                                              or not session.strip() or len(session) > 256))):
             return SessionDecision.REJECT
+        if key not in self._states and len(self._states) >= MAX_TRACKED_CONTRACT_KEYS:
+            self.exhausted = True
+            return SessionDecision.EXHAUSTED
         state = self._states.setdefault(key, _Session())
         if receive_ns <= state.last_receive_ns or (session is not None and session in state.retired):
             return SessionDecision.REJECT
@@ -63,3 +67,18 @@ class ProviderSessionFence:
             state.current = session
         state.last_receive_ns = receive_ns
         return SessionDecision.ACCEPT
+
+    def rotate_keys(self, keys, *, reset_keys=()) -> None:
+        new_keys = frozenset(keys)
+        if not 1 <= len(new_keys) <= 5:
+            raise ValueError("provider fence requires 1..5 selected identities")
+        self._keys = new_keys
+        # Retain retired sessions even for temporarily deselected ATM contracts.
+        # Clearing provenance here allows a delayed callback from an old session
+        # to be accepted when the same contract is selected again.
+        # Explicit reset_keys may clear the active receive clock, but must not
+        # resurrect a retired provider session.
+        for key in reset_keys:
+            state = self._states.get(key)
+            if state is not None:
+                state.last_receive_ns = max(state.last_receive_ns, self.floor_ns)

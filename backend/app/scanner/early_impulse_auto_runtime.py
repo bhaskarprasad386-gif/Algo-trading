@@ -29,6 +29,7 @@ class EarlyImpulseAutoRuntime:
         if any(a._confirmation_only for a in self.adapters.values()):
             from .early_impulse_structure import ImpulseStructureReader
             self._structure_reader = ImpulseStructureReader()
+        self._prior_structure_available: bool | None = None if self._structure_reader is None else False
         self._lock = RLock()
         self._desired = True
         self._configured = set()
@@ -56,6 +57,8 @@ class EarlyImpulseAutoRuntime:
                         self._errors[index] = str(exc)
                 return
             structure = self._structure_reader.snapshot_for(time_ns()) if self._structure_reader is not None else None
+            if self._structure_reader is not None:
+                self._prior_structure_available = structure is not None
             for index, adapter in self.adapters.items():
                 try:
                     if self._structure_reader is not None:
@@ -115,6 +118,7 @@ class EarlyImpulseAutoRuntime:
                 "desired_enabled": self._desired,
                 "indices": states,
                 "auto_selected": True,
+                "prior_structure_available": self._prior_structure_available,
                 "auto_errors": dict(self._errors),
                 "telegram": self.telegram_snapshot(),
             }

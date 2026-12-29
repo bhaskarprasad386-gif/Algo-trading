@@ -5,9 +5,10 @@ from threading import RLock
 from time import time_ns
 from typing import List
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from app.brokers.real_owner_auth import require_real_owner_access
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
 from app.scanner.common_daily_context import optional_status_context
 from app.scanner.early_impulse_hub_adapter import EarlyImpulseHubAdapter
@@ -77,7 +78,9 @@ def status() -> dict:
     adapter = _current_adapter()
     if isinstance(adapter, EarlyImpulseAutoRuntime):
         states = adapter.page_states()
-        indices = {name: _status_from_snapshot(snap, history, daily_context=False)
+        prior_ok = getattr(adapter, "_prior_structure_available", None)
+        indices = {name: {**_status_from_snapshot(snap, history, daily_context=False),
+                          "prior_structure_available": prior_ok}
                    for name, (snap, history) in states.items()}
         return _aggregate_status(indices, _aggregate_history(states), adapter.telegram_snapshot(), daily_context=True)
     snapshot = adapter.snapshot()
@@ -163,6 +166,7 @@ def _status_from_snapshot(snapshot: dict, history: dict, *, daily_context: bool 
             {"score": last_result["score"], "grade": last_result.get("grade"),
              "direction": last_result.get("direction"), "eligible": last_result.get("eligible") is True,
              **({"decision_policy": last_result["decision_policy"],
+                 "setup_kind": last_result.get("setup_kind"),
                  "confirmation_gates": last_result.get("confirmation_gates", {}),
                  "noise_floor": last_result.get("noise_floor")} if "decision_policy" in last_result else {}),
              "publication_ready": last_result.get("publication_ready", last_result.get("eligible")) is True,
@@ -193,7 +197,7 @@ _PAGE_STATUS_KEYS = (
     "option_pair_ready", "option_pair_frame_aligned", "option_pair_frame_received_ns",
     "option_fresh_quote_count", "option_invalid_quote_count", "option_rejection_reasons",
     "option_invalidation_reasons", "time_windows", "primary_window_seconds",
-    "current_evaluation", "impulse_lifecycle", "confirmation_only_enabled", "age_policy", "calculation_window_kind", "calculation_window_samples",
+    "prior_structure_available", "current_evaluation", "impulse_lifecycle", "confirmation_only_enabled", "age_policy", "calculation_window_kind", "calculation_window_samples",
     "available_quote_count", "fresh_quote_count", "stale_quote_count", "role_age_seconds",
     "option_available_quote_count",
 )
@@ -254,11 +258,14 @@ def page_snapshot() -> dict:
     adapter = _current_adapter()
     if isinstance(adapter, EarlyImpulseAutoRuntime):
         states = adapter.page_states()
-        indices = {name: _status_from_snapshot(snap, history, daily_context=False)
+        prior_ok = getattr(adapter, "_prior_structure_available", None)
+        indices = {name: {**_status_from_snapshot(snap, history, daily_context=False),
+                          "prior_structure_available": prior_ok}
                    for name, (snap, history) in states.items()}
         history = _aggregate_history(states)
         full = _aggregate_status(indices, history, adapter.telegram_snapshot())
         status_view = _project_status(full)
+        status_view["prior_structure_available"] = prior_ok
         status_view["indices"] = {name: _project_status(value) for name, value in indices.items()}
         status_view["telegram"] = full["telegram"]
     else:
@@ -277,7 +284,7 @@ def page_snapshot() -> dict:
 
 
 @router.post("/runner/config")
-def configure_runner(request: RunnerConfig) -> dict:
+def configure_runner(request: RunnerConfig, _: int = Depends(require_real_owner_access)) -> dict:
     try:
         return _current_adapter().configure_roles(request.roles)
     except (TypeError, ValueError, RuntimeError) as exc:
@@ -285,7 +292,7 @@ def configure_runner(request: RunnerConfig) -> dict:
 
 
 @router.post("/runner/start")
-def start_runner() -> dict:
+def start_runner(_: int = Depends(require_real_owner_access)) -> dict:
     try:
         return _current_adapter().start()
     except (TypeError, ValueError, RuntimeError) as exc:
@@ -293,7 +300,7 @@ def start_runner() -> dict:
 
 
 @router.post("/runner/recover")
-def recover_runner() -> dict:
+def recover_runner(_: int = Depends(require_real_owner_access)) -> dict:
     try:
         return _current_adapter().recover(max_attempts=3)
     except (TypeError, ValueError, RuntimeError) as exc:
@@ -301,7 +308,7 @@ def recover_runner() -> dict:
 
 
 @router.post("/runner/stop")
-def stop_runner() -> dict:
+def stop_runner(_: int = Depends(require_real_owner_access)) -> dict:
     return _current_adapter().stop()
 
 

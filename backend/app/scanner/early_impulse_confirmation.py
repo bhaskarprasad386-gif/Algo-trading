@@ -198,12 +198,14 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
             and s*e.price_delta>0 and num(e.normalized_ofi) and s*e.normalized_ofi>=.1
             and num(e.book_imbalance) and s*e.book_imbalance>=.1 and quality["accepted"])
         g["volume"] = bool(e.volume_status=="OBSERVED" and num(e.volume_delta) and e.volume_delta>0
-            and num(e.signed_touch_volume_proxy) and s*e.signed_touch_volume_proxy>0 and p.volume_expansion is True)
+            and num(e.signed_touch_volume_proxy)
+            and s*e.signed_touch_volume_proxy >= 0.15 * e.volume_delta
+            and p.volume_expansion is True)
         g["spread"] = bool(num(e.spread) and e.spread>0 and num(e.spread_bps)
             and e.spread_bps<=2 and p.spread_expansion is not True)
         g["oi"] = bool(isinstance(oi,dict) and oi.get("positioning") in (
             ("LONG_BUILD_UP","SHORT_COVERING") if s>0 else ("SHORT_BUILD_UP","LONG_UNWINDING"))
-            and num(oi.get("price")) and num(e.price) and noise and s*(e.price-oi["price"])>=-noise
+            and num(oi.get("price")) and num(e.price) and noise and s*(e.price-oi["price"])>=-0.5*noise
             and type(oi.get("sequence")) is int and 0<oi["sequence"]<=e.sequence)
         if len(fut)==len(paired) and len(fut)>=3:
             g["basis"] = bool(num(e.basis) and s*((fut[-1]-paired[-1])-(fut[0]-paired[0]))>0
@@ -230,7 +232,7 @@ def apply_confirmation(result, f, p, underlying, oi=None, *, structure=None, ses
                           and shift.get("source_session")==session
                           and shift.get("direction")==opposite)
         g["options"]=option != opposite and not premium_conflict
-        g["cross"]=len(cross)>=2 and s*(cross[-1]-cross[0])/cross[0]>=-noise/current
+        g["cross"]=len(cross)>=2 and s*(cross[-1]-cross[0])/cross[0]>=-0.25*noise/current
     room = None
     g["prior_structure"] = bool(structure and structure.get("for_session") == session
         and underlying in structure.get("indices", {}) and e is not None

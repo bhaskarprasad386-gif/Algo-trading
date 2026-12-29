@@ -170,6 +170,7 @@ class SharedIndexSpoolRecorder:
         segment_bytes: int = SharedIndexSegmentedSpool.DEFAULT_SEGMENT_BYTES,
         hydrate_record: bool = True,
         wal_checkpoint: Callable[[], Any] | None = None,
+        independent_checkpoint: bool = False,
     ) -> None:
         if not callable(commit_batch):
             raise TypeError("commit_batch must be callable")
@@ -217,6 +218,20 @@ class SharedIndexSpoolRecorder:
             raise ValueError("segmented_spool must be boolean")
         if type(exclusive_append) is not bool:
             raise ValueError("exclusive_append must be boolean")
+        # Only the production coalesced policy has an existing bounded
+        # overlap allowance (511 dirty frames + one 512-frame batch).
+        # Custom/checkpoint-per-batch callers retain synchronous semantics.
+        if type(independent_checkpoint) is not bool or (independent_checkpoint and (
+                checkpoint_interval_seconds != self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+                or checkpoint_max_frames != self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                or batch_size != self.DEFAULT_COMMIT_BATCH_SIZE
+                or batch_wait_seconds != self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS)):
+            raise ValueError("independent checkpoint requires production coalesced policy")
+        self._independent_checkpoint = independent_checkpoint
+        self._checkpoint_thread: Thread | None = None
+        self._checkpoint_claimed_frames = 0
+        self._checkpoint_following_since: float | None = None
+        self._checkpoint_worker_error: str | None = None
         self._segmented_spool = segmented_spool
         self._exclusive_append = exclusive_append
         self._hydrate_record = hydrate_record
@@ -294,6 +309,8 @@ class SharedIndexSpoolRecorder:
             "sqlite_committed": 0, "sqlite_duplicates": 0,
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
             "checkpoint_writes": 0, "checkpoint_append_pressure_deferrals": 0, "recorder_errors": 0,
+            "checkpoint_independent_started": 0, "checkpoint_independent_overlap_frames": 0,
+            "checkpoint_independent_bound_waits": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
             "spool_compaction_pressure_deferrals": 0,
             "legacy_compaction_count": 0, "legacy_compaction_deferred_count": 0,
@@ -431,15 +448,71 @@ class SharedIndexSpoolRecorder:
             self._checkpoint_cursor = offset
             self._checkpoint_dirty_frames = 0
             self._checkpoint_dirty_since = None
-            self._metrics["checkpoint_offset"] = offset
-            self._metrics["checkpoint_writes"] += 1
-            self._metrics["checkpoint_sync_cpu_total_ns"] += cpu_elapsed
-            self._metrics["checkpoint_sync_cpu_max_ns"] = max(
-                self._metrics["checkpoint_sync_cpu_max_ns"], cpu_elapsed)
-            self._metrics["checkpoint_sync_total_ns"] += elapsed
-            self._metrics["checkpoint_sync_max_ns"] = max(
-                self._metrics["checkpoint_sync_max_ns"], elapsed)
-            self._observe_storage_pressure_locked(elapsed, phase="checkpoint")
+            self._record_checkpoint_metrics_locked(offset, elapsed, cpu_elapsed)
+
+    def _record_checkpoint_metrics_locked(self, offset, elapsed, cpu_elapsed):
+        self._metrics["checkpoint_offset"] = offset
+        self._metrics["checkpoint_writes"] += 1
+        self._metrics["checkpoint_sync_cpu_total_ns"] += cpu_elapsed
+        self._metrics["checkpoint_sync_cpu_max_ns"] = max(
+            self._metrics["checkpoint_sync_cpu_max_ns"], cpu_elapsed)
+        self._metrics["checkpoint_sync_total_ns"] += elapsed
+        self._metrics["checkpoint_sync_max_ns"] = max(
+            self._metrics["checkpoint_sync_max_ns"], elapsed)
+        self._observe_storage_pressure_locked(elapsed, phase="checkpoint")
+
+    def _start_independent_checkpoint_locked(self, offset):
+        """One writer, one confirmed SQLite prefix, no speculative reclaim."""
+        assert not self._checkpoint_claimed_frames
+        claimed = self._checkpoint_dirty_frames
+        assert claimed > 0
+        self._checkpoint_claimed_frames = claimed
+        self._checkpoint_following_since = None
+        worker = Thread(target=self._run_independent_checkpoint,
+                        args=(offset, claimed), name="shared-index-spool-checkpoint", daemon=True)
+        self._checkpoint_thread = worker
+        try:
+            worker.start()
+        except BaseException:
+            self._checkpoint_claimed_frames = 0
+            self._checkpoint_thread = None
+            raise
+        self._metrics["checkpoint_independent_started"] += 1
+
+    def _run_independent_checkpoint(self, offset, claimed):
+        started, cpu_started = monotonic_ns(), thread_time_ns()
+        try:
+            self._save_checkpoint(offset)
+        except BaseException as exc:
+            # Never publish the in-flight cursor or reclaim its frames after
+            # an uncertain rename/fsync. Preserve the normal recorder fence.
+            with self._append_condition:
+                self._checkpoint_worker_error = f"{type(exc).__name__}: {exc}"[:300]
+                self._failed_error = self._checkpoint_worker_error
+                self._metrics["recorder_errors"] += 1
+                self._checkpoint_claimed_frames = 0
+                self._append_condition.notify_all()
+        else:
+            elapsed = max(0, monotonic_ns() - started)
+            cpu_elapsed = max(0, thread_time_ns() - cpu_started)
+            with self._lock:
+                self._checkpoint_cursor = offset
+                self._checkpoint_dirty_frames -= claimed
+                self._checkpoint_dirty_since = self._checkpoint_following_since
+                self._checkpoint_claimed_frames = 0
+                self._checkpoint_following_since = None
+                self._record_checkpoint_metrics_locked(offset, elapsed, cpu_elapsed)
+        finally:
+            self._wake.set()
+
+    def _join_independent_checkpoint(self):
+        # Only the materializer calls this (outside its condition).
+        worker = getattr(self, "_checkpoint_thread", None)
+        if worker is not None:
+            worker.join()
+        error = getattr(self, "_checkpoint_worker_error", None)
+        if error is not None:
+            raise SpoolRecorderError(error)
 
     def _append_recently_active_locked(self) -> bool:
         """Do not mistake a brief inter-group gap for idle durable ingress."""
@@ -544,7 +617,7 @@ class SharedIndexSpoolRecorder:
     def _checkpoint_due_at_locked(self) -> float | None:
         """Bound time-only checkpoint deferral during active durable admission."""
         dirty_since = self._checkpoint_dirty_since
-        if dirty_since is None:
+        if getattr(self, "_checkpoint_claimed_frames", 0) or dirty_since is None:
             return None
         if self._checkpoint_dirty_frames >= self._checkpoint_max_frames:
             return dirty_since
@@ -556,7 +629,12 @@ class SharedIndexSpoolRecorder:
         return nominal
 
     def _flush_checkpoint_if_due(self, *, force: bool = False) -> None:
+        independent = getattr(self, "_independent_checkpoint", False)
+        if independent and force:
+            self._join_independent_checkpoint()
         with self._lock:
+            if independent and self._checkpoint_worker_error is not None:
+                raise SpoolRecorderError(self._checkpoint_worker_error)
             deadline = self._checkpoint_due_at_locked()
             offset = self._cursor
             now = monotonic()
@@ -564,6 +642,9 @@ class SharedIndexSpoolRecorder:
             if (deadline is not None and not due and
                     now >= self._checkpoint_dirty_since + self._checkpoint_interval_seconds):
                 self._metrics["checkpoint_append_pressure_deferrals"] += 1
+            if due and independent and not force:
+                self._start_independent_checkpoint_locked(offset)
+                return
         if due:
             self._persist_checkpoint(offset)
 
@@ -1339,7 +1420,8 @@ class SharedIndexSpoolRecorder:
                 return False
             # A timed-out append can still be inside fsync. Never manufacture a
             # second owner or clear the fence before its outcome is known.
-            if self._append_in_flight or self._append_flushing:
+            if (self._append_in_flight or self._append_flushing
+                    or (self._checkpoint_thread is not None and self._checkpoint_thread.is_alive())):
                 return False
             spool_state = self.spool.try_snapshot()
             if spool_state is None:
@@ -1362,6 +1444,10 @@ class SharedIndexSpoolRecorder:
             self._cursor = self._checkpoint_cursor
             self._checkpoint_dirty_frames = 0
             self._checkpoint_dirty_since = None
+            self._checkpoint_claimed_frames = 0
+            self._checkpoint_following_since = None
+            self._checkpoint_worker_error = None
+            self._checkpoint_thread = None
             self._failed_error = None
             self._stop.clear()
             worker = Thread(
@@ -1458,7 +1544,19 @@ class SharedIndexSpoolRecorder:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
                     batch_limit = self._effective_commit_limit_locked()
+                    if self._checkpoint_claimed_frames:
+                        # Keep the existing worst-case recovery debt bound:
+                        # 511 prior dirty + 512 newly committed observations.
+                        # If the cursor writer is still slow at this bound,
+                        # backpressure only the materializer, not live ACKs.
+                        remaining = 2 * self._checkpoint_max_frames - 1 - self._checkpoint_dirty_frames
+                        batch_limit = min(self._batch_size, max(0, remaining))
+                        if not batch_limit:
+                            self._metrics["checkpoint_independent_bound_waits"] += 1
                     pressure_expansion = batch_limit > self._batch_size and not self._previous_commit_full
+                if not batch_limit:
+                    self._join_independent_checkpoint()
+                    continue
                 frames = (self._read_batch() if batch_limit == self._batch_size
                           else self._read_batch(limit=batch_limit))
                 if not frames:
@@ -1592,6 +1690,10 @@ class SharedIndexSpoolRecorder:
                     self._observe_storage_pressure_locked(commit_elapsed, phase="commit")
                     self._checkpoint_dirty_frames += len(frames)
                     self._wal_dirty_frames += len(frames)
+                    if self._checkpoint_claimed_frames:
+                        self._metrics["checkpoint_independent_overlap_frames"] += len(frames)
+                        if self._checkpoint_following_since is None:
+                            self._checkpoint_following_since = monotonic()
                     if self._checkpoint_dirty_since is None:
                         self._checkpoint_dirty_since = monotonic()
                 # Avoid taking the spool fsync lock just to read its size
@@ -1601,6 +1703,8 @@ class SharedIndexSpoolRecorder:
                     self._flush_checkpoint_if_due()
                     self._retire_committed_segments()
                 elif self._legacy_compaction_due(next_offset):
+                    # A physical offset reset cannot overlap a cursor rename.
+                    self._join_independent_checkpoint()
                     reclaimed = self._compact_legacy_prefix(next_offset, len(frames))
                 else:
                     self._flush_checkpoint_if_due()
@@ -1882,6 +1986,10 @@ class SharedIndexSpoolRecorder:
                 "checkpoint_interval_seconds": self._checkpoint_interval_seconds,
                 "recorder_idle_wait_policy": "APPEND_EVENT_OR_CHECKPOINT_DEADLINE",
                 "checkpoint_max_frames": self._checkpoint_max_frames,
+                "checkpoint_execution": ("INDEPENDENT_BOUNDED_WRITER"
+                                         if self._independent_checkpoint else "MATERIALIZER_THREAD"),
+                "checkpoint_inflight_frames": self._checkpoint_claimed_frames,
+                "checkpoint_worker_error": self._checkpoint_worker_error,
                 "checkpoint_dirty_frames": self._checkpoint_dirty_frames,
                 "checkpoint_lag_bytes": max(0, self._cursor - self._checkpoint_cursor),
                 "checkpoint_dirty_age_ns": (
@@ -1953,6 +2061,11 @@ class SharedIndexSpoolRecorder:
             wal_thread.join(timeout=max(0., deadline - monotonic()))
             if wal_thread.is_alive():
                 raise TimeoutError("WAL checkpoint worker did not retire before shutdown timeout")
+        checkpoint_thread = self._checkpoint_thread
+        if checkpoint_thread is not None:
+            checkpoint_thread.join(timeout=max(0., deadline - monotonic()))
+            if checkpoint_thread.is_alive():
+                raise TimeoutError("spool checkpoint worker did not retire before shutdown timeout")
         self.spool.close()
         with self._append_condition:
             self._closed = True

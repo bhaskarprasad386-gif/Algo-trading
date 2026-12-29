@@ -109,6 +109,7 @@ on:
       - "backend/app/market_data/shared_index_segmented_spool.py"
       - "backend/tests/market_data/test_shared_index_segmented_spool.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
+      - "backend/tests/market_data/test_shared_index_independent_checkpoint.py"
       - "backend/tests/market_data/test_shared_index_spool_process_crash.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder_fenced_restart.py"
       - "backend/tests/market_data/test_shared_index_spool_worker_safety.py"
@@ -244,6 +245,7 @@ on:
       - "backend/app/main.py"
       - "backend/app/market_data/daily_shard_catalog.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
+      - "backend/tests/market_data/test_shared_index_independent_checkpoint.py"
       - "backend/tests/market_data/test_shared_index_spool_process_crash.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder_fenced_restart.py"
       - "backend/tests/market_data/test_shared_index_spool_worker_safety.py"
@@ -364,6 +366,7 @@ jobs:
           tests/market_data/test_shared_index_durable_spool.py
           tests/market_data/test_shared_index_segmented_spool.py
           tests/market_data/test_shared_index_spool_recorder.py
+          tests/market_data/test_shared_index_independent_checkpoint.py
           tests/market_data/test_shared_index_spool_process_crash.py
           tests/market_data/test_shared_index_spool_recorder_fenced_restart.py
           tests/market_data/test_shared_index_spool_worker_safety.py
@@ -686,4 +689,5 @@ jobs:
           test "$AGGREGATE_RESULT" = success
           test "$MATRIX_RESULT" = success
           test "$COARSE_RESULT" = success
+
 
