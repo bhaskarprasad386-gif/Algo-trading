@@ -481,35 +481,38 @@ class SharedIndexRecorderProcess:
         return self._collection_pressure.window
 
     def _effective_ready_target_locked(self):
-        # Synchronous callers cannot supply further per-key work while
-        # waiting for the prior receipt. Keep their existing ready target and
-        # early core/options release. Continuations, in contrast, can offer
-        # more independent keys: under pressure coalesce up to 32 records
-        # (never beyond the existing 64-record frame or IPC queue capacity).
         count = self._pending_records
         base = self._ready_group_target
-        pressured_target = min(IPC_PRESSURED_READY_RECORDS, self._capacity, MAX_BATCH)
         if not self._collection_pressure.active and count >= base:
             return base
-        # Once the larger target is already met, no need to scan a backlog.
+        pressured_target = min(IPC_PRESSURED_READY_RECORDS, self._capacity, MAX_BATCH)
         if self._collection_pressure.active and count >= pressured_target:
             return pressured_target
         synchronous = all(item.get("synchronous") for item in self._pending)
         if not synchronous:
             return max(base, pressured_target) if self._collection_pressure.active else base
-        if count < 4 or count >= base:
-            return base
-        if (self._collection_pressure.active and count < 16
+        # A pressured synchronous cohort can offer 16 options + 4 core
+        # claims. Previously the branch below returned the healthy 16 target
+        # even under pressure, requiring another physical fsync for the tail.
+        target = (min(SharedIndexSpoolRecorder.PRESSURED_APPEND_READY_GROUP_SIZE,
+                      self._capacity, MAX_BATCH)
+                  if self._collection_pressure.active else base)
+        if count >= target or count < 4:
+            return target
+        if (self._collection_pressure.active
+                and count < SharedIndexSpoolRecorder.APPEND_READY_GROUP_SIZE
                 and self._pending[-1]["records"][-1].instrument_type == InstrumentType.OPTION):
-            return base
+            return target
         if _synchronous_lane_group_ready(
             ((record.instrument_type.value, record.instrument.exchange,
               record.instrument.segment, record.instrument.token)
              for item in self._pending for record in item["records"]),
             pressured=self._collection_pressure.active,
         ):
+            # Full options cohort flushes without waiting for core that may
+            # not be active; preserve the absolute oldest-request deadline.
             return count
-        return base
+        return target
 
     def _claim_ipc_batch_locked(self):
         """Claim a FIFO prefix of whole submission groups under the ACK lock.

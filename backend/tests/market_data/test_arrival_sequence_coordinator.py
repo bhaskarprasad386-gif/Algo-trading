@@ -411,3 +411,70 @@ def test_ensure_at_least_skips_unchanged_watermark_write(tmp_path):
         assert recovered.reserve_range(source="test",timeframe="tick",count=2)==(22,23)
     finally:
         recovered.close()
+
+
+def test_ordered_reservation_reuses_durable_range_and_extends_without_gaps(tmp_path, monkeypatch):
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "journal.sqlite3")
+    identity = {"source": "shared-index-runner", "timeframe": "tick"}
+    reservations = []
+    reserve = coordinator._reserve_durable_end
+
+    def tracked(source, timeframe, count, **kwargs):
+        reservations.append(count)
+        return reserve(source, timeframe, count, **kwargs)
+
+    monkeypatch.setattr(coordinator, "_reserve_durable_end", tracked)
+    try:
+        def allocate(count):
+            return coordinator.run_serialized_batch(
+                **identity, count=count, reservation_block_size=8, operation=lambda ids: ids)
+
+        assert allocate(3) == (1, 2, 3)
+        assert allocate(3) == (4, 5, 6)
+        assert reservations == [8]
+        assert allocate(4) == (7, 8, 9, 10)
+        assert reservations == [8, 8]
+        assert coordinator.latest_reserved_sequence(**identity) == 16
+    finally:
+        coordinator.close()
+
+
+def test_ordered_reservation_fences_older_tail_after_competing_writer(tmp_path):
+    path = tmp_path / "journal.sqlite3"
+    first, second = SQLiteArrivalSequenceCoordinator(path), SQLiteArrivalSequenceCoordinator(path)
+    identity = {"source": "shared-index-runner", "timeframe": "tick"}
+    try:
+        assert first.run_serialized_batch(
+            **identity, count=2, reservation_block_size=8, operation=lambda ids: ids) == (1, 2)
+        # Legacy peer uses exact reservation under the same ordered lock.
+        assert second.run_serialized_batch(
+            **identity, count=2, operation=lambda ids: ids) == (9, 10)
+        assert first.run_serialized_batch(
+            **identity, count=2, reservation_block_size=8, operation=lambda ids: ids) == (11, 12)
+    finally:
+        first.close()
+        second.close()
+
+
+def test_ordered_reservation_burns_uncertain_tail_and_restart(tmp_path):
+    path = tmp_path / "journal.sqlite3"
+    identity = {"source": "shared-index-runner", "timeframe": "tick"}
+    first = SQLiteArrivalSequenceCoordinator(path)
+    try:
+        def fail(ids):
+            assert ids == (1, 2)
+            raise RuntimeError("uncertain event commit")
+
+        with pytest.raises(RuntimeError, match="uncertain event commit"):
+            first.run_serialized_batch(
+                **identity, count=2, reservation_block_size=8, operation=fail)
+        assert first.run_serialized_batch(
+            **identity, count=1, reservation_block_size=8, operation=lambda ids: ids) == (9,)
+    finally:
+        first.close()
+    recovered = SQLiteArrivalSequenceCoordinator(path)
+    try:
+        assert recovered.run_serialized_batch(
+            **identity, count=1, reservation_block_size=8, operation=lambda ids: ids) == (17,)
+    finally:
+        recovered.close()

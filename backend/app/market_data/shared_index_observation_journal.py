@@ -257,6 +257,14 @@ class SharedIndexObservationJournal:
             # FULL-sync event commit whose latency scanners are qualifying.
             wal_autocheckpoint=0 if spool_path is not None else 1000,
         )
+        # Only the opt-in external committed-prefix mode uses larger durable
+        # sequence reservations. Internal cursor consumers retain their exact
+        # reservation-watermark behavior; no automatic replay is enabled.
+        self._sequence_reservation_block = (
+            1024 if spool_path is not None and external_replay_enabled
+            and spool_checkpoint_interval_seconds == SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
+            else 1
+        )
         self._serialized_repository = _SerializedJournalRepository(self.repository)
         self.ingestor = BoundedMarketDataIngestor(
             self._serialized_repository,
@@ -602,6 +610,7 @@ class SharedIndexObservationJournal:
                 timeframe=self.TIMEFRAME,
                 count=len(requests),
                 operation=commit,
+                reservation_block_size=self._sequence_reservation_block,
             )
             # The ordered SQLite transaction has committed and the allocator
             # lock is released. Only newly inserted rows can advance this hint.

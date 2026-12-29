@@ -47,6 +47,9 @@ class SQLiteArrivalSequenceCoordinator:
         self._owner_pid = getpid()
         self._ledger_lock = Lock()
         self._connection: sqlite3.Connection | None = None
+        # Only accessed under the ordered interprocess lock. A competing
+        # allocator invalidates the cached range via its durable high watermark.
+        self._ordered_reservations: dict[tuple[str, str], tuple[int, int]] = {}
         with self.lock_path.open("a+b") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
@@ -358,6 +361,44 @@ class SQLiteArrivalSequenceCoordinator:
             if event_seconds is not None:
                 self._record_profile("event_operation", event_seconds)
 
+    def _reserve_ordered_batch(
+        self, source: str, timeframe: str, count: int, block_size: int,
+        *, phases: dict[str, float] | None = None,
+    ) -> tuple[int, int]:
+        """Reuse only a previously FULL-synced range under the ordered lock.
+
+        Check the durable high watermark before reuse. If another writer has
+        reserved any newer sequence (including an older software version),
+        abandon the old tail: no later commit may publish a lower sequence.
+        A restart also abandons the tail. Gaps are legal, reuse is not.
+        """
+        key = (source, timeframe)
+        cached = self._ordered_reservations.pop(key, None)
+        if block_size > 1 and cached is not None:
+            next_sequence, reserved_end = cached
+            with self._ledger_transaction() as connection:
+                row = connection.execute(
+                    "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+                    key,
+                ).fetchone()
+            if row is not None and type(row[0]) is int and row[0] == reserved_end:
+                if next_sequence + count - 1 > reserved_end:
+                    # Extend the same range before using its remaining tail.
+                    # The ordered lock prevents another writer intervening.
+                    extra = max(block_size, next_sequence + count - 1 - reserved_end)
+                    reserved_end = self._reserve_durable_end(source, timeframe, extra, phases=phases)
+                last = next_sequence + count - 1
+                if last < reserved_end:
+                    self._ordered_reservations[key] = (last + 1, reserved_end)
+                return next_sequence, last
+        reserved_count = max(count, block_size)
+        reserved_end = self._reserve_durable_end(source, timeframe, reserved_count, phases=phases)
+        first = reserved_end - reserved_count + 1
+        last = first + count - 1
+        if last < reserved_end:
+            self._ordered_reservations[key] = (last + 1, reserved_end)
+        return first, last
+
     def run_serialized_batch(
         self,
         *,
@@ -365,6 +406,7 @@ class SQLiteArrivalSequenceCoordinator:
         timeframe: str,
         count: int,
         operation: Callable[[tuple[int, ...]], T],
+        reservation_block_size: int = 1,
     ) -> T:
         """Reserve a contiguous sequence range and durably commit its batch.
 
@@ -379,6 +421,9 @@ class SQLiteArrivalSequenceCoordinator:
             raise ValueError("source and timeframe are required")
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("count must be a positive integer")
+        if (type(reservation_block_size) is not int
+                or not 1 <= reservation_block_size <= 4096):
+            raise ValueError("reservation block size must be between 1 and 4096")
         if not callable(operation):
             raise TypeError("operation must be callable")
 
@@ -396,13 +441,17 @@ class SQLiteArrivalSequenceCoordinator:
                 lock_wait_seconds = lock_acquired_at - lock_started
                 try:
                     allocator_started = perf_counter()
-                    last_sequence = self._reserve_durable_end(source, timeframe, count, phases=ledger_phases)
-                    first_sequence = last_sequence - count + 1
+                    first_sequence, last_sequence = self._reserve_ordered_batch(
+                        source, timeframe, count, reservation_block_size, phases=ledger_phases)
                     allocator_seconds = perf_counter() - allocator_started
 
                     event_started = perf_counter()
                     try:
                         return operation(tuple(range(first_sequence, last_sequence + 1)))
+                    except BaseException:
+                        # Never reuse the tail of a batch with uncertain commit status.
+                        self._ordered_reservations.pop((source, timeframe), None)
+                        raise
                     finally:
                         event_seconds = perf_counter() - event_started
                 finally:

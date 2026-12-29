@@ -995,7 +995,7 @@ def test_pressure_ready_target_bounded_for_async_and_sync_receipts(tmp_path, cap
             proxy._pending_records = 0
             proxy._pending.append({"synchronous": True, "records": (_record(2),)})
             proxy._pending_records = 1
-            assert proxy._effective_ready_target_locked() == base
+            assert proxy._effective_ready_target_locked() == min(20, capacity)
             proxy._pending.clear()
             proxy._pending_records = 0
     finally:
@@ -1173,3 +1173,24 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
     finally:
         proxy.close()
     assert _count_events(tmp_path) == 80
+
+
+def test_pressured_sync_mixed_cohort_does_not_flush_at_healthy_target(tmp_path):
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    try:
+        with proxy._receipt_guard():
+            proxy._collection_pressure.observe(8_000_000)
+            # 12 distinct options and all four core keys: a mixed cohort
+            # must not flush early solely because it reached the healthy 16.
+            rows = [record("options", i) for i in range(12)]
+            rows += [record(lane, i) for lane in ("spot", "futures") for i in range(2)]
+            for row in rows:
+                proxy._pending.append({"synchronous": True, "records": (row,)})
+            proxy._pending_records = len(rows)
+            assert proxy._effective_ready_target_locked() == 20
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()
