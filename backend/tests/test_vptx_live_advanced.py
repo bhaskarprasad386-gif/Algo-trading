@@ -137,3 +137,19 @@ def test_worker_bootstrap_reports_bounded_seed_without_notifications(monkeypatch
     assert item["candidates"][0]["advanced_entry_blocker"]=="BOOTSTRAP_NON_ACTIONABLE"
     assert s.notification_sequence==0
 
+
+def test_candle_context_survives_short_quiet_gap_and_resets_on_long_gap():
+    from app.scanner.vptx_candle_context import CandleContext
+    ctx = CandleContext()
+    for i in range(30):
+        out = ctx.observe(25000 + i * 0.5, (i + 1) * 60_000)
+    assert out["ready"] is True
+
+    # 2-minute gap (bucket + 2) should preserve warmup.
+    short_gap = ctx.observe(25015.0, 32 * 60_000)
+    assert short_gap["ready"] is True
+
+    # >5-minute gap (bucket + 6) should reset warmup.
+    long_gap = ctx.observe(25015.0, 38 * 60_000)
+    assert long_gap["ready"] is False
+

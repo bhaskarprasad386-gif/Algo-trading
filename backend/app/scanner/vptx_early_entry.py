@@ -73,7 +73,8 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
         # Mere lack of trades or a book imbalance cannot establish absorption.
         stalled = (pressure["absorption"] and
                    (pressure["failed_continuation"] or book >= .12))
-        adverse = old_net >= .25 and impulse >= 5 * unit and old_move >= 3 * unit
+        min_impulse = max(5 * unit, last["price"] * 3.5 / 10_000)
+        adverse = old_net >= .25 and impulse >= min_impulse and old_move >= 3 * unit
 
         # Independent geometry. Swing requires a previous low and a bounce,
         # compression requires an impulse then a narrow terminal range, and
@@ -162,7 +163,7 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
                            "entry_geometry": {"available_room_points": budget_room,
                                "trigger_boundary": side * (pivot + pivot_margin),
                                "no_chase_boundary": side * limit,
-                               "minimum_impulse": 5 * unit, "minimum_v_move": 6 * unit,
+                               "minimum_impulse": min_impulse, "minimum_v_move": 6 * unit,
                                "prior_adverse_move": old_move, "feasible": budget_room > 0},
                            "swing_reference": side * prior_low if pattern == "SWING_EXHAUSTION" and prior_low is not None else None,
                            "extreme_price": side * floor, "micro_pivot": side * pivot,

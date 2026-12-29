@@ -64,3 +64,26 @@ def test_entry_cross_market_snapshot_survives_spot_only_update():
     later = state(scanner.step(f, now+500))
     again = next(x for x in later["candidates"] if x["signal_id"] == c["signal_id"])
     assert again["entry_cross_market"] == audit
+
+
+def test_spot_confirmation_vetoes_triggered_entry_on_directional_conflict():
+    scanner = LiveScanner(spot_confirmation=True)
+    f, now = replay_frame(IMPULSE)
+    scanner.step(f, now)
+
+    # Futures bounces (+1.2 pts over last 3 ticks), but Spot keeps falling (-10 pts) -> DIRECTIONAL_CONFLICT.
+    prices = IMPULSE + [IMPULSE[-1] + i for i in (.4, .8, 1.2)]
+    f2, now2 = replay_frame(prices)
+    spot_base = f2["tapes"]["NIFTY"]["index"][-8]["price"]
+    for idx, r in enumerate(f2["tapes"]["NIFTY"]["index"][-7:]):
+        r["price"] = spot_base - (idx + 1) * 1.5
+
+    result = state(scanner.step(f2, now2))
+    c = next(c for c in result["candidates"]
+             if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert c["status"] == "ARMED"
+    assert c["trigger_ready"] is False
+    assert c["lifecycle_reason"] == "SPOT_DIRECTIONAL_CONFLICT"
+    assert c["entry_cross_market"]["classification"] == "DIRECTIONAL_CONFLICT"
+    assert not any(e["status"] == "TRIGGERED" and e["pattern"] == "V_REVERSAL"
+                   for e in result["recent_alerts"])

@@ -203,9 +203,10 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False, futures_intelligence=False):
+    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False, futures_intelligence=False, spot_confirmation=False):
         self.advanced_entry=advanced_entry
         self.futures_intelligence = futures_intelligence
+        self.spot_confirmation = spot_confirmation
         self.futures_pressure = {}
         self.advanced_context={}
         self.advanced_daily={}
@@ -873,11 +874,31 @@ class LiveScanner:
                            and c["signal_id"] not in prior_ids]
                 if entries:
                     context = aligned_entry_context(fut, spot)
-                    history = self.recent_alerts.get(symbol, ())
+                    history = self.recent_alerts.get(symbol)
                     for c in entries:
                         audit = directional_entry_context(context, c["direction"], c["anchor"]["unit"])
+                        if self.spot_confirmation and audit.get("classification") == "DIRECTIONAL_CONFLICT":
+                            suppressed_id = c["signal_id"]
+                            key = (c["pattern"], c["direction"])
+                            prior = prior_states.get(key)
+                            if prior is not None and prior["status"] == "ARMED":
+                                c.update({k: prior[k] for k in ("status", "stage", "signal_id", "anchor",
+                                          "entry_at_ms", "entry_price", "entry_pressure", "started_ms", "armed_at_ms")})
+                            else:
+                                c.update(status="WATCH", stage="WATCH", anchor=None, armed_at_ms=None,
+                                         entry_at_ms=None, entry_price=None, entry_pressure=None,
+                                         signal_id=suppressed_id + ":SPOT_CONFLICT")
+                            c.update(trigger_ready=False, lifecycle_reason="SPOT_DIRECTIONAL_CONFLICT",
+                                     entry_blockers=["SPOT_DIRECTIONAL_CONFLICT"], entry_cross_market=audit)
+                            self.states[symbol][key] = c
+                            if history is not None:
+                                self.recent_alerts[symbol] = deque(
+                                    (e for e in history if e["signal_id"] != suppressed_id),
+                                    maxlen=MAX_RECENT_ALERTS)
+                                history = self.recent_alerts[symbol]
+                            continue
                         c["entry_cross_market"] = audit
-                        for event in reversed(history):
+                        for event in reversed(history or ()):
                             if event["signal_id"] == c["signal_id"]:
                                 event["entry_cross_market"] = dict(audit)
                                 break
@@ -1050,8 +1071,8 @@ def notify_systemd(message: str):
 
 class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
-    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False):
-        self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence)
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False, spot_confirmation=False):
+        self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence, spot_confirmation=spot_confirmation)
         self.checkpoint_path = checkpoint_path if advanced_entry else None
         self.checkpoint_next = 0.0
         self.checkpoint_saved = None
@@ -1182,6 +1203,7 @@ def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
                             daily_context=DailyContextReader() if (os.environ.get("VPTX_DAILY_CONTEXT") == "1" or os.environ.get("INDEX_DAILY_CONTEXT") == "1") else None,
                             advanced_entry=os.environ.get("VPTX_ADVANCED_ENTRY") == "1",
                             futures_intelligence=os.environ.get("VPTX_FUTURES_INTELLIGENCE") == "1",
+                            spot_confirmation=os.environ.get("VPTX_SPOT_CONFIRMATION") == "1",
                             checkpoint_path=candle_checkpoint.PATH)
     while True:
         started = time.monotonic()
