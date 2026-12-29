@@ -204,11 +204,12 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False, futures_intelligence=False, spot_confirmation=False, retest_confirmation=False, option_filter=False, option_path=None):
+    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False, futures_intelligence=False, spot_confirmation=False, retest_confirmation=False, option_filter=False, option_path=None, follow_through_filter=False):
         self.advanced_entry=advanced_entry
         self.futures_intelligence = futures_intelligence
         self.spot_confirmation = spot_confirmation
         self.retest_confirmation = retest_confirmation
+        self.follow_through_filter = follow_through_filter
         self.option_oi = (OptionOIFilter(option_path) if option_path is not None else OptionOIFilter()) if option_filter else None
         self.futures_pressure = {}
         self.advanced_context={}
@@ -353,6 +354,14 @@ class LiveScanner:
                     )
                     retest_state = {"peak_favorable": peak, "pullback_seen": pullback_seen}
                 retest_ok = retest_state["pullback_seen"]
+            follow_through_ok = True
+            if self.follow_through_filter:
+                p = candidate.get("pressure") or {}
+                follow_through_ok = (
+                    p.get("micro_favorable_bursts", 0) >= 2
+                    and p.get("micro_volume_surge") is True
+                    and candidate.get("book_imbalance", 0.0) >= -0.20
+                )
             if breached and transition:
                 state = "INVALIDATED"
                 lifecycle_reason = "STRUCTURAL_INVALIDATION"
@@ -364,7 +373,7 @@ class LiveScanner:
             elif late and transition:
                 state = "MISSED"
                 lifecycle_reason = "NO_CHASE_BOUNDARY"
-            elif (retest_ok and entry_evidence and transition and event_key != anchor["armed_event_key"]
+            elif (retest_ok and follow_through_ok and entry_evidence and transition and event_key != anchor["armed_event_key"]
                   and (entry_reason := self._armed_entry_reason(candidate, anchor, current, side)) is not None):
                 state = "TRIGGERED"
                 entry_at, entry_price = stamp, candidate["price"]
@@ -451,9 +460,17 @@ class LiveScanner:
             retired_anchor = None
         if lifecycle_reason is None and prior and prior["status"] == state:
             lifecycle_reason = prior.get("lifecycle_reason")
+        mfe_points = None
+        mae_points = None
+        if entry_price is not None:
+            fav_exc = max(0.0, side * (candidate["price"] - entry_price))
+            adv_exc = max(0.0, side * (entry_price - candidate["price"]))
+            mfe_points = round(max((prior.get("mfe_points") if prior else None) or 0.0, fav_exc), 4)
+            mae_points = round(max((prior.get("mae_points") if prior else None) or 0.0, adv_exc), 4)
         item = {**candidate, "lifecycle_reason": lifecycle_reason, "retired_anchor": retired_anchor, "entry_pressure": entry_pressure, "status": state, "trigger_ready": state == "TRIGGERED",
                 "underlying": symbol, "anchor": anchor, "entry_at_ms": entry_at,
-                "entry_price": entry_price, "armed_at_ms": anchor["armed_at_ms"] if anchor else None,
+                "entry_price": entry_price, "mfe_points": mfe_points, "mae_points": mae_points,
+                "armed_at_ms": anchor["armed_at_ms"] if anchor else None,
                 "stage": {"ARMED": "PRE_ARM", "TRIGGERED": "EARLY_ENTRY", "MISSED": "EXPANSION"}.get(state, state),
                 "signal_id": signal_id, "last_price": candidate["price"],
                 "invalidation_price": anchor["invalidation_price"] if anchor else candidate["invalidation_price"],
@@ -500,6 +517,7 @@ class LiveScanner:
                 ("FORWARD_OBSERVATION", transition and event_key != anchor["armed_event_key"]),
                 ("PIVOT_BREAK", current > side * anchor["micro_pivot"] + anchor["pivot_margin"]),
                 ("HIGHER_LOW_RETEST", True if retest_state is None else retest_state["pullback_seen"]),
+                ("FOLLOW_THROUGH_FUEL", follow_through_ok if prior and prior["status"] == "ARMED" else True),
             ) if not passed]
         if state in {"ARMED", "TRIGGERED"} and (not prior or prior["status"] != state):
             # Keep only actual causal transitions. Snapshots/heartbeats never
@@ -1108,8 +1126,8 @@ def notify_systemd(message: str):
 
 class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
-    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False, spot_confirmation=False, retest_confirmation=False, option_filter=False, option_path=None):
-        self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence, spot_confirmation=spot_confirmation, retest_confirmation=retest_confirmation, option_filter=option_filter, option_path=option_path)
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False, spot_confirmation=False, retest_confirmation=False, option_filter=False, option_path=None, follow_through_filter=False):
+        self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence, spot_confirmation=spot_confirmation, retest_confirmation=retest_confirmation, option_filter=option_filter, option_path=option_path, follow_through_filter=follow_through_filter)
         self.checkpoint_path = checkpoint_path if advanced_entry else None
         self.checkpoint_next = 0.0
         self.checkpoint_saved = None
@@ -1243,6 +1261,7 @@ def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
                             spot_confirmation=os.environ.get("VPTX_SPOT_CONFIRMATION") == "1",
                             retest_confirmation=os.environ.get("VPTX_RETEST_CONFIRMATION") == "1",
                             option_filter=os.environ.get("VPTX_OPTION_FILTER") == "1",
+                            follow_through_filter=os.environ.get("VPTX_FOLLOW_THROUGH_FILTER") == "1",
                             checkpoint_path=candle_checkpoint.PATH)
     while True:
         started = time.monotonic()

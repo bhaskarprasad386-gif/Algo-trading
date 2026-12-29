@@ -285,3 +285,36 @@ def test_retest_confirmation_blocks_first_spike_until_higher_low_pullback():
     triggered = candidate(scanner, prices, "V_REVERSAL", "BUY")
     assert triggered["status"] == "TRIGGERED"
     assert triggered["trigger_ready"] is True
+
+
+def test_follow_through_filter_blocks_heavy_ask_wall_and_tracks_mfe_mae():
+    scanner = LiveScanner(follow_through_filter=True)
+    f, now = replay_frame(IMPULSE)
+    scanner.step(f, now)
+
+    # Heavy ask wall (bid_qty=20, ask_qty=200 -> book_imbalance=-0.818) blocks TRIGGERED.
+    prices = IMPULSE + [IMPULSE[-1] + i for i in (.4, .8, 1.2)]
+    f_wall, now_wall = replay_frame(prices)
+    for r in f_wall["tapes"]["NIFTY"]["future"][-3:]:
+        r["bid_qty"] = 20
+        r["ask_qty"] = 200
+    blocked = next(c for c in state(scanner.step(f_wall, now_wall))["candidates"]
+                   if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert blocked["status"] == "ARMED"
+    assert "FOLLOW_THROUGH_FUEL" in blocked["entry_blockers"]
+
+    # Ask wall clears (bid_qty=180, ask_qty=40) -> TRIGGERED with MFE/MAE tracking.
+    prices2 = prices + [IMPULSE[-1] + 1.3]
+    f_ok, now_ok = replay_frame(prices2)
+    triggered = next(c for c in state(scanner.step(f_ok, now_ok))["candidates"]
+                     if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert triggered["status"] == "TRIGGERED"
+    assert triggered["mfe_points"] == 0.0
+    assert triggered["mae_points"] == 0.0
+
+    # Price moves +2.0 pts above entry -> mfe_points=2.0.
+    f_up, now_up = replay_frame(prices2 + [prices2[-1] + 2.0])
+    moved = next(c for c in state(scanner.step(f_up, now_up))["candidates"]
+                 if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert moved["mfe_points"] == pytest.approx(2.0)
+    assert moved["mae_points"] == 0.0

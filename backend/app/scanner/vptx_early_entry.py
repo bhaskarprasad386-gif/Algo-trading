@@ -96,7 +96,7 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
 
         # Freeze the pivot and no-chase budget when PRE-ARM is observed.
         # No waiting for a major swing reclaim or full reversal confirmation.
-        pivot = max(fp[-2:])
+        pivot = max(fp[-4:])
         limit = floor + min(4 * unit, .35 * impulse)
         invalidation = floor - calibration["invalidation_buffer"]
         prior_pivot = max(fp[-3:-1])
@@ -169,6 +169,7 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
                            "extreme_price": side * floor, "micro_pivot": side * pivot,
                            "entry_limit": side * limit, "invalidation_price": side * invalidation,
                            "impact_decay": decay, "opposing_flow_share": micro_share,
+                           "book_imbalance": round(book, 4),
                            "pressure": pressure,
                            "scanner_only": True, "order_routing_enabled": False})
     return result
