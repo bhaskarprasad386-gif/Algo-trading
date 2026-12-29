@@ -26,6 +26,7 @@ from benchmarks.shared_index_http_pressure import (
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+from app.market_data.shared_index_admission_continuation import MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE
 from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, production_partition_counts, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
@@ -632,8 +633,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "recorder_process": recorder_process, "embedded_receipts": continuation_admission and not recorder_process, "continuation_admission": continuation_admission,
                     "microbatch_admission": microbatch_admission, "synchronous_backlog_batching": synchronous_backlog_batching, "segmented_spool": segmented_spool,
                     "lanes": {lane: {key: info.get(key) for key in (
-                        "status", "queue_capacity", "queue_high_watermark", "overflow_events",
-                        "overflow_rejected", "overflow_discarded", "local_delivery_loss_events",
+                        "status", "queue_capacity", "queue_high_watermark", "queue_reserve_capacity",
+                        "queue_reserve_high_watermark", "catchup_claims", "catchup_events",
+                        "oldest_queued_age_ns", "overflow_events", "overflow_rejected", "overflow_discarded", "local_delivery_loss_events",
                         "accepted", "processed", "in_flight", "queue_depth")} for lane, info in lane_info.items()},
                 }
                 print("ADMISSION_FAILURE_EVIDENCE=" + json.dumps(evidence, sort_keys=True), flush=True)
@@ -673,7 +675,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     assert info["deferred_highwater"] <= info["active_event_capacity"], info
                     if microbatch_admission:
                         assert info["microbatch_events"] == accepted[lane], info
-                        assert info["microbatch_max_size"] <= PRODUCTION_MICROBATCH_LIMITS[lane], info
+                        limit = PRODUCTION_MICROBATCH_LIMITS[lane]
+                        # Larger claims are legal only for the already-queued
+                        # production option catch-up path, never timed batching.
+                        if lane == "options" and info["catchup_claims"]:
+                            assert info["catchup_events"] > limit, info
+                            assert info["catchup_microbatch_limit"] == MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE, info
+                            limit = MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE
+                        assert info["microbatch_max_size"] <= limit, info
             if synchronous_backlog_batching:
                 for lane, info in lanes.items():
                     assert info["deferred_admissions"] == info["deferred_resumed"] == 0, info
@@ -765,6 +774,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "lanes": {lane: {
                     "status": info["status"],
                     "queue_highwater": info["queue_high_watermark"],
+                    "queue_capacity": info["queue_capacity"],
+                    "queue_reserve_high_watermark": info["queue_reserve_high_watermark"],
+                    "catchup_claims": info.get("catchup_claims", 0),
+                    "catchup_events": info.get("catchup_events", 0),
                     "partitions": info["partitions"], "dispatch_policy": info["dispatch_policy"],
                     "active_key_capacity": info.get("active_key_capacity"),
                     "active_event_capacity": info.get("active_event_capacity"),

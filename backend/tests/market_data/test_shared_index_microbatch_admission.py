@@ -445,3 +445,67 @@ def test_state_and_transport_reject_oversized_microbatches():
         SharedIndexEventTransport(_forbidden, keyed_dispatch=True,
             continuation_limits={"spot":4,"options":4,"futures":4},
             batch_handler=_forbidden, microbatch_limits={"spot":8,"options":8,"futures":17})
+
+
+def test_production_option_burst_reserve_and_catchup_preserve_durable_fifo():
+    from app.market_data.shared_index_event_transport import (
+        PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS,
+        PRODUCTION_MICROBATCH_LIMITS,
+    )
+
+    first = AdmissionTicket()
+    submitted, seen = [], []
+
+    def submit(records):
+        submitted.append((records[0].symbol, len(records)))
+        if records[0].symbol == "BURST" and records[0].provider_sequence_number == 1:
+            return first
+        ticket = AdmissionTicket()
+        ticket._resolve()
+        return ticket
+
+    state = SharedIndexMarketDataState(
+        admit=_forbidden, submit_admission=_forbidden, submit_batch_admission=submit,
+        observe=lambda record: seen.append((record.symbol, record.provider_sequence_number)),
+    )
+    transport = SharedIndexEventTransport(
+        _forbidden, keyed_dispatch=True, partition_counts=PRODUCTION_PARTITION_COUNTS,
+        continuation_limits=PRODUCTION_CONTINUATION_LIMITS,
+        batch_handler=lambda events: state.begin_batch(tuple(event.record for event in events)),
+        microbatch_limits=PRODUCTION_MICROBATCH_LIMITS,
+    )
+    stamp = time_ns()
+    transport.start()
+    try:
+        assert transport.enqueue(_record("BURST", 1, kind=InstrumentType.OPTION, stamp=stamp))
+        _wait(lambda: transport.snapshot()["lanes"]["options"]["deferred_in_flight"] == 1)
+        # One unresolved durable receipt holds this key, not the other lanes.
+        for sequence in range(2, 4098):
+            assert transport.enqueue(_record("BURST", sequence, kind=InstrumentType.OPTION, stamp=stamp))
+        assert not transport.enqueue(_record("BURST", 4098, kind=InstrumentType.OPTION, stamp=stamp))
+        lanes = transport.snapshot()["lanes"]
+        options = lanes["options"]
+        assert options["queue_depth"] == options["queue_capacity"] == 4096
+        assert options["nominal_queue_capacity"] == options["queue_reserve_capacity"] == 2048
+        assert options["queue_reserve_depth"] == options["queue_reserve_high_watermark"] == 2048
+        assert options["local_delivery_loss_events"] == 1
+        assert lanes["spot"]["queue_capacity"] == lanes["futures"]["queue_capacity"] == 2048
+        assert not seen
+        assert transport.enqueue(_record("FUT", 1, stamp=stamp))
+        _wait(lambda: ("FUT", 1) in seen)
+        assert [key for key, _ in seen] == ["FUT"]
+        sleep(.01)
+        first._resolve()
+        _wait(lambda: len(seen) == 4098, timeout=15)
+        assert [seq for key, seq in seen if key == "BURST"] == list(range(1, 4098))
+        assert state.snapshot()["durable_admitted_ticks"] == 4098
+        lanes = transport.snapshot()["lanes"]
+        options = lanes["options"]
+        assert options["queue_depth"] == 0
+        assert options["catchup_claims"] > 0
+        assert max(size for key, size in submitted if key == "BURST") == 16
+        assert options["local_delivery_loss_events"] == 1
+    finally:
+        if not first.done():
+            first._resolve()
+        assert transport.stop(timeout=10)
