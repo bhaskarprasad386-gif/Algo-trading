@@ -955,7 +955,7 @@ def test_partial_replacement_thread_start_failure_preserves_fence_and_retries(mo
 
 
 @pytest.mark.parametrize("keyed_dispatch", [False, True])
-@pytest.mark.parametrize("continuation_admission, options_workers", [(True, 12), (False, 16)])
+@pytest.mark.parametrize("continuation_admission, options_workers", [(True, 12), (False, 32)])
 def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane(keyed_dispatch, continuation_admission, options_workers):
     from collections import defaultdict
     from threading import Lock
@@ -1029,6 +1029,11 @@ def test_asymmetric_partition_counts_have_a_strict_resource_bound():
                    {"spot": 1, "options": 3, "futures": 1}):
         with pytest.raises(ValueError):
             SharedIndexEventTransport(lambda event: True, capacity_per_lane=2, partition_counts=counts)
+    for counts in ({"spot": 1, "options": 33, "futures": 1},
+                   {"spot": 17, "options": 1, "futures": 1},
+                   {"spot": 1, "options": 1, "futures": 17}):
+        with pytest.raises(ValueError):
+            SharedIndexEventTransport(lambda event: True, capacity_per_lane=64, partition_counts=counts)
     transport = SharedIndexEventTransport(lambda event: True, capacity_per_lane=2,
                                           partition_counts={"spot": 1, "options": 2, "futures": 1})
     transport.start()
@@ -1347,7 +1352,7 @@ def test_sync_options_can_offer_full_durable_group_without_blocking_core():
             return True
         with lock:
             active.add(event.instrument_key)
-            if len(active) == 16:
+            if len(active) == 32:
                 full_group.set()
         if not release_ack.wait(5):
             raise RuntimeError("test durable ACK not released")
@@ -1361,7 +1366,7 @@ def test_sync_options_can_offer_full_durable_group_without_blocking_core():
     )
     transport.start()
     try:
-        for token in range(16):
+        for token in range(32):
             assert transport.enqueue(_record(f"SYNC-{token}", InstrumentType.OPTION, 1))
         assert full_group.wait(3)
         assert not completed
@@ -1369,8 +1374,8 @@ def test_sync_options_can_offer_full_durable_group_without_blocking_core():
         assert transport.enqueue(_record("CORE-FUT", InstrumentType.FUTURE, 1))
         assert core_progress.wait(2)
         release_ack.set()
-        assert _wait(lambda: len(completed) == 16)
-        assert len(set(completed)) == 16
+        assert _wait(lambda: len(completed) == 32)
+        assert len(set(completed)) == 32
     finally:
         release_ack.set()
         assert transport.stop(timeout=3)

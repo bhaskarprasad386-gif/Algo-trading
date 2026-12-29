@@ -34,9 +34,9 @@ LANES = ("spot", "options", "futures")
 # spawner. All partition queues still share the same lane capacity.
 PRODUCTION_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 12, "futures": 4})
 # A synchronous worker remains occupied until its durable ACK. Give that
-# path a full 16-key options cohort without increasing lane queue capacity.
+# path a full 32-key options cohort without increasing lane queue capacity.
 # Continuations already release workers while awaiting ACK; retain 4/12/4.
-PRODUCTION_SYNC_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 16, "futures": 4})
+PRODUCTION_SYNC_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 32, "futures": 4})
 
 
 def production_partition_counts(*, continuation_admission: bool):
@@ -425,9 +425,12 @@ class SharedIndexEventTransport:
         if partition_counts is not None:
             if not isinstance(partition_counts, Mapping) or set(partition_counts) != set(LANES):
                 raise ValueError("partition_counts must specify exactly all three lanes")
-            if any(type(value) is not int or not 1 <= value <= min(16, capacity_per_lane)
-                   for value in partition_counts.values()):
-                raise ValueError("each partition count must be between 1 and min(16, lane capacity)")
+            if any(type(value) is not int
+                   or not 1 <= value <= min(
+                       PRODUCTION_SYNC_PARTITION_COUNTS["options"] if lane == "options" else 16,
+                       capacity_per_lane)
+                   for lane, value in partition_counts.items()):
+                raise ValueError("partition count exceeds bounded lane-specific worker or queue capacity")
             counts = dict(partition_counts)
         if (
             isinstance(handler_stall_seconds, bool)

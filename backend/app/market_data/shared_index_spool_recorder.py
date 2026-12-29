@@ -69,7 +69,7 @@ def _embedded_append_ready(pending: list[dict[str, Any]], target: int, *, pressu
         return True
     if len(pending) < 4:
         return False
-    # Mixed groups under pressure need sixteen distinct option keys.
+    # Mixed groups under pressure need a full distinct options cohort.
     # An option at either edge rules out core-only release in O(1).
     if (pressured and len(pending) < PRODUCTION_SYNC_PARTITION_COUNTS["options"]
             and (pending[-1]["record_payload"].get("instrument_type") == "option"
@@ -108,10 +108,10 @@ class SharedIndexSpoolRecorder:
     # Exclusive IPC owners bypass this collector entirely.
     APPEND_READY_GROUP_SIZE = 16
     # Under shared storage pressure, the synchronous transport can have
-    # sixteen option calls plus two spot and two futures calls in flight.
+    # 32 option calls plus two spot and two futures calls in flight.
     # Use the already bounded append window to collect that cohort instead
     # of flushing at sixteen; never expand the 64-record physical group cap.
-    PRESSURED_APPEND_READY_GROUP_SIZE = 20
+    PRESSURED_APPEND_READY_GROUP_SIZE = PRODUCTION_SYNC_PARTITION_COUNTS["options"] + 4
     DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.002
     PRESSURED_APPEND_BATCH_WAIT_SECONDS = 0.008
     APPEND_PRESSURE_ENTER_NS = 5_000_000
@@ -473,8 +473,9 @@ class SharedIndexSpoolRecorder:
         previous successfully committed full batch or recently observed slow
         I/O is evidence to drain the existing durable prefix more efficiently.
         A partial prior batch must not hide an arriving backlog after a slow
-        append or SQLite transaction. Never add a wait to collect a larger
-        group or cross the existing checkpoint frame watermark.
+        append or SQLite transaction. The default pressured worker may finish
+        one bounded transaction across the checkpoint trigger; non-default
+        checkpoint limits remain strict.
         """
         if (self._batch_size != self.DEFAULT_COMMIT_BATCH_SIZE
                 or self._checkpoint_interval_seconds <= 0):
@@ -487,11 +488,18 @@ class SharedIndexSpoolRecorder:
         # ANY point in the interval. Drain the whole remaining ready prefix
         # instead of paying another sequence-ledger + SQLite FULL-sync
         # transaction merely because a few rows were already committed.
-        # Do not wait for the larger target or cross the checkpoint watermark.
+        # The checkpoint watermark is a recovery cursor, not the source of
+        # durability: SQLite FULL-sync and the original spool frames already
+        # protect every observation. Under measured production pressure, do
+        # not split an available batch into a tiny transaction + checkpoint
+        # + another transaction. Flush the cursor immediately after crossing
+        # the trigger. At most 511 old dirty frames plus 512 new frames can
+        # need idempotent recovery; no extra collection wait is needed.
         if (pressure
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
-                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES):
-            target = self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                and 0 <= self._checkpoint_dirty_frames < self._checkpoint_max_frames):
+            return self.DEFAULT_CHECKPOINT_MAX_FRAMES
         return min(target, remaining)
 
     def _effective_commit_wait_locked(self) -> float:
@@ -521,7 +529,7 @@ class SharedIndexSpoolRecorder:
 
         Only the default pressured policy may collect toward the existing
         backlog target. The pre-existing age/deadline limit still controls
-        *time* spent gathering and the checkpoint frame cap controls size.
+        *time* spent gathering and the bounded transaction limit controls size.
         """
         target = self._batch_size
         if (batch_limit > target

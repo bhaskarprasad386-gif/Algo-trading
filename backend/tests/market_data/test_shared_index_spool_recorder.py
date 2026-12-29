@@ -2118,6 +2118,9 @@ def test_unchanged_durable_tail_skips_redundant_commit_read(tmp_path, monkeypatc
             suffix_reads.append(kwargs["after_offset"])
         return original(**kwargs)
     monkeypatch.setattr(recorder, "_read_batch", tracked)
+    # Test tail-read behavior, not the independent wall-clock ingress age
+    # policy (a busy CI host can legitimately consume the optional wait).
+    monkeypatch.setattr(recorder, "_limit_collection_by_ingress_age", lambda frames, wait: wait)
     try:
         recorder.append(_record(token="FIRST"))
         recorder.start()
@@ -2150,6 +2153,9 @@ def test_append_after_empty_tail_check_is_drained_next_pass(tmp_path, monkeypatc
             recorder.append(_record(token="AFTER-CHECK"))
         return same
     monkeypatch.setattr(recorder.spool, "at_verified_durable_end", race)
+    # Test tail-read behavior, not the independent wall-clock ingress age
+    # policy (a busy CI host can legitimately consume the optional wait).
+    monkeypatch.setattr(recorder, "_limit_collection_by_ingress_age", lambda frames, wait: wait)
     try:
         recorder.append(_record(token="FIRST"))
         recorder.start()
@@ -2456,12 +2462,15 @@ def test_storage_pressure_window_expires_and_custom_policy_and_frame_bound_hold(
     recorder._observe_storage_pressure_locked(30_000_000, phase="commit")
     assert recorder._effective_commit_limit_locked() == 512
     assert recorder._metrics["storage_pressure_slow_commit_count"] == 1
-    # A dirty interval can still consume all remaining already durable frames
-    # without adding a collection wait or relaxing the 512-frame cap.
+    # A slow production disk may finish a bounded full transaction across
+    # the recovery trigger instead of writing a tiny partial transaction.
+    # The checkpoint is forced immediately after that transaction.
     recorder._checkpoint_dirty_frames = 100
-    assert recorder._effective_commit_limit_locked() == 412
+    assert recorder._effective_commit_limit_locked() == 512
     recorder._checkpoint_dirty_frames = 480
-    assert recorder._effective_commit_limit_locked() == 32
+    assert recorder._effective_commit_limit_locked() == 512
+    recorder._checkpoint_dirty_frames = 512
+    assert recorder._effective_commit_limit_locked() == 1
     recorder._checkpoint_dirty_frames = 0
     recorder._batch_wait_seconds = 0
     assert recorder._effective_commit_limit_locked() == 128
@@ -2618,7 +2627,7 @@ def test_embedded_group_pressure_survives_fast_append_while_sqlite_stalled(monke
     assert not recorder._append_pressure_active
     assert recorder._embedded_collection_pressured_locked()
     assert recorder._effective_append_wait_locked() == .008
-    assert recorder._effective_append_target_locked(True) == 20
+    assert recorder._effective_append_target_locked(True) == 36
     recorder._append_queue_capacity = 18
     assert recorder._effective_append_target_locked(True) == 18
     clock[0] += .251
@@ -2662,6 +2671,61 @@ def test_full_pressured_backlog_commits_one_ready_checkpoint_prefix(tmp_path, se
         assert committed == list(range(1, 1025))
     finally:
         recorder.close()
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_pressure_drains_full_transaction_across_recovery_trigger(tmp_path, monkeypatch, segmented):
+    """Real durable frames and checkpoint; pressure never creates a tiny SQL tail."""
+    import app.market_data.shared_index_spool_recorder as module
+    entered, release = Event(), Event()
+    sizes, committed, checkpoints = [], [], []
+    path = str(tmp_path / "cross-trigger.spool")
+    def commit(rows):
+        sizes.append(len(rows))
+        if len(sizes) == 1:
+            entered.set()
+            assert release.wait(5)
+        committed.extend(row["record"].provider_sequence_number for row in rows)
+        return (True,) * len(rows)
+    recorder = SharedIndexSpoolRecorder(
+        path, commit, checkpoint_interval_seconds=.25,
+        segmented_spool=segmented, append_batch_wait_seconds=0)
+    original_checkpoint = recorder._persist_checkpoint
+    def checkpoint(offset):
+        original_checkpoint(offset)
+        checkpoints.append(len(committed))
+    monkeypatch.setattr(recorder, "_persist_checkpoint", checkpoint)
+    monkeypatch.setattr(module, "monotonic", lambda: 100.)
+    try:
+        stamp = time.time_ns()
+        def append(start, end):
+            for first in range(start, end, 64):
+                recorder.append_records(tuple(
+                    _record(timestamp_ns=stamp+i, provider_sequence_number=i)
+                    for i in range(first, min(first+64, end))))
+        append(1, 101)
+        recorder.start()
+        assert entered.wait(5)
+        append(101, 613)
+        with recorder._lock:
+            recorder._observe_storage_pressure_locked(100_000_000, phase="append")
+        release.set()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 612, timeout=5)
+        assert sizes == [100, 512]
+        assert checkpoints == [612]
+        assert committed == list(range(1, 613))
+    finally:
+        release.set()
+        recorder.close()
+    replayed = []
+    reopened = SharedIndexSpoolRecorder(
+        path, lambda rows: replayed.extend(rows) or (True,) * len(rows),
+        segmented_spool=segmented, batch_wait_seconds=0)
+    try:
+        reopened.start()
+    finally:
+        reopened.close()
+    assert replayed == []
 
 
 def test_standby_reservation_allows_cached_ids_and_preserves_disjoint_ranges(tmp_path, monkeypatch):

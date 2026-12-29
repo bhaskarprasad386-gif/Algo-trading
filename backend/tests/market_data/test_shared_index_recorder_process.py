@@ -995,7 +995,7 @@ def test_pressure_ready_target_bounded_for_async_and_sync_receipts(tmp_path, cap
             proxy._pending_records = 0
             proxy._pending.append({"synchronous": True, "records": (_record(2),)})
             proxy._pending_records = 1
-            assert proxy._effective_ready_target_locked() == min(20, capacity)
+            assert proxy._effective_ready_target_locked() == min(36, capacity)
             proxy._pending.clear()
             proxy._pending_records = 0
     finally:
@@ -1202,7 +1202,7 @@ def test_pressured_sync_mixed_cohort_does_not_flush_at_healthy_target(tmp_path):
             for row in rows:
                 proxy._pending.append({"synchronous": True, "records": (row,)})
             proxy._pending_records = len(rows)
-            assert proxy._effective_ready_target_locked() == 20
+            assert proxy._effective_ready_target_locked() == 36
             proxy._pending.clear()
             proxy._pending_records = 0
     finally:

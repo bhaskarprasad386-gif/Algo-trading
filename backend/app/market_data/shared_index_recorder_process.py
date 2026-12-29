@@ -487,21 +487,19 @@ class SharedIndexRecorderProcess:
         if not self._collection_pressure.active and count >= base:
             return base
         pressured_target = min(IPC_PRESSURED_READY_RECORDS, self._capacity, MAX_BATCH)
-        if self._collection_pressure.active and count >= pressured_target:
-            return pressured_target
         synchronous = all(item.get("synchronous") for item in self._pending)
         if not synchronous:
             return max(base, pressured_target) if self._collection_pressure.active else base
-        # A pressured synchronous cohort can offer 16 options + 4 core
-        # claims. Previously the branch below returned the healthy 16 target
-        # even under pressure, requiring another physical fsync for the tail.
+        # Synchronous workers can offer 32 options + 4 core claims. Choose
+        # their target before the asynchronous 32-record threshold, otherwise
+        # a mixed synchronous cohort is split at 32 into another fsync.
         target = (min(SharedIndexSpoolRecorder.PRESSURED_APPEND_READY_GROUP_SIZE,
                       self._capacity, MAX_BATCH)
                   if self._collection_pressure.active else base)
         if count >= target or count < 4:
             return target
         if (self._collection_pressure.active
-                and count < SharedIndexSpoolRecorder.APPEND_READY_GROUP_SIZE
+                and count < SharedIndexSpoolRecorder.PRESSURED_APPEND_READY_GROUP_SIZE - 4
                 and self._pending[-1]["records"][-1].instrument_type == InstrumentType.OPTION):
             return target
         if _synchronous_lane_group_ready(
