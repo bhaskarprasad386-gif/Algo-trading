@@ -24,7 +24,7 @@ from .contracts import InstrumentKey, MarketDataRecord
 from .shared_index_admission_continuation import (
     AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission,
     MAX_FUTURES_MICROBATCH_SIZE, MAX_OTHER_MICROBATCH_SIZE, MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE,
-    CORE_ADMISSION_ENQUEUED_NS, OPTIONS_BACKLOG, OPTIONS_CATCHUP_BATCH,
+    CORE_ADMISSION_ENQUEUED_NS, MICROBATCH_DISPATCH, OPTIONS_BACKLOG, OPTIONS_CATCHUP_BATCH,
 )
 from .provider_sequence_tracker import ProviderSequenceTracker
 
@@ -126,6 +126,17 @@ class MarketDataEvent:
 
 def _invoke_admission_handler(handler, work, *, lane: str, enqueued_ns: int):
     """Keep transport delay hints local to this admission, including nested calls."""
+    grouped = isinstance(work, tuple)
+    if grouped == MICROBATCH_DISPATCH.get():
+        return _invoke_with_age_hints(handler, work, lane, enqueued_ns)
+    token = MICROBATCH_DISPATCH.set(grouped)
+    try:
+        return _invoke_with_age_hints(handler, work, lane, enqueued_ns)
+    finally:
+        MICROBATCH_DISPATCH.reset(token)
+
+
+def _invoke_with_age_hints(handler, work, lane, enqueued_ns):
     delayed = lane == "options" and monotonic_ns() - enqueued_ns >= OPTION_BACKLOG_AGE_NS
     catchup = delayed and isinstance(work, tuple) and len(work) > MAX_OTHER_MICROBATCH_SIZE
     if (lane == "options" and not delayed and not OPTIONS_BACKLOG.get()

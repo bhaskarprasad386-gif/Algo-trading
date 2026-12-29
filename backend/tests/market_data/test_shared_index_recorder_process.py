@@ -1345,3 +1345,37 @@ def test_promoted_fifo_and_oldest_receipt(tmp_path, monkeypatch, sizes, age, sel
                 proxy._active_records = proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+def test_microbatch_ipc_window_is_scoped_and_urgent_core_still_flushes(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_event_transport import _invoke_admission_handler
+    from app.market_data.shared_index_admission_continuation import MICROBATCH_DISPATCH
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    option = record("options", 0)
+    future = record("futures", 0)
+    proxy.start()
+    try:
+        tickets = []
+        with proxy._condition:
+            def submit(group):
+                assert MICROBATCH_DISPATCH.get()
+                tickets.append(proxy.submit_batch_admission(group))
+
+            _invoke_admission_handler(submit, (option,), lane="options", enqueued_ns=monotonic_ns())
+            assert not MICROBATCH_DISPATCH.get()
+            assert proxy._effective_collection_window_locked() == .008
+            assert proxy._effective_ready_target_locked() == 32
+            deadline = proxy._pending[0]["deadline"]
+            tickets.append(proxy.submit_admission(future))
+            assert proxy._effective_collection_window_locked() == .002
+            _invoke_admission_handler(submit, (record("futures", 1),), lane="futures",
+                                      enqueued_ns=monotonic_ns() - 20_000_000)
+            assert proxy._effective_collection_window_locked() == 0.
+            assert proxy._pending[0]["deadline"] == deadline
+        for ticket in tickets:
+            assert ticket.result(5) == (True, None)
+    finally:
+        proxy.close()

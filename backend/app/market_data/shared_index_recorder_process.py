@@ -20,7 +20,7 @@ from typing import Any
 
 from .contracts import InstrumentType, MarketDataRecord
 from .shared_index_admission_continuation import (
-    AdmissionTicket, CORE_ADMISSION_ENQUEUED_NS, OPTIONS_BACKLOG, notify_admission_wakeups,
+    AdmissionTicket, CORE_ADMISSION_ENQUEUED_NS, MICROBATCH_DISPATCH, OPTIONS_BACKLOG, notify_admission_wakeups,
 )
 from .shared_index_spool_recorder import (
     SharedIndexSpoolRecorder, SpoolBackpressureError, SpoolRecorderError, _append_collector_needs_wake, _synchronous_lane_group_ready,
@@ -481,6 +481,11 @@ class SharedIndexRecorderProcess:
                     item.get("synchronous") for item in self._pending):
                 return IPC_APPEND_COLLECTION_SECONDS
             return 0.
+        # Only same-key microbatch workers can recover multiple arrivals
+        # per ACK. Use the existing 8ms absolute cap for their fresh groups.
+        # A mixed cohort must still honor the shorter single-event window.
+        if self._pending and all(item.get("microbatch") for item in self._pending):
+            return IPC_PRESSURED_COLLECTION_SECONDS
         # A nonblocking continuation still holds a per-key claim until ACK.
         # At 100 ticks/s per futures key, an 8ms wait plus IPC/fsync overhead
         # can exceed the interarrival period even on healthy storage. Never
@@ -494,6 +499,10 @@ class SharedIndexRecorderProcess:
     def _effective_ready_target_locked(self):
         count = self._pending_records
         base = self._ready_group_target
+        if (self._pending and self._pending[0].get("microbatch")
+                and (count >= IPC_PRESSURED_READY_RECORDS or all(
+                    item.get("microbatch") for item in self._pending))):
+            return min(IPC_PRESSURED_READY_RECORDS, self._capacity, MAX_BATCH)
         if not self._collection_pressure.active and count >= base:
             return base
         pressured_target = min(IPC_PRESSURED_READY_RECORDS, self._capacity, MAX_BATCH)
@@ -871,7 +880,12 @@ class SharedIndexRecorderProcess:
             delayed_option = synchronous and OPTIONS_BACKLOG.get() and not is_core
             shorten_window = (delayed_option and self._collection_pressure.active
                               and not any(item.get("delayed_option") for item in self._pending))
+            microbatch = (not synchronous and MICROBATCH_DISPATCH.get()
+                          and self._ack_timeout >= 2 * IPC_PRESSURED_COLLECTION_SECONDS)
+            if previous_pending and not microbatch and self._pending[0].get("microbatch"):
+                shorten_window = True
             self._pending.append({"records": records, "delayed_option": delayed_option,
+                                  "microbatch": microbatch,
                                   "is_core": is_core,
                                   "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
                                   "enqueued_ns": enqueued_ns, "synchronous": synchronous,
@@ -890,7 +904,7 @@ class SharedIndexRecorderProcess:
                                              effective_target)
                     or effective_target < self._ready_group_target
                     or urgent_core or shorten_window
-                    or (self._collection_pressure.active and is_core)):
+                    or (self._collection_pressure.active and is_core and not microbatch)):
                 self._condition.notify()
         return ticket
 
