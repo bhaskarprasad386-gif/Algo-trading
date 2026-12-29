@@ -426,6 +426,7 @@ class SharedIndexMarketDataRunner:
                  admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None,
                  submit_admission: Callable[[Any], AdmissionTicket] | None = None,
                  submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None,
+                 submit_sync_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
@@ -436,7 +437,7 @@ class SharedIndexMarketDataRunner:
             raise ValueError("descriptor dictionary requires admission roster capture")
         self._admission_roster_dictionary = admission_roster_dictionary
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission, capture_admission_roster=capture_admission_roster)
+        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission, submit_sync_batch_admission=submit_sync_batch_admission, capture_admission_roster=capture_admission_roster)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         # Reuse the existing shared Angel auth session for read-only FULL quote
@@ -465,7 +466,8 @@ class SharedIndexMarketDataRunner:
             keyed_dispatch=True,
             continuation_limits=PRODUCTION_CONTINUATION_LIMITS if submit_admission is not None else None,
             batch_handler=self._process_market_data_batch if submit_batch_admission is not None else None,
-            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if submit_batch_admission is not None else None,
+            synchronous_batch_handler=self._process_market_data_batch if submit_sync_batch_admission is not None else None,
+            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if (submit_batch_admission is not None or submit_sync_batch_admission is not None) else None,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )

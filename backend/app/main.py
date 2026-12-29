@@ -138,6 +138,11 @@ shared_index_market_data_runner = SharedIndexMarketDataRunner(
     submit_batch_admission=_submit_shared_index_batch if (
         settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED or
         settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED) else None,
+    submit_sync_batch_admission=_submit_shared_index_batch if not (
+        settings.SHARED_INDEX_RECORDER_PROCESS_ENABLED or
+        settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED or
+        settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED or
+        settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED) else None,
 )
 shared_index_lifecycle_worker = SerializedLifecycleWorker()
 

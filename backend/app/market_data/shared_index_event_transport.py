@@ -408,6 +408,7 @@ class SharedIndexEventTransport:
         keyed_dispatch: bool = False,
         continuation_limits: Mapping[str, int] | None = None,
         batch_handler: Callable[[tuple[MarketDataEvent, ...]], Any] | None = None,
+        synchronous_batch_handler: Callable[[tuple[MarketDataEvent, ...]], Any] | None = None,
         microbatch_limits: Mapping[str, int] | None = None,
         handler_stall_seconds: float = 15.0,
         on_sequence_gap: Callable[..., Any] | None = None,
@@ -457,17 +458,24 @@ class SharedIndexEventTransport:
                 raise ValueError("continuation limits must be between worker count and 128")
         self._continuation_limits = dict(continuation_limits) if continuation_limits is not None else None
         active_limits = self._continuation_limits or counts
-        if (batch_handler is None) != (microbatch_limits is None):
+        if synchronous_batch_handler is not None:
+            if batch_handler is not None or self._continuation_limits is not None:
+                raise ValueError("synchronous batch handler cannot use continuation mode")
+            if not keyed_dispatch:
+                raise ValueError("synchronous batch handler requires keyed dispatch")
+        grouped_handler = batch_handler if synchronous_batch_handler is None else synchronous_batch_handler
+        if (grouped_handler is None) != (microbatch_limits is None):
             raise ValueError("microbatch handler and limits must be configured together")
         if microbatch_limits is not None and (
-            not callable(batch_handler) or self._continuation_limits is None
+            not callable(grouped_handler) or (self._continuation_limits is None and synchronous_batch_handler is None)
             or not isinstance(microbatch_limits, Mapping) or set(microbatch_limits) != set(LANES)
             or any(type(limit) is not int or not 2 <= limit <= (
                 MAX_FUTURES_MICROBATCH_SIZE if lane == "futures" else MAX_OTHER_MICROBATCH_SIZE
             ) for lane, limit in microbatch_limits.items())
         ):
-            raise ValueError("microbatch requires continuation mode and lane limits between 2 and 8 (futures: 2 and 16)")
-        self._batch_handler = batch_handler
+            raise ValueError("microbatch requires continuation or explicit synchronous batch mode and lane limits between 2 and 8 (futures: 2 and 16)")
+        self._batch_handler = grouped_handler
+        self._synchronous_batch_admission = synchronous_batch_handler is not None
         self._microbatch_limits = dict(microbatch_limits) if microbatch_limits is not None else None
         group_limits = self._microbatch_limits or dict.fromkeys(LANES, 1)
         # Each partition may borrow unused capacity from its own lane. Queue
@@ -1073,6 +1081,8 @@ class SharedIndexEventTransport:
             handed_off = False
             owns_handler = resuming
             fatal = False
+            completed_count = declined_count = 0
+            receipt = work.admission if resuming else None
             try:
                 if resuming:
                     with self._lock:
@@ -1107,21 +1117,34 @@ class SharedIndexEventTransport:
                             if (not isinstance(result.ticket, AdmissionTicket) or len(result.admitted) != count
                                     or not any(result.admitted)):
                                 raise RuntimeError("invalid deferred microbatch receipt")
-                            with self._lock:
-                                metrics = self._metrics[lane]
-                                metrics["deferred_admissions"] += count
-                                metrics["deferred_in_flight"] += count
-                                metrics["deferred_highwater"] = max(
-                                    metrics["deferred_highwater"], metrics["deferred_in_flight"])
-                            try:
-                                queue.defer_batch(events, result, started_ns)
-                            except BaseException:
+                            if self._synchronous_batch_admission:
+                                # Keep the original synchronous worker/key
+                                # ownership across fsync. Only already queued
+                                # same-key events share a receipt; no collection
+                                # delay, continuation slot or speculative state.
+                                receipt = result
+                                try:
+                                    receipt.ticket.result()
+                                except Exception:
+                                    # Terminal failure is reconciled by every
+                                    # admitted position below, not silently dropped.
+                                    pass
+                            else:
                                 with self._lock:
-                                    self._metrics[lane]["deferred_in_flight"] -= count
-                                raise
-                            handed_off = True
-                            continue
-                        if not isinstance(result, tuple) or len(result) != count or any(value is not False for value in result):
+                                    metrics = self._metrics[lane]
+                                    metrics["deferred_admissions"] += count
+                                    metrics["deferred_in_flight"] += count
+                                    metrics["deferred_highwater"] = max(
+                                        metrics["deferred_highwater"], metrics["deferred_in_flight"])
+                                try:
+                                    queue.defer_batch(events, result, started_ns)
+                                except BaseException:
+                                    with self._lock:
+                                        self._metrics[lane]["deferred_in_flight"] -= count
+                                    raise
+                                handed_off = True
+                                continue
+                        elif not isinstance(result, tuple) or len(result) != count or any(value is not False for value in result):
                             raise RuntimeError("microbatch must return a durable receipt or preflight declines")
                     except BaseException as exc:
                         self._mark_batch_error(lane, exc, count)
@@ -1131,17 +1154,15 @@ class SharedIndexEventTransport:
 
                 # Reconcile each durable record, even when an earlier handler
                 # fails or reconnect/recovery fences the lane mid-batch.
-                completed_count = 0
-                declined_count = 0
                 for index, event in enumerate(events):
                     try:
-                        if resuming:
+                        if receipt is not None:
                             with self._lock:
                                 fence = self._event_fence_locked(event)
-                                if fence and work.admission.admitted[index]:
+                                if resuming and fence and receipt.admitted[index]:
                                     self._metrics[lane]["deferred_fenced"] += 1
-                            accepted = work.admission.resume_one(index, fence[1] if fence else None)
-                            if fence and work.admission.admitted[index]:
+                            accepted = receipt.resume_one(index, fence[1] if fence else None)
+                            if fence and receipt.admitted[index]:
                                 with self._lock:
                                     self._metrics[lane][fence[0]] += 1
                                 accepted = False
@@ -1350,6 +1371,7 @@ class SharedIndexEventTransport:
                 "worker_wait_policy": "EVENT_DRIVEN_KEYED" if self._keyed_dispatch else "TIMED_FIXED_FIFO",
                 "continuation_limits": dict(self._continuation_limits) if self._continuation_limits is not None else None,
                 "microbatch_limits": dict(self._microbatch_limits) if self._microbatch_limits is not None else None,
+                "synchronous_batch_admission": self._synchronous_batch_admission,
                 "total_worker_count": sum(workers_by_lane.values()),
                 "lanes": result,
             }

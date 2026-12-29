@@ -2281,7 +2281,8 @@ def test_runner_continuation_ack_is_required_before_state_and_consumer_publicati
         runner.stop()
 
 
-def test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick():
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick(synchronous):
     from dataclasses import replace
     from app.market_data.shared_index_admission_continuation import AdmissionTicket
 
@@ -2296,7 +2297,9 @@ def test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick():
         raise AssertionError("microbatch unexpectedly used single admission")
 
     runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager(),
-                                         admit=forbidden, submit_admission=forbidden, submit_batch_admission=submit)
+                                         admit=forbidden, submit_admission=None if synchronous else forbidden,
+                                         submit_batch_admission=None if synchronous else submit,
+                                         submit_sync_batch_admission=submit if synchronous else None)
     runner.register_consumer("microbatch-test", delivered.append)
     runner.start(rows)
     try:

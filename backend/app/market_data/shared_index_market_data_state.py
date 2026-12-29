@@ -34,7 +34,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, capture_admission_roster: bool = False):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, submit_sync_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, capture_admission_roster: bool = False):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -59,9 +59,12 @@ class SharedIndexMarketDataState:
             raise ValueError("continuation admission requires synchronous compatibility admission")
         if submit_batch_admission is not None and submit_admission is None:
             raise ValueError("microbatch admission requires continuation admission")
+        if submit_sync_batch_admission is not None and (
+                admit is None or submit_admission is not None or submit_batch_admission is not None):
+            raise ValueError("synchronous batch admission requires exclusive synchronous compatibility admission")
         self._admit = admit
         self._submit_admission = submit_admission
-        self._submit_batch_admission = submit_batch_admission
+        self._submit_batch_admission = submit_batch_admission if submit_sync_batch_admission is None else submit_sync_batch_admission
         self._admission_errors = 0
         self._transient_backpressure_errors = 0
         self._admission_failed = False
