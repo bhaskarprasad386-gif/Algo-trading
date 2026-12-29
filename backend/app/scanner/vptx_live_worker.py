@@ -539,6 +539,8 @@ class LiveScanner:
                     self._publish_notification(symbol, alert, event_key)
         if prior and prior["status"] in {"TRIGGERED", "EXPANSION"} and "entry_cross_market" in prior:
             item["entry_cross_market"] = prior["entry_cross_market"]
+        if prior and prior["status"] in {"TRIGGERED", "EXPANSION"} and "option_oi_context" in prior:
+            item["option_oi_context"] = prior["option_oi_context"]
         store[key] = item
         return item
 
@@ -571,11 +573,14 @@ class LiveScanner:
                 # The frozen anchor has not invalidated in _lifecycle.
                 c.update({k: prior[k] for k in ("status", "stage", "signal_id", "anchor",
                           "entry_at_ms", "entry_price", "entry_pressure", "started_ms", "armed_at_ms")})
+                if "armed_retest" in prior:
+                    c["armed_retest"] = prior["armed_retest"]
             else:
                 c.update(status="WATCH", stage="WATCH", anchor=None, armed_at_ms=None,
                          entry_at_ms=None, entry_price=None, entry_pressure=None,
                          signal_id=suppressed_id + ":CONFLICT")
             c.update(trigger_ready=False, lifecycle_reason="OPPOSING_ENTRY_STRUCTURE_ACTIVE",
+                     mfe_points=None, mae_points=None,
                      entry_blockers=["OPPOSING_ENTRY_STRUCTURE_ACTIVE"])
             self.states[symbol][key] = c
             history = self.recent_alerts.get(symbol)

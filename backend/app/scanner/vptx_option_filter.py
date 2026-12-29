@@ -45,16 +45,20 @@ class OptionOIFilter:
         try:
             payload = read_snapshot(self.path, max_bytes=OPTION_MAX_BYTES)
         except (OSError, ValueError, TypeError):
+            self.latest_summary.clear()
             return
         if (not isinstance(payload, dict) or payload.get("version") != 1
                 or payload.get("source") != OPTION_SOURCE
                 or payload.get("generation") != expected_generation):
+            self.latest_summary.clear()
             return
         chains = payload.get("chains")
         if not isinstance(chains, dict):
+            self.latest_summary.clear()
             return
         for symbol, chain in chains.items():
             if not isinstance(chain, dict) or chain.get("status") != "CAPTURED":
+                self.latest_summary.pop(symbol, None)
                 continue
             atm = _finite_pos(chain.get("atm"))
             step = _finite_pos(chain.get("strike_step"))
