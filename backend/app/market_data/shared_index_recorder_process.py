@@ -535,11 +535,15 @@ class SharedIndexRecorderProcess:
         )
         if prioritize_core:
             deferred_options = deque()
+            core_budget = MAX_BATCH // 2
             while self._pending:
                 item = self._pending.popleft()
                 size = len(item["records"])
-                if item.get("is_core"):
-                    if count + size <= MAX_BATCH:
+                item_is_core = item.get("is_core") if "is_core" in item else self._has_core_records(item["records"])
+                if item_is_core:
+                    # Keep at least half the batch available for waiting options
+                    # so microbatched core bursts cannot starve options.
+                    if count + size <= (core_budget if deferred_options else MAX_BATCH):
                         batch.append(item)
                         records.extend(item["records"])
                         count += size

@@ -1270,3 +1270,40 @@ def test_pressured_continuation_core_flushes_without_wait_and_prioritizes_core_f
             proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+def test_core_priority_caps_promoted_core_records_so_options_retains_half_batch(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    try:
+        with proxy._receipt_guard():
+            now_ns = monotonic_ns()
+            opts = tuple(record("options", i) for i in range(40))
+            fut_a = tuple(record("futures", i) for i in range(16))
+            fut_b = tuple(record("futures", i + 16) for i in range(16))
+            fut_c = tuple(record("futures", i + 32) for i in range(16))
+            for grp, is_core in ((opts, False), (fut_a, True), (fut_b, True), (fut_c, True)):
+                proxy._pending.append({
+                    "synchronous": False,
+                    "is_core": is_core,
+                    "delayed_option": False,
+                    "urgent_core": False,
+                    "enqueued_ns": now_ns,
+                    "ticket": AdmissionTicket(),
+                    "deadline": 1e12,
+                    "records": grp,
+                })
+            proxy._pending_records = 88
+            batch, records = proxy._claim_ipc_batch_locked()
+            # Core promotion stops at 32 (fut_a + fut_b), leaving fut_c and opts waiting.
+            assert len(records) == 32
+            assert len(batch) == 2
+            proxy._active.clear()
+            proxy._active_records = 0
+            proxy._pending.clear()
+            proxy._pending_records = 0
+    finally:
+        proxy.close()

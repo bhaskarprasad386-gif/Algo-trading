@@ -307,3 +307,19 @@ def test_historical_catalog_payload_json_canonical_with_sorted_inner_payload():
     payload_unsorted = {**base, "payload": unsorted_inner}
     payload_sorted = {**base, "payload": sorted_inner}
     assert HistoricalCatalog._payload_json(payload_sorted) == HistoricalCatalog._payload_json(payload_unsorted)
+
+
+def test_limit_collection_by_ingress_age_avoids_tiny_commit_thrashing(tmp_path):
+    from time import time_ns
+    from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "spool.log"),
+        lambda batch: tuple(True for _ in batch),
+    )
+    try:
+        age_300ms = time_ns() - 300_000_000
+        frames = [(0, 1, {"record": {"received_at_wall_ns": age_300ms}, "received_at_ns": age_300ms})]
+        assert recorder._limit_collection_by_ingress_age(frames, 0.024) == 0.008
+    finally:
+        recorder.close()

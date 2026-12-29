@@ -1682,7 +1682,10 @@ class SharedIndexSpoolRecorder:
         if recent is not None and 0 <= monotonic() - recent[0] <= self.COMMIT_PRESSURE_WINDOW_SECONDS:
             reserve = max(reserve, min(budget, recent[1]))
         remaining = budget - reserve - (now - oldest)
-        return min(wait, max(0., remaining / 1e9))
+        limited = min(wait, max(0., remaining / 1e9))
+        if limited == 0. and len(frames) < 64 and (now - oldest) < 400_000_000:
+            return min(wait, 0.008)
+        return limited
 
     def _wal_checkpoint_due_at_locked(self) -> float | None:
         if (getattr(self, "_wal_checkpoint", None) is None or self._wal_checkpoint_inflight
