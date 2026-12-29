@@ -378,6 +378,24 @@ class HubAdapterTests(TestCase):
         self.assertEqual(context["fresh_quote_count"], 2)
         self.assertEqual(self.owner.registrations, 1)
 
+    def test_option_pair_rollover_preserves_core_frame_ready_and_history(self):
+        self.adapter.start()
+        self.owner.publish(self.owner.spot)
+        self.owner.publish(self.owner.future)
+        self.owner.publish(self.owner.cross)
+        self.assertTrue(self.processed(3))
+        before = self.adapter.snapshot()["runner"]
+        self.assertTrue(before["core_frame_ready"])
+        old_ce, old_pe = self.owner.ce, self.owner.pe
+        self.owner.ce = replace(old_ce, strike=26100, expiry="2026-12-17")
+        self.owner.pe = replace(old_pe, strike=26100, expiry="2026-12-17")
+        self.owner.spot_price = 26100
+        self.adapter.reconcile_active_universe()
+        after = self.adapter.snapshot()["runner"]
+        self.assertTrue(after["core_frame_ready"])
+        self.assertEqual(after["history_sizes"], before["history_sizes"])
+        self.assertEqual(after["consumer_generation"], before["consumer_generation"])
+
     def test_owner_epoch_change_during_evaluation_cannot_publish_candidate(self):
         self.adapter.start()
         entered, release = Event(), Event()

@@ -63,3 +63,12 @@ class ProviderSessionFence:
             state.current = session
         state.last_receive_ns = receive_ns
         return SessionDecision.ACCEPT
+
+    def rotate_keys(self, keys, *, reset_keys=()) -> None:
+        new_keys = frozenset(keys)
+        if not 1 <= len(new_keys) <= 5:
+            raise ValueError("provider fence requires 1..5 selected identities")
+        self._keys = new_keys
+        drop = (set(self._states) - set(new_keys)) | set(reset_keys)
+        for key in drop:
+            self._states.pop(key, None)

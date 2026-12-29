@@ -335,6 +335,26 @@ class EarlyImpulseHubAdapter:
                         raise
             raise RuntimeError(self._last_error or "Early Impulse recovery failed")
 
+    def _apply_option_rollover_locked(self, plan: _Plan) -> None:
+        old_pair_keys = {d[0] for d in (self._plan.pair if self._plan is not None else ())}
+        new_pair_keys = {d[0] for d in plan.pair}
+        self._floor_ns = monotonic_ns()
+        self.signal_runner.set_option_pair_selection(plan.selection)
+        self._identities = {d[0]: d for d in (*plan.identities, *plan.pair)}
+        assert self._provider_fence is not None
+        self._provider_fence.rotate_keys(self._identities, reset_keys=old_pair_keys | new_pair_keys)
+        self._breadth_shadow = None
+        if plan.breadth and plan.selection:
+            from .early_impulse_option_breadth_shadow import BreadthShadow
+            self._breadth_shadow = BreadthShadow(
+                plan.breadth, underlying=plan.underlying,
+                atm=plan.selection["strike"], expiry=plan.selection["expiry"],
+                epoch=plan.epoch, generation=self._generation, floor_ns=self._floor_ns,
+            )
+        self._plan = plan
+        self._last_error = None
+        self._rebinds += 1
+
     def reconcile_active_universe(self) -> dict:
         with self._lifecycle:
             if self._off.is_set() or not self._desired:
@@ -352,9 +372,14 @@ class EarlyImpulseHubAdapter:
             elif plan != current:
                 with self._lock:
                     if not self._off.is_set():
-                        # No physical re-subscription or queue churn on ATM/future
-                        # rollover. The new receive-time floor rejects queued old work.
-                        self._apply_plan_locked(plan)
+                        # Preserve core spot/future/cross history when only the ATM
+                        # option pair/breadth rotates; only wipe core state when
+                        # core roles or identities change.
+                        if (plan.roles == current.roles and plan.identities == current.identities
+                                and self._provider_fence is not None):
+                            self._apply_option_rollover_locked(plan)
+                        else:
+                            self._apply_plan_locked(plan)
             return self.snapshot()
 
     def _on_record(self, record: Any, registration: int) -> None:
