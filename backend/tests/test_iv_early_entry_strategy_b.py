@@ -255,3 +255,67 @@ def test_strategy_b_accepts_native_iv_with_independent_capture_time():
     result = evaluate_strategy_b(now_ns=now, expiry="2026-11-19", spot_bars=bars,
         ce_wall_history=[], pe_wall_history=wall, entry_quote=entry, direction="BULLISH")
     assert result.state == AlertState.EARLY_ENTRY
+
+
+def _native_b_case(oi_values=(100000, 150000, 150000)):
+    from dataclasses import replace
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = int(datetime(2026, 12, 29, 11, 0, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()) * NS
+    wall = [replace(wall_observation(token="PE25000", option_type="PE",
+                ts=now-(2-i)*NS, strike=25000, iv=iv, oi=oi),
+                expiry="2026-12-29", iv_input="BROKER_NATIVE", iv_source="ANGEL_ONE",
+                sampled_at_ns=now, iv_timestamp_ns=now-(30 if i == 0 else 0)*NS)
+            for i, (iv, oi) in enumerate(zip((20.2, 19.9, 19.9), oi_values))]
+    entry = replace(wall[-1], token="CE25000", option_type="CE", oi=90000)
+    bars = [SpotBar(now-120*NS, 24990, 25002, 24980, 24995),
+            SpotBar(now-60*NS, 24990, 25010, 24988, 25005)]
+    return wall, dict(now_ns=now, expiry="2026-12-29", spot_bars=bars,
+        ce_wall_history=(), entry_quote=entry, direction="BULLISH",
+        max_iv_age_ns=90*NS, max_iv_comparison_interval_ns=120*NS,
+        current_spot=25005, current_spot_timestamp_ns=now)
+
+
+def test_native_wall_retained_buildup_and_repeated_capture_use_distinct_baseline():
+    wall, kwargs = _native_b_case()
+    result = evaluate_strategy_b(pe_wall_history=wall, **kwargs)
+    assert result.state == AlertState.EARLY_ENTRY
+    checks = result.candidate.metadata["checks"]
+    assert checks["wall_oi_rising"]["net_change"] == 50000
+    assert checks["wall_oi_rising"]["relative_change_pct"] == 50
+    assert checks["wall_iv_cooling"]["previous_iv_timestamp_ns"] == wall[0].iv_timestamp_ns
+    assert abs(result.candidate.iv_change_points + 0.3) < 1e-8
+
+
+def test_native_wall_rejects_conflicting_value_with_identical_capture():
+    from dataclasses import replace
+    wall, kwargs = _native_b_case()
+    wall[-2] = replace(wall[-2], iv=20.2)
+    assert evaluate_strategy_b(pe_wall_history=wall, **kwargs).reasons == ("AMBIGUOUS_WALL_CAPTURE",)
+
+
+def test_native_wall_uses_explicit_distinct_capture_outside_oi_tail():
+    from dataclasses import replace
+    wall, kwargs = _native_b_case()
+    prior = wall[0]
+    wall[0] = replace(wall[0], iv=19.9, iv_timestamp_ns=wall[-1].iv_timestamp_ns)
+    assert evaluate_strategy_b(pe_wall_history=wall, **kwargs).reasons == ("DISTINCT_NATIVE_IV_BASELINE_MISSING",)
+    result = evaluate_strategy_b(pe_wall_history=wall, wall_iv_previous=prior, **kwargs)
+    assert result.state == AlertState.EARLY_ENTRY
+
+
+def test_native_wall_rejects_outdated_comparison_and_current_breach():
+    from dataclasses import replace
+    wall, kwargs = _native_b_case()
+    older = replace(wall[0], iv_timestamp_ns=kwargs["now_ns"]-121*NS)
+    assert evaluate_strategy_b(pe_wall_history=[older, *wall[1:]], **kwargs).reasons == ("EXCESSIVE_IV_COMPARISON_INTERVAL",)
+    assert evaluate_strategy_b(pe_wall_history=wall, **{**kwargs, "current_spot": 24999}).reasons == ("WALL_ALREADY_BREACHED",)
+    stale = [replace(row, timestamp_ns=row.timestamp_ns-60*NS) for row in kwargs["spot_bars"]]
+    assert evaluate_strategy_b(pe_wall_history=wall, **{**kwargs, "spot_bars": stale}).reasons == ("WALL_REJECTION_BAR_NOT_CURRENT",)
+
+
+def test_native_wall_does_not_authorize_flat_or_unwinding_oi():
+    for oi in ((100000, 100000, 100000), (100000, 150000, 140000)):
+        wall, kwargs = _native_b_case(oi)
+        assert evaluate_strategy_b(pe_wall_history=wall, **kwargs).reasons == ("WALL_OI_NOT_RISING",)

@@ -257,6 +257,7 @@ def test_wall_selection_never_uses_retired_atm_contract(monkeypatch):
     engine.evaluate(sampler=sampler,spot=SimpleNamespace(price=25000,timestamp_ns=now_ns),
                     expiry=expiry,now=now,now_ns=now_ns)
     assert walls and {item.token for item in walls} == {"pe"}
+    assert walls[-1].source_timestamp_ns == now_ns
     assert engine.aggregators["NIFTY"].option_history("retired", now_ns=now_ns)
 
 
