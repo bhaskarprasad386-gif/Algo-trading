@@ -1307,3 +1307,41 @@ def test_core_priority_caps_promoted_core_records_so_options_retains_half_batch(
             proxy._pending_records = 0
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize("sizes,age,selected", [
+    ((8, 24, 16, 8, 8), 0, (1, 0, 3)),
+    ((40, 16, 16, 8, 8), 149, (1, 2)),
+    ((40, 16, 16, 8, 8), 150, (1, 0, 3)),
+    ((64, 16, 16, 8, 8), 150, (0,)),
+])
+def test_promoted_fifo_and_oldest_receipt(tmp_path, monkeypatch, sizes, age, selected):
+    import app.market_data.shared_index_recorder_process as module
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    try:
+        with proxy._receipt_guard():
+            try:
+                now = module.monotonic_ns()
+                monkeypatch.setattr(module, "monotonic_ns", lambda: now)
+                groups = []
+                for i, size in enumerate(sizes):
+                    lane = "options" if i in (0, 3) else "futures"
+                    groups.append({"records": (record(lane, i),) * size,
+                                   "enqueued_ns": now - age * 1_000_000 + i})
+                proxy._pending.extend(groups)
+                proxy._pending_records = sum(sizes)
+                batch, frame = proxy._claim_ipc_batch_locked()
+                assert batch == [groups[i] for i in selected]
+                assert list(proxy._pending) == [g for i, g in enumerate(groups) if i not in selected]
+                assert proxy._oldest_outstanding_locked() is groups[0]
+                assert len(frame) == proxy._active_records == sum(sizes[i] for i in selected)
+                assert proxy._pending_records == sum(sizes) - len(frame)
+            finally:
+                proxy._active.clear()
+                proxy._exchange_head = None
+                proxy._pending.clear()
+                proxy._active_records = proxy._pending_records = 0
+    finally:
+        proxy.close()

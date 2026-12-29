@@ -250,6 +250,7 @@ class SharedIndexRecorderProcess:
         self._condition = Condition()
         self._pending = deque()
         self._active = []
+        self._exchange_head = None
         self._pending_records = self._active_records = 0
         self._process = None
         self._io = None
@@ -357,7 +358,7 @@ class SharedIndexRecorderProcess:
             self._failed = error[:300]
             now_ns = monotonic_ns()
             def age_ms(requests):
-                return (round(max(0, now_ns - requests[0]["enqueued_ns"]) / 1e6, 3)
+                return (round(max(0, now_ns - min(item["enqueued_ns"] for item in requests)) / 1e6, 3)
                         if requests else None)
             # Capture bounded metadata before fencing clears the queues. No
             # disk read, broker payload, traceback or unbounded history.
@@ -384,17 +385,25 @@ class SharedIndexRecorderProcess:
                     self._fault_wakeups.append(wakeup)
             self._pending.clear()
             self._active = []
+            self._exchange_head = None
             self._pending_records = self._active_records = 0
         self._ready.set()
         self._watchdog_stop.set()
         self._condition.notify_all()
+
+    def _oldest_outstanding_locked(self):
+        # While the exchange is active the pre-claim head is still outstanding,
+        # even if promotion left it pending or moved it behind a core group.
+        if self._active:
+            return self._exchange_head
+        return self._pending[0] if self._pending else None
 
     def _check_locked(self, *, check_process: bool = True) -> None:
         if self._failed is None and self._process is not None:
             if check_process and not self._closing and self._process.pid is not None and not self._process.is_alive():
                 self._fence_locked("durable recorder process exited")
                 return
-            oldest = self._active[0] if self._active else (self._pending[0] if self._pending else None)
+            oldest = self._oldest_outstanding_locked()
             now = monotonic()
             if oldest is not None and now >= oldest["deadline"]:
                 self._metrics["ipc_ack_timeouts"] += 1
@@ -418,7 +427,7 @@ class SharedIndexRecorderProcess:
                 self._check_locked(check_process=False)
                 if self._failed:
                     return
-                oldest = self._active[0] if self._active else (self._pending[0] if self._pending else None)
+                oldest = self._oldest_outstanding_locked()
                 deadline = oldest["deadline"] if oldest is not None else self._last_reply + self._ack_timeout
                 # All receipt deadlines share the fixed timeout and are assigned
                 # in FIFO admission order under this lock. Resolving a batch or
@@ -514,82 +523,73 @@ class SharedIndexRecorderProcess:
             return count
         return target
 
-    def _claim_ipc_batch_locked(self):
-        """Claim a bounded batch of whole submission groups under the ACK lock.
+    def _group_is_core(self, item):
+        if "is_core" in item:
+            return item["is_core"]
+        return self._has_core_records(item["records"])
 
-        Prioritize core (spot/futures) groups ahead of options groups while
-        preserving relative FIFO order within each class, unless the head
-        options group has already waited >= 150ms. Build the outgoing frame
-        in the same pass as the dequeue.
-        """
+    def _claim_ipc_batch_locked(self):
+        """Promote a FIFO core prefix while preserving whole receipt groups."""
         claimed_ns = monotonic_ns()
-        batch = []
-        records = []
-        count = weighted_wait = max_wait = 0
         head = self._pending[0] if self._pending else None
-        prioritize_core = (
-            head is not None
-            and not (head.get("is_core") if "is_core" in head else self._has_core_records(head["records"]))
-            and any(item.get("is_core") if "is_core" in item else self._has_core_records(item["records"])
-                    for item in self._pending)
-        )
-        if prioritize_core:
-            deferred_options = deque()
-            core_budget = MAX_BATCH // 2
+        batch = []
+        count = 0
+        if head is not None and not self._group_is_core(head):
+            # Reserve half for options. After 150ms reserve enough for an
+            # oversized head as well, so fresh core bursts cannot pin it.
+            budget = MAX_BATCH // 2
+            if claimed_ns - head["enqueued_ns"] >= 150_000_000:
+                budget = min(budget, MAX_BATCH - len(head["records"]))
+            for item in self._pending:
+                if count >= budget:
+                    break
+                if not self._group_is_core(item):
+                    continue
+                size = len(item["records"])
+                if count + size > budget or any(
+                    row.instrument_type == InstrumentType.OPTION for row in item["records"]
+                ):
+                    # A mixed group can share a key with an earlier option.
+                    break
+                batch.append(item)
+                count += size
+
+        if batch:
+            promoted = len(batch)
+            removed = 0
+            retained = deque()
+            options_blocked = False
             while self._pending:
                 item = self._pending.popleft()
-                size = len(item["records"])
-                item_is_core = item.get("is_core") if "is_core" in item else self._has_core_records(item["records"])
-                if item_is_core:
-                    # Keep at least half the batch available for waiting options
-                    # so microbatched core bursts cannot starve options.
-                    if count + size <= (core_budget if deferred_options else MAX_BATCH):
-                        batch.append(item)
-                        records.extend(item["records"])
-                        count += size
-                        wait = max(0, claimed_ns - item["enqueued_ns"])
-                        weighted_wait += wait * size
-                        max_wait = max(max_wait, wait)
-                    else:
-                        deferred_options.appendleft(item)
-                        break
+                if removed < promoted and item is batch[removed]:
+                    removed += 1
+                elif self._group_is_core(item):
+                    retained.append(item)
+                    if any(row.instrument_type == InstrumentType.OPTION for row in item["records"]):
+                        options_blocked = True
+                elif not options_blocked and count + len(item["records"]) <= MAX_BATCH:
+                    batch.append(item)
+                    count += len(item["records"])
                 else:
-                    deferred_options.append(item)
-            if deferred_options and count < MAX_BATCH:
-                still_pending = deque()
-                while deferred_options:
-                    item = deferred_options.popleft()
-                    size = len(item["records"])
-                    if not item.get("is_core") and count + size <= MAX_BATCH:
-                        batch.append(item)
-                        records.extend(item["records"])
-                        count += size
-                        wait = max(0, claimed_ns - item["enqueued_ns"])
-                        weighted_wait += wait * size
-                        max_wait = max(max_wait, wait)
-                    else:
-                        still_pending.append(item)
-                        still_pending.extend(deferred_options)
-                        break
-                if self._pending:
-                    still_pending.extend(self._pending)
-                self._pending = still_pending
-            elif deferred_options:
-                if self._pending:
-                    deferred_options.extend(self._pending)
-                self._pending = deferred_options
+                    retained.append(item)
+                    options_blocked = True
+                if removed == promoted and (options_blocked or count == MAX_BATCH):
+                    break
+            self._pending.extendleft(reversed(retained))
         else:
             while self._pending:
-                item = self._pending[0]
-                size = len(item["records"])
+                size = len(self._pending[0]["records"])
                 if count + size > MAX_BATCH:
                     break
                 batch.append(self._pending.popleft())
-                records.extend(item["records"])
                 count += size
-                wait = max(0, claimed_ns - item["enqueued_ns"])
-                weighted_wait += wait * size
-                max_wait = max(max_wait, wait)
+        records = []
+        weighted_wait = max_wait = 0
+        for item in batch:
+            records.extend(item["records"])
+            wait = max(0, claimed_ns - item["enqueued_ns"])
+            weighted_wait += wait * len(item["records"])
+            max_wait = max(max_wait, wait)
         if not batch:
             raise RuntimeError("recorder cannot claim pending submission group")
         self._metrics["ipc_group_capacity_unused_records"] += MAX_BATCH - count
@@ -597,6 +597,7 @@ class SharedIndexRecorderProcess:
             # A whole following group did not fit; do not fragment it to
             # make utilization look better.
             self._metrics["ipc_group_boundary_limited_batches"] += 1
+        self._exchange_head = head
         self._active = batch
         self._pending_records -= count
         self._active_records = count
@@ -705,6 +706,7 @@ class SharedIndexRecorderProcess:
                             self._metrics["ipc_batches"] += 1
                             self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
                             self._active = []
+                            self._exchange_head = None
                             self._active_records = 0
                             resolve_started, resolve_cpu = monotonic_ns(), thread_time_ns()
                             for request in batch:
@@ -964,7 +966,7 @@ class SharedIndexRecorderProcess:
         process = self._process
         now = monotonic()
         now_ns = monotonic_ns()
-        oldest = self._active[0] if self._active else (self._pending[0] if self._pending else None)
+        oldest = self._oldest_outstanding_locked()
         return {
             **self._snapshot.get("recorder", {}), **self._metrics,
             "live_only": self._live_only,
