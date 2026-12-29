@@ -102,7 +102,7 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
                 invalid_result["source_timestamp_ns"] = source_timestamp_ns
             results.append(invalid_result)
             failed += 1
-    return {
+    result = {
         "schema": "analytics-model-iv-result-v1",
         "engine": "black-scholes-european-bisection-v1",
         "volatility_unit": "annualized_decimal",
@@ -118,3 +118,13 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
         "failed": failed,
         "results": results,
     }
+
+    if "forward_research" in payload:
+        # Optional advisory work must not poison the existing spot-model batch.
+        from app.analytics.forward_iv_research import solve_forward_research, SCHEMA, AUTHORIZATION
+        try:
+            result["forward_research"] = solve_forward_research(payload)
+        except (ArithmeticError, TypeError, ValueError, KeyError):
+            result["forward_research"] = {"schema": SCHEMA, "authorization": AUTHORIZATION,
+                                          "status": "RESEARCH_INPUT_INVALID"}
+    return result
