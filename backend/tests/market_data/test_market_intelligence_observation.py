@@ -1,0 +1,56 @@
+"""Pure deterministic tests: no live market, backtest, replay or sockets."""
+from app.market_data.market_intelligence_observation import (
+    MAX_WINDOW_NS, MIN_WINDOW_NS, Observation, RollingMarketObservation,
+)
+
+SECOND = 1_000_000_000
+START = 1_800_000_000 * SECOND
+
+
+def test_five_minute_eligibility_and_one_hour_cutoff():
+    state = RollingMarketObservation()
+    assert state.observe(Observation(START, 100.0))
+    assert not state.snapshot(START).eligible
+    assert state.observe(Observation(START + MIN_WINDOW_NS, 101.0))
+    assert state.snapshot(START + MIN_WINDOW_NS).eligible
+    assert state.observe(Observation(START + MAX_WINDOW_NS + SECOND, 102.0))
+    snapshot = state.snapshot(START + MAX_WINDOW_NS + SECOND)
+    assert snapshot.observations[0].timestamp_ns == START + MIN_WINDOW_NS
+    assert not snapshot.eligible  # older than 60m is excluded
+
+
+def test_oi_delta_only_on_new_provenance_and_value():
+    state = RollingMarketObservation()
+    assert state.observe(Observation(START, 100, oi=1000, oi_timestamp_ns=START))
+    assert state.observe(Observation(START + SECOND, 100, oi=1000, oi_timestamp_ns=START))
+    assert state.observe(Observation(START + 2 * SECOND, 100, oi=1000,
+                                     oi_timestamp_ns=START + 2 * SECOND))
+    assert state.observe(Observation(START + 3 * SECOND, 101, oi=1100,
+                                     oi_timestamp_ns=START + 3 * SECOND))
+    assert len(state.snapshot(START + 3 * SECOND).oi_changes) == 1
+    assert state.snapshot(START + 3 * SECOND).oi_changes[0].delta == 100
+
+
+def test_out_of_order_and_conflicting_oi_fail_closed():
+    state = RollingMarketObservation()
+    assert state.observe(Observation(START, 100, oi=100, oi_timestamp_ns=START))
+    assert not state.observe(Observation(START, 100, oi=200, oi_timestamp_ns=START))
+    assert state.observe(Observation(START + SECOND, 100, oi=200, oi_timestamp_ns=START))
+    assert state.snapshot(START + SECOND).status == "OBSERVATION_GAP"
+    assert not state.snapshot(START + SECOND).oi_changes
+
+
+def test_invalid_inputs_and_staleness():
+    state = RollingMarketObservation()
+    assert not state.observe(Observation(START, float("nan")))
+    assert not state.observe(Observation(START, 100, oi=True))
+    assert not state.observe(Observation(START, 100, oi=10, oi_timestamp_ns=START + 1))
+    assert state.observe(Observation(START, 100))
+    assert state.snapshot(START + 61 * SECOND).status == "STALE"
+
+
+def test_bounded_overflow_never_authorizes_signal():
+    state = RollingMarketObservation(max_events=2)
+    for offset in (0, 60, 120):
+        assert state.observe(Observation(START + offset * SECOND, 100))
+    assert state.snapshot(START + 120 * SECOND).status == "OBSERVATION_GAP"
