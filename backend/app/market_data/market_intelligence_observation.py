@@ -60,7 +60,8 @@ class RollingMarketObservation:
 
     def observe(self, row: Observation) -> bool:
         if (not isinstance(row.timestamp_ns, int) or isinstance(row.timestamp_ns, bool)
-                or row.timestamp_ns <= 0 or not isfinite(row.price) or row.price <= 0
+                or row.timestamp_ns <= 0 or type(row.price) not in (int, float)
+                or not isfinite(row.price) or row.price <= 0
                 or (row.volume is not None and (type(row.volume) is not int or row.volume < 0))
                 or (row.oi is not None and (type(row.oi) is not int or row.oi < 0))
                 or (row.oi_timestamp_ns is not None and
@@ -79,12 +80,19 @@ class RollingMarketObservation:
             self._rows.popleft()
             self._gap = True
         self._rows.append(row)
+        # Retain a bounded OI change journal independently of quote cadence.
+        while len(self._oi_changes) >= self._max_events:
+            self._oi_changes.popleft()
+            self._gap = True
         if row.oi is not None and row.oi_timestamp_ns is not None:
             previous = self._last_oi
             if previous is None:
-                self._last_oi = (row.oi_timestamp_ns, row.oi)
+                # Never advance a trusted baseline using a stale carried OI
+                # value; a subsequent fresh observation may establish it.
+                if row.timestamp_ns - row.oi_timestamp_ns <= 60_000_000_000:
+                    self._last_oi = (row.oi_timestamp_ns, row.oi)
             elif row.oi_timestamp_ns > previous[0]:
-                if row.oi != previous[1]:
+                if row.oi != previous[1] and row.timestamp_ns - row.oi_timestamp_ns <= 60_000_000_000:
                     elapsed = row.oi_timestamp_ns - previous[0]
                     self._oi_changes.append(OIChange(
                         row.oi_timestamp_ns, previous[0], row.oi - previous[1],
@@ -108,4 +116,6 @@ class RollingMarketObservation:
                   "STALE" if rows and not fresh else
                   "READY" if eligible else "WARMING")
         return ObservationSnapshot(now_ns, coverage, eligible, rows, changes,
-                                   self._last_oi[0] if self._last_oi else None, status)
+                                   (self._last_oi[0] if self._last_oi and
+                                    0 <= now_ns - self._last_oi[0] <= 60_000_000_000
+                                    else None), status)

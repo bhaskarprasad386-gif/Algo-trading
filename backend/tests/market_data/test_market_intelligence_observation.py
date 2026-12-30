@@ -54,3 +54,20 @@ def test_bounded_overflow_never_authorizes_signal():
     for offset in (0, 60, 120):
         assert state.observe(Observation(START + offset * SECOND, 100))
     assert state.snapshot(START + 120 * SECOND).status == "OBSERVATION_GAP"
+
+
+def test_invalid_price_types_are_rejected_without_exception():
+    rolling = RollingMarketObservation()
+    assert not rolling.observe(Observation(1_800_000_000_000_000_000, "100"))
+    assert not rolling.observe(Observation(1_800_000_000_000_000_000, True))
+
+
+def test_stale_carried_oi_never_becomes_fresh_baseline():
+    base = 1_800_000_000_000_000_000
+    rolling = RollingMarketObservation()
+    assert rolling.observe(Observation(base+120_000_000_000, 100,
+                                      oi=100, oi_timestamp_ns=base))
+    assert rolling.snapshot(base+120_000_000_000).last_oi_timestamp_ns is None
+    assert rolling.observe(Observation(base+121_000_000_000, 101,
+                                      oi=110, oi_timestamp_ns=base+121_000_000_000))
+    assert not rolling.snapshot(base+121_000_000_000).oi_changes
