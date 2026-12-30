@@ -122,3 +122,30 @@ def test_adapters_reject_stale_completed_candles_even_in_forged_ready_snapshot()
         assert "CONTINUOUS_1M_CANDLE" in view.missing
         assert "CONTINUOUS_5M_CANDLE" in view.missing
         assert view.status == "INCOMPLETE"
+
+
+def test_futures_zone_requires_matching_contract_and_recent_source_time():
+    from dataclasses import replace
+    from app.market_data.market_intelligence_zones import FuturesZoneEvidence
+    snapshot = _snapshot()
+    zone = FuturesZoneEvidence(
+        "NIFTY", snapshot.contract.token, snapshot.contract.expiry,
+        100, 102, START, snapshot.as_of_ns, 20, 2, 2,
+        "LONG_BUILDUP_CANDIDATE")
+    for invalid in (
+        replace(zone, contract_token="different"),
+        replace(zone, expiry="2027-02-25"),
+        replace(zone, underlying="BANKNIFTY"),
+        replace(zone, last_seen_ns=snapshot.as_of_ns - 61_000_000_000),
+        replace(zone, last_seen_ns=snapshot.as_of_ns + 1),
+    ):
+        candidate = replace(snapshot, futures_zones=(invalid,))
+        for scanner, requirement in (
+            ("VPT_X", "FUTURES_POSITIONING_ZONE"),
+            ("EARLY_IMPULSE_PRO", "FUTURES_OI_PRICE_ASSOCIATION"),
+        ):
+            view = adapt_for_scanner(candidate, scanner, now_ns=candidate.as_of_ns)
+            assert requirement in view.missing
+    candidate = replace(snapshot, futures_zones=(zone,))
+    assert "FUTURES_POSITIONING_ZONE" in adapt_for_scanner(
+        candidate, "VPT_X", now_ns=candidate.as_of_ns).evidence

@@ -72,8 +72,20 @@ def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
         missing.append("CONTINUOUS_5M_CANDLE")
     else:
         evidence.append("CLOSED_5M_CANDLE")
+    # Zones are advisory and must match this exact futures contract.
+    # A historical zone retained in the 60m window is not automatically
+    # current positioning evidence for a live scanner.
+    valid_futures_zones = tuple(
+        zone for zone in snapshot.futures_zones
+        if snapshot.contract.instrument_kind == "FUTURE"
+        and zone.underlying == snapshot.underlying
+        and zone.contract_token == snapshot.contract.token
+        and zone.expiry == snapshot.contract.expiry
+        and 0 <= now_ns - zone.last_seen_ns <= 60_000_000_000
+        and zone.first_seen_ns <= zone.last_seen_ns
+    )
     if scanner == "VPT_X":
-        if not snapshot.futures_zones:
+        if not valid_futures_zones:
             missing.append("FUTURES_POSITIONING_ZONE")
         else:
             evidence.append("FUTURES_POSITIONING_ZONE")
