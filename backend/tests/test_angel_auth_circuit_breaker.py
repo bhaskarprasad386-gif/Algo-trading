@@ -221,6 +221,26 @@ def test_closed_market_and_holiday_use_slower_cooldown_and_window_gate():
     assert snap["cooldown_remaining_seconds"] == pytest.approx(300.0, abs=0.01)
 
 
+@pytest.mark.parametrize("totp", ["429123", "142912", "123429", "429429"])
+def test_tcp_timeout_with_429_substring_in_totp_does_not_trigger_broker_cooldown(totp):
+    exc = ConnectTimeout(f"Request: {{'totp': '{totp}'}} Connection timed out")
+    assert classify_angel_error(exc) == "NETWORK_CONNECT_TIMEOUT"
+    assert classify_angel_error(str(exc)) == "NETWORK_CONNECT_TIMEOUT"
+    assert not apply_shared_broker_cooldown(exc)
+    assert not apply_shared_broker_cooldown(str(exc))
+    assert totp not in sanitize_angel_error(exc)
+
+
+def test_explicit_broker_http_status_still_triggers_rate_limit():
+    from requests import Response
+    from requests.exceptions import HTTPError
+    r = Response()
+    r.status_code = 429
+    assert classify_angel_error(HTTPError("opaque", response=r)) == "BROKER_RATE_LIMIT_429"
+    assert classify_angel_error("Handshake status 429") == "BROKER_RATE_LIMIT_429"
+    assert classify_angel_error("429 Connection Limit Exceeded") == "BROKER_RATE_LIMIT_429"
+
+
 def test_broker_429_preserves_shared_cooldown_and_sanitizes_logs():
     exc = RuntimeError("HTTP 429 Too Many Requests: connection limit exceeded X-PrivateKey=secret123 totp=999999")
     assert classify_angel_error(exc) == "BROKER_RATE_LIMIT_429"

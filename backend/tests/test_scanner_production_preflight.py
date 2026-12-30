@@ -109,7 +109,10 @@ class ScannerProductionPreflightTests(unittest.TestCase):
             raw=json.dumps(obj).encode()
             (partition/(sha256(raw).hexdigest()+".json")).write_bytes(raw)
             (partition/("0"*64+".json")).write_bytes(raw)
-            output=native_history(root,[day])
+            samples={}
+            output=native_history(root,[day],quote_samples=samples)
+            self.assertEqual(len(samples),1)
+            self.assertEqual(next(iter(samples.values()))[0],now)
             stream=output["days"][day.isoformat()]["streams"]["NIFTY_WEEKLY"]
             self.assertEqual(output["invalid"],1)
             self.assertEqual(stream["captures"],1)
@@ -117,6 +120,54 @@ class ScannerProductionPreflightTests(unittest.TestCase):
             self.assertEqual(stream["missing_rows"],1)
             self.assertEqual(stream["complete_roster_captures"],0)
             self.assertEqual(output["status"],"OBSERVED_RECEIPTS_ONLY")
+
+    def test_native_receipt_pair_samples_require_causal_hashed_exact_quotes(self):
+        from scripts.scanner_production_preflight import sampled_native_quote_evidence
+        with TemporaryDirectory() as td:
+            base=Path(td)/"shared.sqlite3"
+            day=date(2026,12,29)
+            shard=base.with_name("shared_2026_12_29.sqlite3")
+            stamp=int(datetime(2026,12,29,10,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+            ce=("1","2026-12-29",25000,"CE")
+            pe=("2","2026-12-29",25000,"PE")
+            samples={(day,"NIFTY_WEEKLY",3):(stamp,"a"*64,{ce,pe})}
+            with sqlite3.connect(shard) as con:
+                con.executescript("""
+                    CREATE TABLE data_catalog(source TEXT,instrument TEXT,timeframe TEXT,
+                      timestamp_ns INTEGER,sequence INTEGER,payload_json TEXT,payload_hash TEXT);
+                    CREATE INDEX idx_data_catalog_source_instrument_timeframe_ts
+                      ON data_catalog(source,instrument,timeframe,timestamp_ns,sequence);
+                """)
+                def insert(identity, seq, wall, *, source_ts=None, corrupt=False):
+                    token,expiry,strike,side=identity
+                    source_ts=stamp-100_000_000 if source_ts is None else source_ts
+                    row={"timestamp_ns":source_ts,"exchange_timestamp_ns":source_ts,
+                         "received_at_wall_ns":wall,"exchange":"NFO","segment":"NFO",
+                         "token":token,"underlying":"NIFTY","instrument_type":"option",
+                         "expiry":expiry,"strike":strike,"option_type":side,"bid":99,"ask":100}
+                    raw=json.dumps(row)
+                    con.execute("INSERT INTO data_catalog VALUES(?,?,?,?,?,?,?)",
+                        ("shared-index-runner","NFO:NFO:"+token,"tick",source_ts,seq,raw,
+                         "bad" if corrupt else sha256(raw.encode()).hexdigest()))
+                insert(ce,1,stamp-50_000_000)
+                insert(pe,2,stamp+1)  # exchange timestamp is earlier, but arrival was after capture
+            before=shard.read_bytes()
+            r=sampled_native_quote_evidence(base,[day],samples)
+            a=r["days"][day.isoformat()]["streams"]["NIFTY_WEEKLY"]
+            self.assertEqual((a["native_pairs"],a["pairs_with_causal_quotes"]),(1,0))
+            self.assertFalse(r["exact_live_pairing_verified"])
+            self.assertFalse(r["signal_validation_completed"])
+            self.assertEqual(before,shard.read_bytes())
+            with sqlite3.connect(shard) as con:
+                insert(pe,3,stamp-30_000_000)
+            a=sampled_native_quote_evidence(base,[day],samples)["days"][day.isoformat()]["streams"]["NIFTY_WEEKLY"]
+            self.assertEqual(a["pairs_with_causal_quotes"],1)
+            with sqlite3.connect(shard) as con:
+                insert(pe,4,stamp-10_000_000,corrupt=True)
+            r=sampled_native_quote_evidence(base,[day],samples)
+            self.assertEqual(r["days"][day.isoformat()]["status"],"UNVERIFIED")
+            self.assertEqual(r["days"][day.isoformat()]["streams"]["NIFTY_WEEKLY"]["evaluated_captures"],0)
+            self.assertEqual(sampled_native_quote_evidence(base,[day],samples,seconds=0)["status"],"INCOMPLETE_EVIDENCE")
 
     def test_live_status_reads_nested_runtime_and_distinguishes_absent_runtime(self):
         from unittest.mock import patch

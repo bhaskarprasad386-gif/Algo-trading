@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 from math import isfinite
@@ -34,6 +34,11 @@ INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
 MAX_INSTRUMENTS = 2048
 JOURNAL_SCAN_SECONDS = 30
 SHARD_SCAN_SECONDS = 12
+QUOTE_INDEX = "idx_data_catalog_source_instrument_timeframe_ts"
+QUOTE_AGE_NS = 2_000_000_000
+QUOTE_SAMPLE_SECONDS = 15
+QUOTE_SAMPLE_INTERVAL_NS = 900_000_000_000
+QUOTE_SAMPLE_MAX_PAYLOAD = 128 * 1024
 
 
 def allow(obj, keys):
@@ -195,7 +200,7 @@ def read_receipt(path, day):
     return stream, stamp, expected, actual, len(raw)
 
 
-def native_history(root, days, *, seconds=35):
+def native_history(root, days, *, seconds=35, quote_samples=None):
     if not root or not root.is_absolute() or root.is_symlink() or not root.is_dir():
         return {"status": "UNAVAILABLE"}
     deadline = time.monotonic() + seconds
@@ -234,6 +239,17 @@ def native_history(root, days, *, seconds=35):
                     x["available_rows"] += len(actual)
                     x["missing_rows"] += len(expected - actual)
                     stamps[stream].append(stamp)
+                    # Deterministic earliest actual capture in each 15-minute
+                    # market bucket. Keep only identities, never output IVs.
+                    if quote_samples is not None:
+                        local = datetime.fromtimestamp(stamp/1e9, IST)
+                        minute = local.hour * 60 + local.minute
+                        if 555 <= minute < 930:
+                            key = (day, stream, (minute-555)//15)
+                            old = quote_samples.get(key)
+                            # Tie break by receipt digest, not filesystem order.
+                            if old is None or (stamp, path.stem) < old[:2]:
+                                quote_samples[key] = (stamp, path.stem, actual)
                 except (OSError, ValueError, KeyError, TypeError, OverflowError):
                     report["invalid"] += 1
                     day_report["invalid"] += 1
@@ -249,6 +265,105 @@ def native_history(root, days, *, seconds=35):
         if report["status"] == "BOUNDED_PARTIAL":
             break
     return report
+
+
+def _quote_candidate(con, symbol, identity, captured_ns):
+    token, expiry, strike, side = identity
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9]{1,20}", token):
+        return False
+    key = "NFO:NFO:" + token
+    # No lookahead, no full scan, no substitution of another strike or expiry.
+    # Bound the same-timestamp search; an unobserved older candidate is not
+    # inferred. Exchange and receive timestamps must both be causal.
+    rows = con.execute(f"""
+        SELECT timestamp_ns,
+          CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END,
+          payload_hash
+        FROM data_catalog INDEXED BY {QUOTE_INDEX}
+        WHERE source=? AND instrument=? AND timeframe='tick'
+          AND timestamp_ns BETWEEN ? AND ?
+        ORDER BY timestamp_ns DESC, sequence DESC LIMIT 16
+    """, (QUOTE_SAMPLE_MAX_PAYLOAD, STREAM, key, captured_ns-QUOTE_AGE_NS, captured_ns))
+    for stamp, raw, digest in rows:
+        if not isinstance(raw, str) or sha256(raw.encode()).hexdigest() != digest:
+            raise ValueError("unverified quote payload")
+        row = json.loads(raw)
+        if not isinstance(row, dict):
+            raise ValueError("invalid quote row")
+        if (row.get("timestamp_ns") != stamp or row.get("exchange") != "NFO"
+                or row.get("segment") != "NFO" or row.get("token") != token
+                or row.get("underlying") != symbol or row.get("instrument_type") != "option"
+                or row.get("expiry") != expiry or row.get("strike") != strike
+                or row.get("option_type") != side):
+            raise ValueError("quote identity mismatch")
+        received = row.get("received_at_wall_ns")
+        exchange = row.get("exchange_timestamp_ns")
+        bid, ask = row.get("bid"), row.get("ask")
+        if (type(received) is int and type(exchange) is int
+                and 0 <= captured_ns-received <= QUOTE_AGE_NS
+                and 0 <= received-exchange <= QUOTE_AGE_NS
+                and 0 <= captured_ns-exchange <= QUOTE_AGE_NS
+                and all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (bid, ask))
+                and bid <= ask):
+            return True
+    return False
+
+
+def sampled_native_quote_evidence(base, days, samples, *, seconds=QUOTE_SAMPLE_SECONDS):
+    """Sampled historical input evidence, not a live accepted pair or signal replay."""
+    deadline = time.monotonic()+seconds
+    result = {"status": "SAMPLED_INPUT_EVIDENCE", "source": "HASH_VERIFIED_JOURNAL_QUOTES_BEFORE_REST_CAPTURE",
+              "exact_live_pairing_verified": False, "signal_validation_completed": False,
+              "sample_interval_minutes": 15, "quote_age_limit_ns": QUOTE_AGE_NS,
+              "days": {}}
+    for day in days:
+        day_summary = {stream: {"sampled_captures": 0, "evaluated_captures": 0,
+                               "native_pairs": 0, "pairs_with_causal_quotes": 0} for stream in SCOPES}
+        item = {"status": "SAMPLED", "streams": day_summary}
+        result["days"][day.isoformat()] = item
+        selected = sorted((key, sample) for key, sample in samples.items() if key[0] == day)
+        for (_, stream, _), _sample in selected:
+            day_summary[stream]["sampled_captures"] += 1
+        if not selected:
+            item["status"] = "NO_CAPTURE_SAMPLES"
+            result["status"] = "INCOMPLETE_EVIDENCE"
+            continue
+        path = base.with_name(f"{base.stem}_{day:%Y_%m_%d}{base.suffix}")
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("not regular shard")
+            with closing(sqlite3.connect(path.absolute().as_uri()+"?mode=ro", uri=True, timeout=1)) as con:
+                con.execute("PRAGMA query_only=ON")
+                con.execute("PRAGMA trusted_schema=OFF")
+                con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                con.execute("BEGIN")
+                for (_, stream, _), (capture, _digest, identities) in selected:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("sample time bound")
+                    symbol = SCOPES[stream][0]
+                    groups = defaultdict(dict)
+                    for identity in identities:
+                        token, expiry, strike, side = identity
+                        if side in ("CE", "PE"):
+                            groups[(expiry, strike)].setdefault(side, []).append(identity)
+                    pairs = [legs for legs in groups.values()
+                             if len(legs.get("CE", ())) == len(legs.get("PE", ())) == 1]
+                    matched = 0
+                    for legs in pairs:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("sample time bound")
+                        ce = _quote_candidate(con, symbol, legs["CE"][0], capture)
+                        pe = _quote_candidate(con, symbol, legs["PE"][0], capture)
+                        matched += int(ce and pe)
+                    summary = day_summary[stream]
+                    summary["evaluated_captures"] += 1
+                    summary["native_pairs"] += len(pairs)
+                    summary["pairs_with_causal_quotes"] += matched
+        except (OSError, ValueError, sqlite3.Error, TypeError, OverflowError) as exc:
+            item["status"] = "BOUNDED_PARTIAL" if time.monotonic() >= deadline or isinstance(exc, TimeoutError) else "UNVERIFIED"
+            item["error_type"] = type(exc).__name__
+            result["status"] = "INCOMPLETE_EVIDENCE"
+    return result
 
 
 def committed_bounds(path, deadline):
@@ -363,11 +478,25 @@ def main():
     parser.add_argument("--app-dir", type=Path, required=True)
     parser.add_argument("--journal-base", type=Path, required=True)
     parser.add_argument("--days", type=int, default=5, choices=range(1,8))
+    parser.add_argument("--sessions", nargs="+", type=date.fromisoformat,
+                        help="explicit closed IST sessions (maximum seven)")
     args = parser.parse_args()
     today = datetime.now(IST).date()
-    days = [today-timedelta(days=i) for i in range(args.days)]
-    print(json.dumps({"live": live_status(), "committed_bounds": journal_bounds(args.journal_base, days),
-                      "native_history": native_history(history_root(args.app_dir/"backend/.env"), days),
+    if args.sessions is not None and (not 1 <= len(set(args.sessions)) == len(args.sessions) <= 7
+            or any(day >= today for day in args.sessions)):
+        parser.error("distinct closed IST sessions required, maximum seven")
+    days = args.sessions or [today-timedelta(days=i) for i in range(args.days)]
+    samples = {}
+    live = live_status()
+    bounds = journal_bounds(args.journal_base, days)
+    history = native_history(history_root(args.app_dir/"backend/.env"), days, quote_samples=samples)
+    quote_days = [day for day in days if day < today]
+    quotes = sampled_native_quote_evidence(args.journal_base, quote_days, samples)
+    quotes["capture_inventory_status"] = history.get("status")
+    if history.get("status") != "OBSERVED_RECEIPTS_ONLY" or history.get("invalid", 0):
+        quotes["status"] = "INCOMPLETE_EVIDENCE"
+    print(json.dumps({"live": live, "committed_bounds": bounds,
+                      "native_history": history, "sampled_native_quote_evidence": quotes,
                       "writes": False, "cleanup_authorized": False}, sort_keys=True))
 
 
