@@ -29,7 +29,11 @@ MAX_BYTES = 128 * 1024 * 1024
 RECEIPT_MAX_BYTES = 64 * 1024
 STREAM = "shared-index-runner"
 INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
-MAX_INSTRUMENTS = 128
+# A full closed session can visit many ATM option rosters. This is an
+# indexed diagnostic work bound, NOT a live subscription/universe limit.
+MAX_INSTRUMENTS = 2048
+JOURNAL_SCAN_SECONDS = 30
+SHARD_SCAN_SECONDS = 12
 
 
 def allow(obj, keys):
@@ -251,38 +255,59 @@ def committed_bounds(path, deadline):
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError("not a regular shard")
     con = sqlite3.connect(path.absolute().as_uri()+"?mode=ro", uri=True, timeout=1)
+    first, last, count = None, None, 0
+
+    def partial(reason):
+        # Do not publish an incomplete day's maximum as a committed bound.
+        return {"status": "BOUNDED_PARTIAL", "reason": reason,
+                "instruments": count, "instrument_inventory_complete": False,
+                "instrument_scan_limit": MAX_INSTRUMENTS,
+                "min_sequence": None, "max_sequence": None,
+                "observed_partial_min_sequence": first,
+                "observed_partial_max_sequence": last}
+
     try:
         con.execute("PRAGMA query_only=ON")
-        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         con.execute("BEGIN")
-        # Seek each instrument using the existing coverage index. No table
-        # scan, COUNT(*) over tick history, quick_check or WAL checkpoint.
+        # Seek each distinct instrument in the existing covering index.
+        # Reaching the exact cap is not truncation: one extra seek proves
+        # whether there is a further key. Never COUNT(*) or scan tick rows.
         previous = ""
-        first, last, count = None, None, 0
-        while count < MAX_INSTRUMENTS:
-            if time.monotonic() > deadline:
-                raise TimeoutError("shard evidence deadline")
+        while True:
+            if time.monotonic() >= deadline:
+                return partial("SHARD_TIME_LIMIT")
             row = con.execute(f"SELECT instrument FROM data_catalog INDEXED BY {INDEX} "
                               "WHERE source=? AND instrument>? ORDER BY instrument LIMIT 1",
                               (STREAM, previous)).fetchone()
             if not row:
                 break
+            if count == MAX_INSTRUMENTS:
+                return partial("INSTRUMENT_SCAN_LIMIT")
             previous = row[0]
-            if not isinstance(previous, str):
+            if not isinstance(previous, str) or not previous:
                 raise ValueError("invalid instrument")
-            count += 1
             lo = con.execute(f"SELECT sequence FROM data_catalog INDEXED BY {INDEX} "
                              "WHERE source=? AND instrument=? AND timeframe='tick' AND sequence IS NOT NULL "
                              "ORDER BY sequence ASC LIMIT 1", (STREAM, previous)).fetchone()
             hi = con.execute(f"SELECT sequence FROM data_catalog INDEXED BY {INDEX} "
                              "WHERE source=? AND instrument=? AND timeframe='tick' AND sequence IS NOT NULL "
                              "ORDER BY sequence DESC LIMIT 1", (STREAM, previous)).fetchone()
+            if (lo is None) != (hi is None):
+                raise ValueError("inconsistent sequence bounds")
             if lo and hi:
-                first = lo[0] if first is None else min(first,lo[0])
-                last = hi[0] if last is None else max(last,hi[0])
-        else:
-            raise ValueError("instrument capacity")
-        return {"status": "INDEXED_BOUNDS", "min_sequence": first, "max_sequence": last, "instruments": count}
+                if type(lo[0]) is not int or type(hi[0]) is not int or not 0 <= lo[0] <= hi[0]:
+                    raise ValueError("invalid sequence bounds")
+                first = lo[0] if first is None else min(first, lo[0])
+                last = hi[0] if last is None else max(last, hi[0])
+            count += 1
+        return {"status": "INDEXED_BOUNDS", "min_sequence": first, "max_sequence": last,
+                "instruments": count, "instrument_inventory_complete": True,
+                "instrument_scan_limit": MAX_INSTRUMENTS}
+    except sqlite3.OperationalError:
+        if time.monotonic() >= deadline:
+            return partial("SHARD_TIME_LIMIT")
+        raise
     finally:
         con.close()
 
@@ -290,16 +315,19 @@ def committed_bounds(path, deadline):
 def journal_bounds(base, days):
     result = {"status": "RECENT_SHARDS_ONLY", "shards": {}, "cleanup_authorized": False,
               "snapshot_atomic_across_stores": False, "sequence_distance_is_not_tick_count": True}
-    deadline = time.monotonic()+10
+    deadline = time.monotonic() + JOURNAL_SCAN_SECONDS
     for day in days:
         path = base.with_name(f"{base.stem}_{day:%Y_%m_%d}{base.suffix}")
         try:
-            result["shards"][day.isoformat()] = committed_bounds(path, deadline)
+            result["shards"][day.isoformat()] = committed_bounds(
+                path, min(deadline, time.monotonic() + SHARD_SCAN_SECONDS))
         except (OSError, ValueError, sqlite3.Error) as exc:
             result["shards"][day.isoformat()] = {"status": "UNVERIFIED", "error_type": type(exc).__name__}
     maxima = [s["max_sequence"] for s in result["shards"].values() if s.get("max_sequence") is not None]
     observed_max = max(maxima, default=None)
     result["observed_committed_max_sequence"] = observed_max
+    result["all_requested_shards_verified"] = all(
+        shard.get("status") == "INDEXED_BOUNDS" for shard in result["shards"].values())
     checkpoint = Path(str(base)+".consumer-checkpoints.sqlite3")
     result["iv_checkpoints"] = {}
     try:

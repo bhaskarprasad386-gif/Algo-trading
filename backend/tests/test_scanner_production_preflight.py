@@ -52,6 +52,47 @@ class ScannerProductionPreflightTests(unittest.TestCase):
             con.close()
             self.assertEqual(journal_bounds(base,[day])["shards"][day.isoformat()]["status"],"UNVERIFIED")
 
+    def test_daily_rotated_roster_is_not_limited_to_live_instrument_count(self):
+        import time
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as td:
+            base=Path(td)/"shared_index_observations.sqlite3"
+            day=date(2026,12,29)
+            shard=Path(td)/"shared_index_observations_2026_12_29.sqlite3"
+            with sqlite3.connect(shard) as con:
+                con.executescript("""
+                    CREATE TABLE data_catalog(source TEXT,instrument TEXT,timeframe TEXT,sequence INTEGER);
+                    CREATE INDEX idx_data_catalog_source_instrument_timeframe_sequence
+                      ON data_catalog(source,instrument,timeframe,sequence);
+                """)
+                # A single trading day can contain multiple 52-token universes.
+                con.executemany("INSERT INTO data_catalog VALUES(?,?,?,?)",
+                                [("shared-index-runner",f"NFO:NFO:{i:04d}","tick",i)
+                                 for i in range(1,257)])
+            before=shard.read_bytes()
+            # Entire day is seekable, including a day above the old 128 limit.
+            full=committed_bounds(shard,time.monotonic()+2)
+            self.assertEqual((full["status"],full["instruments"],full["max_sequence"]),
+                             ("INDEXED_BOUNDS",256,256))
+            # Exact scan-limit roster must not be called truncated.
+            with patch("scripts.scanner_production_preflight.MAX_INSTRUMENTS",256):
+                self.assertTrue(committed_bounds(shard,time.monotonic()+2)["instrument_inventory_complete"])
+            # An incomplete prefix must not authorize a maximum/checkpoint comparison.
+            with patch("scripts.scanner_production_preflight.MAX_INSTRUMENTS",128):
+                bounds=journal_bounds(base,[day])
+                partial=bounds["shards"][day.isoformat()]
+                self.assertEqual(partial["reason"],"INSTRUMENT_SCAN_LIMIT")
+                self.assertFalse(partial["instrument_inventory_complete"])
+                self.assertEqual(partial["observed_partial_max_sequence"],128)
+                self.assertIsNone(partial["max_sequence"])
+                self.assertIsNone(bounds["observed_committed_max_sequence"])
+                self.assertFalse(bounds["all_requested_shards_verified"])
+            expired=committed_bounds(shard,time.monotonic()-1)
+            self.assertEqual(expired["reason"],"SHARD_TIME_LIMIT")
+            self.assertFalse(expired["instrument_inventory_complete"])
+            self.assertEqual(before,shard.read_bytes())
+
     def test_native_receipt_digest_and_partial_coverage(self):
         with TemporaryDirectory() as td:
             root=Path(td); day=date(2026,12,24); partition=root/day.isoformat(); partition.mkdir()

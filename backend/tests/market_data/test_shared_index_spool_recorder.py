@@ -2118,9 +2118,6 @@ def test_unchanged_durable_tail_skips_redundant_commit_read(tmp_path, monkeypatc
             suffix_reads.append(kwargs["after_offset"])
         return original(**kwargs)
     monkeypatch.setattr(recorder, "_read_batch", tracked)
-    # Test tail-read behavior, not the independent wall-clock ingress age
-    # policy (a busy CI host can legitimately consume the optional wait).
-    monkeypatch.setattr(recorder, "_limit_collection_by_ingress_age", lambda frames, wait: wait)
     try:
         recorder.append(_record(token="FIRST"))
         recorder.start()
@@ -2153,9 +2150,6 @@ def test_append_after_empty_tail_check_is_drained_next_pass(tmp_path, monkeypatc
             recorder.append(_record(token="AFTER-CHECK"))
         return same
     monkeypatch.setattr(recorder.spool, "at_verified_durable_end", race)
-    # Test tail-read behavior, not the independent wall-clock ingress age
-    # policy (a busy CI host can legitimately consume the optional wait).
-    monkeypatch.setattr(recorder, "_limit_collection_by_ingress_age", lambda frames, wait: wait)
     try:
         recorder.append(_record(token="FIRST"))
         recorder.start()
@@ -2821,48 +2815,50 @@ def test_historical_materialization_reports_every_frame_after_independent_ingres
             connection.close()
 
 
-def test_ingress_age_bounds_collection_even_when_spool_receipt_is_recent(monkeypatch):
+@pytest.mark.parametrize("age_ns,over_budget,invalid", [
+    (10_000_000, 0, 0),
+    (600_000_000, 2, 0),
+    (-1_000_000, 0, 2),
+])
+def test_history_age_is_telemetry_not_a_collection_deadline(tmp_path, monkeypatch, age_ns, over_budget, invalid):
     import app.market_data.shared_index_spool_recorder as module
+    from dataclasses import replace
 
-    now = 1_800_000_000_000_000_000
+    now = time.time_ns()
     monkeypatch.setattr(module, "time_ns", lambda: now)
-    # The first frame is newer, because per-key dispatch need not preserve
-    # wall time across lanes. The second has already spent 240ms in ingress.
-    frames = [(0, 1, {"record": {"received_at_wall_ns": now - 10_000_000},
-                       "received_at_ns": now}),
-              (1, 2, {"record": {"received_at_wall_ns": now - 240_000_000},
-                       "received_at_ns": now})]
-    recorder = object.__new__(SharedIndexSpoolRecorder)
-    assert recorder._limit_collection_by_ingress_age(frames, .048) == .01
-    frames[1][2]["record"]["received_at_wall_ns"] = now - 300_000_000
-    assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
-    frames[1][2]["record"]["received_at_wall_ns"] = None
-    frames[1][2]["received_at_ns"] = now - 249_000_000
-    assert recorder._limit_collection_by_ingress_age(frames, .048) == .001
-    frames[1][2]["record"]["received_at_wall_ns"] = now + 1
-    assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
-
-
-def test_recent_historical_stall_removes_optional_collection_headroom(monkeypatch):
-    import app.market_data.shared_index_spool_recorder as module
-
-    now = 1_800_000_000_000_000_000
-    clock = [10.]
-    monkeypatch.setattr(module, "time_ns", lambda: now)
-    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
-    recorder = object.__new__(SharedIndexSpoolRecorder)
-    recorder._metrics = {"storage_pressure_slow_commit_count": 0}
-    frames = [(0, 1, {"record": {"received_at_wall_ns": now - 120_000_000},
-                       "received_at_ns": now})]
-    assert recorder._limit_collection_by_ingress_age(frames, .048) == .048
-    recorder._observe_storage_pressure_locked(400_000_000, phase="commit")
-    assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
-    clock[0] += .1
-    recorder._observe_storage_pressure_locked(30_000_000, phase="commit")
-    assert recorder._limit_collection_by_ingress_age(frames, .048) == 0.
-    clock[0] += .151
-    assert recorder._limit_collection_by_ingress_age(frames, .048) == .048
-    assert recorder.HISTORICAL_MATERIALIZATION_BUDGET_NS == 500_000_000
+    batches = []
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "history-age.spool"),
+        lambda rows: batches.append(tuple(row["record"].provider_sequence_number for row in rows)) or (True,) * len(rows),
+        checkpoint_interval_seconds=.25, independent_checkpoint=True, exclusive_append=True,
+    )
+    first, second = (replace(_record(provider_sequence_number=i),
+                             received_at_wall_ns=now-age_ns) for i in (1, 2))
+    monkeypatch.setattr(recorder, "_append_recently_active_locked", lambda: True)
+    original = recorder._wait_for_durable_collection
+    windows = []
+    def collect(frames, wait, target, appended):
+        windows.append(wait)
+        # An additional durable event arrives after the first read, inside
+        # the original bounded window. No wall-clock timing race in the test.
+        recorder.append(second)
+        return original(frames, wait, target, appended)
+    monkeypatch.setattr(recorder, "_wait_for_durable_collection", collect)
+    try:
+        recorder.append(first)
+        assert batches == []  # durable ACK precedes materialization
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 2, timeout=5)
+        assert windows == [recorder.ACTIVE_COMMIT_BATCH_WAIT_SECONDS]
+        assert batches == [(1, 2)]
+        snap = recorder.snapshot()
+        assert snap["historical_materialization_count"] == 2
+        assert snap["historical_materialization_ingress_timestamp_count"] == 2
+        assert snap["historical_materialization_over_budget_count"] == over_budget
+        assert snap["historical_materialization_clock_invalid_count"] == invalid
+        assert snap["commit_ingress_age_collection_shortened"] == 0
+    finally:
+        recorder.close()
 
 
 def test_wal_maintenance_does_not_block_durable_admission_or_sql_commit(tmp_path, monkeypatch):
