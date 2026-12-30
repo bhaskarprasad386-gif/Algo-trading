@@ -71,3 +71,20 @@ def test_stale_carried_oi_never_becomes_fresh_baseline():
     assert rolling.observe(Observation(base+121_000_000_000, 101,
                                       oi=110, oi_timestamp_ns=base+121_000_000_000))
     assert not rolling.snapshot(base+121_000_000_000).oi_changes
+
+
+def test_stale_intermediate_oi_cannot_move_trusted_baseline():
+    state = RollingMarketObservation()
+    assert state.observe(Observation(START, 100, oi=100, oi_timestamp_ns=START))
+    assert state.observe(Observation(START + 120 * SECOND, 101,
+                                     oi=200, oi_timestamp_ns=START + 30 * SECOND))
+    assert state.snapshot(START + 120 * SECOND).last_oi_timestamp_ns is None
+    assert state.observe(Observation(START + 121 * SECOND, 102,
+                                     oi=220, oi_timestamp_ns=START + 121 * SECOND))
+    assert not state.snapshot(START + 121 * SECOND).oi_changes
+    assert state.observe(Observation(START + 122 * SECOND, 103,
+                                     oi=230, oi_timestamp_ns=START + 122 * SECOND))
+    changes = state.snapshot(START + 122 * SECOND).oi_changes
+    assert len(changes) == 1
+    assert changes[0].delta == 10
+    assert changes[0].previous_timestamp_ns == START + 121 * SECOND

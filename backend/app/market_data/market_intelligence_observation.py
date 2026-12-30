@@ -92,12 +92,16 @@ class RollingMarketObservation:
                 if row.timestamp_ns - row.oi_timestamp_ns <= 60_000_000_000:
                     self._last_oi = (row.oi_timestamp_ns, row.oi)
             elif row.oi_timestamp_ns > previous[0]:
-                if row.oi != previous[1] and row.timestamp_ns - row.oi_timestamp_ns <= 60_000_000_000:
+                # A carried stale OI sample cannot move the trusted baseline.
+                # An old baseline (>60s) cannot produce a trustworthy velocity:
+                # rebaseline on the next fresh provider update instead.
+                if row.timestamp_ns - row.oi_timestamp_ns <= 60_000_000_000:
                     elapsed = row.oi_timestamp_ns - previous[0]
-                    self._oi_changes.append(OIChange(
-                        row.oi_timestamp_ns, previous[0], row.oi - previous[1],
-                        (row.oi - previous[1]) * 60_000_000_000 / elapsed))
-                self._last_oi = (row.oi_timestamp_ns, row.oi)
+                    if row.oi != previous[1] and elapsed <= 60_000_000_000:
+                        self._oi_changes.append(OIChange(
+                            row.oi_timestamp_ns, previous[0], row.oi - previous[1],
+                            (row.oi - previous[1]) * 60_000_000_000 / elapsed))
+                    self._last_oi = (row.oi_timestamp_ns, row.oi)
             elif row.oi_timestamp_ns == previous[0] and row.oi != previous[1]:
                 # Same timestamp with conflicting values: never infer velocity.
                 self._gap = True
