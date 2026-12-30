@@ -13,13 +13,14 @@ import os
 import queue as thread_queue
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from time import monotonic, sleep
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from sqlalchemy import Column, Float, Index, Integer, JSON, MetaData, String, Table, delete, func, insert, select, update
+from sqlalchemy import Column, Float, Index, Integer, JSON, MetaData, String, Table, Text, delete, func, insert, literal, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.core.database import engine
@@ -307,6 +308,39 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
+@contextmanager
+def _page_write_transaction():
+    # Browser-only deltas must not occupy shared application connections
+    # for the global five-second SQLite busy timeout. Restore the exact
+    # previous connection setting before returning it to the pool.
+    if engine.dialect.name != "sqlite":
+        with engine.begin() as connection:
+            yield connection
+        return
+    with engine.connect() as connection:
+        raw = connection.connection.driver_connection
+        cursor = raw.cursor()
+        try:
+            old_timeout = int(cursor.execute("PRAGMA busy_timeout").fetchone()[0])
+            cursor.execute("PRAGMA busy_timeout=100")
+        finally:
+            cursor.close()
+        try:
+            with connection.begin():
+                yield connection
+        finally:
+            try:
+                cursor = raw.cursor()
+                try:
+                    cursor.execute(f"PRAGMA busy_timeout={old_timeout}")
+                finally:
+                    cursor.close()
+            except Exception:
+                # Never return a connection with altered settings to the pool.
+                connection.invalidate()
+                _log.exception("Could not restore page writer busy timeout")
+
+
 def _persist_page_update(page: str, event: str, data: dict[str, Any]) -> bool:
     """Commit one page event and its sequence atomically in the shared journal.
 
@@ -315,11 +349,21 @@ def _persist_page_update(page: str, event: str, data: dict[str, Any]) -> bool:
     commit, or ambiguous failure; the caller's durable resync fence covers
     those cases. A full busy-timeout already consumed its waiting budget.
     """
+    try:
+        # Serialize before acquiring the SQLite write transaction. Use the
+        # dialect's own JSON bind processor to preserve the existing format.
+        stored_data = data
+        if engine.dialect.name == "sqlite":
+            processor = events.c.data.type.dialect_impl(engine.dialect).bind_processor(engine.dialect)
+            stored_data = literal(processor(data), type_=Text())
+    except Exception:
+        _log.exception("Could not serialize scanner page update for %s", page)
+        return False
     for attempt in range(2):
         started = monotonic()
         initial_update = False
         try:
-            with engine.begin() as connection:
+            with _page_write_transaction() as connection:
                 initial_update = True
                 row = connection.execute(
                     update(sequences)
@@ -339,7 +383,7 @@ def _persist_page_update(page: str, event: str, data: dict[str, Any]) -> bool:
                 next_sequence = int(row[0])
                 connection.execute(insert(events).values(
                     page=page, page_sequence=next_sequence, event=event,
-                    data=data, created_at=datetime.now(timezone.utc).timestamp(),
+                    data=stored_data, created_at=datetime.now(timezone.utc).timestamp(),
                 ))
                 cutoff_sequence = _journal_prune_cutoff(next_sequence)
                 if cutoff_sequence is not None:
@@ -1039,3 +1083,4 @@ async def page_updates(websocket: WebSocket) -> None:
             pass
     finally:
         await _unsubscribe_local(queue)
+
