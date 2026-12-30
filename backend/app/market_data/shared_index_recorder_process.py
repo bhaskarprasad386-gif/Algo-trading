@@ -1015,24 +1015,33 @@ class SharedIndexRecorderProcess:
             "ipc_phase": self._ipc_phase,
             "last_fence_evidence": self._last_fence_evidence,
             "ipc_fault_notifications_in_flight": self._fault_dispatches_inflight,
-            "ipc_rtt_p50_ms": self._percentile_ms(self._ipc_rtt_samples_ns, 50.0),
-            "ipc_rtt_p95_ms": self._percentile_ms(self._ipc_rtt_samples_ns, 95.0),
-            "ipc_rtt_p99_ms": self._percentile_ms(self._ipc_rtt_samples_ns, 99.0),
             "ipc_rtt_max_ms": round((self._metrics.get("ipc_send_max_ns", 0) + self._metrics.get("ipc_receive_max_ns", 0)) / 1_000_000.0, 3),
-            "ipc_queue_wait_p99_ms": self._percentile_ms(self._ipc_queue_wait_samples_ns, 99.0),
         }
 
+    def _capture_recorder_latency_locked(self):
+        return tuple(self._ipc_rtt_samples_ns), tuple(self._ipc_queue_wait_samples_ns)
+
+    def _add_recorder_latency(self, sample, latency):
+        rtt, queue = latency
+        sample.update({
+            "ipc_rtt_p50_ms": self._percentile_ms(rtt, 50.0),
+            "ipc_rtt_p95_ms": self._percentile_ms(rtt, 95.0),
+            "ipc_rtt_p99_ms": self._percentile_ms(rtt, 99.0),
+            "ipc_queue_wait_p99_ms": self._percentile_ms(queue, 99.0),
+        })
+
     def recorder_snapshot(self) -> dict:
-        # Child samples are replaced wholesale, never mutated by the parent.
-        # Capture consistent scalar metrics and sample references under the
-        # ACK lock, then copy nested fields without delaying receipt resolution.
         with self._receipt_guard():
             sample = self._recorder_snapshot_locked()
+            latency = self._capture_recorder_latency_locked()
+        self._add_recorder_latency(sample, latency)
         return deepcopy(sample)
 
     def snapshot(self) -> dict:
         with self._receipt_guard():
             sample = {**self._snapshot, "recorder": self._recorder_snapshot_locked()}
+            latency = self._capture_recorder_latency_locked()
+        self._add_recorder_latency(sample["recorder"], latency)
         return deepcopy(sample)
 
     def try_external_replay_manifest(self) -> dict | None:
