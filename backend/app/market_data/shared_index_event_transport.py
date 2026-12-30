@@ -1428,6 +1428,7 @@ class SharedIndexEventTransport:
         now_ns = monotonic_ns()
         with self._lock:
             result = {}
+            latency_samples = {}
             workers_by_lane = dict.fromkeys(LANES, 0)
             for worker in self._workers:
                 if worker.is_alive():
@@ -1476,15 +1477,7 @@ class SharedIndexEventTransport:
                     "last_out_of_order_sequence": dict(self._last_out_of_order_sequence[lane]) if self._last_out_of_order_sequence[lane] else None,
                     "out_of_order_exchange_time_counts": dict(self._out_of_order_exchange_time_counts[lane]),
                     "service_time_semantics": "CLAIM_TO_COMPLETION_INCLUDING_DURABLE_WAIT",
-                    "callback_to_admission_p50_ms": _percentile_ms(self._callback_to_admission_samples_ns[lane], 50.0),
-                    "callback_to_admission_p95_ms": _percentile_ms(self._callback_to_admission_samples_ns[lane], 95.0),
-                    "callback_to_admission_p99_ms": _percentile_ms(self._callback_to_admission_samples_ns[lane], 99.0),
-                    "queue_wait_p99_ms": _percentile_ms(self._queue_wait_samples_ns[lane], 99.0),
-                    "worker_dispatch_p99_ms": _percentile_ms(self._queue_wait_samples_ns[lane], 99.0),
-                    "worker_service_p99_ms": _percentile_ms(self._worker_service_samples_ns[lane], 99.0),
-                    "ingress_to_handler_completion_p99_ms": (
-                        _percentile_ms(self._ingress_completion_samples_ns[lane], 99.0)
-                        if self._ingress_completion_samples_ns[lane] else None),
+                    "ingress_completion_semantics": "LOCAL_RECEIPT_TO_SUCCESSFUL_HANDLER_COMPLETION_NOT_SCANNER_CONSUMPTION",
                 })
                 if keyed is not None:
                     metrics.update(keyed)
@@ -1497,6 +1490,12 @@ class SharedIndexEventTransport:
                             if queue.queue:
                                 ages.append(max(0, now_ns - queue.queue[0].enqueued_at_ns))
                     metrics["oldest_queued_age_ns"] = max(ages, default=0)
+                latency_samples[lane] = (
+                    tuple(self._callback_to_admission_samples_ns[lane]),
+                    tuple(self._queue_wait_samples_ns[lane]),
+                    tuple(self._worker_service_samples_ns[lane]),
+                    tuple(self._ingress_completion_samples_ns[lane]),
+                )
                 result[lane] = metrics
             # Provider status dictionaries are internally replace-only. Capture
             # shallow mappings at the same logical point, copy nested values
@@ -1517,6 +1516,18 @@ class SharedIndexEventTransport:
                 "total_worker_count": sum(workers_by_lane.values()),
                 "lanes": result,
             }
+        # Compute bounded latency percentiles outside the ingress lock.
+        for lane, (cta, queue, service, ingress) in latency_samples.items():
+            queue_p99 = _percentile_ms(queue, 99.0)
+            result[lane].update({
+                "callback_to_admission_p50_ms": _percentile_ms(cta, 50.0),
+                "callback_to_admission_p95_ms": _percentile_ms(cta, 95.0),
+                "callback_to_admission_p99_ms": _percentile_ms(cta, 99.0),
+                "queue_wait_p99_ms": queue_p99,
+                "worker_dispatch_p99_ms": queue_p99,
+                "worker_service_p99_ms": _percentile_ms(service, 99.0),
+                "ingress_to_handler_completion_p99_ms": _percentile_ms(ingress, 99.0) if ingress else None,
+            })
         snapshot["provider_sequence_integrity"] = {
             **self._sequence_tracker._detach_snapshot(tracker),
             "scope": "PROVIDER_INGRESS_NOT_DURABLE_DELIVERY",
