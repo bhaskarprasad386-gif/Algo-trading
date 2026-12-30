@@ -551,12 +551,7 @@ class SharedIndexSpoolRecorder:
         return last is not None and 0 <= monotonic() - last <= self.COMMIT_PRESSURE_WINDOW_SECONDS
 
     def _durable_backlog_locked(self) -> int:
-        """Conservative count of newly fsynced frames not yet materialized.
-
-        Recovered frames can make this a lower bound rather than an exact
-        count. It is a scheduling hint only: the verified spool and committed
-        cursor still determine every transaction and recovery position.
-        """
+        """Conservative scheduling hint; spool and cursor remain authoritative."""
         metrics = self._metrics
         return max(0, metrics["spool_appended"] - metrics["historical_materialization_count"])
 
@@ -593,9 +588,6 @@ class SharedIndexSpoolRecorder:
         # + another transaction. Flush the cursor immediately after crossing
         # the trigger. At most 511 old dirty frames plus 512 new frames can
         # need idempotent recovery; no extra collection wait is needed.
-        # A scheduler stall may accumulate a durable prefix even when no
-        # completed slow-I/O observation exists. Drain that ready prefix in
-        # one transaction within the same existing recovery-debt allowance.
         if ((pressure or backlog >= self.DEFAULT_CHECKPOINT_MAX_FRAMES)
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
                 and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
@@ -1615,9 +1607,9 @@ class SharedIndexSpoolRecorder:
         # Capacity-pressure and shutdown paths above still run the original
         # crash-safe compaction protocol. No change to the on-disk format.
         with self._lock:
-            # A stalled materializer can have a durable suffix even after
-            # ingress goes quiet. Reclaim only after draining it, unless the
-            # hard capacity/shutdown checks above require compaction.
+            # Do not compact an idle-looking spool while a durable suffix
+            # is still awaiting historical materialization. Hard capacity
+            # and shutdown checks above retain priority.
             if self._independent_checkpoint and self._durable_backlog_locked():
                 self._metrics["spool_compaction_pressure_deferrals"] += 1
                 return False
@@ -1646,9 +1638,6 @@ class SharedIndexSpoolRecorder:
         while not self._stop.is_set():
             self._wake.clear()
             with self._lock:
-                # Appends racing the first verified read may already be
-                # included in the sampled counter. The pending-count hint
-                # catches that case even if no further append wakeup arrives.
                 if (self._durable_backlog_locked() >= target
                         or self._metrics["spool_appended"] - appended >= target - len(frames)):
                     self._metrics["commit_collection_target_ready_count"] += 1
@@ -2034,8 +2023,6 @@ class SharedIndexSpoolRecorder:
                     or (self._independent_checkpoint
                         and self._durable_backlog_locked() >= self._batch_size)):
                 # Append and materialization completion re-evaluate this.
-                # Optional PASSIVE work must not compete with a ready SQL
-                # backlog merely because the append worker is momentarily idle.
                 return None
             if self._last_durable_append_at is not None:
                 due = max(due, self._last_durable_append_at + self.CHECKPOINT_APPEND_YIELD_SECONDS)
@@ -2311,4 +2298,3 @@ class SharedIndexSpoolRecorder:
         with self._append_condition:
             self._closed = True
             self._append_condition.notify_all()
-

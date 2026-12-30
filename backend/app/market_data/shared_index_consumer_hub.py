@@ -17,6 +17,7 @@ from app.backtesting.market_data_replay import MarketDataReplay
 class _Consumer:
     def __init__(self, name: str, callback: Callable[[Any], None], capacity: int) -> None:
         self.name = name
+        self.primary_live = False
         self.callback = callback
         self.queue: Queue = Queue(maxsize=capacity)
         self.thread: Thread | None = None
@@ -52,9 +53,7 @@ class _Consumer:
         self.delivery_cpu_ns = 0
         self.delivery_wall_ns = 0
         self.delivery_attempts = 0
-        # Live callback completion, not replay, Telegram ACK or signal quality.
-        # One worker owns these lifetime counters; publishing never waits on
-        # telemetry locks or percentile calculations.
+        # Live callback completion telemetry; no durable ACK or publisher lock.
         self.live_receive_to_callback_count = 0
         self.live_receive_to_callback_clock_unavailable = 0
         self.live_receive_to_callback_over_500ms = 0
@@ -110,7 +109,7 @@ class SharedIndexConsumerHub:
         self._checkpoint_operations: dict[str, dict[str, Any]] = {}
         self._checkpoint_epoch = 0
 
-    def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None) -> None:
+    def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None, primary_live: bool = False) -> None:
         key = str(name).strip()
         size = self._capacity if capacity is None else capacity
         if not key or not callable(callback):
@@ -121,6 +120,7 @@ class SharedIndexConsumerHub:
             if key in self._consumers or key in self._checkpoint_operations:
                 raise ValueError(f"consumer already registered or reserved: {key}")
             consumer = _Consumer(key, callback, size)
+            consumer.primary_live = primary_live
             self._consumers[key] = consumer
             if self._running:
                 self._start_worker_locked(consumer)
@@ -302,7 +302,7 @@ class SharedIndexConsumerHub:
         consumer.recoveries += 1
         return True
 
-    def publish(self, record: Any, *, journal_sequence: int | None = None) -> dict[str, bool]:
+    def publish(self, record: Any, *, journal_sequence: int | None = None, primary_live: bool = False) -> dict[str, bool]:
         """Non-blocking fan-out with the durable cursor attached to each delivery.
 
         This is delivery metadata, not a checkpoint: parallel runner partitions
@@ -315,6 +315,8 @@ class SharedIndexConsumerHub:
                 return results
             consumers = tuple(self._consumers.values())
             for consumer in consumers:
+                if consumer.primary_live != primary_live:
+                    continue
                 if consumer.failed or consumer.stopping:
                     consumer.rejected += 1
                     results[consumer.name] = False
@@ -756,8 +758,14 @@ class SharedIndexConsumerHub:
                         "errors": c.errors,
                         "recoveries": c.recoveries,
                         "last_queue_lag_ns": c.last_lag_ns,
+                        "live_receive_to_callback_count": c.live_receive_to_callback_count,
+                        "live_receive_to_callback_clock_unavailable": c.live_receive_to_callback_clock_unavailable,
+                        "live_receive_to_callback_over_500ms": c.live_receive_to_callback_over_500ms,
+                        "live_receive_to_callback_max_ns": c.live_receive_to_callback_max_ns,
+                        "live_receive_to_callback_last_ns": c.live_receive_to_callback_last_ns,
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
+                        "primary_live": c.primary_live,
                         "checkpoint_mode": ("DURABLE_SEQUENCE_PROJECTION" if c.sequenced_projection else
                                             "DURABLE_PROJECTION" if c.projection_callback is not None else "DELIVERY"),
                         "projection_stream_id": c.projection_stream_id,
@@ -799,11 +807,6 @@ class SharedIndexConsumerHub:
                         "delivery_cpu_ns": c.delivery_cpu_ns,
                         "delivery_wall_ns": c.delivery_wall_ns,
                         "delivery_attempts": c.delivery_attempts,
-                        "live_receive_to_callback_count": c.live_receive_to_callback_count,
-                        "live_receive_to_callback_clock_unavailable": c.live_receive_to_callback_clock_unavailable,
-                        "live_receive_to_callback_over_500ms": c.live_receive_to_callback_over_500ms,
-                        "live_receive_to_callback_max_ns": c.live_receive_to_callback_max_ns,
-                        "live_receive_to_callback_last_ns": c.live_receive_to_callback_last_ns,
                         "last_error": c.error,
                     } for c in consumers
                 },

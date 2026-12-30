@@ -159,8 +159,15 @@ class SharedTapePublisher:
             "version": 1, "source": SOURCE, "enabled": snapshot["enabled"],
             "generation": f'{self.instance}:{snapshot["generation"]}',
             "published_at_ms": time.time_ns() // 1_000_000,
-            "journal_path": self.journal_path,
+            "journal_path": None if getattr(self.runner,"primary_live_enabled",False) else self.journal_path,
         }
+        health = getattr(self.runner,"market_intelligence_health",None)
+        if callable(health):
+            context = health()
+            if context.get("mode") != "off":
+                frame["market_intelligence_instance"] = context.get("instance")
+                frame["market_intelligence_generation"] = snapshot["generation"]
+                frame["market_intelligence_roster_revision"] = context.get("roster_revision")
         encoded = self.encoder.encode(snapshot, signature, frame)
         if self.stop_event.is_set():
             return False
@@ -183,3 +190,4 @@ class SharedTapePublisher:
                     logger.warning("VPT-X tape publication failed", exc_info=True)
                     last_error = now
             self.stop_event.wait(.5)
+

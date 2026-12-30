@@ -1031,9 +1031,6 @@ class SharedIndexRecorderProcess:
         })
 
     def recorder_snapshot(self) -> dict:
-        # Child samples are replaced wholesale, never mutated by the parent.
-        # Capture consistent scalar metrics and sample references under the
-        # ACK lock, then copy nested fields without delaying receipt resolution.
         with self._receipt_guard():
             sample = self._recorder_snapshot_locked()
             latency = self._capture_recorder_latency_locked()
@@ -1090,4 +1087,3 @@ class SharedIndexRecorderProcess:
                 raise SpoolRecorderError(self._failed or "recorder did not close cleanly")
         finally:
             self._lifecycle.release()
-

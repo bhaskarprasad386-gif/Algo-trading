@@ -87,8 +87,11 @@ class IVEarlyEntryAlertEngine:
                  max_iv_age_ns: int | None = None,
                  max_iv_comparison_interval_ns: int | None = None,
                  require_combined_futures: bool = False,
-                 oi_memory_lane=None) -> None:
+                 oi_memory_lane=None, market_intelligence_reader=None,
+                 market_intelligence_mode="off") -> None:
         self.store = store
+        self._mi_reader = market_intelligence_reader
+        self._mi_mode = market_intelligence_mode
         self._require_combined_futures = require_combined_futures
         self._max_iv_age_ns = max_iv_age_ns
         self._max_iv_comparison_interval_ns = max_iv_comparison_interval_ns
@@ -507,12 +510,55 @@ class IVEarlyEntryAlertEngine:
                        "_directional_publication_guard": True,
                        "directional_context": directional.get(candidate.direction, {})})
                       for candidate in candidates]
+        if self._mi_mode != "off" and candidates:
+            from app.market_data.market_intelligence_admission import assess_context, publication_allowed
+            from app.market_data.market_intelligence_live_evidence import native_pair_evidence
+            context = futures_context if isinstance(futures_context,dict) else {}
+            latest = context.get("latest") if isinstance(context.get("latest"),dict) else {}
+            future_stamp = latest.get("future_timestamp_ns")
+            generation,frames = self._mi_reader() if callable(self._mi_reader) else (None,())
+            gated=[]
+            for candidate in candidates:
+                pair = by_strike.get(float(candidate.strike), {})
+                native_pair = _native_pair_coverage({candidate.strike: pair},live_rows,now_ns)["complete_native_pairs"] == 1
+                ce,pe=live_rows.get(pair.get("CE")),live_rows.get(pair.get("PE"))
+                direction="BUY" if candidate.direction=="BULLISH" else "SELL"
+                native=native_pair_evidence(ce,pe,
+                    aggregator.previous_iv_capture(ce,now_ns=now_ns) if ce is not None else None,
+                    aggregator.previous_iv_capture(pe,now_ns=now_ns) if pe is not None else None,
+                    now_ns=now_ns,session_day=now.date(),direction=direction,
+                    max_age_ns=self._max_iv_age_ns or 60_000_000_000,
+                    max_interval_ns=self._max_iv_comparison_interval_ns or 120_000_000_000)
+                # At the actual evaluation clock (not a historical tick),
+                # require an already-published frame containing the exact
+                # futures and option source quotes used by this candidate.
+                cutoff=now_ns
+                shared=assess_context(frames,scanner="VOLATILITY_PULSE_PRO",underlying=underlying,
+                    direction="BUY" if candidate.direction=="BULLISH" else "SELL",
+                    now_ns=now_ns,source_ns=cutoff,
+                    future_key=f"NFO:NFO:{context.get('future_token')}" if context.get("future_token") else None,
+                    future_expiry=context.get("future_expiry"),generation=generation,
+                    option_expiry=expiry,native_confirmed=native_pair,native_evidence=native,require_native_alignment=True,
+                    expected_future_source_ns=future_stamp,require_directional=True)
+                if publication_allowed(self._mi_mode,shared):
+                    gated.append(replace(candidate,metadata={**candidate.metadata,"market_intelligence":shared}))
+                else:
+                    reasons.append(shared["reason"])
+            # Do not let the new gate arbitrate existing opposite candidates
+            # into a unilateral entry. Native conflicts remain conflicts.
+            if len({c.direction for c in candidates}) <= 1:
+                candidates=gated
+                if not candidates:
+                    publication_block="SHARED_MARKET_INTELLIGENCE_GATE"
+            else:
+                # Preserve existing conflict handling without alert authority.
+                pass
         # Warning is observational only and suppressed on opposing pressure,
         # closed sessions or any qualified entry. Never arbitrate a conflict
         # into a directional warning.
         warning = None
         warning_directions = {item["direction"] for item in pressure_warnings}
-        if (not publication_block and not candidates and len(warning_directions) == 1
+        if (self._mi_mode != "enforce" and not publication_block and not candidates and len(warning_directions) == 1
                 and pressure_warnings):
             ranked_warnings = sorted(pressure_warnings,
                 key=lambda item: (item.get("state") != "PRE_MOVE",
@@ -652,4 +698,5 @@ class IVEarlyEntryAlertEngine:
 
 
 __all__ = ["IVEarlyEntryAlertEngine"]
+
 

@@ -620,8 +620,6 @@ def test_coalesced_close_scheduling_failure_retains_owned_transport_for_retry():
     finally:
         manager.close()
 
-
-
 def test_health_probe_cannot_hold_sdk_ingress_lock():
     from threading import Thread
 

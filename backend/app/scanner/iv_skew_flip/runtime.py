@@ -190,7 +190,7 @@ class IVSkewFlipRuntime:
             (
                 lambda stream_id: IVSharedRunnerOptionFeedAdapter(
                     shared_runner=shared_runner, stream_id=stream_id, clock_ns=clock_ns,
-                    journal=observation_journal,
+                    journal=None if getattr(shared_runner,"primary_live_enabled",False) else observation_journal,
                 )
             ) if shared_runner is not None else (
                 lambda stream_id: IVSkewFlipFeedAdapter(
@@ -313,6 +313,11 @@ class IVSkewFlipRuntime:
             frame_capture=research_capture,
             require_combined_futures=True,
             oi_memory_lane=self._oi_memory_lane,
+            market_intelligence_mode=getattr(shared_runner,"_market_intelligence_mode","off"),
+            market_intelligence_reader=(lambda: (
+                shared_runner.strategy_epoch_snapshot()[1],shared_runner.market_intelligence_frames()))
+                if shared_runner is not None and callable(getattr(shared_runner,"market_intelligence_frames",None))
+                else None,
             max_iv_age_ns=getattr(broker_iv_cache, "max_age_ns", None),
             max_iv_comparison_interval_ns=getattr(broker_iv_cache, "max_momentum_interval_ns", None))
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal, enforce_session_identity=shared_runner is not None)
@@ -1133,6 +1138,11 @@ class IVSkewFlipRuntime:
         # its session lifecycle, history, research and readiness obligations.
         symbol = kwargs["underlying"]
         snapshot = kwargs["sampler_snapshot"]
+        # Feed the existing native capture into the shared owner's bounded
+        # latest mailbox before local evaluation; no wait or new broker call.
+        native_offer=getattr(self.shared_runner,"offer_market_intelligence_native_iv",None)
+        if callable(native_offer) and getattr(self.shared_runner,"_market_intelligence_mode","off")!="off":
+            native_offer(snapshot.get("live_samples",()),sampled_ns=kwargs["now_ns"])
         signature = None
         if self.shared_runner is not None and self.research_capture is None:
             try:
@@ -1948,6 +1958,9 @@ class IVSkewFlipRuntime:
                 f"<b>Reason:</b> {escape(str(payload.get('reason') or 'Conditions satisfied')[:700])}",
                 f"<b>Alert ID:</b> {int(payload.get('event_id') or 0)} • Alert only; no order placed",
             ]
+            if metadata.get("market_intelligence") is not None:
+                from app.market_data.market_intelligence_admission import alert_evidence_lines
+                lines.extend(escape(line) for line in alert_evidence_lines(metadata.get("market_intelligence")))
             if underlying == "BANKNIFTY":
                 lines.insert(2, "<b>Calibration:</b> Pilot thresholds scaled to the 100-point strike grid; forward validation pending")
         body = json.dumps({"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "HTML", "disable_web_page_preview": True}).encode("utf-8")
@@ -2209,7 +2222,9 @@ class IVSkewFlipRuntime:
         broker I/O. A busy state lock is a missed hint, never a lost quote.
         Authoritative roster/expiry/session checks still run at evaluation.
         """
-        reader = getattr(getattr(self.shared_runner, "state", None), "try_export_latest", None)
+        state_reader = getattr(self.shared_runner,"strategy_live_state",None)
+        state = state_reader() if callable(state_reader) else getattr(self.shared_runner,"state",None)
+        reader = getattr(state,"try_export_latest",None)
         if not callable(reader):
             return None
         contracts = tuple(self._future_contracts)
@@ -2955,3 +2970,4 @@ class IVSkewFlipRuntime:
 
 
 __all__ = ["IVSkewFlipRuntime"]
+

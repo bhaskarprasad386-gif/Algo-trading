@@ -982,8 +982,6 @@ def test_origin_policy_allows_same_origin_non_localhost_upgrade(monkeypatch):
     assert push._origin_allowed(same_origin_ws) is True
     assert push._origin_allowed(cross_origin_ws) is False
 
-
-
 def test_page_sqlite_busy_budget_is_local_and_atomic(monkeypatch, tmp_path):
     import sqlite3
     import time

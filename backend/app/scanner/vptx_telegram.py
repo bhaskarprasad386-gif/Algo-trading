@@ -86,6 +86,9 @@ def alert_message(events, *, allow_warning=False):
                      f"invalidation {event['invalidation_price']:.2f} | no-chase {event['entry_limit']:.2f}")
     if warning:
         lines.append("Potential reversal only; pivot/control transfer not confirmed. Not an entry.")
+    if lead.get("market_intelligence") is not None:
+        from app.market_data.market_intelligence_admission import alert_evidence_lines
+        lines.extend(alert_evidence_lines(lead.get("market_intelligence")))
     lines.append("Scanner observation; may be delayed in delivery. No order placed.")
     return "\n".join(lines)
 
@@ -523,4 +526,5 @@ def run():
 
 if __name__ == "__main__":
     run()
+
 

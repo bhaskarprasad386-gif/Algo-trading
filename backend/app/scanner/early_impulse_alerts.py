@@ -32,12 +32,18 @@ def alert_text(signal: dict) -> str:
         pass
     if confirmed:
         color = "🟢" if signal["direction"] == "BUY" else "🔴"
+        intelligence = []
+        if signal.get("market_intelligence") is not None:
+            from app.market_data.market_intelligence_admission import alert_evidence_lines
+            intelligence = alert_evidence_lines(signal.get("market_intelligence"))
+        evidence = ("\n".join(intelligence)+"\n") if intelligence else ""
         return (f"{color} EARLY IMPULSE PRO | {signal['underlying']}\n"
                 f"CONFIRMED {signal['direction']} | EARLY ENTRY\n"
                 f"Entry: {signal['entry']:.2f}\n"
                 f"Invalidation: {signal['invalidation']:.2f}\n"
                 f"Projected target: {signal['target_1']:.2f}\n"
                 f"Observed: {observed}\n"
+                f"{evidence}"
                 "Scanner only. No order placed.")
     warning = signal.get("stage") == "PRE_IMPULSE_WARNING"
     if warning:
@@ -207,3 +213,4 @@ class EarlyImpulseAlerts:
                     "health_pending": self.health_queue.qsize(), "health_capacity": self.health_queue.maxsize,
                     "warning_pending": self.warning_queue.qsize(), "warning_capacity": self.warning_queue.maxsize,
                     "delivery_latency_ms": dict(self._latency)}
+

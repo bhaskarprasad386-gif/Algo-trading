@@ -35,10 +35,11 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, submit_sync_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, capture_admission_roster: bool = False):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, submit_sync_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, capture_admission_roster: bool = False, publish_shared_cache: bool = True):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
+        self._publish_shared_cache = publish_shared_cache
         self._lock = RLock()
         self._latest: dict[str, Any] = {}
         # Secondary indexes avoid rebuilding the full enriched snapshot for IV.
@@ -595,7 +596,8 @@ class SharedIndexMarketDataState:
             if not delayed:
                 cache_started_ns = monotonic_ns()
                 try:
-                    put_market_data_record(record)
+                    if self._publish_shared_cache:
+                        put_market_data_record(record)
                 except Exception:
                     # Cache publication must not strand an issued observer ticket:
                     # the durable journal still needs this accepted observation.
@@ -651,7 +653,8 @@ class SharedIndexMarketDataState:
         with self._lock:
             removed = len(self._latest)
             for key in tuple(self._latest):
-                get_shared_market_data_cache().delete(key)
+                if self._publish_shared_cache:
+                    get_shared_market_data_cache().delete(key)
             self._latest.clear()
             self._latest_by_token.clear()
             self._latest_by_underlying_type.clear()
@@ -712,7 +715,8 @@ class SharedIndexMarketDataState:
                             if not indexed_records:
                                 self._latest_by_underlying_type.pop((underlying, kind), None)
                 # Retired contracts must not leave replayable quotes in the shared cache.
-                get_shared_market_data_cache().delete(key)
+                if self._publish_shared_cache:
+                    get_shared_market_data_cache().delete(key)
                 self._oi_history.pop(key, None)
                 self._volume_history.pop(key, None)
                 self._tick_history.pop(key, None)
@@ -1025,3 +1029,4 @@ class SharedIndexMarketDataState:
             "journaled_not_live_published_by_reason": journaled_not_live_published_by_reason,
             "callback_stage_timing": callback_stage_timing,
         }
+

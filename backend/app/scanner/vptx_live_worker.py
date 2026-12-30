@@ -648,7 +648,10 @@ class LiveScanner:
                      "status": c["status"], "source_at_ms": stamp, "observed_at_ms": now_ms,
                      "reference_price": c["price"], "micro_pivot": c["micro_pivot"],
                      "entry_limit": c["entry_limit"], "invalidation_price": c["invalidation_price"]}
-            self._publish_notification(symbol, alert, event_key)
+            if c.get("market_intelligence") is not None:
+                alert["market_intelligence"] = c["market_intelligence"]
+            if getattr(self,"market_intelligence_mode","off") != "enforce" or c["status"] == "TRIGGERED":
+                self._publish_notification(symbol, alert, event_key)
 
     def evaluate_symbol(self, symbol, bundle, frame, now_ms):
         raw_fut, raw_spot = bundle.get("future", []), bundle.get("index", [])
@@ -920,9 +923,26 @@ class LiveScanner:
             for c in raw_candidates:
                 pressure_ok = (apply_reversal_pressure(c, pressure, projection=projection)
                                if self.futures_intelligence and notify and transition else True)
-                candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
-                                  event_key=event_key, transition=transition,
-                                  entry_evidence=evidence and pressure_ok and (entry_authorized or not notify), notify=False))
+                context = None
+                intelligence_ok = True
+                mi_mode = getattr(self,"market_intelligence_mode","off")
+                if mi_mode != "off" and notify and transition:
+                    from app.market_data.market_intelligence_admission import assess_context,publication_allowed
+                    instance = getattr(self,"market_intelligence_instance",None)
+                    generation = getattr(self,"market_intelligence_generation",None)
+                    context = assess_context(getattr(self,"market_intelligence_frames",()) if instance and
+                        getattr(self,"market_intelligence_roster_revision",None) is not None else (),
+                        scanner="VPT_X",underlying=symbol,direction=c.get("direction"),
+                        now_ns=now_ms*1_000_000,source_ns=last.get("timestamp_ns"),
+                        future_key=last.get("key"),future_expiry=last.get("expiry"),
+                        generation=generation,instance=instance,require_directional=True,
+                        roster_revision=getattr(self,"market_intelligence_roster_revision",None))
+                    intelligence_ok = publication_allowed(mi_mode,context)
+                item = self._lifecycle(symbol, c, now_ms, stamp, event_key=event_key, transition=transition,
+                                  entry_evidence=evidence and pressure_ok and intelligence_ok and (entry_authorized or not notify), notify=False)
+                if context is not None:
+                    item["market_intelligence"] = context
+                candidates.append(item)
             if transition:
                 self._arbitrate_entries(symbol, candidates, prior_states)
             if notify and transition and entry_authorized:
@@ -1150,6 +1170,12 @@ class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
     def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None, futures_intelligence=False, spot_confirmation=False, retest_confirmation=False, option_filter=False, option_path=None, follow_through_filter=False):
         self.scanner = LiveScanner(advanced_entry=advanced_entry, futures_intelligence=futures_intelligence, spot_confirmation=spot_confirmation, retest_confirmation=retest_confirmation, option_filter=option_filter, option_path=option_path, follow_through_filter=follow_through_filter)
+        from app.market_data.market_intelligence_live import configured_mode
+        self.scanner.market_intelligence_mode = configured_mode()
+        self.scanner.market_intelligence_frames = ()
+        self.scanner.market_intelligence_instance = None
+        self.scanner.market_intelligence_generation = None
+        self.scanner.market_intelligence_roster_revision = None
         self.checkpoint_path = checkpoint_path if advanced_entry else None
         self.checkpoint_next = 0.0
         self.checkpoint_saved = None
@@ -1222,6 +1248,12 @@ class WorkerRuntime:
         now_ms = time.time_ns() // 1_000_000 if now_ms is None else now_ms
         spot_partial = ({s: self.scanner.recovery.stats[(s,"index")]["partial_price"]
                          for s in SYMBOLS} if self.daily_context is not None else {})
+        if self.scanner.market_intelligence_mode != "off":
+            from app.market_data.market_intelligence_admission import read_mailbox
+            self.scanner.market_intelligence_frames = read_mailbox()
+            self.scanner.market_intelligence_instance = (frame or {}).get("market_intelligence_instance")
+            self.scanner.market_intelligence_generation = (frame or {}).get("market_intelligence_generation")
+            self.scanner.market_intelligence_roster_revision = (frame or {}).get("market_intelligence_roster_revision")
         result = self.scanner.step(frame, now_ms, unchanged_input=unchanged)
         # Prior completed frame only. Rebuild optional daily evidence below.
         self.scanner.advanced_daily.clear()
@@ -1294,4 +1326,5 @@ def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
 
 if __name__ == "__main__":
     run()
+
 

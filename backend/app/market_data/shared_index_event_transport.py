@@ -319,10 +319,9 @@ class _KeyedLaneQueue:
                     # prefix can use bounded catch-up; never wait to fill it.
                     limit = 1
                 if (not self._backlog_batch_only and self._catchup_batch_limit > limit
-                        # A single hot key can have a full aged prefix
-                        # while aggregate lane depth remains below the
-                        # burst threshold. Drain it without another IPC
-                        # round trip; no timed gathering or capacity change.
+                        # A hot key can have a full aged prefix below the
+                        # aggregate burst threshold. Drain without another
+                        # IPC round trip; never wait to fill a batch.
                         and (len(self._arrival_order) >= self._catchup_depth
                              or len(pending) >= limit)
                         and monotonic_ns() - event.enqueued_at_ns >= OPTION_BACKLOG_AGE_NS):
@@ -473,6 +472,7 @@ class SharedIndexEventTransport:
         handler_stall_seconds: float = 15.0,
         on_sequence_gap: Callable[..., Any] | None = None,
         on_sequence_observation: Callable[..., Any] | None = None,
+        on_ingress_accepted: Callable[[MarketDataEvent], None] | None = None,
     ) -> None:
         if not callable(handler):
             raise TypeError("handler must be callable")
@@ -504,6 +504,7 @@ class SharedIndexEventTransport:
         self._handler = handler
         self._on_sequence_gap = on_sequence_gap
         self._on_sequence_observation = on_sequence_observation
+        self._on_ingress_accepted = on_ingress_accepted
         self._capacity_per_lane = capacity_per_lane
         self._partitions_per_lane = partitions_per_lane
         self._partition_counts = counts
@@ -983,6 +984,15 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["queue_high_watermark"], depth
             )
 
+            # Optional constant-time live projection admission, ordered with
+            # the exact accepted ingress event. No state computation or I/O.
+            # A projection fault must never revoke already accepted recorder work.
+            if self._on_ingress_accepted is not None:
+                try:
+                    self._on_ingress_accepted(event)
+                except Exception:
+                    self._metrics[lane]["provider_sequence_callback_errors"] += 1
+
         # Recovery callbacks are dispatched by the partition worker only after
         # the state/journal handler confirms that this observation was accepted.
         return TransportAdmission.ACCEPTED
@@ -1068,7 +1078,6 @@ class SharedIndexEventTransport:
             owns_handler = resuming
             completed_accepted: Any = None
             has_completed = False
-            ingress_completion = None
             try:
                 if resuming:
                     with self._lock:
@@ -1128,7 +1137,6 @@ class SharedIndexEventTransport:
                 completed_accepted = accepted
                 has_completed = True
                 if accepted is not False:
-                    ingress_completion = self._ingress_completion_ns(event, monotonic_ns())
                     self._dispatch_sequence_callbacks(event, lane)
             except BaseException as exc:
                 with self._lock:
@@ -1160,7 +1168,8 @@ class SharedIndexEventTransport:
                                 if completed_accepted is False:
                                     metrics["handler_declined"] += 1
                                 else:
-                                    self._observe_ingress_completion_locked(lane, ingress_completion)
+                                    self._observe_ingress_completion_locked(
+                                        lane, self._ingress_completion_ns(event, completed_ns))
                     if self._keyed_dispatch:
                         queue.task_done(event, stop=stop)
                     else:
@@ -1187,7 +1196,7 @@ class SharedIndexEventTransport:
             owns_handler = resuming
             fatal = False
             completed_count = declined_count = 0
-            ingress_completions = []
+            completed_ingress = []
             receipt = work.admission if resuming else None
             try:
                 if resuming:
@@ -1295,8 +1304,8 @@ class SharedIndexEventTransport:
                         if accepted is False:
                             declined_count += 1
                         else:
-                            ingress_completions.append(self._ingress_completion_ns(event, monotonic_ns()))
                             self._dispatch_sequence_callbacks(event, lane)
+                            completed_ingress.append(self._ingress_completion_ns(event, monotonic_ns()))
                     except BaseException as exc:
                         self._mark_batch_error(lane, exc)
                         if not isinstance(exc, Exception):
@@ -1324,7 +1333,7 @@ class SharedIndexEventTransport:
                             metrics["worker_service_max_ns"] = max(metrics["worker_service_max_ns"], service_ns)
                             metrics["processed"] += completed_count
                             metrics["handler_declined"] += declined_count
-                            for elapsed in ingress_completions:
+                            for elapsed in completed_ingress:
                                 self._observe_ingress_completion_locked(lane, elapsed)
                     queue.task_done(events, stop=stop)
 
@@ -1511,7 +1520,7 @@ class SharedIndexEventTransport:
                 "total_worker_count": sum(workers_by_lane.values()),
                 "lanes": result,
             }
-        # Sort bounded copies outside the live admission lock.
+        # Compute bounded latency percentiles outside the ingress lock.
         for lane, (cta, queue, service, ingress) in latency_samples.items():
             queue_p99 = _percentile_ms(queue, 99.0)
             result[lane].update({
