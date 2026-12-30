@@ -591,7 +591,11 @@ class SharedIndexSpoolRecorder:
         # the existing 1023-frame production recovery debt bound and the
         # configured bound for other profiles.
         remaining = max(0, 2 * self._checkpoint_max_frames - 1 - self._checkpoint_dirty_frames)
-        target = self._batch_size
+        target = (self.BACKLOG_COMMIT_BATCH_SIZE
+                  if (self._previous_commit_full
+                      and self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
+                      and self._checkpoint_interval_seconds > 0)
+                  else self._batch_size)
         if (self._independent_checkpoint
                 and self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
                 and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
@@ -1754,6 +1758,17 @@ class SharedIndexSpoolRecorder:
                             self._metrics["commit_pressure_collection_batches"] += 1
                             self._metrics["commit_pressure_collection_frames"] += len(tail)
                         self._metrics["commit_empty_tail_read_skips"] += int(skip)
+                elif (len(frames) < batch_limit and not self._stop.is_set()
+                      and not self.spool.at_verified_durable_end(frames[-1][1])):
+                    tail = self._read_batch(
+                        after_offset=frames[-1][1],
+                        limit=batch_limit - len(frames),
+                    )
+                    if tail:
+                        frames.extend(tail)
+                        with self._lock:
+                            self._metrics["commit_coalesced_batches"] += 1
+                            self._metrics["commit_coalesced_frames"] += len(tail)
                 requests = []
                 for _start, _end, payload in frames:
                     if self._hydrate_record:

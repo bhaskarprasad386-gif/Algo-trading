@@ -560,6 +560,80 @@ class IndependentCheckpointTests(unittest.TestCase):
                 release.set()
                 journal.close()
 
+    def test_wal_checkpoint_bounds_trigger_at_4096_and_8192_observations(self):
+        with TemporaryDirectory() as root:
+            journal = self.make_journal(root)
+            recorder = journal._spool_recorder
+            try:
+                self.assertEqual(recorder.WAL_CHECKPOINT_THRESHOLD_FRAMES, 4096)
+                self.assertEqual(recorder.WAL_CHECKPOINT_MAX_DEFER_FRAMES, 8192)
+                with recorder._lock:
+                    recorder._wal_dirty_frames = 4095
+                    self.assertIsNone(recorder._wal_checkpoint_due_at_locked())
+                    recorder._wal_dirty_frames = 4096
+                    recorder._append_in_flight = 1
+                    self.assertIsNone(recorder._wal_checkpoint_due_at_locked())
+                    recorder._wal_dirty_frames = 8192
+                    self.assertIsNotNone(recorder._wal_checkpoint_due_at_locked())
+                    recorder._append_in_flight = 0
+                    recorder._wal_dirty_frames = 0
+            finally:
+                journal.close()
+
+    def test_overlapping_checkpoint_preserves_backlog_batch_size_and_recovery_debt_bound(self):
+        with TemporaryDirectory() as root:
+            journal = self.make_journal(root)
+            recorder = journal._spool_recorder
+            try:
+                with recorder._lock:
+                    recorder._checkpoint_dirty_frames = 512
+                    recorder._previous_commit_full = False
+                    self.assertEqual(recorder._commit_limit_while_checkpoint_locked(), 128)
+                    recorder._previous_commit_full = True
+                    self.assertEqual(recorder._commit_limit_while_checkpoint_locked(), 256)
+                    recorder._observe_storage_pressure_locked(50_000_000, phase="commit")
+                    self.assertEqual(recorder._commit_limit_while_checkpoint_locked(), 511)
+                    recorder._checkpoint_dirty_frames = 1023
+                    self.assertEqual(recorder._commit_limit_while_checkpoint_locked(), 0)
+            finally:
+                journal.close()
+
+    def test_materializer_drains_ready_durable_suffix_when_collection_wait_is_zero(self):
+        with TemporaryDirectory() as root:
+            journal = self.make_journal(root)
+            recorder = journal._spool_recorder
+            read_entered, release_read = Event(), Event()
+            orig_read = recorder._read_batch
+
+            def slow_first_read(*, after_offset=None, limit=None):
+                frames = orig_read(after_offset=after_offset, limit=limit)
+                if frames and not read_entered.is_set():
+                    read_entered.set()
+                    if not release_read.wait(5):
+                        raise RuntimeError("read gate timed out")
+                return frames
+
+            recorder._read_batch = slow_first_read
+            try:
+                self.append(journal, 1, 11)
+                with recorder._lock:
+                    recorder._observe_storage_pressure_locked(400_000_000, phase="commit")
+                journal.start()
+                self.assertTrue(read_entered.wait(5))
+                self.append(journal, 11, 21)
+                release_read.set()
+                wait_for(lambda: recorder.snapshot()["sqlite_committed"] == 20)
+                snap = recorder.snapshot()
+                self.assertEqual(snap["batches"], 1)
+                self.assertEqual(snap["commit_coalesced_batches"], 1)
+                self.assertEqual(snap["commit_coalesced_frames"], 10)
+                events = journal.replay_all_arrivals_page(limit=100)["events"]
+                self.assertEqual([e.payload["provider_sequence_number"] for e in events],
+                                 list(range(1, 21)))
+            finally:
+                release_read.set()
+                journal.close()
+
 
 if __name__ == "__main__":
     unittest.main()

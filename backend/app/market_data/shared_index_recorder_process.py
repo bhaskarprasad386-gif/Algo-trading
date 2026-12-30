@@ -490,12 +490,14 @@ class SharedIndexRecorderProcess:
             if monotonic_ns() - oldest_ns >= IPC_URGENT_CORE_QUEUE_AGE_NS:
                 return 0.
             return IPC_PRESSURED_COLLECTION_SECONDS
-        # A nonblocking continuation still holds a per-key claim until ACK.
-        # At 100 ticks/s per futures key, an 8ms wait plus IPC/fsync overhead
-        # can exceed the interarrival period even on healthy storage. Never
-        # apply the longer options-only collection window to a core receipt.
+        # Under measured storage pressure, nonblocking continuation core
+        # arrivals share the 8ms pressured collection window so mixed ingress
+        # does not fracture into 2ms undersized fsyncs. Synchronous cohorts
+        # (where workers block per receipt), urgent_core, and delayed_option
+        # still shorten the window to 2ms.
         if self._collection_pressure.active and any(
-                item.get("delayed_option") or item.get("is_core") or self._has_core_records(item["records"])
+                item.get("delayed_option")
+                or (item.get("synchronous") and (item.get("is_core") or self._has_core_records(item["records"])))
                 for item in self._pending):
             return IPC_APPEND_COLLECTION_SECONDS
         return self._collection_pressure.window
@@ -908,7 +910,7 @@ class SharedIndexRecorderProcess:
                                              effective_target)
                     or effective_target < self._ready_group_target
                     or urgent_core or shorten_window
-                    or (self._collection_pressure.active and is_core and not microbatch)):
+                    or (self._collection_pressure.active and synchronous and is_core)):
                 self._condition.notify()
         return ticket
 

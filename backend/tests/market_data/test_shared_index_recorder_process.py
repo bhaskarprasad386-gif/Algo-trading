@@ -1022,7 +1022,7 @@ def test_pressure_collection_shortens_for_late_core_receipt(tmp_path):
             window = proxy._effective_collection_window_locked()
             assert window == .008
             original = _ipc_dispatch_deadline(older, window)
-            proxy._pending.append({"records": (future,), "synchronous": False})
+            proxy._pending.append({"records": (future,), "synchronous": False, "urgent_core": True})
             proxy._pending_records = 2
             window = proxy._effective_collection_window_locked()
             assert window == .002
@@ -1263,7 +1263,10 @@ def test_pressured_continuation_core_flushes_without_wait_and_prioritizes_core_f
                     "records": (row,),
                 })
             proxy._pending_records = 4
+            assert proxy._effective_collection_window_locked() == 0.008
+            proxy._pending[-1]["urgent_core"] = True
             assert proxy._effective_collection_window_locked() == 0.002
+            proxy._pending[-1]["urgent_core"] = False
             batch, records = proxy._claim_ipc_batch_locked()
             assert [r.instrument.value for r in records] == [
                 fut1.instrument.value,
@@ -1401,3 +1404,31 @@ def test_aged_microbatch_does_not_wait_for_another_collection_window():
     assert proxy._effective_collection_window_locked() == 0.
     proxy._pending[0]["enqueued_ns"] = monotonic_ns()
     assert proxy._effective_collection_window_locked() == IPC_PRESSURED_COLLECTION_SECONDS
+
+
+def test_pressured_ipc_keeps_8ms_window_for_non_urgent_core_without_early_wake(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_admission_continuation import CORE_ADMISSION_ENQUEUED_NS
+    from app.market_data.shared_index_recorder_process import IPC_URGENT_CORE_QUEUE_AGE_NS
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        with proxy._condition:
+            proxy._collection_pressure.active = True
+            t1 = proxy.submit_admission(record("options", 0))
+            assert proxy._effective_collection_window_locked() == .008
+            t2 = proxy.submit_admission(record("futures", 0))
+            assert proxy._effective_collection_window_locked() == .008
+            token = CORE_ADMISSION_ENQUEUED_NS.set(monotonic_ns() - IPC_URGENT_CORE_QUEUE_AGE_NS - 1)
+            try:
+                t3 = proxy.submit_admission(record("spot", 0))
+            finally:
+                CORE_ADMISSION_ENQUEUED_NS.reset(token)
+            assert proxy._effective_collection_window_locked() == .002
+        for ticket in (t1, t2, t3):
+            assert ticket.result(5) == (True, None)
+        _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 3)
+    finally:
+        proxy.close()
