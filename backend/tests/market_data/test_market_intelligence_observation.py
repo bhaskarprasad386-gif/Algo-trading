@@ -88,3 +88,28 @@ def test_stale_intermediate_oi_cannot_move_trusted_baseline():
     assert len(changes) == 1
     assert changes[0].delta == 10
     assert changes[0].previous_timestamp_ns == START + 121 * SECOND
+
+
+def test_repeated_quotes_do_not_evict_oi_journal_or_create_false_gap():
+    state = RollingMarketObservation(max_events=4)
+    assert state.observe(Observation(START, 100, oi=100, oi_timestamp_ns=START))
+    assert state.observe(Observation(START + SECOND, 101, oi=110,
+                                     oi_timestamp_ns=START + SECOND))
+    assert state.observe(Observation(START + 2 * SECOND, 102, oi=120,
+                                     oi_timestamp_ns=START + 2 * SECOND))
+    assert state.observe(Observation(START + 3 * SECOND, 103, oi=120,
+                                     oi_timestamp_ns=START + 2 * SECOND))
+    snapshot = state.snapshot(START + 3 * SECOND)
+    assert snapshot.status != "OBSERVATION_GAP"
+    assert [change.delta for change in snapshot.oi_changes] == [10, 10]
+
+
+def test_oi_journal_overflow_marks_gap_without_unbounded_growth():
+    state = RollingMarketObservation(max_events=2)
+    for i in range(3):
+        assert state.observe(Observation(START + i * SECOND, 100 + i,
+                                         oi=100 + i * 10,
+                                         oi_timestamp_ns=START + i * SECOND))
+    snapshot = state.snapshot(START + 2 * SECOND)
+    assert snapshot.status == "OBSERVATION_GAP"
+    assert len(snapshot.oi_changes) <= 2

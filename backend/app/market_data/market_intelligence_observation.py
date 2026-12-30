@@ -80,10 +80,6 @@ class RollingMarketObservation:
             self._rows.popleft()
             self._gap = True
         self._rows.append(row)
-        # Retain a bounded OI change journal independently of quote cadence.
-        while len(self._oi_changes) >= self._max_events:
-            self._oi_changes.popleft()
-            self._gap = True
         if row.oi is not None and row.oi_timestamp_ns is not None:
             previous = self._last_oi
             if previous is None:
@@ -98,6 +94,11 @@ class RollingMarketObservation:
                 if row.timestamp_ns - row.oi_timestamp_ns <= 60_000_000_000:
                     elapsed = row.oi_timestamp_ns - previous[0]
                     if row.oi != previous[1] and elapsed <= 60_000_000_000:
+                        # Bound only when adding a real OI change; repeated
+                        # quotes must not evict OI evidence or poison quality.
+                        if len(self._oi_changes) >= self._max_events:
+                            self._oi_changes.popleft()
+                            self._gap = True
                         self._oi_changes.append(OIChange(
                             row.oi_timestamp_ns, previous[0], row.oi - previous[1],
                             (row.oi - previous[1]) * 60_000_000_000 / elapsed))
