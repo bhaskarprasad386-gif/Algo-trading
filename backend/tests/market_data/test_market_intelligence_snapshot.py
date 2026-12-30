@@ -1,0 +1,62 @@
+"""Immutable snapshot integration tests; no replay/backtest or live services."""
+from datetime import date
+
+import pytest
+
+from app.market_data.market_intelligence_observation import (
+    MIN_WINDOW_NS, Observation, RollingMarketObservation,
+)
+from app.market_data.market_intelligence_previous_session import (
+    ContractIdentity, PreviousSessionOIReferences, capture_near_close_reference,
+)
+from app.market_data.market_intelligence_snapshot import MarketIntelligencePublisher
+
+START = 1_800_000_000_000_000_000
+SECOND = 1_000_000_000
+
+
+def test_publisher_revision_candles_and_readiness():
+    contract = ContractIdentity("NIFTY", "NFO", "123", "2027-01-28", "FUTURE")
+    publisher = MarketIntelligencePublisher(underlying="NIFTY", contract=contract)
+    rolling = RollingMarketObservation()
+    rolling.observe(Observation(START, 100, oi=100, oi_timestamp_ns=START))
+    rolling.observe(Observation(START+MIN_WINDOW_NS, 102, oi=120,
+                                oi_timestamp_ns=START+MIN_WINDOW_NS))
+    snap = publisher.publish(observations=rolling, now_ns=START+MIN_WINDOW_NS)
+    assert snap.status == "READY"
+    assert snap.revision == 1
+    assert snap.schema_version == 1
+    assert snap.candles_1m.completed
+    assert snap.candles_5m.completed
+    assert snap.futures_zones
+    assert snap.futures_zones[0].classification == "LONG_BUILDUP_CANDIDATE"
+    with pytest.raises(ValueError):
+        publisher.publish(observations=rolling, now_ns=START+MIN_WINDOW_NS)
+    with pytest.raises((AttributeError, TypeError)):
+        snap.status = "MUTATED"
+
+
+def test_previous_session_and_empty_observations_are_safe():
+    contract = ContractIdentity("BANKNIFTY", "NFO", "55", "2027-01-28", "FUTURE")
+    ref = capture_near_close_reference(contract, date(2026, 12, 29), START,
+        Observation(START, 63000, oi=100, oi_timestamp_ns=START))
+    state = PreviousSessionOIReferences({contract: ref},
+                                         expected_previous_session=date(2026, 12, 29))
+    publisher = MarketIntelligencePublisher(underlying="BANKNIFTY", contract=contract)
+    rolling = RollingMarketObservation()
+    empty = publisher.publish(observations=rolling, now_ns=START+SECOND,
+                              previous_session=state)
+    assert empty.status == "WARMING"
+    assert empty.previous_session_oi.delta is None
+    rolling.observe(Observation(START+2*SECOND, 63020, oi=130,
+                                oi_timestamp_ns=START+2*SECOND))
+    snap = publisher.publish(observations=rolling, now_ns=START+3*SECOND,
+                             previous_session=state)
+    assert snap.previous_session_oi.delta == 30
+    assert snap.status == "WARMING"
+
+
+def test_publisher_contract_identity_guard():
+    contract = ContractIdentity("NIFTY", "NFO", "123", "2027-01-28", "FUTURE")
+    with pytest.raises(ValueError):
+        MarketIntelligencePublisher(underlying="BANKNIFTY", contract=contract)
