@@ -35,10 +35,13 @@ MAX_INSTRUMENTS = 2048
 JOURNAL_SCAN_SECONDS = 30
 SHARD_SCAN_SECONDS = 12
 QUOTE_INDEX = "idx_data_catalog_source_instrument_timeframe_ts"
+QUOTE_INDEX_COLUMNS = ("source", "instrument", "timeframe", "timestamp_ns", "sequence")
 QUOTE_AGE_NS = 2_000_000_000
 QUOTE_SAMPLE_SECONDS = 15
 QUOTE_SAMPLE_INTERVAL_NS = 900_000_000_000
 QUOTE_SAMPLE_MAX_PAYLOAD = 128 * 1024
+OI_WINDOW_NS = 300_000_000_000
+OI_AUDIT_SECONDS = 10
 
 
 def allow(obj, keys):
@@ -267,7 +270,44 @@ def native_history(root, days, *, seconds=35, quote_samples=None):
     return report
 
 
-def _quote_candidate(con, symbol, identity, captured_ns):
+class EvidenceUnavailable(ValueError):
+    """Stable, sanitized diagnostic reason; never include raw SQLite errors."""
+
+
+def _quote_index(con):
+    # Old shards retain the named timestamp index. Newer shards deliberately
+    # omit it because the exact composite PRIMARY KEY already provides the
+    # same B-tree. Validate metadata before selecting either: no CREATE INDEX,
+    # unbounded table scan, or degraded source/timeframe-only range lookup.
+    candidates = []
+    for row in con.execute("PRAGMA index_list(data_catalog)"):
+        name, origin, partial = row[1], row[3], row[4]
+        if partial or not (name == QUOTE_INDEX or (
+                origin == "pk" and re.fullmatch(r"sqlite_autoindex_data_catalog_[0-9]+", name))):
+            continue
+        info = [r for r in con.execute(f'PRAGMA index_xinfo("{name}")') if r[5]]
+        if (tuple(r[2] for r in info) != QUOTE_INDEX_COLUMNS
+                or any(r[3] != 0 or str(r[4]).upper() != "BINARY" for r in info)):
+            continue
+        candidates.append((name != QUOTE_INDEX, name))
+    if not candidates:
+        raise EvidenceUnavailable("EXACT_TIMESTAMP_INDEX_UNAVAILABLE")
+    _, selected = min(candidates)
+    plan = con.execute(f"""
+        EXPLAIN QUERY PLAN SELECT timestamp_ns,payload_json,payload_hash
+        FROM data_catalog INDEXED BY "{selected}"
+        WHERE source=? AND instrument=? AND timeframe='tick'
+          AND timestamp_ns BETWEEN ? AND ?
+        ORDER BY timestamp_ns DESC, sequence DESC LIMIT 16
+    """, (STREAM, "NFO:NFO:0", 1, 2)).fetchall()
+    details = " ".join(str(row[3]) for row in plan).upper()
+    if ("SEARCH " not in details or "SCAN " in details or "TEMP B-TREE" in details
+            or not all(term in details for term in ("SOURCE=?", "INSTRUMENT=?", "TIMEFRAME=?", "TIMESTAMP_NS>?","TIMESTAMP_NS<?"))):
+        raise EvidenceUnavailable("EXACT_TIMESTAMP_RANGE_PLAN_UNVERIFIED")
+    return selected, "LEGACY_NAMED_INDEX" if selected == QUOTE_INDEX else "COMPOSITE_PRIMARY_KEY"
+
+
+def _quote_candidate(con, symbol, identity, captured_ns, *, quote_index):
     token, expiry, strike, side = identity
     if not isinstance(token, str) or not re.fullmatch(r"[0-9]{1,20}", token):
         return False
@@ -279,7 +319,7 @@ def _quote_candidate(con, symbol, identity, captured_ns):
         SELECT timestamp_ns,
           CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END,
           payload_hash
-        FROM data_catalog INDEXED BY {QUOTE_INDEX}
+        FROM data_catalog INDEXED BY "{quote_index}"
         WHERE source=? AND instrument=? AND timeframe='tick'
           AND timestamp_ns BETWEEN ? AND ?
         ORDER BY timestamp_ns DESC, sequence DESC LIMIT 16
@@ -337,6 +377,8 @@ def sampled_native_quote_evidence(base, days, samples, *, seconds=QUOTE_SAMPLE_S
                 con.execute("PRAGMA trusted_schema=OFF")
                 con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
                 con.execute("BEGIN")
+                index, index_kind = _quote_index(con)
+                item["timestamp_index"] = index_kind
                 for (_, stream, _), (capture, _digest, identities) in selected:
                     if time.monotonic() >= deadline:
                         raise TimeoutError("sample time bound")
@@ -352,8 +394,8 @@ def sampled_native_quote_evidence(base, days, samples, *, seconds=QUOTE_SAMPLE_S
                     for legs in pairs:
                         if time.monotonic() >= deadline:
                             raise TimeoutError("sample time bound")
-                        ce = _quote_candidate(con, symbol, legs["CE"][0], capture)
-                        pe = _quote_candidate(con, symbol, legs["PE"][0], capture)
+                        ce = _quote_candidate(con, symbol, legs["CE"][0], capture, quote_index=index)
+                        pe = _quote_candidate(con, symbol, legs["PE"][0], capture, quote_index=index)
                         matched += int(ce and pe)
                     summary = day_summary[stream]
                     summary["evaluated_captures"] += 1
@@ -362,15 +404,20 @@ def sampled_native_quote_evidence(base, days, samples, *, seconds=QUOTE_SAMPLE_S
         except (OSError, ValueError, sqlite3.Error, TypeError, OverflowError) as exc:
             item["status"] = "BOUNDED_PARTIAL" if time.monotonic() >= deadline or isinstance(exc, TimeoutError) else "UNVERIFIED"
             item["error_type"] = type(exc).__name__
+            if isinstance(exc, EvidenceUnavailable):
+                item["reason"] = str(exc)
+            elif isinstance(exc, sqlite3.Error):
+                item["sqlite_error_name"] = getattr(exc, "sqlite_errorname", "SQLITE_ERROR")
             result["status"] = "INCOMPLETE_EVIDENCE"
     return result
 
 
-def committed_bounds(path, deadline):
+def committed_bounds(path, deadline, *, inventory=None):
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError("not a regular shard")
     con = sqlite3.connect(path.absolute().as_uri()+"?mode=ro", uri=True, timeout=1)
     first, last, count = None, None, 0
+    keys = []
 
     def partial(reason):
         # Do not publish an incomplete day's maximum as a committed bound.
@@ -416,6 +463,9 @@ def committed_bounds(path, deadline):
                 first = lo[0] if first is None else min(first, lo[0])
                 last = hi[0] if last is None else max(last, hi[0])
             count += 1
+            keys.append(previous)
+        if inventory is not None:
+            inventory.extend(keys)
         return {"status": "INDEXED_BOUNDS", "min_sequence": first, "max_sequence": last,
                 "instruments": count, "instrument_inventory_complete": True,
                 "instrument_scan_limit": MAX_INSTRUMENTS}
@@ -427,15 +477,18 @@ def committed_bounds(path, deadline):
         con.close()
 
 
-def journal_bounds(base, days):
+def journal_bounds(base, days, *, inventories=None):
     result = {"status": "RECENT_SHARDS_ONLY", "shards": {}, "cleanup_authorized": False,
               "snapshot_atomic_across_stores": False, "sequence_distance_is_not_tick_count": True}
     deadline = time.monotonic() + JOURNAL_SCAN_SECONDS
     for day in days:
         path = base.with_name(f"{base.stem}_{day:%Y_%m_%d}{base.suffix}")
         try:
+            keys = []
             result["shards"][day.isoformat()] = committed_bounds(
-                path, min(deadline, time.monotonic() + SHARD_SCAN_SECONDS))
+                path, min(deadline, time.monotonic() + SHARD_SCAN_SECONDS), inventory=keys)
+            if inventories is not None and result["shards"][day.isoformat()].get("instrument_inventory_complete"):
+                inventories[day] = tuple(keys)
         except (OSError, ValueError, sqlite3.Error) as exc:
             result["shards"][day.isoformat()] = {"status": "UNVERIFIED", "error_type": type(exc).__name__}
     maxima = [s["max_sequence"] for s in result["shards"].values() if s.get("max_sequence") is not None]
@@ -458,6 +511,125 @@ def journal_bounds(base, days):
                     if observed_max is not None and type(sequence) is int else None}
     except (OSError, ValueError, sqlite3.Error) as exc:
         result["checkpoint_error_type"] = type(exc).__name__
+    return result
+
+
+def _derivative_oi(con, key, index, day, *, near_close):
+    # Inspect only a bounded ordered prefix/suffix of the real session
+    # window. No reconstructing OI between observations or crossing expiry.
+    minute = 15*60+30 if near_close else 9*60+15
+    stamp = int(datetime(day.year, day.month, day.day, minute//60, minute%60,
+                         tzinfo=IST).timestamp())*1_000_000_000
+    lo, hi = (stamp-OI_WINDOW_NS, stamp) if near_close else (stamp, stamp+OI_WINDOW_NS)
+    direction = "DESC" if near_close else "ASC"
+    rows = con.execute(f"""
+        SELECT timestamp_ns,
+          CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END,
+          payload_hash
+        FROM data_catalog INDEXED BY "{index}"
+        WHERE source=? AND instrument=? AND timeframe='tick'
+          AND timestamp_ns BETWEEN ? AND ?
+        ORDER BY timestamp_ns {direction}, sequence {direction} LIMIT 16
+    """, (QUOTE_SAMPLE_MAX_PAYLOAD, STREAM, key, lo, hi))
+    for ts, raw, digest in rows:
+        if not isinstance(raw, str) or sha256(raw.encode()).hexdigest() != digest:
+            raise EvidenceUnavailable("OI_PAYLOAD_HASH_UNVERIFIED")
+        row = json.loads(raw)
+        if not isinstance(row, dict) or row.get("timestamp_ns") != ts or (
+                ":".join(str(row.get(k)) for k in ("exchange","segment","token")) != key):
+            raise EvidenceUnavailable("OI_ROW_IDENTITY_MISMATCH")
+        symbol, kind = row.get("underlying"), row.get("instrument_type")
+        if symbol not in ("NIFTY","BANKNIFTY") or kind not in ("future","option"):
+            continue
+        expiry = row.get("expiry")
+        try:
+            if date.fromisoformat(expiry).isoformat() != expiry or expiry < day.isoformat():
+                continue
+        except (ValueError, TypeError):
+            continue
+        side, strike = row.get("option_type"), row.get("strike")
+        if kind == "option" and (side not in ("CE","PE") or type(strike) not in (int,float)
+                                  or not isfinite(strike) or strike <= 0):
+            continue
+        if kind == "future" and (side is not None or strike is not None):
+            continue
+        oi, receive, exchange = row.get("oi"), row.get("received_at_wall_ns"), row.get("exchange_timestamp_ns")
+        if (type(oi) is int and oi >= 0 and type(receive) is int and type(exchange) is int
+                and lo <= exchange <= receive <= hi and lo <= ts <= hi):
+            return (symbol, kind, key, expiry, strike, side), oi
+    return None
+
+
+def sampled_previous_oi_evidence(base, inventories, *, seconds=OI_AUDIT_SECONDS):
+    """Observed packet OI candidates only; not official EOD or active-roster proof."""
+    result = {"status": "OBSERVED_PACKET_CANDIDATES", "pairs": {},
+              "window_minutes": 5, "official_eod_verified": False,
+              "active_roster_verified": False, "signal_validation_completed": False}
+    deadline = time.monotonic()+seconds
+    cache = {}
+    def observations(day, close):
+        key = (day, close)
+        if key in cache:
+            return cache[key]
+        if day not in inventories:
+            raise EvidenceUnavailable("COMPLETE_INVENTORY_UNAVAILABLE")
+        path = base.with_name(f"{base.stem}_{day:%Y_%m_%d}{base.suffix}")
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise EvidenceUnavailable("SHARD_NOT_REGULAR")
+        values = {}
+        with closing(sqlite3.connect(path.absolute().as_uri()+"?mode=ro", uri=True, timeout=1)) as con:
+            con.execute("PRAGMA query_only=ON")
+            con.execute("PRAGMA trusted_schema=OFF")
+            con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            con.execute("BEGIN")
+            index, _ = _quote_index(con)
+            for instrument in inventories[day]:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("OI sampling time bound")
+                if not re.fullmatch(r"NFO:NFO:[0-9]{1,20}", instrument):
+                    continue
+                found = _derivative_oi(con, instrument, index, day, near_close=close)
+                if found is not None:
+                    identity, oi = found
+                    values[identity] = oi
+        cache[key] = values
+        return values
+    for day in sorted(inventories):
+        prev = day-timedelta(days=1)
+        if prev not in inventories:
+            continue
+        item = {"previous_date": prev.isoformat(), "status": "OBSERVED_PACKET_CANDIDATES", "symbols": {}}
+        result["pairs"][day.isoformat()] = item
+        try:
+            old, new = observations(prev, True), observations(day, False)
+            for symbol in ("NIFTY","BANKNIFTY"):
+                kinds = {}
+                for kind in ("future","option"):
+                    left = {k:v for k,v in old.items() if k[:2] == (symbol,kind)}
+                    right = {k:v for k,v in new.items() if k[:2] == (symbol,kind)}
+                    matched = left.keys() & right.keys()
+                    row = {"near_close_candidates":len(left), "next_open_candidates":len(right),
+                           "exact_contract_matches":len(matched),
+                           "unmatched_next_open_candidates":len(right.keys()-left.keys())}
+                    # Only a unique exact future identity allows a candidate
+                    # delta. Multiple observed contracts remain ambiguous.
+                    if kind == "future":
+                        row["comparison_status"] = ("EXACT_CONTRACT_PACKET_DELTA" if len(left)==len(right)==len(matched)==1
+                                                    else "UNAVAILABLE_OR_AMBIGUOUS")
+                        if row["comparison_status"] == "EXACT_CONTRACT_PACKET_DELTA":
+                            contract = next(iter(matched))
+                            row.update(expiry=contract[3], previous_oi=left[contract],
+                                       next_open_oi=right[contract], observed_delta=right[contract]-left[contract])
+                    kinds[kind] = row
+                item["symbols"][symbol] = kinds
+        except (OSError, ValueError, sqlite3.Error, TypeError, OverflowError) as exc:
+            item["status"] = "BOUNDED_PARTIAL" if time.monotonic() >= deadline or isinstance(exc, TimeoutError) else "UNVERIFIED"
+            item["error_type"] = type(exc).__name__
+            if isinstance(exc, EvidenceUnavailable):
+                item["reason"] = str(exc)
+            result["status"] = "INCOMPLETE_EVIDENCE"
+    if not result["pairs"]:
+        result["status"] = "NO_CONSECUTIVE_REQUESTED_SESSIONS"
     return result
 
 
@@ -488,15 +660,18 @@ def main():
     days = args.sessions or [today-timedelta(days=i) for i in range(args.days)]
     samples = {}
     live = live_status()
-    bounds = journal_bounds(args.journal_base, days)
+    inventories = {}
+    bounds = journal_bounds(args.journal_base, days, inventories=inventories)
     history = native_history(history_root(args.app_dir/"backend/.env"), days, quote_samples=samples)
     quote_days = [day for day in days if day < today]
     quotes = sampled_native_quote_evidence(args.journal_base, quote_days, samples)
     quotes["capture_inventory_status"] = history.get("status")
     if history.get("status") != "OBSERVED_RECEIPTS_ONLY" or history.get("invalid", 0):
         quotes["status"] = "INCOMPLETE_EVIDENCE"
+    oi = sampled_previous_oi_evidence(args.journal_base, {day:inventories[day] for day in quote_days if day in inventories})
     print(json.dumps({"live": live, "committed_bounds": bounds,
                       "native_history": history, "sampled_native_quote_evidence": quotes,
+                      "sampled_previous_oi_evidence": oi,
                       "writes": False, "cleanup_authorized": False}, sort_keys=True))
 
 

@@ -122,6 +122,11 @@ class ScannerProductionPreflightTests(unittest.TestCase):
             self.assertEqual(output["status"],"OBSERVED_RECEIPTS_ONLY")
 
     def test_native_receipt_pair_samples_require_causal_hashed_exact_quotes(self):
+        for primary_key in (False, True):
+            with self.subTest(primary_key=primary_key):
+                self._assert_native_receipt_pair_samples(primary_key)
+
+    def _assert_native_receipt_pair_samples(self, primary_key):
         from scripts.scanner_production_preflight import sampled_native_quote_evidence
         with TemporaryDirectory() as td:
             base=Path(td)/"shared.sqlite3"
@@ -132,12 +137,12 @@ class ScannerProductionPreflightTests(unittest.TestCase):
             pe=("2","2026-12-29",25000,"PE")
             samples={(day,"NIFTY_WEEKLY",3):(stamp,"a"*64,{ce,pe})}
             with sqlite3.connect(shard) as con:
-                con.executescript("""
-                    CREATE TABLE data_catalog(source TEXT,instrument TEXT,timeframe TEXT,
-                      timestamp_ns INTEGER,sequence INTEGER,payload_json TEXT,payload_hash TEXT);
-                    CREATE INDEX idx_data_catalog_source_instrument_timeframe_ts
-                      ON data_catalog(source,instrument,timeframe,timestamp_ns,sequence);
-                """)
+                pk = ", PRIMARY KEY(source,instrument,timeframe,timestamp_ns,sequence)" if primary_key else ""
+                con.execute("CREATE TABLE data_catalog(source TEXT,instrument TEXT,timeframe TEXT,"
+                            "timestamp_ns INTEGER,sequence INTEGER,payload_json TEXT,payload_hash TEXT"+pk+")")
+                if not primary_key:
+                    con.execute("CREATE INDEX idx_data_catalog_source_instrument_timeframe_ts "
+                                "ON data_catalog(source,instrument,timeframe,timestamp_ns,sequence)")
                 def insert(identity, seq, wall, *, source_ts=None, corrupt=False):
                     token,expiry,strike,side=identity
                     source_ts=stamp-100_000_000 if source_ts is None else source_ts
@@ -154,6 +159,8 @@ class ScannerProductionPreflightTests(unittest.TestCase):
             before=shard.read_bytes()
             r=sampled_native_quote_evidence(base,[day],samples)
             a=r["days"][day.isoformat()]["streams"]["NIFTY_WEEKLY"]
+            self.assertEqual(r["days"][day.isoformat()]["timestamp_index"],
+                             "COMPOSITE_PRIMARY_KEY" if primary_key else "LEGACY_NAMED_INDEX")
             self.assertEqual((a["native_pairs"],a["pairs_with_causal_quotes"]),(1,0))
             self.assertFalse(r["exact_live_pairing_verified"])
             self.assertFalse(r["signal_validation_completed"])
@@ -168,6 +175,59 @@ class ScannerProductionPreflightTests(unittest.TestCase):
             self.assertEqual(r["days"][day.isoformat()]["status"],"UNVERIFIED")
             self.assertEqual(r["days"][day.isoformat()]["streams"]["NIFTY_WEEKLY"]["evaluated_captures"],0)
             self.assertEqual(sampled_native_quote_evidence(base,[day],samples,seconds=0)["status"],"INCOMPLETE_EVIDENCE")
+
+    def test_timestamp_index_rejects_unbounded_or_partial_alternative(self):
+        from scripts.scanner_production_preflight import _quote_index, EvidenceUnavailable
+        with sqlite3.connect(":memory:") as db:
+            db.execute("CREATE TABLE data_catalog(source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash)")
+            db.execute("CREATE INDEX idx_data_catalog_source_timeframe_ts ON data_catalog(source,timeframe,timestamp_ns,instrument,sequence)")
+            with self.assertRaisesRegex(EvidenceUnavailable, "EXACT_TIMESTAMP_INDEX_UNAVAILABLE"):
+                _quote_index(db)
+            db.execute("CREATE INDEX idx_data_catalog_source_instrument_timeframe_ts ON "
+                       "data_catalog(source,instrument,timeframe,timestamp_ns,sequence) WHERE timeframe='tick'")
+            with self.assertRaisesRegex(EvidenceUnavailable, "EXACT_TIMESTAMP_INDEX_UNAVAILABLE"):
+                _quote_index(db)
+
+    def test_prior_oi_exact_identity_comparison_and_rollover_fail_closed(self):
+        from scripts.scanner_production_preflight import sampled_previous_oi_evidence
+        with TemporaryDirectory() as td:
+            base=Path(td)/"shared.sqlite3"
+            days=[date(2026,12,29),date(2026,12,30)]
+            inventories={}
+            files=[]
+            for i,day in enumerate(days):
+                shard=base.with_name(f"shared_{day:%Y_%m_%d}.sqlite3")
+                files.append(shard)
+                stamp=int(datetime(day.year,day.month,day.day,15 if i==0 else 9,
+                                   29 if i==0 else 16,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+                with sqlite3.connect(shard) as db:
+                    db.execute("CREATE TABLE data_catalog(source,instrument,timeframe,timestamp_ns,"
+                               "sequence,payload_json,payload_hash,PRIMARY KEY(source,instrument,timeframe,timestamp_ns,sequence))")
+                    def insert(token,symbol,expiry,oi,side=None,strike=None,late=False):
+                        kind="option" if side else "future"
+                        row={"timestamp_ns":stamp,"exchange_timestamp_ns":stamp,"received_at_wall_ns":
+                             stamp+600_000_000_000 if late else stamp+1,"exchange":"NFO","segment":"NFO",
+                             "token":token,"underlying":symbol,"instrument_type":kind,"expiry":expiry,
+                             "oi":oi,"option_type":side,"strike":strike}
+                        raw=json.dumps(row)
+                        db.execute("INSERT INTO data_catalog VALUES(?,?,?,?,?,?,?)",
+                                   ("shared-index-runner","NFO:NFO:"+token,"tick",stamp,1,raw,sha256(raw.encode()).hexdigest()))
+                    insert("11","NIFTY","2027-01-25",100+i*20)
+                    insert(str(20+i),"BANKNIFTY","2026-12-29" if not i else "2027-01-25",200+i*5)
+                    insert("31","NIFTY","2027-01-05",30+i*10,"CE",25000)
+                    insert("32","NIFTY","2027-01-05",40+i*20,"PE",25000,late=bool(i))
+                    inventories[day]=tuple("NFO:NFO:"+t for t in ("11",str(20+i),"31","32"))
+            before=[f.read_bytes() for f in files]
+            r=sampled_previous_oi_evidence(base,inventories)
+            cmp=r["pairs"]["2026-12-30"]["symbols"]
+            self.assertEqual(cmp["NIFTY"]["future"]["observed_delta"],20)
+            self.assertEqual(cmp["NIFTY"]["option"]["exact_contract_matches"],1)
+            self.assertEqual(cmp["BANKNIFTY"]["future"]["comparison_status"],"UNAVAILABLE_OR_AMBIGUOUS")
+            self.assertNotIn("observed_delta",cmp["BANKNIFTY"]["future"])
+            self.assertFalse(r["official_eod_verified"])
+            self.assertFalse(r["signal_validation_completed"])
+            self.assertEqual(before,[f.read_bytes() for f in files])
+            self.assertEqual(sampled_previous_oi_evidence(base,inventories,seconds=0)["status"],"INCOMPLETE_EVIDENCE")
 
     def test_live_status_reads_nested_runtime_and_distinguishes_absent_runtime(self):
         from unittest.mock import patch
