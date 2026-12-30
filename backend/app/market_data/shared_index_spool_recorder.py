@@ -342,6 +342,8 @@ class SharedIndexSpoolRecorder:
             "commit_backlog_expanded_batches": 0, "commit_backlog_extra_frames": 0,
             "commit_storage_pressure_expanded_batches": 0,
             "commit_storage_pressure_extra_frames": 0,
+            "commit_ready_backlog_expanded_batches": 0,
+            "commit_ready_backlog_extra_frames": 0,
             "storage_pressure_slow_append_count": 0,
             "storage_pressure_slow_commit_count": 0,
             "storage_pressure_slow_checkpoint_count": 0,
@@ -548,6 +550,11 @@ class SharedIndexSpoolRecorder:
         last = self._last_storage_pressure_at
         return last is not None and 0 <= monotonic() - last <= self.COMMIT_PRESSURE_WINDOW_SECONDS
 
+    def _durable_backlog_locked(self) -> int:
+        """Conservative scheduling hint; spool and cursor remain authoritative."""
+        metrics = self._metrics
+        return max(0, metrics["spool_appended"] - metrics["historical_materialization_count"])
+
     def _effective_commit_limit_locked(self) -> int:
         """Amortize FULL-sync ledger and shard transactions on durable backlog.
 
@@ -565,7 +572,11 @@ class SharedIndexSpoolRecorder:
         remaining = max(1, self._checkpoint_max_frames - self._checkpoint_dirty_frames)
         pressure = (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                     and self._storage_pressure_recent_locked())
-        target = self.BACKLOG_COMMIT_BATCH_SIZE if self._previous_commit_full or pressure else self._batch_size
+        backlog = (self._durable_backlog_locked()
+                   if getattr(self, "_independent_checkpoint", False) else 0)
+        target = (self.BACKLOG_COMMIT_BATCH_SIZE
+                  if self._previous_commit_full or pressure or backlog >= self.BACKLOG_COMMIT_BATCH_SIZE
+                  else self._batch_size)
         # A slow completed I/O can leave a large already-fsynced backlog at
         # ANY point in the interval. Drain the whole remaining ready prefix
         # instead of paying another sequence-ledger + SQLite FULL-sync
@@ -577,7 +588,7 @@ class SharedIndexSpoolRecorder:
         # + another transaction. Flush the cursor immediately after crossing
         # the trigger. At most 511 old dirty frames plus 512 new frames can
         # need idempotent recovery; no extra collection wait is needed.
-        if (pressure
+        if ((pressure or backlog >= self.DEFAULT_CHECKPOINT_MAX_FRAMES)
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
                 and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
                 and 0 <= self._checkpoint_dirty_frames < self._checkpoint_max_frames):
@@ -591,15 +602,18 @@ class SharedIndexSpoolRecorder:
         # the existing 1023-frame production recovery debt bound and the
         # configured bound for other profiles.
         remaining = max(0, 2 * self._checkpoint_max_frames - 1 - self._checkpoint_dirty_frames)
+        backlog = (self._durable_backlog_locked()
+                   if getattr(self, "_independent_checkpoint", False) else 0)
         target = (self.BACKLOG_COMMIT_BATCH_SIZE
-                  if (self._previous_commit_full
+                  if ((self._previous_commit_full or backlog >= self.BACKLOG_COMMIT_BATCH_SIZE)
                       and self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
                       and self._checkpoint_interval_seconds > 0)
                   else self._batch_size)
         if (self._independent_checkpoint
                 and self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
                 and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
-                and self._storage_pressure_recent_locked()):
+                and (self._storage_pressure_recent_locked()
+                     or backlog >= self._checkpoint_max_frames)):
             target = self._checkpoint_max_frames
         return min(target, remaining)
 
