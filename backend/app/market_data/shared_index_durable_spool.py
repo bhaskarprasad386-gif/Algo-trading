@@ -42,7 +42,7 @@ class _CanonicalFrameProofs:
     """Bounded proof cache for canonical frames this owner durably appended.
 
     A cached digest never replaces the disk-byte checksum. Recovered, foreign,
-    or evicted frames always use the full legacy canonical validation.
+    or evicted frames always use full on-disk checksum validation.
     """
 
     LIMIT = 8192
@@ -78,7 +78,7 @@ class _CanonicalFrameProofs:
 class SharedIndexDurableSpool:
     """Single-owner append log with torn-tail recovery and a cross-process lease.
 
-    Frames are newline-delimited canonical JSON. Each frame carries a SHA-256
+    New frames are newline-delimited canonical JSON. Each frame carries a SHA-256
     checksum over its version and payload. A partial final frame is treated as
     an interrupted append and truncated; corruption in a complete frame fails
     closed rather than silently skipping data.
@@ -141,6 +141,8 @@ class SharedIndexDurableSpool:
             self._closed = True
             raise
 
+    # Keep the former v1 fast-path shape for strictly scoped compatibility
+    # with frames written before recursive canonical ordering was restored.
     _FRAME_PAYLOAD_KEYS = ("receive_identity_ns", "received_at_ns", "record")
     _AS_DICT_KEYS = (
         "ask", "ask_qty", "bid", "bid_qty", "close", "exchange",
@@ -162,22 +164,10 @@ class SharedIndexDurableSpool:
 
     @classmethod
     def _frame(cls, payload: Mapping[str, Any]) -> bytes:
-        if type(payload) is dict and tuple(payload.keys()) == cls._FRAME_PAYLOAD_KEYS:
-            record = payload.get("record")
-            if type(record) is dict and tuple(record.keys()) == cls._AS_DICT_KEYS:
-                inner = record.get("payload")
-                if not inner or (
-                    type(inner) is dict
-                    and (len(inner) <= 1 or tuple(inner.keys()) == tuple(sorted(inner.keys())))
-                    and not any(type(v) is dict for v in inner.values())
-                ):
-                    body = {"payload": payload, "version": cls.VERSION}
-                    canonical_body = cls._canonical(body, sort_keys=False)
-                    digest = hashlib.sha256(canonical_body).hexdigest().encode("ascii")
-                    frame = b'{"body":' + canonical_body + b',"sha256":"' + digest + b'"}\n'
-                    if len(frame) > cls.MAX_FRAME_BYTES:
-                        raise ValueError("spool frame exceeds 1 MiB limit")
-                    return frame
+        # Top-level key order does not prove recursive canonical order:
+        # provider depth arrays can contain mappings at arbitrary levels.
+        # Hash exactly one recursively sorted serialization so a durable ACK
+        # is always readable by a fresh owner, including after rollback.
         body = {"version": cls.VERSION, "payload": dict(payload)}
         canonical_body = cls._canonical(body)
         digest = hashlib.sha256(canonical_body).hexdigest().encode("ascii")
@@ -191,6 +181,36 @@ class SharedIndexDurableSpool:
 
     _ENVELOPE_KEYS = frozenset(("body", "sha256"))
     _BODY_KEYS = frozenset(("version", "payload"))
+
+    @classmethod
+    def _matches_legacy_writer(cls, raw: bytes, body: dict[str, Any], checksum: str) -> bool:
+        """Authenticate only the exact representation emitted by the old v1 fast path.
+
+        Do not rewrite a frame or synthesize a new digest: checkpoints refer
+        to physical bytes. A mismatch must still fail closed unless both the
+        old writer's shape and the original complete encoded bytes match.
+        This is independent of the process-local fsync proof cache.
+        """
+        if tuple(body) != ("payload", "version"):
+            return False
+        payload = body["payload"]
+        if type(payload) is not dict or tuple(payload) != cls._FRAME_PAYLOAD_KEYS:
+            return False
+        record = payload.get("record")
+        if type(record) is not dict or tuple(record) != cls._AS_DICT_KEYS:
+            return False
+        inner = record.get("payload")
+        if inner and not (
+            type(inner) is dict
+            and (len(inner) <= 1 or tuple(inner) == tuple(sorted(inner)))
+            and not any(type(v) is dict for v in inner.values())
+        ):
+            return False
+        encoded = cls._canonical(body, sort_keys=False)
+        digest = hashlib.sha256(encoded).hexdigest()
+        return checksum == digest and raw == (
+            b'{"body":' + encoded + b',"sha256":"' + digest.encode("ascii") + b'"}'
+        )
 
     @classmethod
     def _decode_frame(cls, raw: bytes, *, proofs: _CanonicalFrameProofs | None = None) -> dict[str, Any]:
@@ -213,7 +233,7 @@ class SharedIndexDurableSpool:
                 raise SpoolCorruptionError("spool frame checksum mismatch")
             if proofs is None or not proofs.matches(raw, checksum):
                 expected = hashlib.sha256(cls._canonical(body)).hexdigest()
-                if checksum != expected:
+                if checksum != expected and not cls._matches_legacy_writer(raw, body, checksum):
                     raise SpoolCorruptionError("spool frame checksum mismatch")
             payload = body["payload"]
             if not isinstance(payload, dict):

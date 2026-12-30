@@ -1589,8 +1589,12 @@ class SharedIndexSpoolRecorder:
         # Capacity-pressure and shutdown paths above still run the original
         # crash-safe compaction protocol. No change to the on-disk format.
         with self._lock:
+            # A short gap between ACK and the next enqueue is still live
+            # ingress. Avoid racing the next fsync with a copy and rename.
+            # The hard capacity and shutdown checks above always win.
             if (self._exclusive_append or self._append_pending
-                    or self._append_in_flight or self._append_flushing):
+                    or self._append_in_flight or self._append_flushing
+                    or (self._independent_checkpoint and self._append_recently_active_locked())):
                 self._metrics["spool_compaction_pressure_deferrals"] += 1
                 return False
         return True
@@ -1641,11 +1645,15 @@ class SharedIndexSpoolRecorder:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
                     batch_limit = self._effective_commit_limit_locked()
-                    if self._checkpoint_claimed_frames:
+                    overlapping_checkpoint = bool(self._checkpoint_claimed_frames)
+                    if overlapping_checkpoint:
                         # Keep the existing worst-case recovery debt bound:
                         # 511 prior dirty + 512 newly committed observations.
                         # If the cursor writer is still slow at this bound,
                         # backpressure only the materializer, not live ACKs.
+                        # Retain the PR's checkpoint-aware batch calculation.
+                        # It enforces the recovery-debt bound while allowing
+                        # pressure-aware draining of durable observations.
                         batch_limit = self._commit_limit_while_checkpoint_locked()
                         if not batch_limit:
                             self._metrics["checkpoint_independent_bound_waits"] += 1
@@ -1688,12 +1696,22 @@ class SharedIndexSpoolRecorder:
                 # original ingress timestamp and gate accounting never change.
                 recovery_wait = 0.
                 with self._lock:
-                    collection_limit = self._collection_target_locked(batch_limit)
+                    # Checkpoint overlap must not introduce a larger
+                    # collection target or extra recovery wait.
+                    collection_limit = (
+                        min(self._batch_size, batch_limit)
+                        if overlapping_checkpoint
+                        else self._collection_target_locked(batch_limit)
+                    )
                     collection_appended = self._metrics["spool_appended"]
-                    if (age_limited_wait == 0. and len(frames) < collection_limit
+                    if (not overlapping_checkpoint
+                            and age_limited_wait == 0.
+                            and len(frames) < collection_limit
                             and self._independent_checkpoint
                             and self._storage_pressure_recent_locked()):
-                        recovery_wait = self._late_ingress_recovery_wait(frames, collection_wait)
+                        recovery_wait = self._late_ingress_recovery_wait(
+                            frames, collection_wait
+                        )
                 collection_wait = max(age_limited_wait, recovery_wait)
                 if (len(frames) < collection_limit and collection_wait > 0
                         and not self._stop.is_set()):
