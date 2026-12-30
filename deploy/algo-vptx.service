@@ -10,6 +10,8 @@ DynamicUser=yes
 WorkingDirectory=/opt/Algo-Trading/backend
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+# Match the Shared Runner's production publication mode.
+Environment=ALGO_MARKET_INTELLIGENCE_MODE=enforce
 Environment=VPTX_FUTURES_INTELLIGENCE=1
 Environment=VPTX_DAILY_CONTEXT=1
 Environment=VPTX_SPOT_CONFIRMATION=1

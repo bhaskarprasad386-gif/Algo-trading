@@ -9,6 +9,10 @@ User=root
 Group=root
 WorkingDirectory=/opt/Algo-Trading/backend
 Environment=PYTHONUNBUFFERED=1
+# Production-only defaults; backend .env overrides require a coordinated
+# VPT-X unit override. The shared live lane is independent of recorder ACK.
+Environment=ALGO_MARKET_INTELLIGENCE_MODE=enforce
+Environment=ALGO_PRIMARY_LIVE_ISOLATION=1
 # Native IV live history materialization runs in its existing isolated
 # process, not INLINE_SQL. A deliberate .env override can still disable it.
 # Release preflight must verify the existing destination schema/unique index
