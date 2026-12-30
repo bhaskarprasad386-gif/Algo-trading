@@ -8,6 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .market_intelligence_snapshot import MarketIntelligenceSnapshot, SCHEMA_VERSION
+from .market_intelligence_candles import CandleProjection
+from .market_intelligence_observation import MAX_WINDOW_NS, ObservationSnapshot
 
 SCANNERS = frozenset({"VPT_X", "EARLY_IMPULSE_PRO", "VOLATILITY_PULSE_PRO"})
 
@@ -22,6 +24,12 @@ class ScannerIntelligenceView:
     authorization: str
     evidence: tuple[str, ...]
     missing: tuple[str, ...]
+    candles_1m: CandleProjection
+    candles_5m: CandleProjection
+    rolling_60m: ObservationSnapshot
+    observation_window_ns: int
+    observation_coverage_ns: int
+    observation_full_60m: bool
 
 
 def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
@@ -42,6 +50,12 @@ def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
     evidence: list[str] = []
     if not 0 <= now_ns - snapshot.as_of_ns <= maximum_age_ns:
         missing.append("FRESH_SHARED_SNAPSHOT")
+    if snapshot.observation.as_of_ns != snapshot.as_of_ns:
+        missing.append("OBSERVATION_TIMESTAMP_MISMATCH")
+    if snapshot.candles_1m.as_of_ns != snapshot.as_of_ns or snapshot.candles_1m.interval_minutes != 1:
+        missing.append("INVALID_1M_PROJECTION")
+    if snapshot.candles_5m.as_of_ns != snapshot.as_of_ns or snapshot.candles_5m.interval_minutes != 5:
+        missing.append("INVALID_5M_PROJECTION")
     if snapshot.status != "READY" or not snapshot.observation.eligible:
         missing.append("VALID_5M_OBSERVATION")
     if not snapshot.candles_1m.completed:
@@ -84,7 +98,10 @@ def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
     return ScannerIntelligenceView(
         scanner, snapshot.underlying, snapshot.revision, snapshot.as_of_ns,
         "INCOMPLETE" if missing else "OBSERVATION_READY",
-        "OBSERVATION_ONLY_NO_SIGNAL_AUTHORITY", tuple(evidence), tuple(missing))
+        "OBSERVATION_ONLY_NO_SIGNAL_AUTHORITY", tuple(evidence), tuple(missing),
+        snapshot.candles_1m, snapshot.candles_5m, snapshot.observation,
+        MAX_WINDOW_NS, snapshot.observation.coverage_ns,
+        snapshot.observation.coverage_ns >= MAX_WINDOW_NS)
 
 
 def adapt_all(snapshot: MarketIntelligenceSnapshot, *,

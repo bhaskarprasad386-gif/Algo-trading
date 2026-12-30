@@ -70,3 +70,25 @@ def test_iv_strike_evidence_must_match_expiry_and_freshness():
     view = adapt_for_scanner(replace(snapshot, option_strike_oi=(stale,)),
                              "VOLATILITY_PULSE_PRO", now_ns=snapshot.as_of_ns)
     assert "FRESH_MATCHED_STRIKE_OI_EVIDENCE" in view.missing
+
+
+def test_three_scanners_receive_same_1m_5m_and_60m_context():
+    snapshot = _snapshot()
+    for view in adapt_all(snapshot, now_ns=snapshot.as_of_ns):
+        assert view.candles_1m is snapshot.candles_1m
+        assert view.candles_5m is snapshot.candles_5m
+        assert view.rolling_60m is snapshot.observation
+        assert view.candles_1m.interval_minutes == 1
+        assert view.candles_5m.interval_minutes == 5
+        assert view.observation_window_ns == 3_600_000_000_000
+        assert view.observation_coverage_ns == MIN_WINDOW_NS
+        assert not view.observation_full_60m
+
+
+def test_projection_mismatch_fails_closed_for_all_three():
+    from dataclasses import replace
+    snapshot = _snapshot()
+    invalid = replace(snapshot, candles_5m=replace(snapshot.candles_5m, interval_minutes=1))
+    for view in adapt_all(invalid, now_ns=invalid.as_of_ns):
+        assert "INVALID_5M_PROJECTION" in view.missing
+        assert view.status == "INCOMPLETE"
