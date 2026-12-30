@@ -55,10 +55,12 @@ PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({
 })
 # Retain the ordinary 2048 pending-record budget for all lanes and custom
 # transports. A production continuation/microbatch options lane has a bounded
-# additional 2048-record burst reserve (about 1.2s at 1700 options/s).
+# additional 4096-record burst reserve (about 3.6s total at 1700 options/s).
+# The prior 4096 total slots overflowed during a measured 2.55s disk stall.
+# This bounds loss protection, not the time a record may meet its latency SLO.
 # This is memory headroom, not an ACK, latency gate or durable acceptance.
 PRODUCTION_PENDING_CAPACITY = 2048
-PRODUCTION_OPTIONS_RESERVE = 2048
+PRODUCTION_OPTIONS_RESERVE = 4096
 PRODUCTION_OPTIONS_CATCHUP_DEPTH = 512
 OPTION_BACKLOG_AGE_NS = 8_000_000
 # Give ACK reconciliation a head start without starving eligible new claims.

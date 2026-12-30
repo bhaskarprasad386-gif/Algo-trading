@@ -345,6 +345,8 @@ class SharedIndexSpoolRecorder:
             "storage_pressure_slow_append_count": 0,
             "storage_pressure_slow_commit_count": 0,
             "storage_pressure_slow_checkpoint_count": 0,
+            "storage_pressure_slow_wal_checkpoint_count": 0,
+            "wal_checkpoint_cursor_overlap_deferrals": 0,
             "commit_empty_tail_read_skips": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "historical_materialization_count": 0,
@@ -533,7 +535,7 @@ class SharedIndexSpoolRecorder:
             now = monotonic()
             self._last_storage_pressure_at = now
             self._metrics[f"storage_pressure_slow_{phase}_count"] += 1
-            if phase in ("commit", "checkpoint"):
+            if phase in ("commit", "checkpoint", "wal_checkpoint"):
                 previous = getattr(self, "_recent_historical_stall", None)
                 if (previous is None or now - previous[0] > self.COMMIT_PRESSURE_WINDOW_SECONDS
                         or elapsed_ns >= previous[1]):
@@ -577,6 +579,21 @@ class SharedIndexSpoolRecorder:
                 and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
                 and 0 <= self._checkpoint_dirty_frames < self._checkpoint_max_frames):
             return self.DEFAULT_CHECKPOINT_MAX_FRAMES
+        return min(target, remaining)
+
+    def _commit_limit_while_checkpoint_locked(self) -> int:
+        # The independent cursor writer can be inside a slow fsync. Do not
+        # compound its pressure with multiple small FULL-sync transactions
+        # when a large, already durable prefix is waiting. Preserve exactly
+        # the existing 1023-frame production recovery debt bound and the
+        # configured bound for other profiles.
+        remaining = max(0, 2 * self._checkpoint_max_frames - 1 - self._checkpoint_dirty_frames)
+        target = self._batch_size
+        if (self._independent_checkpoint
+                and self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
+                and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
+                and self._storage_pressure_recent_locked()):
+            target = self._checkpoint_max_frames
         return min(target, remaining)
 
     def _effective_commit_wait_locked(self) -> float:
@@ -1592,8 +1609,7 @@ class SharedIndexSpoolRecorder:
                         # 511 prior dirty + 512 newly committed observations.
                         # If the cursor writer is still slow at this bound,
                         # backpressure only the materializer, not live ACKs.
-                        remaining = 2 * self._checkpoint_max_frames - 1 - self._checkpoint_dirty_frames
-                        batch_limit = min(self._batch_size, max(0, remaining))
+                        batch_limit = self._commit_limit_while_checkpoint_locked()
                         if not batch_limit:
                             self._metrics["checkpoint_independent_bound_waits"] += 1
                     pressure_expansion = batch_limit > self._batch_size and not self._previous_commit_full
@@ -1896,6 +1912,11 @@ class SharedIndexSpoolRecorder:
             return None
         due = self._wal_checkpoint_retry_at
         if self._wal_dirty_frames < self.WAL_CHECKPOINT_MAX_DEFER_FRAMES:
+            # Avoid overlapping optional maintenance syncs on the same
+            # storage. Cursor completion wakes the materializer; the hard
+            # WAL debt bound still takes precedence.
+            if getattr(self, "_checkpoint_claimed_frames", 0):
+                return None
             if self._append_pending or self._append_in_flight or self._append_flushing:
                 # Append completion publishes the existing wake event.
                 return None
@@ -1916,6 +1937,9 @@ class SharedIndexSpoolRecorder:
                         and self._wal_dirty_frames >= self.WAL_CHECKPOINT_THRESHOLD_FRAMES
                         and not self._stop.is_set()):
                     self._metrics["wal_checkpoint_deferred_count"] += 1
+                    if (getattr(self, "_checkpoint_claimed_frames", 0)
+                            and self._wal_dirty_frames < self.WAL_CHECKPOINT_MAX_DEFER_FRAMES):
+                        self._metrics["wal_checkpoint_cursor_overlap_deferrals"] += 1
                 return
             claimed = self._wal_dirty_frames
             self._wal_checkpoint_inflight = True
@@ -1951,6 +1975,10 @@ class SharedIndexSpoolRecorder:
             elapsed = max(0, monotonic_ns() - started)
             with self._lock:
                 self._metrics["wal_checkpoint_count"] += 1
+                # A completed PASSIVE checkpoint is real device pressure.
+                # The next collection decision must reserve its observed
+                # latency headroom just like cursor/SQLite commit I/O.
+                self._observe_storage_pressure_locked(elapsed, phase="wal_checkpoint")
                 self._metrics["wal_checkpoint_total_ns"] += elapsed
                 self._metrics["wal_checkpoint_max_ns"] = max(
                     self._metrics["wal_checkpoint_max_ns"], elapsed)

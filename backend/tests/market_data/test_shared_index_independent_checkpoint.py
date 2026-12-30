@@ -89,6 +89,73 @@ class IndependentCheckpointTests(unittest.TestCase):
                 self.assertFalse(recorder._checkpoint_thread.is_alive())
                 self.assertEqual(recorder._load_checkpoint(), recorder._cursor)
 
+    def test_pressured_cursor_drains_ready_prefix_without_exceeding_recovery_debt(self):
+        with TemporaryDirectory() as root:
+            journal = self.make_journal(root, segmented=True)
+            recorder = journal._spool_recorder
+            entered, release = Event(), Event()
+            save = recorder._save_checkpoint
+            def slow(offset):
+                if not entered.is_set():
+                    entered.set()
+                    if not release.wait(10):
+                        raise RuntimeError("checkpoint test gate timed out")
+                save(offset)
+            recorder._save_checkpoint = slow
+            try:
+                self.append(journal, 1, 513)
+                journal.start()
+                self.assertTrue(entered.wait(5))
+                # Exercise the decision under the recorder mutex; no
+                # durable I/O is performed inside this critical section.
+                with recorder._lock:
+                    recorder._observe_storage_pressure_locked(350_000_000, phase="wal_checkpoint")
+                    self.assertEqual(recorder._commit_limit_while_checkpoint_locked(),
+                                     min(512, 1023 - recorder._checkpoint_dirty_frames))
+                    prior_wal_debt = recorder._wal_dirty_frames
+                    recorder._wal_dirty_frames = recorder.WAL_CHECKPOINT_THRESHOLD_FRAMES
+                    self.assertIsNone(recorder._wal_checkpoint_due_at_locked())
+                    recorder._wal_dirty_frames = recorder.WAL_CHECKPOINT_MAX_DEFER_FRAMES
+                    self.assertIsNotNone(recorder._wal_checkpoint_due_at_locked())
+                    recorder._wal_dirty_frames = prior_wal_debt
+                # The current checkpoint is blocked; populate as early as
+                # possible, then verify the unchanged hard debt bound.
+                self.append(journal, 513, 1153)
+                wait_for(lambda: recorder.snapshot()["sqlite_committed"] == 1023)
+                self.assertEqual(recorder.snapshot()["checkpoint_dirty_frames"], 1023)
+                self.assertEqual(recorder.snapshot()["checkpoint_offset"], 0)
+                self.assertEqual(recorder.snapshot()["storage_pressure_slow_wal_checkpoint_count"], 1)
+                with recorder._lock:
+                    self.assertEqual(recorder._commit_limit_while_checkpoint_locked(), 0)
+                release.set()
+                wait_for(lambda: recorder.snapshot()["sqlite_committed"] == 1152)
+                events = journal.replay_all_arrivals_page(limit=2000)["events"]
+                self.assertEqual([e.payload["provider_sequence_number"] for e in events], list(range(1, 1153)))
+            finally:
+                release.set()
+                journal.close()
+
+    def test_completed_wal_checkpoint_reserves_real_latency_headroom(self):
+        from app.market_data import shared_index_spool_recorder as module
+        with TemporaryDirectory() as root:
+            journal = self.make_journal(root)
+            recorder = journal._spool_recorder
+            original = recorder._wal_checkpoint
+            try:
+                recorder._wal_checkpoint = lambda: (0, 100, 100)
+                recorder._wal_dirty_frames = 4000
+                recorder._wal_checkpoint_inflight = True
+                with patch.object(module, "monotonic_ns", side_effect=[10, 350_000_010]):
+                    recorder._run_wal_checkpoint(4000)
+                self.assertEqual(recorder.snapshot()["storage_pressure_slow_wal_checkpoint_count"], 1)
+                now = time_ns()
+                frame = (0, 1, {"record": {"received_at_wall_ns": now - 140_000_000}, "received_at_ns": now})
+                with patch.object(module, "time_ns", return_value=now):
+                    self.assertAlmostEqual(recorder._limit_collection_by_ingress_age([frame], .048), .010)
+            finally:
+                recorder._wal_checkpoint = original
+                journal.close()
+
     def test_receive_ledger_fsync_does_not_lock_cached_ordered_sequence(self):
         with TemporaryDirectory() as root:
             ledger = SQLiteArrivalSequenceCoordinator(Path(root) / "journal.sqlite3")
