@@ -26,7 +26,8 @@ def test_three_scanners_receive_independent_read_only_views():
     views = adapt_all(snapshot, now_ns=snapshot.as_of_ns)
     assert [view.scanner for view in views] == [
         "VPT_X", "EARLY_IMPULSE_PRO", "VOLATILITY_PULSE_PRO"]
-    assert views[0].status == "OBSERVATION_READY"
+    assert views[0].status == "INCOMPLETE"
+    assert "VALID_5M_OBSERVATION" in views[0].missing
     assert views[1].status == "INCOMPLETE"
     assert "PREVIOUS_SESSION_OI_REFERENCE" in views[1].missing
     assert "BROKER_NATIVE_IV_EXTERNAL_CONFIRMATION" in views[2].missing

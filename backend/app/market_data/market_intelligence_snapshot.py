@@ -85,8 +85,16 @@ class MarketIntelligencePublisher:
                               expiry=self.contract.expiry,
                               observations=observed.observations,
                               oi_change=change)) is not None)
-        status = ("READY" if observed.eligible and one.eligible_5m and five.eligible_5m
-                  else observed.status if observed.status != "READY" else "INCOMPLETE_CANDLES")
+        # A time-closed candle may still be sparse; do not publish READY
+        # until both latest completed 1m/5m candles have usable coverage.
+        latest_candles_continuous = (
+            bool(one.completed) and one.completed[-1].quality == "CONTINUOUS"
+            and bool(five.completed) and five.completed[-1].quality == "CONTINUOUS"
+        )
+        status = ("READY" if observed.eligible and one.eligible_5m
+                  and five.eligible_5m and latest_candles_continuous
+                  else observed.status if observed.status != "READY"
+                  else "INCOMPLETE_CANDLES")
         self._revision += 1
         self._last_as_of_ns = now_ns
         return MarketIntelligenceSnapshot(
