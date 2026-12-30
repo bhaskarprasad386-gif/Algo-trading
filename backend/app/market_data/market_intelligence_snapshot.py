@@ -59,9 +59,18 @@ class MarketIntelligencePublisher:
                 now_ns: int,
                 previous_session: PreviousSessionOIReferences | None = None,
                 option_strikes: tuple[StrikeOILevel, ...] = ()) -> MarketIntelligenceSnapshot:
+        if type(now_ns) is not int or now_ns <= 0:
+            raise ValueError("snapshot timestamp must be positive integer nanoseconds")
         if self._last_as_of_ns is not None and now_ns <= self._last_as_of_ns:
             raise ValueError("snapshot time must advance")
         if any(not isinstance(item, StrikeOILevel) or item.underlying != self.underlying
+               or item.option_type not in {"CE", "PE"}
+               or type(item.previous_timestamp_ns) is not int
+               or type(item.current_timestamp_ns) is not int
+               or not 0 < item.previous_timestamp_ns < item.current_timestamp_ns <= now_ns
+               or type(item.previous_oi) is not int or item.previous_oi < 0
+               or type(item.current_oi) is not int or item.current_oi < 0
+               or item.delta != item.current_oi - item.previous_oi
                for item in option_strikes):
             raise ValueError("invalid option strike evidence")
         observed = observations.snapshot(now_ns)

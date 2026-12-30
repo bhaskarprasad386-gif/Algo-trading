@@ -72,3 +72,34 @@ def test_continuous_candles_publish_ready_snapshot():
     assert snap.candles_1m.completed[-1].quality == "CONTINUOUS"
     assert snap.candles_5m.completed[-1].quality == "CONTINUOUS"
     assert snap.status == "READY"
+
+
+def test_publisher_rejects_invalid_timestamp_without_consuming_revision():
+    contract = ContractIdentity("NIFTY", "NFO", "123", "2027-01-28", "FUTURE")
+    publisher = MarketIntelligencePublisher(underlying="NIFTY", contract=contract)
+    state = RollingMarketObservation()
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            publisher.publish(observations=state, now_ns=bad)
+    assert publisher.publish(observations=state, now_ns=START).revision == 1
+
+
+def test_publisher_rejects_future_dated_and_inconsistent_strike_oi():
+    from dataclasses import replace
+    from app.market_data.market_intelligence_zones import StrikeOILevel
+    contract = ContractIdentity("NIFTY", "NFO", "123", "2027-01-28", "FUTURE")
+    publisher = MarketIntelligencePublisher(underlying="NIFTY", contract=contract)
+    state = RollingMarketObservation()
+    strike = StrikeOILevel("NIFTY", "2027-01-07", 26000, "CE", "99",
+                           100, 120, START-SECOND, START, 20)
+    for invalid in (
+        replace(strike, current_timestamp_ns=START+SECOND),
+        replace(strike, delta=999),
+        replace(strike, previous_timestamp_ns=START),
+        replace(strike, current_oi=-1),
+    ):
+        with pytest.raises(ValueError):
+            publisher.publish(observations=state, now_ns=START,
+                              option_strikes=(invalid,))
+    assert publisher.publish(observations=state, now_ns=START,
+                             option_strikes=(strike,)).revision == 1
