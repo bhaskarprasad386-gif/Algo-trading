@@ -67,7 +67,14 @@ def capture_near_close_reference(
     observation: Observation,
 ) -> PreviousSessionOI | None:
     """Only validated near-close OI becomes a reference; never infer missing OI."""
-    if (type(session_close_ns) is not int or session_close_ns <= 0
+    if (not isinstance(contract, ContractIdentity)
+            or not isinstance(session_day, date)
+            or not isinstance(observation, Observation)
+            or type(observation.timestamp_ns) is not int
+            or observation.timestamp_ns <= 0
+            or type(observation.price) not in (int, float)
+            or not isfinite(observation.price) or observation.price <= 0
+            or type(session_close_ns) is not int or session_close_ns <= 0
             or type(observation.oi) is not int or observation.oi < 0
             or type(observation.oi_timestamp_ns) is not int or observation.oi_timestamp_ns <= 0
             or observation.oi_timestamp_ns > observation.timestamp_ns

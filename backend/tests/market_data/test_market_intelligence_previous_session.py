@@ -99,3 +99,18 @@ def test_previous_session_reference_cannot_be_compared_with_same_session_oi():
                           current_oi_timestamp_ns=CLOSE+SECOND,
                           now_ns=CLOSE+2*SECOND)
     assert fresh.delta == 100
+
+
+def test_near_close_reference_rejects_invalid_price_and_timestamp():
+    contract = future()
+    for price in (0, -1, float("nan"), float("inf"), True):
+        assert capture_near_close_reference(
+            contract, DAY, CLOSE,
+            Observation(CLOSE, price, oi=100, oi_timestamp_ns=CLOSE)) is None
+    for source_ns in (0, -1, True):
+        assert capture_near_close_reference(
+            contract, DAY, CLOSE,
+            Observation(source_ns, 26000, oi=100, oi_timestamp_ns=CLOSE)) is None
+    assert capture_near_close_reference(
+        contract, DAY, CLOSE,
+        Observation(CLOSE, 26000, oi=100, oi_timestamp_ns=CLOSE)) is not None
