@@ -65,6 +65,9 @@ on:
       - "backend/app/market_data/provider_sequence_tracker.py"
       - "backend/tests/market_data/test_canonical_record_hot_paths.py"
       - "backend/tests/market_data/test_shared_index_event_transport.py"
+      - "backend/tests/test_common_websocket_callback_dispatch.py"
+      - "backend/tests/test_live_isolation_latency.py"
+      - "backend/tests/test_live_backlog_catchup.py"
       - "backend/tests/market_data/test_shared_index_spool_latency_metrics.py"
       - "backend/tests/market_data/test_shared_index_runner_lifecycle_stress.py"
       - "backend/tests/market_data/test_shared_index_control_worker.py"
@@ -221,6 +224,9 @@ on:
       - "backend/app/market_data/provider_sequence_tracker.py"
       - "backend/tests/market_data/test_canonical_record_hot_paths.py"
       - "backend/tests/market_data/test_shared_index_event_transport.py"
+      - "backend/tests/test_common_websocket_callback_dispatch.py"
+      - "backend/tests/test_live_isolation_latency.py"
+      - "backend/tests/test_live_backlog_catchup.py"
       - "backend/tests/market_data/test_shared_index_spool_latency_metrics.py"
       - "backend/tests/market_data/test_shared_index_runner_lifecycle_stress.py"
       - "backend/tests/market_data/test_shared_index_control_worker.py"
@@ -385,6 +391,9 @@ jobs:
           python -m pytest -q --tb=short
           tests/market_data/test_canonical_record_hot_paths.py
           tests/market_data/test_shared_index_event_transport.py
+          tests/test_live_backlog_catchup.py
+          tests/test_live_isolation_latency.py
+          tests/test_common_websocket_callback_dispatch.py
           tests/market_data/test_shared_index_continuation_admission.py
           tests/market_data/test_shared_index_microbatch_admission.py
           tests/market_data/test_shared_index_market_data_state.py

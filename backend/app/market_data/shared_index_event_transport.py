@@ -319,7 +319,11 @@ class _KeyedLaneQueue:
                     # prefix can use bounded catch-up; never wait to fill it.
                     limit = 1
                 if (not self._backlog_batch_only and self._catchup_batch_limit > limit
-                        and len(self._arrival_order) >= self._catchup_depth
+                        # A hot key can have a full aged prefix below the
+                        # aggregate burst threshold. Drain without another
+                        # IPC round trip; never wait to fill a batch.
+                        and (len(self._arrival_order) >= self._catchup_depth
+                             or len(pending) >= limit)
                         and monotonic_ns() - event.enqueued_at_ns >= OPTION_BACKLOG_AGE_NS):
                     limit = self._catchup_batch_limit
                 while pending and len(group) < limit:
