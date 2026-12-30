@@ -9,6 +9,14 @@ User=root
 Group=root
 WorkingDirectory=/opt/Algo-Trading/backend
 Environment=PYTHONUNBUFFERED=1
+# Native IV live history materialization runs in its existing isolated
+# process, not INLINE_SQL. A deliberate .env override can still disable it.
+# Release preflight must verify the existing destination schema/unique index
+# and free space before replacing the service. Startup never migrates it.
+StateDirectory=algo-native-iv-spool
+StateDirectoryMode=0700
+Environment=IV_DURABLE_SPOOL_ENABLED=1
+Environment=IV_DURABLE_SPOOL_DIR=/var/lib/algo-native-iv-spool
 RuntimeDirectory=algo-vptx-feed
 RuntimeDirectoryMode=0755
 EnvironmentFile=-/opt/Algo-Trading/backend/.env
@@ -23,4 +31,5 @@ SendSIGKILL=yes
 
 [Install]
 WantedBy=multi-user.target
+
 
