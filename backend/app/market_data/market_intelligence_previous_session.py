@@ -68,8 +68,8 @@ def capture_near_close_reference(
 ) -> PreviousSessionOI | None:
     """Only validated near-close OI becomes a reference; never infer missing OI."""
     if (type(session_close_ns) is not int or session_close_ns <= 0
-            or type(observation.oi) is not int
-            or type(observation.oi_timestamp_ns) is not int
+            or type(observation.oi) is not int or observation.oi < 0
+            or type(observation.oi_timestamp_ns) is not int or observation.oi_timestamp_ns <= 0
             or observation.oi_timestamp_ns > observation.timestamp_ns
             or observation.timestamp_ns > session_close_ns
             or session_close_ns - observation.timestamp_ns > CLOSE_REFERENCE_MAX_AGE_NS
@@ -105,6 +105,11 @@ class PreviousSessionOIReferences:
         if reference is None:
             return OIReferenceComparison("NO_MATCHING_PREVIOUS_CONTRACT", current_oi, None,
                                          None, None, None)
+        if (type(now_ns) is not int or now_ns <= reference.session_close_ns or
+                (type(current_oi_timestamp_ns) is int and
+                 current_oi_timestamp_ns <= reference.session_close_ns)):
+            return OIReferenceComparison("CURRENT_SESSION_NOT_AFTER_REFERENCE", None,
+                                         reference.oi, None, None, reference.observed_at_ns)
         if (type(current_oi) is not int or current_oi < 0 or
                 type(current_oi_timestamp_ns) is not int or
                 type(now_ns) is not int or

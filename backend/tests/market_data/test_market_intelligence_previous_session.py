@@ -67,3 +67,35 @@ def test_option_strike_and_expiry_identity_required():
     state = PreviousSessionOIReferences({call: ref}, expected_previous_session=DAY)
     assert state.compare(put, current_oi=2000,
         current_oi_timestamp_ns=CLOSE+SECOND, now_ns=CLOSE+SECOND).delta is None
+
+
+def test_negative_or_zero_timestamp_near_close_oi_is_rejected():
+    contract = future()
+    assert capture_near_close_reference(
+        contract, DAY, CLOSE,
+        Observation(CLOSE, 26000, oi=-1, oi_timestamp_ns=CLOSE)) is None
+    assert capture_near_close_reference(
+        contract, DAY, CLOSE,
+        Observation(CLOSE, 26000, oi=100, oi_timestamp_ns=0)) is None
+
+
+def test_previous_session_reference_cannot_be_compared_with_same_session_oi():
+    contract = future()
+    ref = capture_near_close_reference(
+        contract, DAY, CLOSE,
+        Observation(CLOSE, 26000, oi=100, oi_timestamp_ns=CLOSE))
+    state = PreviousSessionOIReferences({contract: ref}, expected_previous_session=DAY)
+    same_session = state.compare(contract, current_oi=200,
+                                 current_oi_timestamp_ns=CLOSE,
+                                 now_ns=CLOSE)
+    assert same_session.delta is None
+    assert same_session.status == "CURRENT_SESSION_NOT_AFTER_REFERENCE"
+    carried = state.compare(contract, current_oi=200,
+                            current_oi_timestamp_ns=CLOSE,
+                            now_ns=CLOSE+SECOND)
+    assert carried.delta is None
+    assert carried.status == "CURRENT_SESSION_NOT_AFTER_REFERENCE"
+    fresh = state.compare(contract, current_oi=200,
+                          current_oi_timestamp_ns=CLOSE+SECOND,
+                          now_ns=CLOSE+2*SECOND)
+    assert fresh.delta == 100
