@@ -159,7 +159,7 @@ class SharedTapePublisher:
             "version": 1, "source": SOURCE, "enabled": snapshot["enabled"],
             "generation": f'{self.instance}:{snapshot["generation"]}',
             "published_at_ms": time.time_ns() // 1_000_000,
-            "journal_path": self.journal_path,
+            "journal_path": None if getattr(self.runner,"primary_live_enabled",False) else self.journal_path,
         }
         health = getattr(self.runner,"market_intelligence_health",None)
         if callable(health):

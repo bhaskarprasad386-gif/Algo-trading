@@ -21,10 +21,11 @@ from time import monotonic_ns, time_ns
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from .market_intelligence_live_evidence import PreviousPriceZoneTracker
 from .market_intelligence_coordinator import IntelligenceRoster, LiveMarketIntelligence, observation_from_record
 from .market_intelligence_previous_session import ContractIdentity, capture_near_close_reference
 from .market_intelligence_reference_store import (
-    SessionReference, SessionReferenceStore, SessionPriceContext, SessionContractMetadata, previous_trading_session, nfo_session_day,
+    SessionReference, SessionReferenceStore, SessionPriceContext, SessionContractMetadata, SessionOIPriceZone, previous_trading_session, nfo_session_day,
 )
 
 NANO = 1_000_000_000
@@ -139,6 +140,9 @@ class MarketIntelligenceLiveLane:
         self._provider_sessions = {}
         self._packet_oi = {}
         self._packet_oi_change = {}
+        self._option_quotes = {}
+        self._previous_zones = {}
+        self._session_oi_zones = {}
         self._close_samples = {}
         self._price_context = {}
         self._finalized = set()
@@ -243,6 +247,7 @@ class MarketIntelligenceLiveLane:
             self._micro = {s: deque(maxlen=256) for s in SYMBOLS}
             self._close_samples, self._price_context = {}, {}
             self._packet_oi, self._packet_oi_change = {}, {}
+            self._option_quotes, self._previous_zones, self._session_oi_zones = {}, {}, {}
             self._finalized.intersection_update({day})
         if day_changed:
             self._previous_day = previous_trading_session(day, is_session=self._calendar)
@@ -279,7 +284,7 @@ class MarketIntelligenceLiveLane:
         active = {c for c,d in self._contracts.values() if c is not None}
         self._provider_sessions = {k:v for k,v in self._provider_sessions.items()
                                    if k in self._contracts and old_contracts.get(k) == self._contracts[k]}
-        for name in ("_close_samples","_price_context","_packet_oi","_packet_oi_change"):
+        for name in ("_close_samples","_price_context","_packet_oi","_packet_oi_change","_option_quotes","_previous_zones","_session_oi_zones"):
             setattr(self,name,{c:v for c,v in getattr(self,name).items() if c in active})
 
     def _offer_io(self, job):
@@ -331,7 +336,7 @@ class MarketIntelligenceLiveLane:
                 self._states[symbol] = LiveMarketIntelligence(self._states[symbol].roster)
                 self._micro[symbol].clear()
             self._spot.pop(symbol,None)
-            for name in ("_close_samples","_price_context","_packet_oi","_packet_oi_change"):
+            for name in ("_close_samples","_price_context","_packet_oi","_packet_oi_change","_option_quotes","_session_oi_zones"):
                 setattr(self,name,{c:v for c,v in getattr(self,name).items() if c.underlying != symbol})
             with self._lock:
                 self._latest = None
@@ -360,6 +365,10 @@ class MarketIntelligenceLiveLane:
                                              session_day=day):
             self._rejected += 1
             return
+        if contract.instrument_kind == "OPTION":
+            self._option_quotes[contract] = {"token":contract.token,"strike":contract.strike,
+                "side":contract.option_type,"expiry":contract.expiry,"quote_ns":ts,
+                "bid":row.bid,"ask":row.ask}
         if contract.instrument_kind == "FUTURE":
             self._micro[contract.underlying].append((ts, row.ltp, row.bid, row.ask, row.bid_qty, row.ask_qty))
         prices = self._price_context.setdefault(contract, _SessionPrices())
@@ -369,6 +378,10 @@ class MarketIntelligenceLiveLane:
         if type(raw_oi) is int and raw_oi == observed.oi and raw_oi >= 0:
             old_oi = self._packet_oi.get(contract)
             if old_oi is not None and raw_oi != old_oi[1]:
+                if contract.instrument_kind=="FUTURE" and 0<ts-old_oi[0]<=60*NANO:
+                    self._session_oi_zones.setdefault(contract,deque(maxlen=12)).append(
+                        SessionOIPriceZone(contract,min(old_oi[2],row.ltp),max(old_oi[2],row.ltp),
+                                           old_oi[0],ts,raw_oi-old_oi[1]))
                 self._packet_oi_change[contract] = {"delta":raw_oi-old_oi[1],
                     "observed_at_ns":ts,"previous_observed_at_ns":old_oi[0],
                     "velocity":None,"acceleration":None,
@@ -403,7 +416,8 @@ class MarketIntelligenceLiveLane:
         ref = SessionReference(day,_stamp(day,15,30),expected,
                                tuple(self._close_samples[c] for c in expected),contexts,
                                tuple(SessionContractMetadata(c,d.symbol,d.lot_size)
-                                     for c,d in self._contracts.values() if c is not None))
+                                     for c,d in self._contracts.values() if c is not None),
+                               tuple(z for c in expected for z in self._session_oi_zones.get(c,())))
         if self._offer_io(("finalize",ref,now)):
             self._finalized.add(day)
             self._reference_status = "FINALIZE_QUEUED"
@@ -418,6 +432,7 @@ class MarketIntelligenceLiveLane:
         result = {}
         reference = self._reference_result
         prior = reference[1] if reference is not None and reference[0] == self._previous_day else None
+        full_ref = reference[2] if prior is not None and len(reference)>2 else None
         for symbol,state in self._states.items():
             snap = state.publish(now_ns=now, previous_session=prior, expected_previous_session=self._previous_day)
             observation = snap.observation
@@ -433,6 +448,28 @@ class MarketIntelligenceLiveLane:
             option_changes = [dict(contract=asdict(c),**change) for c,change in self._packet_oi_change.items()
                               if c.underlying==symbol and c.instrument_kind=="OPTION"
                               and 0 <= now-change["observed_at_ns"] <= 300*NANO]
+            previous_zones = ()
+            if full_ref is not None:
+                previous_price = next((p for p in full_ref.price_context if p.contract==snap.contract),None)
+                if previous_price is not None or any(z.contract==snap.contract for z in full_ref.packet_oi_zones):
+                    tracker = self._previous_zones.get(snap.contract)
+                    if tracker is None:
+                        tracker = self._previous_zones[snap.contract] = PreviousPriceZoneTracker(previous_price)
+                        closing = next((r.price for r in full_ref.observations if r.contract==snap.contract),None)
+                        for i,z in enumerate(q for q in full_ref.packet_oi_zones if q.contract==snap.contract):
+                            side=("SUPPORT" if closing is not None and closing>z.high else
+                                  "RESISTANCE" if closing is not None and closing<z.low else "NEUTRAL")
+                            tracker.add_zone(f"OI_ASSOCIATED_{i+1}",z.low,z.high,side,z.provenance)
+                    previous_zones = tracker.observe(snap.candles_1m.completed)
+            strike_reference=[]
+            if full_ref is not None:
+                active_options=set(state.roster.options)
+                for ref in sorted((r for r in full_ref.observations if r.contract in active_options),
+                                  key=lambda r:(-r.oi,r.contract.token))[:8]:
+                    live_oi=self._packet_oi.get(ref.contract)
+                    comp=prior.compare(ref.contract,current_oi=live_oi[1] if live_oi else None,
+                        current_oi_timestamp_ns=live_oi[0] if live_oi else None,now_ns=now)
+                    strike_reference.append({"contract":asdict(ref.contract),"comparison":asdict(comp)})
             result[symbol] = {
                 "status": snap.status, "revision": snap.revision, "contract": asdict(snap.contract),
                 "future_key": next(key for key,(c,d) in self._contracts.items() if c == snap.contract),
@@ -444,6 +481,10 @@ class MarketIntelligenceLiveLane:
                 "previous_oi": asdict(prior_oi) if prior_oi else None,
                 "packet_oi_change":packet_change if packet_change and 0 <= now-packet_change["observed_at_ns"] <= 300*NANO else None,
                 "packet_option_oi_changes":option_changes,
+                "option_quotes":[dict(q) for c,q in self._option_quotes.items()
+                                 if c.underlying==symbol and 0<=now-q["quote_ns"]<=2*NANO],
+                "previous_price_zones":previous_zones,
+                "previous_strike_references":strike_reference,
                 "futures_zones": [asdict(z) for z in snap.futures_zones[-12:]],
                 "option_oi": [asdict(o) for o in snap.option_strike_oi],
                 "spot_price": spot[1] if spot and 0 <= now-spot[0] <= 2*NANO else None,
@@ -494,7 +535,7 @@ class MarketIntelligenceLiveLane:
                 if job[0] == "load":
                     loaded = store.load_oi(job[1])
                     if job[1] == self._previous_day:
-                        self._reference_result = (job[1],loaded)
+                        self._reference_result = (job[1],loaded,store.load(job[1]) if loaded else None)
                         self._reference_status = "AVAILABLE" if loaded else "UNAVAILABLE"
                 else:
                     store.finalize(job[1],now_ns=job[2])

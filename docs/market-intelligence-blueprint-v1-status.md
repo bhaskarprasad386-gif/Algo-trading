@@ -118,3 +118,54 @@ within the central snapshot; complete directional/zone lifecycle and
 expiry-sensitive decay calibration; full live-process acceptance including
 durable outbox restart/cooldown and verified CI. No merge or deployment solely
 on the strength of these targeted tests.
+
+## Primary live projection and causal qualification increment
+
+- Explicit qualification switch: `ALGO_PRIMARY_LIVE_ISOLATION=1` together
+  with `ALGO_MARKET_INTELLIGENCE_MODE=enforce`. Both remain OFF by default.
+  The accepted ingress event (including provider sequence disposition) offers
+  to bounded non-durable primary and intelligence queues in admission order,
+  before an ACK or SQLite commit. The original event transport, journal
+  admission, FIFO, durable receipts and historical recorder remain unchanged.
+  The existing state class is reused with global cache publication disabled;
+  it cannot acknowledge, overwrite or retire shared recorder cache records.
+- VPT-X tape reads the primary projection and removes the journal recovery
+  path in isolated mode; Early Impulse explicitly selects the live-only hub
+  consumer, not the durable publication; IV spot/futures/options use the
+  same primary memory and do not register a durable replay projection.
+  The spot control plane uses the live projection in isolated mode.
+  No silent fallback to the ACK-dependent state. A queue overflow, verified
+  provider sequence gap or worker error fails closed until a fresh owner
+  epoch; stale/retired provider sessions cannot repopulate the projection.
+  This deliberately conserves recorder correctness even if an ingress queue
+  is saturated: it does not promise scanner availability through a bounded
+  recorder/transport overload. Whole-projection failure fencing is conservative;
+  independent instrument recovery and live qualification remain necessary.
+- IV candidates require Angel One native CE/PE provenance, actual resolved
+  strike/token and executable quote values matching the same shared frame
+  and exact futures source. The capture clock is distinct from quote time.
+  For 0–1 DTE an aligned prior native pair, positive executable directional
+  premium change, non-compressing straddle mid and non-negative target IV
+  change are conservative extra evidence. No invented theta/gamma or
+  dedicated OI update time; these provisional filters require calibration.
+- Persist bounded futures contract-OI packet-delta price associations,
+  explicitly NOT exact price-level OI. Previous-session references include
+  exact-contract PDH/PDL/VWAP proxy, strike concentration and comparison,
+  plus bounded price-reaction lifecycle: tested/held/invalidated using
+  closed candles, elapsed acceptance and observed volume. Missing
+  full-session coverage or different contract does not produce a false
+  baseline. Same-day lifecycle is rebuilt on a fresh owner epoch, not by
+  automatic replay. Cross-contract rollover adjustment remains unavailable
+  rather than inventing a subtraction.
+- Local targeted tests: 71 passed. Coverage includes actual transport
+  admission while a simulated recorder handler awaits release, bounded
+  projection overflow, reconnect/retired epoch, native quote/expiry
+  alignment, expiry decay exclusion, previous-session zone persistence,
+  and VPT-X/Early Impulse SQLite outbox ambiguous-send restart dedup.
+  No real Telegram messages, broker connections, historical replay or orders
+  were executed for these checks.
+- Full exact-repository CI and runtime opt-in qualification remain required;
+  this is not a production activation or a guarantee of signal profitability.
+  Positioning and other existing consumers are not migrated. No change
+  to mandatory CI gates, existing recorder durability, backup or order
+  configuration. No merge/deployment before approval and verification.

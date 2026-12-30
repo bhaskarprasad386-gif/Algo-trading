@@ -293,7 +293,8 @@ class EarlyImpulseHubAdapter:
             # Own the unique lane now so partial creation can be retired.
             self._owned = True
         try:
-            self.runner.register_consumer(
+            register = getattr(self.runner,"register_primary_live_consumer",self.runner.register_consumer)
+            register(
                 self.consumer_name, lambda record: self._on_record(record, registration), capacity=CAPACITY,
             )
             if self._off.is_set() or self._plan_now() != plan:
@@ -391,8 +392,10 @@ class EarlyImpulseHubAdapter:
             return self.snapshot()
 
     def _on_record(self, record: Any, registration: int) -> None:
-        if self._off.is_set() or not isinstance(record, MarketDataRecord):
+        primary_ready = getattr(self.runner,"primary_live_ready",lambda:True)
+        if self._off.is_set() or not isinstance(record, MarketDataRecord) or not primary_ready():
             return
+        state = getattr(self.runner,"strategy_live_state",lambda:self.runner.state)()
         started = monotonic_ns()
         admitted = None
         with self._lock:
@@ -405,7 +408,7 @@ class EarlyImpulseHubAdapter:
                 shadow = self._breadth_shadow
                 if (shadow is not None and key in shadow.identities
                         and _record_identity(record)==shadow.identities[key]
-                        and self.runner.state.is_instrument_allowed(record.instrument)
+                        and state.is_instrument_allowed(record.instrument)
                         and self.runner.strategy_epoch_snapshot()==(True,plan.epoch)):
                     shadow.observe(record)
                     self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns()-started)
@@ -417,7 +420,7 @@ class EarlyImpulseHubAdapter:
             exchanged = record.exchange_timestamp_ns
             clocks["records"] += 1
             if (_record_identity(record) != expected
-                    or not self.runner.state.is_instrument_allowed(record.instrument)):
+                    or not state.is_instrument_allowed(record.instrument)):
                 clocks["identity_rejected"] += 1
                 self._rejected += 1
                 return
@@ -513,7 +516,7 @@ class EarlyImpulseHubAdapter:
                 # store admission are serialized with owner rotation/OFF.
                 with self.runner.strategy_epoch_guard(plan.epoch) as valid:
                     try:
-                        current = (valid and not self._off.is_set() and self._session_open()
+                        current = (valid and primary_ready() and not self._off.is_set() and self._session_open()
                                    and self._hub().get("consumers", {}).get(self.consumer_name, {}).get("status") == "RUNNING"
                                    and self._plan_now() == plan)
                     except (RuntimeError, ValueError):

@@ -33,9 +33,14 @@ def _shared_runner_health(shared_runner: Any) -> dict[str, Any]:
     return snapshot if isinstance(snapshot, dict) else {}
 
 
+def _strategy_state(runner):
+    reader = getattr(runner,"strategy_live_state",None)
+    return reader() if callable(reader) else getattr(runner,"state",None)
+
+
 def _shared_runner_ready(shared_runner: Any, *, require_options: bool = False) -> bool:
     status = _shared_runner_health(shared_runner)
-    return bool(status.get("enabled") and (
+    return bool(getattr(shared_runner,"primary_live_ready",lambda:True)() and status.get("enabled") and (
         not require_options or status.get("initial_option_bootstrap_done")
     ))
 
@@ -80,7 +85,7 @@ class IVSharedRunnerSpotFeedAdapter:
         }
 
     def _records(self) -> list[dict[str, Any]]:
-        state = getattr(self.shared_runner, "state", None)
+        state = _strategy_state(self.shared_runner)
         records = getattr(state, "records_snapshot", None)
         indexed = getattr(state, "latest_records_for_instruments", None)
         if callable(indexed):
@@ -651,7 +656,7 @@ class IVSharedRunnerOptionFeedAdapter:
         """Return one newest, identity-matched shared quote per requested token."""
         expected = {str(item.token): item for item in universe.contracts}
         latest: dict[str, dict[str, Any]] = {}
-        state = self.shared_runner.state
+        state = _strategy_state(self.shared_runner)
         indexed = getattr(state, "latest_records_for_tokens", None)
         rows = indexed(expected, exchange="NFO", segment="NFO") if callable(indexed) else state.records_snapshot()
         for row in rows:
@@ -774,7 +779,7 @@ class IVSharedRunnerOptionFeedAdapter:
         expected = {str(item.token): item for item in universe.contracts}
         with self._lock:
             durable_rows = tuple(self._event_history)
-        state = getattr(self.shared_runner, "state", None)
+        state = _strategy_state(self.shared_runner)
         live_window = getattr(state, "observation_live_window_for_tokens", None)
         if self.journal is None and callable(live_window):
             return self._live_reference_history(live_window, expected, universe, generation, counted=True)
@@ -1237,7 +1242,7 @@ class IVSharedRunnerFutureFeedAdapter:
         expected = {item.token: item for item in contracts}
         if not expected:
             return {}
-        state = getattr(self.shared_runner, "state", None)
+        state = _strategy_state(self.shared_runner)
         if state is None:
             return {}
         indexed = getattr(state, "latest_records_for_tokens", None)
@@ -1275,7 +1280,7 @@ class IVSharedRunnerFutureFeedAdapter:
         Historical spot is paired causally, never with a later spot tick.
         The latest quote remains the normal snapshot authority. No broker I/O.
         """
-        getter = getattr(getattr(self.shared_runner, "state", None), "strategy_tape_snapshot", None)
+        getter = getattr(_strategy_state(self.shared_runner), "strategy_tape_snapshot", None)
         if not callable(getter) or not quotes:
             return {}
         try:
@@ -1390,3 +1395,4 @@ class IVSharedRunnerFutureFeedAdapter:
 
 
 __all__ = ["IVSharedRunnerSpotFeedAdapter", "IVSharedRunnerOptionFeedAdapter", "IVSharedRunnerFutureFeedAdapter"]
+

@@ -190,7 +190,7 @@ class IVSkewFlipRuntime:
             (
                 lambda stream_id: IVSharedRunnerOptionFeedAdapter(
                     shared_runner=shared_runner, stream_id=stream_id, clock_ns=clock_ns,
-                    journal=observation_journal,
+                    journal=None if getattr(shared_runner,"primary_live_enabled",False) else observation_journal,
                 )
             ) if shared_runner is not None else (
                 lambda stream_id: IVSkewFlipFeedAdapter(
@@ -2217,7 +2217,9 @@ class IVSkewFlipRuntime:
         broker I/O. A busy state lock is a missed hint, never a lost quote.
         Authoritative roster/expiry/session checks still run at evaluation.
         """
-        reader = getattr(getattr(self.shared_runner, "state", None), "try_export_latest", None)
+        state_reader = getattr(self.shared_runner,"strategy_live_state",None)
+        state = state_reader() if callable(state_reader) else getattr(self.shared_runner,"state",None)
+        reader = getattr(state,"try_export_latest",None)
         if not callable(reader):
             return None
         contracts = tuple(self._future_contracts)

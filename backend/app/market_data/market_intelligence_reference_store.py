@@ -29,6 +29,7 @@ class SessionReference:
     # official reference values from the rolling 60-minute window.
     price_context: tuple[SessionPriceContext, ...] = ()
     contract_metadata: tuple[SessionContractMetadata, ...] = ()
+    packet_oi_zones: tuple[SessionOIPriceZone, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -42,6 +43,17 @@ class SessionContractMetadata:
     contract: ContractIdentity
     symbol: str
     lot_size: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionOIPriceZone:
+    contract: ContractIdentity
+    low: float
+    high: float
+    first_ns: int
+    last_ns: int
+    delta: int
+    provenance: str = "BROKER_PACKET_DELTA_PRICE_ASSOCIATION_NOT_PRICE_LEVEL_OI"
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +76,15 @@ def _validated(reference: SessionReference) -> PreviousSessionOIReferences:
                 or any(not isinstance(r.symbol,str) or not r.symbol.strip()
                        or (r.lot_size is not None and (type(r.lot_size) is not int or r.lot_size <= 0))
                        for r in reference.contract_metadata)))
+            or len(reference.packet_oi_zones)>24
+            or any(z.contract not in reference.expected_contracts or z.contract.instrument_kind!="FUTURE"
+                   or type(z.first_ns) is not int or type(z.last_ns) is not int
+                   or not 0<z.first_ns<z.last_ns<=reference.close_ns
+                   or z.last_ns-z.first_ns>60_000_000_000
+                   or type(z.delta) is not int or z.delta==0
+                   or not isfinite(z.low) or not isfinite(z.high) or not 0<z.low<=z.high
+                   or z.provenance!="BROKER_PACKET_DELTA_PRICE_ASSOCIATION_NOT_PRICE_LEVEL_OI"
+                   for z in reference.packet_oi_zones)
             or len({c.contract for c in reference.price_context}) != len(reference.price_context)
             or any(c.contract not in reference.expected_contracts
                    or type(c.high) not in (float, int) or type(c.low) not in (float, int)
@@ -105,7 +126,7 @@ class SessionReferenceStore:
             row["session_day"] = reference.session_day.isoformat()
         data = json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
         if path.exists():
-            if path.read_bytes() != data:
+            if path.read_bytes() != data and self.load(reference.session_day)!=reference:
                 raise ValueError("finalized session is immutable")
             return
         temp = None
@@ -150,8 +171,12 @@ class SessionReferenceStore:
             for row in raw.get("contract_metadata", []):
                 row["contract"] = ContractIdentity(**row["contract"])
                 metadata.append(SessionContractMetadata(**row))
+            zones = []
+            for row in raw.get("packet_oi_zones",[]):
+                row["contract"] = ContractIdentity(**row["contract"])
+                zones.append(SessionOIPriceZone(**row))
             reference = SessionReference(expected_previous_session, raw["close_ns"], contracts,
-                                         tuple(refs), tuple(contexts), tuple(metadata))
+                                         tuple(refs), tuple(contexts), tuple(metadata), tuple(zones))
             _validated(reference)
             return reference
         except (OSError, ValueError, TypeError, KeyError, OverflowError):

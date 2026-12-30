@@ -17,6 +17,7 @@ from app.backtesting.market_data_replay import MarketDataReplay
 class _Consumer:
     def __init__(self, name: str, callback: Callable[[Any], None], capacity: int) -> None:
         self.name = name
+        self.primary_live = False
         self.callback = callback
         self.queue: Queue = Queue(maxsize=capacity)
         self.thread: Thread | None = None
@@ -102,7 +103,7 @@ class SharedIndexConsumerHub:
         self._checkpoint_operations: dict[str, dict[str, Any]] = {}
         self._checkpoint_epoch = 0
 
-    def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None) -> None:
+    def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None, primary_live: bool = False) -> None:
         key = str(name).strip()
         size = self._capacity if capacity is None else capacity
         if not key or not callable(callback):
@@ -113,6 +114,7 @@ class SharedIndexConsumerHub:
             if key in self._consumers or key in self._checkpoint_operations:
                 raise ValueError(f"consumer already registered or reserved: {key}")
             consumer = _Consumer(key, callback, size)
+            consumer.primary_live = primary_live
             self._consumers[key] = consumer
             if self._running:
                 self._start_worker_locked(consumer)
@@ -294,7 +296,7 @@ class SharedIndexConsumerHub:
         consumer.recoveries += 1
         return True
 
-    def publish(self, record: Any, *, journal_sequence: int | None = None) -> dict[str, bool]:
+    def publish(self, record: Any, *, journal_sequence: int | None = None, primary_live: bool = False) -> dict[str, bool]:
         """Non-blocking fan-out with the durable cursor attached to each delivery.
 
         This is delivery metadata, not a checkpoint: parallel runner partitions
@@ -307,6 +309,8 @@ class SharedIndexConsumerHub:
                 return results
             consumers = tuple(self._consumers.values())
             for consumer in consumers:
+                if consumer.primary_live != primary_live:
+                    continue
                 if consumer.failed or consumer.stopping:
                     consumer.rejected += 1
                     results[consumer.name] = False
@@ -740,6 +744,7 @@ class SharedIndexConsumerHub:
                         "last_queue_lag_ns": c.last_lag_ns,
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
+                        "primary_live": c.primary_live,
                         "checkpoint_mode": ("DURABLE_SEQUENCE_PROJECTION" if c.sequenced_projection else
                                             "DURABLE_PROJECTION" if c.projection_callback is not None else "DELIVERY"),
                         "projection_stream_id": c.projection_stream_id,
@@ -785,3 +790,4 @@ class SharedIndexConsumerHub:
                     } for c in consumers
                 },
             }
+

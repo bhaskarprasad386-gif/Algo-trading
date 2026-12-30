@@ -459,6 +459,18 @@ class SharedIndexMarketDataRunner:
             resubscribe=self.lifecycle.resubscribe_instrument,
             min_snapshot_interval_seconds=1.05,
         )
+        # Explicit opt-in can be enabled only after shadow qualification.
+        # Never substitute intelligence for the existing durable admission.
+        from .market_intelligence_live import configured_mode
+        self._market_intelligence_mode = configured_mode()
+        self._market_intelligence_lane = None
+        # Separate qualification switch; unchanged default, no silent fallback.
+        from os import environ
+        self.primary_live_enabled = (environ.get("ALGO_PRIMARY_LIVE_ISOLATION") == "1"
+                                     and self._market_intelligence_mode == "enforce")
+        self._primary_live = None
+        self._primary_ingress_lock = RLock()
+        self._empty_primary_state = SharedIndexMarketDataState(publish_shared_cache=False) if self.primary_live_enabled else None
         # Canonical records leave the socket callback quickly and enter three
         # bounded, lane-isolated keyed worker pools before touching live state.
         self._event_transport = SharedIndexEventTransport(
@@ -472,13 +484,9 @@ class SharedIndexMarketDataRunner:
             backlog_batch_only=backlog_batch_only,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
+            on_ingress_accepted=self._offer_primary_ingress if self.primary_live_enabled else None,
         )
         self._consumer_hub = SharedIndexConsumerHub()
-        # Explicit opt-in can be enabled only after shadow qualification.
-        # Never substitute intelligence for the existing durable admission.
-        from .market_intelligence_live import configured_mode
-        self._market_intelligence_mode = configured_mode()
-        self._market_intelligence_lane = None
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
         controller_kwargs = {
             "lifecycle": self.lifecycle,
@@ -914,11 +922,20 @@ class SharedIndexMarketDataRunner:
             digest = self._admission_roster_dictionary.register(descriptors)
             self.state.retain_instruments(tuple(item.key for item in descriptors),
                                           descriptor_sha256=digest)
-        if lane is not None:
+        primary = getattr(self,"_primary_live",None)
+        if primary is not None or lane is not None:
             try:
-                lane.configure(self._run_generation, self.lifecycle.active_descriptor_roster())
+                descriptors = self.lifecycle.active_descriptor_roster()
+                with self._primary_ingress_lock:
+                    if primary is not None:
+                        primary.configure(self._run_generation,descriptors)
+                    if lane is not None:
+                        lane.configure(self._run_generation,descriptors)
             except Exception:
-                lane.fence("INTELLIGENCE_ROSTER_UNAVAILABLE")
+                if primary is not None:
+                    primary.fence("PRIMARY_ROSTER_UNAVAILABLE")
+                if lane is not None:
+                    lane.fence("INTELLIGENCE_ROSTER_UNAVAILABLE")
 
     def _process_control_batch(self, records: dict[str, Any], generation: int) -> None:
         """Run contract selection and subscription maintenance away from broker callbacks."""
@@ -962,11 +979,17 @@ class SharedIndexMarketDataRunner:
             if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
                 return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
             if outcome is TransportAdmission.LANE_FENCED:
+                primary = getattr(self,"_primary_live",None)
+                if primary is not None:
+                    primary.fence("MARKET_INGRESS_LANE_FENCED")
                 lane = getattr(self,"_market_intelligence_lane",None)
                 if lane is not None:
                     lane.fence("MARKET_INGRESS_FENCED")
                 return NormalizedCallbackDisposition.LANE_FENCED_REJECTED
             if outcome is TransportAdmission.REJECTED:
+                primary = getattr(self,"_primary_live",None)
+                if primary is not None:
+                    primary.fence("MARKET_INGRESS_REJECTED")
                 lane = getattr(self,"_market_intelligence_lane",None)
                 if lane is not None:
                     lane.fence("MARKET_INGRESS_REJECTED")
@@ -979,7 +1002,7 @@ class SharedIndexMarketDataRunner:
             # executes after successful transport enqueue and before the
             # recorder ticket continuation; the recorder path is unchanged.
             lane = getattr(self,"_market_intelligence_lane",None)
-            if lane is not None:
+            if lane is not None and not getattr(self,"primary_live_enabled",False):
                 try:
                     lane.offer(record,generation)
                 except Exception:
@@ -1042,6 +1065,11 @@ class SharedIndexMarketDataRunner:
         journal_sequence = self.state.take_admission_sequence(record)
         # Non-blocking fan-out isolates every registered scanner consumer.
         self._consumer_hub.publish(record, journal_sequence=journal_sequence)
+        if getattr(self,"primary_live_enabled",False):
+            return True
+        return self._publish_control_spot(record,event.owner_generation)
+
+    def _publish_control_spot(self, record, generation):
         if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
             return True
         underlying = str(getattr(record, "underlying", "") or "").strip().upper()
@@ -1051,7 +1079,7 @@ class SharedIndexMarketDataRunner:
             # Only the committed ingress epoch may publish live control.
             # Durable observations may complete during OFF, but cannot
             # repopulate spot state or schedule work in a new generation.
-            if self._ingress_generation != event.owner_generation or self._ingress_generation is None:
+            if self._ingress_generation != generation or self._ingress_generation is None:
                 return True
             previous = self._spot_records.get(underlying)
             if previous is not None and record.timestamp_ns < previous.timestamp_ns:
@@ -1061,16 +1089,80 @@ class SharedIndexMarketDataRunner:
             self._spot_records[underlying] = record
             # The control mailbox is bounded and releases its lock before
             # executing the callback. Atomic with the OFF ingress fence.
-            self._control_worker.submit(underlying, record, event.owner_generation)
+            self._control_worker.submit(underlying, record, generation)
         return True
+
+    def _offer_primary_ingress(self,event):
+        # Startup transport frames stay recorder-owned until both live lanes
+        # and the startup roster are committed. An old lane cannot fence its
+        # replacement during the interval between the two worker starts.
+        if self._ingress_generation != event.owner_generation:
+            return
+        with self._primary_ingress_lock:
+            if self._ingress_generation != event.owner_generation:
+                return
+            primary = self._primary_live
+            intelligence = self._market_intelligence_lane
+            if primary is None or intelligence is None:
+                return  # startup has not committed its scanner roster
+            try:
+                if event.sequence_status == "GAP":
+                    primary.fence("PRIMARY_PROVIDER_SEQUENCE_GAP")
+                    intelligence.fence("PRIMARY_PROVIDER_SEQUENCE_GAP")
+                    return
+                if not primary.offer(event.record,event.owner_generation):
+                    intelligence.fence("PRIMARY_LIVE_NOT_ADMITTED")
+                    return
+                if not intelligence.offer(event.record,event.owner_generation):
+                    primary.fence("SHARED_INTELLIGENCE_NOT_ADMITTED")
+            except Exception:
+                primary.fence("PRIMARY_INGRESS_ERROR")
+                intelligence.fence("PRIMARY_INGRESS_ERROR")
+
+    def primary_live_ready(self):
+        if not getattr(self,"primary_live_enabled",False):
+            return True
+        lane = self._primary_live
+        return (lane is not None and lane.ready() and self._market_intelligence_lane is not None
+                and not self._market_intelligence_lane.snapshot()["fenced"])
+
+    def strategy_live_state(self):
+        if not getattr(self,"primary_live_enabled",False):
+            return self.state
+        lane = self._primary_live
+        return lane.read_state() if lane is not None and self.primary_live_ready() else self._empty_primary_state
+
+    def _publish_primary_record(self, record, generation):
+        if self._ingress_generation != generation or not self.primary_live_ready():
+            return
+        self._consumer_hub.publish(record,primary_live=True)
+        self._publish_control_spot(record,generation)
+
+    def _start_primary_live(self,generation):
+        if not getattr(self,"primary_live_enabled",False):
+            return
+        from .primary_live_projection import PrimaryLiveProjection
+        old = self._primary_live
+        if old is not None and not old.stop(timeout=0):
+            raise RuntimeError("previous primary live worker still retiring")
+        lane = PrimaryLiveProjection(lambda:SharedIndexMarketDataState(publish_shared_cache=False),self._publish_primary_record)
+        lane.configure(generation,self.lifecycle.active_descriptor_roster())
+        self._primary_live = lane
+        lane.start()
+
+    def register_primary_live_consumer(self,name,callback,*,capacity=1024):
+        if not getattr(self,"primary_live_enabled",False):
+            return self.register_consumer(name,callback,capacity=capacity)
+        self._consumer_hub.register(name,callback,capacity=capacity,primary_live=True)
 
     def market_intelligence_frames(self):
         lane = getattr(self,"_market_intelligence_lane",None)
-        return lane.read_frames() if lane is not None else ()
+        return lane.read_frames() if lane is not None and self.primary_live_ready() else ()
 
     def market_intelligence_health(self):
         lane = getattr(self,"_market_intelligence_lane",None)
         return {"mode":getattr(self,"_market_intelligence_mode","off"),
+                "primary_ready":self.primary_live_ready(),
                 **(lane.snapshot() if lane is not None else {"enabled":False})}
 
     def _start_market_intelligence(self, generation):
@@ -1422,6 +1514,7 @@ class SharedIndexMarketDataRunner:
                 # Durable readers must be allowed to consume spot/futures ticks
                 # before the first spot pair triggers option bootstrap.
                 self._sync_state_universe()
+                self._start_primary_live(generation)
                 self._start_market_intelligence(generation)
                 self._futures_expiries = future_expiries
                 local_now = datetime.now(IST)
@@ -1483,6 +1576,9 @@ class SharedIndexMarketDataRunner:
         lane = getattr(self,"_market_intelligence_lane",None)
         if lane is not None:
             lane.stop(timeout=0)
+        primary = getattr(self,"_primary_live",None)
+        if primary is not None:
+            primary.stop(timeout=0)
         failures = []
         outcomes = {}
         for name, worker in (
@@ -1536,6 +1632,9 @@ class SharedIndexMarketDataRunner:
             lane = getattr(self,"_market_intelligence_lane",None)
             if lane is not None:
                 lane.fence("OWNER_STOPPED")
+            primary = getattr(self,"_primary_live",None)
+            if primary is not None:
+                primary.fence("OWNER_STOPPED")
             self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
@@ -1558,6 +1657,8 @@ class SharedIndexMarketDataRunner:
 
         if lane is not None:
             lane.stop(timeout=0)
+        if primary is not None:
+            primary.stop(timeout=0)
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
         # Stop the recovery control-plane even when ingress misses its
         # drain deadline. _running is already fenced, so late transport
@@ -1763,11 +1864,14 @@ class SharedIndexMarketDataRunner:
             enabled, generation = self._running, self._run_generation
         finally:
             self._lock.release()
-        captured = self.state.strategy_tape_snapshot(include_arrivals=True) if enabled else ({}, {})
+        owner_enabled = enabled
+        if enabled and not self.primary_live_ready():
+            enabled = False
+        captured = self.strategy_live_state().strategy_tape_snapshot(include_arrivals=True) if enabled else ({}, {})
         if captured is None or not self._lock.acquire(blocking=False):
             return None
         try:
-            if generation != self._run_generation or enabled != self._running:
+            if generation != self._run_generation or owner_enabled != self._running:
                 return None
         finally:
             self._lock.release()
@@ -1993,6 +2097,7 @@ class SharedIndexMarketDataRunner:
             "event_transport": event_transport_snapshot,
             "consumer_hub": consumer_hub_snapshot,
             "market_intelligence": self.market_intelligence_health(),
+            "primary_live": self._primary_live.snapshot() if getattr(self,"_primary_live",None) is not None else {"ready":False,"enabled":False},
             "pipeline_observability": pipeline_observability,
             "instrument_recovery": (
                 self._instrument_recovery.snapshot()

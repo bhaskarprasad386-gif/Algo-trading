@@ -81,7 +81,7 @@ def _micro(rows, direction, cutoff):
 
 def assess_context(frames, *, scanner, underlying, direction, now_ns, source_ns,
                    future_key, future_expiry, generation=None, instance=None,
-                   option_expiry=None, native_confirmed=False):
+                   option_expiry=None, native_confirmed=False, native_evidence=None, require_native_alignment=False, expected_future_source_ns=None):
     base={"scanner":scanner,"status":"BLOCKED","reason":"SHARED_CONTEXT_UNAVAILABLE"}
     if (scanner not in SCANNERS or underlying not in {"NIFTY","BANKNIFTY"}
             or direction not in {"BUY","SELL"} or type(now_ns) is not int
@@ -113,6 +113,25 @@ def assess_context(frames, *, scanner, underlying, direction, now_ns, source_ns,
             native_confirmed is not True or _expiry(option_expiry) is None
             or _expiry(option_expiry)!=_expiry(data.get("option_expiry"))):
         return dict(base,reason="NATIVE_IV_OR_OPTION_EXPIRY_UNVERIFIED")
+    if scanner=="VOLATILITY_PULSE_PRO" and require_native_alignment:
+        if not isinstance(native_evidence,dict) or native_evidence.get("status")!="ALIGNED_NATIVE_PAIR":
+            return dict(base,reason=native_evidence.get("status","NATIVE_PAIR_UNAVAILABLE") if isinstance(native_evidence,dict) else "NATIVE_PAIR_UNAVAILABLE")
+        if type(expected_future_source_ns) is not int or data.get("source_ns")!=expected_future_source_ns:
+            return dict(base,reason="NATIVE_FUTURE_SOURCE_NOT_ALIGNED")
+        legs=native_evidence.get("legs",())
+        quotes=data.get("option_quotes",())
+        if len(legs)!=2 or {leg.get("side") for leg in legs}!={"CE","PE"}:
+            return dict(base,reason="NATIVE_PAIR_IDENTITY_MISMATCH")
+        for leg in legs:
+            matches=[q for q in quotes if q.get("token")==leg.get("token")
+                     and q.get("strike")==leg.get("strike") and q.get("side")==leg.get("side")
+                     and _expiry(q.get("expiry"))==_expiry(option_expiry)]
+            if (len(matches)!=1 or type(leg.get("quote_ns")) is not int
+                    or type(leg.get("iv_ns")) is not int or not 0<leg["iv_ns"]<=source_ns
+                    or not 0<=source_ns-leg["quote_ns"]<=MAX_CONTEXT_AGE_NS
+                    or matches[0]["quote_ns"]!=leg["quote_ns"]
+                    or matches[0]["bid"]!=leg["bid"] or matches[0]["ask"]!=leg["ask"]):
+                return dict(base,reason="NATIVE_OPTION_SHARED_QUOTE_NOT_ALIGNED")
     raw=data.get("micro")
     micro=_micro(raw,direction,source_ns) if isinstance(raw,(list,tuple)) else None
     if micro is None:
@@ -124,7 +143,9 @@ def assess_context(frames, *, scanner, underlying, direction, now_ns, source_ns,
             "roster_revision":frame["roster_revision"],"micro":micro,
             "oi_time_quality":data.get("oi_time_quality"),
             "previous_oi":data.get("previous_oi"),"packet_oi_change":data.get("packet_oi_change"),
-            "futures_zones":data.get("futures_zones",[]),"basis":data.get("basis")}
+            "futures_zones":data.get("futures_zones",[]),"basis":data.get("basis"),
+            "previous_price_zones":data.get("previous_price_zones",[]),
+            "native_pair":native_evidence if require_native_alignment else None}
     return result
 
 
@@ -151,4 +172,11 @@ def alert_evidence_lines(context):
     change=context.get("packet_oi_change")
     if isinstance(change,dict) and type(change.get("delta")) is int:
         lines.append(f"Observed packet OI change: {change['delta']:+d}; update rate UNKNOWN")
+    zones=context.get("previous_price_zones") or []
+    for zone in zones[:3]:
+        if zone.get("name") in {"PDH","PDL","VWAP_PROXY"} and _valid_number(zone.get("level")):
+            lines.append(f"Previous {zone['name']}: {zone['level']:.2f} ({zone['state']})")
+    pair=context.get("native_pair")
+    if isinstance(pair,dict) and pair.get("status")=="ALIGNED_NATIVE_PAIR":
+        lines.append("Native CE/PE IV and shared executable quotes aligned")
     return lines

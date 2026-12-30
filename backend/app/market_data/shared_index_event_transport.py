@@ -468,6 +468,7 @@ class SharedIndexEventTransport:
         handler_stall_seconds: float = 15.0,
         on_sequence_gap: Callable[..., Any] | None = None,
         on_sequence_observation: Callable[..., Any] | None = None,
+        on_ingress_accepted: Callable[[MarketDataEvent], None] | None = None,
     ) -> None:
         if not callable(handler):
             raise TypeError("handler must be callable")
@@ -499,6 +500,7 @@ class SharedIndexEventTransport:
         self._handler = handler
         self._on_sequence_gap = on_sequence_gap
         self._on_sequence_observation = on_sequence_observation
+        self._on_ingress_accepted = on_ingress_accepted
         self._capacity_per_lane = capacity_per_lane
         self._partitions_per_lane = partitions_per_lane
         self._partition_counts = counts
@@ -972,6 +974,15 @@ class SharedIndexEventTransport:
             self._metrics[lane]["queue_high_watermark"] = max(
                 self._metrics[lane]["queue_high_watermark"], depth
             )
+
+            # Optional constant-time live projection admission, ordered with
+            # the exact accepted ingress event. No state computation or I/O.
+            # A projection fault must never revoke already accepted recorder work.
+            if self._on_ingress_accepted is not None:
+                try:
+                    self._on_ingress_accepted(event)
+                except Exception:
+                    self._metrics[lane]["provider_sequence_callback_errors"] += 1
 
         # Recovery callbacks are dispatched by the partition worker only after
         # the state/journal handler confirms that this observation was accepted.
@@ -1481,3 +1492,4 @@ class SharedIndexEventTransport:
 
 
 __all__ = ["MarketDataEvent", "SharedIndexEventTransport", "TransportAdmission", "LANE_RECOVERY_STATUSES"]
+
