@@ -3753,6 +3753,50 @@ class CommonWebSocketManager:
             }
         return progress
 
+    def _sample_socket_health(self):
+        """Read transport-owned properties without holding the ingress lock.
+
+        Socket health takes its own lock. A blocked SDK/property must not
+        prevent any shard from enqueueing data. Only a sample from the same
+        socket and generation may subsequently contribute to readiness.
+        """
+        with self._lock:
+            identities = {
+                group: (socket, self._socket_generation.get(group))
+                for group, socket in self._sockets.items()
+            }
+        samples = {}
+        for group, (socket, generation) in identities.items():
+            try:
+                health = getattr(socket, "health", {})
+                health = dict(health) if isinstance(health, dict) else {}
+            except Exception as exc:
+                health = {"health_read_error": type(exc).__name__}
+            try:
+                connected = bool(getattr(socket, "connected", False))
+            except Exception as exc:
+                connected = False
+                health["health_read_error"] = type(exc).__name__
+            samples[group] = (socket, generation, connected, health)
+        return samples
+
+    def _current_socket_health_locked(self, samples, sockets):
+        """Fence observations of retired transports, without re-reading SDK."""
+        connected = {}
+        health = {}
+        for group, socket in sockets.items():
+            sample = samples.get(group)
+            if (sample is not None and sample[0] is socket
+                    and sample[1] == self._socket_generation.get(group)):
+                connected[group], health[group] = sample[2], sample[3]
+            else:
+                connected[group] = False
+                health[group] = {
+                    "connected": False,
+                    "health_read_error": "SOCKET_GENERATION_CHANGED_DURING_SAMPLE",
+                }
+        return connected, health
+
     def health_snapshot(self) -> dict[str, Any]:
         """Return bounded feed health without building per-instrument diagnostic rosters.
 
@@ -3760,8 +3804,10 @@ class CommonWebSocketManager:
         Dashboard/runtime-health polling needs counters, freshness and socket state,
         not token-level frame maps, descriptor lookups or callback metric copies.
         """
+        samples = self._sample_socket_health()
         with self._lock:
             sockets = dict(self._sockets)
+            connected, health_by_group = self._current_socket_health_locked(samples, sockets)
             subscriptions = self.registry.subscriptions()
             pairs_by_mode: dict[int, set[tuple[int, str]]] = defaultdict(set)
             consumers_by_pair = {}
@@ -3811,19 +3857,19 @@ class CommonWebSocketManager:
             connected_groups = sorted(
                 f"{group.mode}:{group.shard}"
                 for group, socket in sockets.items()
-                if bool(getattr(socket, "connected", False))
+                if connected[group]
             )
             disconnected_groups = sorted(
                 f"{group.mode}:{group.shard}"
                 for group, socket in sockets.items()
-                if not bool(getattr(socket, "connected", False))
+                if not connected[group]
             )
             missing_groups = sorted(
                 f"{group.mode}:{group.shard}" for group in required_groups if group not in sockets
             )
             unconnected_required = sorted(
                 f"{group.mode}:{group.shard}" for group in required_groups
-                if group not in sockets or not bool(getattr(sockets.get(group), "connected", False))
+                if group not in sockets or not connected.get(group, False)
             )
 
             socket_health: dict[str, dict[str, Any]] = {}
@@ -3837,12 +3883,7 @@ class CommonWebSocketManager:
                 "ping_interval_seconds", "ping_timeout_seconds",
             )
             for group, socket in sockets.items():
-                try:
-                    health = getattr(socket, "health", {})
-                    if not isinstance(health, dict):
-                        health = {}
-                except Exception as exc:
-                    health = {"health_read_error": f"{type(exc).__name__}: {exc}"}
+                health = health_by_group[group]
                 socket_health[f"{group.mode}:{group.shard}"] = {
                     key: health[key] for key in health_fields if key in health
                 }
@@ -4008,10 +4049,12 @@ class CommonWebSocketManager:
             }
 
     def snapshot(self) -> dict[str, Any]:
+        samples = self._sample_socket_health()
         with self._lock:
             # Also reap after shutdown, when the recovery supervisor is stopped.
             self._reap_callback_retirements_locked()
             sockets = dict(self._sockets)
+            connected, health_by_group = self._current_socket_health_locked(samples, sockets)
             # Distinguish the broker session cap from the number of groups the
             # current subscription set actually requires. A partial reconcile can
             # leave a required shard absent from _sockets, so len(sockets) alone
@@ -4056,12 +4099,7 @@ class CommonWebSocketManager:
                     })
             socket_health_by_group: dict[str, dict[str, Any]] = {}
             for group, socket in sockets.items():
-                try:
-                    health = getattr(socket, "health", {})
-                    if not isinstance(health, dict):
-                        health = {}
-                except Exception as exc:
-                    health = {"health_read_error": f"{type(exc).__name__}: {exc}"}
+                health = health_by_group[group]
                 # Expose only lifecycle diagnostics, never auth headers, tokens,
                 # raw broker frames, or subscription payloads.
                 socket_health_by_group[f"{group.mode}:{group.shard}"] = {
@@ -4145,7 +4183,7 @@ class CommonWebSocketManager:
                 "socket_token_set_mismatch_basis": "registry_vs_local_tracking_only_not_broker_ack",
                 "unconnected_required_groups": sorted(
                     f"{group.mode}:{group.shard}" for group in required_groups
-                    if group not in sockets or not bool(getattr(sockets.get(group), "connected", False))
+                    if group not in sockets or not connected.get(group, False)
                 ),
                 "max_socket_sessions": self._max_sockets,
                 "consumers": sorted(set(self._callbacks) | set(self._record_callbacks) | set(self._record_observers)),
@@ -4251,28 +4289,26 @@ class CommonWebSocketManager:
                 "connected_groups": [
                     f"{group.mode}:{group.shard}"
                     for group, socket in sockets.items()
-                    if bool(getattr(socket, "connected", False))
+                    if connected[group]
                 ],
                 "transport_threads_alive_groups": [
                     f"{group.mode}:{group.shard}"
                     for group, socket in sockets.items()
                     if bool(
-                        getattr(socket, "health", {}).get("transport_thread_alive", False)
-                        if isinstance(getattr(socket, "health", {}), dict) else False
+                        health_by_group[group].get("transport_thread_alive", False)
                     )
                 ],
                 "transport_close_timed_out_groups": [
                     f"{group.mode}:{group.shard}"
                     for group, socket in sockets.items()
                     if bool(
-                        getattr(socket, "health", {}).get("transport_close_timed_out", False)
-                        if isinstance(getattr(socket, "health", {}), dict) else False
+                        health_by_group[group].get("transport_close_timed_out", False)
                     )
                 ],
                 "disconnected_groups": [
                     f"{group.mode}:{group.shard}"
                     for group, socket in sockets.items()
-                    if not bool(getattr(socket, "connected", False))
+                    if not connected[group]
                 ],
                 "connect_failures": self._connect_failures,
                 "auth_connect_deferred": self._auth_connect_deferred,
@@ -4509,3 +4545,4 @@ class CommonWebSocketManager:
                 "Common feed shutdown deadline expired waiting for admitted transport observers"
             )
         self._drain_shutdown_retirements(shutdown_deadline)
+
