@@ -483,6 +483,12 @@ class SharedIndexRecorderProcess:
         # per ACK. Use the existing 8ms absolute cap for their fresh groups.
         # A mixed cohort must still honor the shorter single-event window.
         if self._pending and all(item.get("microbatch") for item in self._pending):
+            # A microbatch that has already waited the pressured collection
+            # window must be dispatched without another optional delay.
+            # This bounds queue residence without changing ACK durability.
+            oldest_ns = min(item["enqueued_ns"] for item in self._pending)
+            if monotonic_ns() - oldest_ns >= IPC_URGENT_CORE_QUEUE_AGE_NS:
+                return 0.
             return IPC_PRESSURED_COLLECTION_SECONDS
         # A nonblocking continuation still holds a per-key claim until ACK.
         # At 100 ticks/s per futures key, an 8ms wait plus IPC/fsync overhead
