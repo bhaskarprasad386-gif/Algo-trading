@@ -597,6 +597,10 @@ class SharedIndexEventTransport:
                 "recovery_attempts": 0, "recovery_completed": 0,
                 "recovery_waits": 0, "recovery_start_errors": 0,
                 "handler_declined": 0,
+                "ingress_to_handler_completion_count": 0,
+                "ingress_to_handler_completion_clock_unavailable": 0,
+                "ingress_to_handler_completion_over_500ms": 0,
+                "ingress_to_handler_completion_max_ns": 0,
                 "deferred_admissions": 0, "deferred_in_flight": 0,
                 "deferred_highwater": 0, "deferred_resumed": 0,
                 "deferred_fenced": 0, "deferred_wait_max_ns": 0,
@@ -625,6 +629,7 @@ class SharedIndexEventTransport:
         self._inflight_started_ns: dict[str, dict[int, int]] = {lane: {} for lane in LANES}
         self._queue_wait_samples_ns: dict[str, deque[int]] = {lane: deque(maxlen=512) for lane in LANES}
         self._worker_service_samples_ns: dict[str, deque[int]] = {lane: deque(maxlen=512) for lane in LANES}
+        self._ingress_completion_samples_ns = {lane: deque(maxlen=512) for lane in LANES}
         self._callback_to_admission_samples_ns: dict[str, deque[int]] = {lane: deque(maxlen=512) for lane in LANES}
 
     def _start_lane_workers_locked(self, lane: str) -> None:
@@ -1033,6 +1038,24 @@ class SharedIndexEventTransport:
             return
         self._dispatch_sequence_callbacks(event, lane)
 
+    @staticmethod
+    def _ingress_completion_ns(event, completed_ns):
+        received = event.record.received_at_monotonic_ns
+        if type(received) is not int or not 0 < received <= min(completed_ns, event.enqueued_at_ns):
+            return None
+        return completed_ns - received
+
+    def _observe_ingress_completion_locked(self, lane, elapsed):
+        metrics = self._metrics[lane]
+        if elapsed is None:
+            metrics["ingress_to_handler_completion_clock_unavailable"] += 1
+            return
+        self._ingress_completion_samples_ns[lane].append(elapsed)
+        metrics["ingress_to_handler_completion_count"] += 1
+        metrics["ingress_to_handler_completion_over_500ms"] += int(elapsed > 500_000_000)
+        metrics["ingress_to_handler_completion_max_ns"] = max(
+            metrics["ingress_to_handler_completion_max_ns"], elapsed)
+
     def _run_partition(self, lane: str, partition: int, queue: Queue | _KeyedLaneQueue, stop: Event) -> None:
         while (not stop.is_set() or not queue.empty()
                or (self._continuation_limits is not None and queue.has_active_claims())):
@@ -1140,6 +1163,9 @@ class SharedIndexEventTransport:
                                 metrics["processed"] += 1
                                 if completed_accepted is False:
                                     metrics["handler_declined"] += 1
+                                else:
+                                    self._observe_ingress_completion_locked(
+                                        lane, self._ingress_completion_ns(event, completed_ns))
                     if self._keyed_dispatch:
                         queue.task_done(event, stop=stop)
                     else:
@@ -1166,6 +1192,7 @@ class SharedIndexEventTransport:
             owns_handler = resuming
             fatal = False
             completed_count = declined_count = 0
+            completed_ingress = []
             receipt = work.admission if resuming else None
             try:
                 if resuming:
@@ -1274,6 +1301,7 @@ class SharedIndexEventTransport:
                             declined_count += 1
                         else:
                             self._dispatch_sequence_callbacks(event, lane)
+                            completed_ingress.append(self._ingress_completion_ns(event, monotonic_ns()))
                     except BaseException as exc:
                         self._mark_batch_error(lane, exc)
                         if not isinstance(exc, Exception):
@@ -1301,6 +1329,8 @@ class SharedIndexEventTransport:
                             metrics["worker_service_max_ns"] = max(metrics["worker_service_max_ns"], service_ns)
                             metrics["processed"] += completed_count
                             metrics["handler_declined"] += declined_count
+                            for elapsed in completed_ingress:
+                                self._observe_ingress_completion_locked(lane, elapsed)
                     queue.task_done(events, stop=stop)
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
@@ -1452,6 +1482,9 @@ class SharedIndexEventTransport:
                     "queue_wait_p99_ms": _percentile_ms(self._queue_wait_samples_ns[lane], 99.0),
                     "worker_dispatch_p99_ms": _percentile_ms(self._queue_wait_samples_ns[lane], 99.0),
                     "worker_service_p99_ms": _percentile_ms(self._worker_service_samples_ns[lane], 99.0),
+                    "ingress_to_handler_completion_p99_ms": (
+                        _percentile_ms(self._ingress_completion_samples_ns[lane], 99.0)
+                        if self._ingress_completion_samples_ns[lane] else None),
                 })
                 if keyed is not None:
                     metrics.update(keyed)
