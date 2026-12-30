@@ -1632,7 +1632,8 @@ class SharedIndexSpoolRecorder:
         while not self._stop.is_set():
             self._wake.clear()
             with self._lock:
-                if self._metrics["spool_appended"] - appended >= target - len(frames):
+                if (self._durable_backlog_locked() >= target
+                        or self._metrics["spool_appended"] - appended >= target - len(frames)):
                     self._metrics["commit_collection_target_ready_count"] += 1
                     return
                 if self._failed_error is not None:
@@ -2012,8 +2013,10 @@ class SharedIndexSpoolRecorder:
             # WAL debt bound still takes precedence.
             if getattr(self, "_checkpoint_claimed_frames", 0):
                 return None
-            if self._append_pending or self._append_in_flight or self._append_flushing:
-                # Append completion publishes the existing wake event.
+            if (self._append_pending or self._append_in_flight or self._append_flushing
+                    or (self._independent_checkpoint
+                        and self._durable_backlog_locked() >= self._batch_size)):
+                # Append and materialization completion re-evaluate this.
                 return None
             if self._last_durable_append_at is not None:
                 due = max(due, self._last_durable_append_at + self.CHECKPOINT_APPEND_YIELD_SECONDS)
