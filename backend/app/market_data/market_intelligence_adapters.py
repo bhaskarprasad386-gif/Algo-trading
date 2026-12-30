@@ -1,0 +1,85 @@
+"""Read-only, scanner-specific views over one shared intelligence snapshot.
+
+Adapters cannot authorize PRE-ARM, EARLY_ENTRY, Telegram or orders. They expose
+provenance and readiness for future integration with existing scanner engines.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .market_intelligence_snapshot import MarketIntelligenceSnapshot, SCHEMA_VERSION
+
+SCANNERS = frozenset({"VPT_X", "EARLY_IMPULSE_PRO", "VOLATILITY_PULSE_PRO"})
+
+
+@dataclass(frozen=True, slots=True)
+class ScannerIntelligenceView:
+    scanner: str
+    underlying: str
+    snapshot_revision: int
+    snapshot_as_of_ns: int
+    status: str
+    authorization: str
+    evidence: tuple[str, ...]
+    missing: tuple[str, ...]
+
+
+def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
+                      now_ns: int, maximum_age_ns: int = 5_000_000_000) -> ScannerIntelligenceView:
+    """Fail closed on stale/mismatched snapshots; no directional inference."""
+    if scanner not in SCANNERS:
+        raise ValueError("unsupported scanner")
+    if type(now_ns) is not int or now_ns <= 0:
+        raise ValueError("invalid current timestamp")
+    if type(maximum_age_ns) is not int or maximum_age_ns <= 0:
+        raise ValueError("invalid maximum snapshot age")
+    if (not isinstance(snapshot, MarketIntelligenceSnapshot)
+            or snapshot.schema_version != SCHEMA_VERSION
+            or snapshot.underlying not in {"NIFTY", "BANKNIFTY"}
+            or snapshot.contract.underlying != snapshot.underlying):
+        raise ValueError("invalid market intelligence snapshot")
+    missing: list[str] = []
+    evidence: list[str] = []
+    if not 0 <= now_ns - snapshot.as_of_ns <= maximum_age_ns:
+        missing.append("FRESH_SHARED_SNAPSHOT")
+    if snapshot.status != "READY" or not snapshot.observation.eligible:
+        missing.append("VALID_5M_OBSERVATION")
+    if not snapshot.candles_1m.completed:
+        missing.append("CLOSED_1M_CANDLE")
+    else:
+        evidence.append("CLOSED_1M_CANDLE")
+    if not snapshot.candles_5m.completed:
+        missing.append("CLOSED_5M_CANDLE")
+    else:
+        evidence.append("CLOSED_5M_CANDLE")
+    if scanner == "VPT_X":
+        if not snapshot.futures_zones:
+            missing.append("FUTURES_POSITIONING_ZONE")
+        else:
+            evidence.append("FUTURES_POSITIONING_ZONE")
+    elif scanner == "EARLY_IMPULSE_PRO":
+        if not snapshot.futures_zones:
+            missing.append("FUTURES_OI_PRICE_ASSOCIATION")
+        else:
+            evidence.append("FUTURES_OI_PRICE_ASSOCIATION")
+        if snapshot.previous_session_oi is None or snapshot.previous_session_oi.delta is None:
+            missing.append("PREVIOUS_SESSION_OI_REFERENCE")
+        else:
+            evidence.append("PREVIOUS_SESSION_OI_REFERENCE")
+    else:
+        if not snapshot.option_strike_oi:
+            missing.append("STRIKE_OI_EVIDENCE")
+        else:
+            evidence.append("STRIKE_OI_EVIDENCE")
+        # Native IV is deliberately not synthesized from this snapshot.
+        missing.append("BROKER_NATIVE_IV_EXTERNAL_CONFIRMATION")
+    return ScannerIntelligenceView(
+        scanner, snapshot.underlying, snapshot.revision, snapshot.as_of_ns,
+        "INCOMPLETE" if missing else "OBSERVATION_READY",
+        "OBSERVATION_ONLY_NO_SIGNAL_AUTHORITY", tuple(evidence), tuple(missing))
+
+
+def adapt_all(snapshot: MarketIntelligenceSnapshot, *,
+              now_ns: int) -> tuple[ScannerIntelligenceView, ...]:
+    return tuple(adapt_for_scanner(snapshot, name, now_ns=now_ns)
+                 for name in ("VPT_X", "EARLY_IMPULSE_PRO", "VOLATILITY_PULSE_PRO"))
