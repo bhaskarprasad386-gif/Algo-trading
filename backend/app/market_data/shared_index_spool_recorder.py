@@ -1526,8 +1526,12 @@ class SharedIndexSpoolRecorder:
         # Capacity-pressure and shutdown paths above still run the original
         # crash-safe compaction protocol. No change to the on-disk format.
         with self._lock:
+            # A short gap between ACK and the next enqueue is still live
+            # ingress. Avoid racing the next fsync with a copy and rename.
+            # The hard capacity and shutdown checks above always win.
             if (self._exclusive_append or self._append_pending
-                    or self._append_in_flight or self._append_flushing):
+                    or self._append_in_flight or self._append_flushing
+                    or (self._independent_checkpoint and self._append_recently_active_locked())):
                 self._metrics["spool_compaction_pressure_deferrals"] += 1
                 return False
         return True
@@ -1544,13 +1548,21 @@ class SharedIndexSpoolRecorder:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
                     batch_limit = self._effective_commit_limit_locked()
-                    if self._checkpoint_claimed_frames:
+                    overlapping_checkpoint = bool(self._checkpoint_claimed_frames)
+                    if overlapping_checkpoint:
                         # Keep the existing worst-case recovery debt bound:
                         # 511 prior dirty + 512 newly committed observations.
                         # If the cursor writer is still slow at this bound,
                         # backpressure only the materializer, not live ACKs.
                         remaining = 2 * self._checkpoint_max_frames - 1 - self._checkpoint_dirty_frames
-                        batch_limit = min(self._batch_size, max(0, remaining))
+                        # The independent writer is only enabled for production
+                        # defaults. Under pressure drain what is already durable
+                        # in one FULL-sync transaction instead of up to four.
+                        # Count claimed frames until directory fsync succeeds.
+                        ready_limit = (self.DEFAULT_CHECKPOINT_MAX_FRAMES
+                                       if self._storage_pressure_recent_locked()
+                                       else self._batch_size)
+                        batch_limit = min(ready_limit, max(0, remaining))
                         if not batch_limit:
                             self._metrics["checkpoint_independent_bound_waits"] += 1
                     pressure_expansion = batch_limit > self._batch_size and not self._previous_commit_full
@@ -1587,7 +1599,10 @@ class SharedIndexSpoolRecorder:
                 # checkpoint headroom may collect toward the backlog target.
                 # No wait is added after the age budget is exhausted.
                 with self._lock:
-                    collection_limit = self._collection_target_locked(batch_limit)
+                    # A larger read during cursor I/O must never introduce a
+                    # longer collection wait or wait for a larger cohort.
+                    collection_limit = (min(self._batch_size, batch_limit) if overlapping_checkpoint
+                                        else self._collection_target_locked(batch_limit))
                 if (len(frames) < collection_limit and collection_wait > 0
                         and not self._stop.is_set()):
                     # The append wake event is usually already set and would

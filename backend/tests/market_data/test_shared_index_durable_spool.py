@@ -558,3 +558,148 @@ def test_replay_and_recovery_preserve_exact_offsets_across_short_reads(tmp_path,
     with SharedIndexDurableSpool(path) as recovered:
         assert path.stat().st_size == complete_end
         assert list(recovered.replay_with_offsets()) == expected
+
+
+# Freeze the exact affected v1 writer representation independently of the
+# implementation under test. Angel depth records contain lists of mappings;
+# checking only immediate dictionary values missed those nested key orders.
+def _affected_v1_payload(identity, depth=None):
+    record = dict.fromkeys((
+        "ask", "ask_qty", "bid", "bid_qty", "close", "exchange",
+        "exchange_timestamp_ns", "expiry", "expiry_type", "high",
+        "instrument_type", "lot_size", "low", "ltp", "oi", "open",
+        "option_type", "payload", "provider_sequence_number",
+        "provider_session_id", "received_at_monotonic_ns",
+        "received_at_wall_ns", "segment", "strike", "symbol",
+        "tick_size", "timeframe", "timestamp_ns", "token",
+        "underlying", "volume",
+    ))
+    record.update(
+        exchange="NFO", segment="NFO", token="12345", symbol="NIFTY",
+        instrument_type="FUTURE", timestamp_ns=identity,
+        payload={"depth": [{"quantity": 25, "price": 101.25, "orders": 2}]
+                 if depth is None else depth},
+    )
+    return {"receive_identity_ns": identity, "received_at_ns": identity, "record": record}
+
+
+def _affected_v1_frame(payload):
+    import hashlib
+    import json
+
+    body = json.dumps({"payload": payload, "version": 1}, sort_keys=False,
+                      ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return b'{"body":' + body + b',"sha256":"' + hashlib.sha256(body).hexdigest().encode("ascii") + b'"}\n'
+
+
+@pytest.mark.parametrize("depth", [
+    [{"quantity": 25, "price": 101.25, "orders": 2}],
+    [[{"z": 2, "a": "निफ्टी☃"}]],
+    [{"z": {"y": 1, "a": 2}, "a": [False, None, -0.0]}],
+])
+def test_nested_provider_data_is_canonical_without_warm_owner_proofs(tmp_path, depth):
+    import hashlib
+    import json
+
+    payload = _affected_v1_payload(1, depth)
+    body = {"payload": payload, "version": 1}
+    canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                           separators=(",", ":")).encode("utf-8")
+    expected = b'{"body":' + canonical + b',"sha256":"' + hashlib.sha256(canonical).hexdigest().encode("ascii") + b'"}\n'
+    assert _affected_v1_frame(payload) != expected
+    path = tmp_path / "nested.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        assert spool.append(payload) == 0
+        assert path.read_bytes() == expected
+        assert list(spool.replay()) == [(0, payload)]
+    # A fresh process/owner does not have the writer's proof cache.
+    with SharedIndexDurableSpool(path) as reopened:
+        assert list(reopened.replay()) == [(0, payload)]
+        assert path.read_bytes() == expected
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_mixed_v1_frames_survive_cold_restart_without_rewriting_offsets(tmp_path, monkeypatch, segmented):
+    from app.market_data.shared_index_segmented_spool import SharedIndexSegmentedSpool
+
+    first = {"event_id": "canonical-prefix"}
+    legacy = _affected_v1_payload(2)
+    legacy2 = _affected_v1_payload(3, [[{"z": 1, "a": 2}]])
+    last = _affected_v1_payload(4)
+    path = tmp_path / "mixed.spool"
+    spool_type = SharedIndexSegmentedSpool if segmented else SharedIndexDurableSpool
+    options = {"segment_bytes": 1} if segmented else {}
+
+    with spool_type(path, **options) as spool:
+        start = spool.append(first)
+        # Simulate the exact historical writer, including its real fsync ACK
+        # and volatile warm-cache behavior, rather than mocking the decoder.
+        with monkeypatch.context() as patch:
+            patch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(_affected_v1_frame))
+            old_start = spool.append(legacy)
+            old2_start = spool.append(legacy2)
+        assert list(spool.replay()) == [(0, first), (old_start, legacy), (old2_start, legacy2)]
+        end = old2_start + len(_affected_v1_frame(legacy2))
+        assert spool.at_verified_durable_end(end)
+        expected = [
+            (start, old_start, first),
+            (old_start, old2_start, legacy),
+            (old2_start, end, legacy2),
+        ]
+        assert list(spool.replay_with_offsets()) == expected
+
+    def persisted_bytes():
+        if segmented:
+            return {p.name: p.read_bytes() for p in sorted(
+                (tmp_path / "mixed.spool.segments").glob("*.log"))}
+        return {path.name: path.read_bytes()}
+
+    original = persisted_bytes()
+    with spool_type(path, **options) as reopened:
+        assert list(reopened.replay_with_offsets()) == expected
+        assert list(reopened.replay_with_offsets(after_offset=old_start)) == expected[1:]
+        assert list(reopened.replay_with_offsets(after_offset=end)) == []
+        assert persisted_bytes() == original
+        assert reopened.append(last) == end
+        assert list(reopened.replay()) == [(0, first), (old_start, legacy), (old2_start, legacy2), (end, last)]
+    with spool_type(path, **options) as reopened:
+        assert list(reopened.replay()) == [(0, first), (old_start, legacy), (old2_start, legacy2), (end, last)]
+        if segmented:
+            assert all(persisted_bytes()[name] == data for name, data in original.items())
+        else:
+            assert path.read_bytes().startswith(original[path.name])
+
+
+@pytest.mark.parametrize("mutation", ["value", "checksum", "duplicate_key", "whitespace", "foreign_shape"])
+def test_legacy_compatibility_never_accepts_corrupt_or_foreign_frames(tmp_path, mutation):
+    frame = _affected_v1_frame(_affected_v1_payload(2))
+    if mutation == "value":
+        frame = frame.replace(b'"quantity":25', b'"quantity":26')
+    elif mutation == "checksum":
+        index = frame.index(b',"sha256":"') + len(b',"sha256":"')
+        frame = frame[:index] + (b"0" if frame[index:index+1] != b"0" else b"1") + frame[index+1:]
+    elif mutation == "duplicate_key":
+        frame = frame.replace(b'"quantity":25', b'"quantity":1,"quantity":25')
+    elif mutation == "whitespace":
+        frame = frame.replace(b'"quantity":25', b'"quantity": 25')
+    else:
+        frame = _affected_v1_frame({"z": 1, "a": 2})
+    path = tmp_path / "corrupt.spool"
+    path.write_bytes(frame)
+    with pytest.raises(SpoolCorruptionError):
+        SharedIndexDurableSpool(path)
+    assert path.read_bytes() == frame
+
+
+def test_legacy_frame_accepted_after_proof_cache_eviction(tmp_path, monkeypatch):
+    from app.market_data.shared_index_durable_spool import _CanonicalFrameProofs
+
+    monkeypatch.setattr(_CanonicalFrameProofs, "LIMIT", 1)
+    path = tmp_path / "evicted.spool"
+    old = _affected_v1_payload(1)
+    with SharedIndexDurableSpool(path) as spool:
+        with monkeypatch.context() as patch:
+            patch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(_affected_v1_frame))
+            spool.append(old)
+        second = spool.append({"event_id": "evicts-prior-proof"})
+        assert list(spool.replay()) == [(0, old), (second, {"event_id": "evicts-prior-proof"})]
