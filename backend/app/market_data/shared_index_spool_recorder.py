@@ -1607,6 +1607,12 @@ class SharedIndexSpoolRecorder:
         # Capacity-pressure and shutdown paths above still run the original
         # crash-safe compaction protocol. No change to the on-disk format.
         with self._lock:
+            # Do not compact an idle-looking spool while a durable suffix
+            # is still awaiting historical materialization. Hard capacity
+            # and shutdown checks above retain priority.
+            if self._independent_checkpoint and self._durable_backlog_locked():
+                self._metrics["spool_compaction_pressure_deferrals"] += 1
+                return False
             # A short gap between ACK and the next enqueue is still live
             # ingress. Avoid racing the next fsync with a copy and rename.
             # The hard capacity and shutdown checks above always win.
