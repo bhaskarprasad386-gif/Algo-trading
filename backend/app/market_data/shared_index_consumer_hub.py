@@ -52,6 +52,14 @@ class _Consumer:
         self.delivery_cpu_ns = 0
         self.delivery_wall_ns = 0
         self.delivery_attempts = 0
+        # Live callback completion, not replay, Telegram ACK or signal quality.
+        # One worker owns these lifetime counters; publishing never waits on
+        # telemetry locks or percentile calculations.
+        self.live_receive_to_callback_count = 0
+        self.live_receive_to_callback_clock_unavailable = 0
+        self.live_receive_to_callback_over_500ms = 0
+        self.live_receive_to_callback_max_ns = 0
+        self.live_receive_to_callback_last_ns = None
         self.last_record_commit_duration_ns = 0
         self.max_record_commit_duration_ns = 0
         self.replay_started_ns = 0
@@ -671,7 +679,17 @@ class SharedIndexConsumerHub:
                     consumer.errors += 1
                     return
                 else:
-                    lag = max(0, monotonic_ns() - enqueued_ns)
+                    completed_ns = monotonic_ns()
+                    lag = max(0, completed_ns - enqueued_ns)
+                    received = getattr(record, "received_at_monotonic_ns", None)
+                    if type(received) is int and 0 < received <= enqueued_ns:
+                        elapsed = completed_ns - received
+                        consumer.live_receive_to_callback_count += 1
+                        consumer.live_receive_to_callback_over_500ms += int(elapsed > 500_000_000)
+                        consumer.live_receive_to_callback_max_ns = max(consumer.live_receive_to_callback_max_ns, elapsed)
+                        consumer.live_receive_to_callback_last_ns = elapsed
+                    else:
+                        consumer.live_receive_to_callback_clock_unavailable += 1
                     consumer.processed += 1
                     if journal_sequence is not None:
                         consumer.last_journal_sequence = journal_sequence
@@ -781,7 +799,13 @@ class SharedIndexConsumerHub:
                         "delivery_cpu_ns": c.delivery_cpu_ns,
                         "delivery_wall_ns": c.delivery_wall_ns,
                         "delivery_attempts": c.delivery_attempts,
+                        "live_receive_to_callback_count": c.live_receive_to_callback_count,
+                        "live_receive_to_callback_clock_unavailable": c.live_receive_to_callback_clock_unavailable,
+                        "live_receive_to_callback_over_500ms": c.live_receive_to_callback_over_500ms,
+                        "live_receive_to_callback_max_ns": c.live_receive_to_callback_max_ns,
+                        "live_receive_to_callback_last_ns": c.live_receive_to_callback_last_ns,
                         "last_error": c.error,
                     } for c in consumers
                 },
             }
+

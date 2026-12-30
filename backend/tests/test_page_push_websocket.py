@@ -981,3 +981,36 @@ def test_origin_policy_allows_same_origin_non_localhost_upgrade(monkeypatch):
     )
     assert push._origin_allowed(same_origin_ws) is True
     assert push._origin_allowed(cross_origin_ws) is False
+
+
+
+def test_page_sqlite_busy_budget_is_local_and_atomic(monkeypatch, tmp_path):
+    import sqlite3
+    import time
+    from sqlalchemy import create_engine, select
+
+    path = tmp_path / "page-budget.sqlite"
+    engine = create_engine("sqlite:///" + str(path), connect_args={"timeout": 5})
+    push.metadata.create_all(engine)
+    monkeypatch.setattr(push, "engine", engine)
+    with engine.begin() as conn:
+        conn.execute(push.sequences.insert().values(page="early-impulse", sequence=0))
+    locker = sqlite3.connect(path)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        assert not push._persist_page_update("early-impulse", "PATCH", {"rows": [1]})
+        assert time.monotonic() - started < 2
+        locker.rollback()
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 5000
+            assert conn.execute(select(push.sequences.c.sequence)).scalar_one() == 0
+            assert conn.execute(select(push.events.c.page_sequence)).scalars().all() == []
+        payload = {"rows": [{"name": "निफ्टी", "value": 1.5}], "status": None}
+        assert push._persist_page_update("early-impulse", "PATCH", payload)
+        with engine.connect() as conn:
+            assert conn.execute(select(push.events.c.data)).scalar_one() == payload
+            assert conn.execute(select(push.sequences.c.sequence)).scalar_one() == 1
+    finally:
+        locker.close()
+        engine.dispose()
