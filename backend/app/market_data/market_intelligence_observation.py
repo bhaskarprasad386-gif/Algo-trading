@@ -58,6 +58,19 @@ class RollingMarketObservation:
         self._last_source_ns: int | None = None
         self._gap = False
 
+    def reset_session(self) -> None:
+        """Explicit new-session/contract rollover reset by the owning worker.
+
+        Never infer a session boundary from a quiet feed or wall-clock midnight.
+        Previous-session references are maintained separately; this operation
+        only clears intraday rolling observations and OI velocity baselines.
+        """
+        self._rows.clear()
+        self._oi_changes.clear()
+        self._last_oi = None
+        self._last_source_ns = None
+        self._gap = False
+
     def observe(self, row: Observation) -> bool:
         if (not isinstance(row.timestamp_ns, int) or isinstance(row.timestamp_ns, bool)
                 or row.timestamp_ns <= 0 or type(row.price) not in (int, float)

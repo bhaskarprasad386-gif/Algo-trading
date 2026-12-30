@@ -113,3 +113,31 @@ def test_oi_journal_overflow_marks_gap_without_unbounded_growth():
     snapshot = state.snapshot(START + 2 * SECOND)
     assert snapshot.status == "OBSERVATION_GAP"
     assert len(snapshot.oi_changes) <= 2
+
+
+def test_explicit_session_reset_clears_intraday_state_and_oi_baseline():
+    state = RollingMarketObservation(max_events=2)
+    assert state.observe(Observation(START, 100, oi=100, oi_timestamp_ns=START))
+    assert state.observe(Observation(START + SECOND, 101, oi=110,
+                                     oi_timestamp_ns=START + SECOND))
+    assert state.observe(Observation(START + 2 * SECOND, 102, oi=120,
+                                     oi_timestamp_ns=START + 2 * SECOND))
+    assert state.snapshot(START + 2 * SECOND).status == "OBSERVATION_GAP"
+    state.reset_session()
+    after = state.snapshot(START + 2 * SECOND)
+    assert after.status == "WARMING"
+    assert not after.observations
+    assert not after.oi_changes
+    assert after.last_oi_timestamp_ns is None
+    assert state.observe(Observation(START + 3 * SECOND, 103,
+                                     oi=500, oi_timestamp_ns=START + 3 * SECOND))
+    assert not state.snapshot(START + 3 * SECOND).oi_changes
+
+
+def test_session_reset_does_not_infer_cross_session_oi_velocity():
+    state = RollingMarketObservation()
+    assert state.observe(Observation(START, 100, oi=100, oi_timestamp_ns=START))
+    state.reset_session()
+    assert state.observe(Observation(START + MAX_WINDOW_NS + SECOND, 101,
+                                     oi=900, oi_timestamp_ns=START + MAX_WINDOW_NS + SECOND))
+    assert not state.snapshot(START + MAX_WINDOW_NS + SECOND).oi_changes
