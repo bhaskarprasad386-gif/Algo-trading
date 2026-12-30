@@ -167,6 +167,7 @@ class SharedTapePublisher:
             if context.get("mode") != "off":
                 frame["market_intelligence_instance"] = context.get("instance")
                 frame["market_intelligence_generation"] = snapshot["generation"]
+                frame["market_intelligence_roster_revision"] = context.get("roster_revision")
         encoded = self.encoder.encode(snapshot, signature, frame)
         if self.stop_event.is_set():
             return False

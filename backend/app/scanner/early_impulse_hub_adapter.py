@@ -506,7 +506,7 @@ class EarlyImpulseHubAdapter:
                 self._mi_context = assess_context(frames_reader() if callable(frames_reader) else (),
                     scanner="EARLY_IMPULSE_PRO",underlying=plan.underlying,direction=result.get("direction"),
                     now_ns=time_ns(),source_ns=exchanged,future_key=future[0] if future else None,
-                    future_expiry=future[4] if future else None,generation=plan.epoch)
+                    future_expiry=future[4] if future else None,generation=plan.epoch,require_directional=True)
                 result["market_intelligence"] = self._mi_context
                 if not publication_allowed(self._mi_mode,self._mi_context):
                     result["publication_ready"] = False

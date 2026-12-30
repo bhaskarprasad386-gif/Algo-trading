@@ -1138,6 +1138,11 @@ class IVSkewFlipRuntime:
         # its session lifecycle, history, research and readiness obligations.
         symbol = kwargs["underlying"]
         snapshot = kwargs["sampler_snapshot"]
+        # Feed the existing native capture into the shared owner's bounded
+        # latest mailbox before local evaluation; no wait or new broker call.
+        native_offer=getattr(self.shared_runner,"offer_market_intelligence_native_iv",None)
+        if callable(native_offer) and getattr(self.shared_runner,"_market_intelligence_mode","off")!="off":
+            native_offer(snapshot.get("live_samples",()),sampled_ns=kwargs["now_ns"])
         signature = None
         if self.shared_runner is not None and self.research_capture is None:
             try:

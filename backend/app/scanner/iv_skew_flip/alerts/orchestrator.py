@@ -539,7 +539,7 @@ class IVEarlyEntryAlertEngine:
                     future_key=f"NFO:NFO:{context.get('future_token')}" if context.get("future_token") else None,
                     future_expiry=context.get("future_expiry"),generation=generation,
                     option_expiry=expiry,native_confirmed=native_pair,native_evidence=native,require_native_alignment=True,
-                    expected_future_source_ns=future_stamp)
+                    expected_future_source_ns=future_stamp,require_directional=True)
                 if publication_allowed(self._mi_mode,shared):
                     gated.append(replace(candidate,metadata={**candidate.metadata,"market_intelligence":shared}))
                 else:
@@ -558,7 +558,7 @@ class IVEarlyEntryAlertEngine:
         # into a directional warning.
         warning = None
         warning_directions = {item["direction"] for item in pressure_warnings}
-        if (not publication_block and not candidates and len(warning_directions) == 1
+        if (self._mi_mode != "enforce" and not publication_block and not candidates and len(warning_directions) == 1
                 and pressure_warnings):
             ranked_warnings = sorted(pressure_warnings,
                 key=lambda item: (item.get("state") != "PRE_MOVE",

@@ -73,6 +73,8 @@ class PrimaryLiveProjection:
         if previous != roster:
             prior = {d.key.value:d for d in previous[1]} if previous else {}
             keep = {key for key,d in descriptors.items() if prior.get(key)==d}
+            if previous is None or previous[0] != roster[0]:
+                keep.clear()
             self.state.retain_instruments(tuple(descriptors[key].key for key in keep))
             self.state.retain_instruments(tuple(d.key for d in descriptors.values()))
             self.sessions = {k:v for k,v in self.sessions.items() if k in keep}

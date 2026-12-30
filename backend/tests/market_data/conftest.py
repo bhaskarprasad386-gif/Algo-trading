@@ -67,7 +67,8 @@ def intelligence_case():
 
     def assess(x,now,**kwargs):
         options=dict(scanner="VPT_X",underlying="NIFTY",direction="BUY",now_ns=now,source_ns=now,
-                     future_key="NFO:NFO:1000",future_expiry=FUT_EXP,generation=1,instance=x.instance)
+                     future_key="NFO:NFO:1000",future_expiry=FUT_EXP,generation=1,instance=x.instance,
+                     require_directional=False)  # base gate scenarios; strict pipeline tested separately
         options.update(kwargs)
         return assess_context(x.read_frames(),**options)
 

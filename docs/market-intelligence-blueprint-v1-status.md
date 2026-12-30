@@ -169,3 +169,72 @@ on the strength of these targeted tests.
   Positioning and other existing consumers are not migrated. No change
   to mandatory CI gates, existing recorder durability, backup or order
   configuration. No merge/deployment before approval and verification.
+
+## Consolidated directional and native-IV integration increment
+
+This section supersedes the earlier statements about missing runtime wiring.
+The new authority remains opt-in; no production configuration is changed.
+
+- Each shared frame now includes causal closed swing comparisons, recent
+  volume and range expansion, simple RSI/divergence candidates and Bollinger
+  expansion when enough closed 1m candles exist, first five-minute opening
+  range while it is inside the rolling window, and 5/15/30/60m quote/volume
+  context. Missing longer indicators do not impose a 60-minute warm-up.
+- The reversal, impulse and volatility adapters have separate provisional
+  structural qualification rules. Existing validated scanner setup, no-chase,
+  invalidation, conflict arbitration, cooldown, outbox and durable event
+  identity remain the authority. In enforce mode all three now require the
+  shared scanner-specific directional state, followed by a continuous 1–2s
+  executable futures quote-pressure suffix **after** directional confirmation.
+  A historical quote cannot retroactively satisfy confirmation. A shared
+  qualified stage alone never originates or commits an entry.
+- The existing native-IV sampler supplies a bounded per-contract, owner-
+  generation-tagged latest-capture mailbox. The intelligence worker publishes
+  actual Angel One capture timestamps/values, not model IV, aligned to exact
+  retained option quote identities. Conflicting capture values, retired
+  generations, unknown provenance, pre-epoch capture and stale quotes fail
+  closed. IV qualification requires an exact shared frame with native CE/PE
+  captures, the candidate option quotes, futures source and a real previous
+  native-capture comparison. Near expiry retains the stricter executable
+  premium/straddle/IV decay guard; elapsed premium-rate evidence is explicitly
+  not a theta/gamma estimate. PRE-entry IV warnings are suppressed in enforce.
+- The active option roster publishes observed OI concentration and bounded
+  strike-peak migration only when all 13 NIFTY/11 BANKNIFTY matched pairs
+  are present and the compared roster is identical. Same-expiry executable
+  synthetic-forward bounds are secondary evidence and never originate a
+  signal. A weekly option expiry with only a different-expiry actual future
+  reports MATCHING_ACTUAL_EXPIRY_UNAVAILABLE rather than inventing carry.
+- Packet-based futures positioning is a probabilistic candidate, not price-
+  level OI, participant positions or a verified update rate. Intraday price
+  zones are bounded to 60 minutes and require closed-candle reaction, volume
+  and aligned contemporaneous quote-book proxy to validate/hold/invalidate.
+  EOD retains the strongest 12 individual packet-delta associations per
+  futures contract, not a fictitious aggregate; different-contract rollover
+  stays explicitly unavailable unless genuine comparable reference exists.
+- Provider reconnect and generation change now clear stale primary projection,
+  packet OI, native-IV, price/flow and directional states; retired provider
+  IDs cannot re-enter. Exact roster revision fences external VPT-X reads.
+  Restart re-reads only durable previous-session memory, then accumulates
+  fresh 5-minute observations; no automatic historical replay/recovery.
+- Synthetic local tests: 79 passed in backend importlib mode, including
+  strict post-confirmation entry for all three scanners, same-expiry quote
+  context, IV capture-conflict/epoch rejection, bounded full two-symbol
+  mailbox, real transport pre-ACK, and actual VPT-X, Early Impulse and IV
+  SQLite outbox restart/ambiguous-delivery dedup without sending Telegram.
+
+Release blockers remain explicit: actual Angel One dedicated OI-update
+timestamp and reliable Greeks are not supplied by the current canonical
+inputs; no rate or gamma is invented. Cross-expiry adjusted rollover/synthetic
+pricing needs genuine comparable broker data. The new thresholds need
+forward/live calibration. Targeted synthetic validation is not proof of
+profitability or uninterrupted zero-loss operation through arbitrary
+overload. Existing default-off qualification and every mandatory CI gate are
+preserved. On parent 73e7e38d the prior import failure was fixed and seven
+workflows passed; the isolated-recorder paced job failed historical
+materialization (2882/60000 observations over 500 ms, maximum 974.584 ms,
+exact live/durable FIFO). The trace identifies elapsed storage/queue pressure
+but does not prove a new deterministic recorder-code root cause. Do not
+weaken durability, relax the gate, or claim this scanner patch fixed that
+independent performance failure. Full new-head CI and production acceptance
+remain required before merge/deploy. No automatic backup/archive/backtest/
+historical recovery/replay or orders are enabled.

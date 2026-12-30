@@ -930,11 +930,13 @@ class LiveScanner:
                     from app.market_data.market_intelligence_admission import assess_context,publication_allowed
                     instance = getattr(self,"market_intelligence_instance",None)
                     generation = getattr(self,"market_intelligence_generation",None)
-                    context = assess_context(getattr(self,"market_intelligence_frames",()) if instance else (),
+                    context = assess_context(getattr(self,"market_intelligence_frames",()) if instance and
+                        getattr(self,"market_intelligence_roster_revision",None) is not None else (),
                         scanner="VPT_X",underlying=symbol,direction=c.get("direction"),
                         now_ns=now_ms*1_000_000,source_ns=last.get("timestamp_ns"),
                         future_key=last.get("key"),future_expiry=last.get("expiry"),
-                        generation=generation,instance=instance)
+                        generation=generation,instance=instance,require_directional=True,
+                        roster_revision=getattr(self,"market_intelligence_roster_revision",None))
                     intelligence_ok = publication_allowed(mi_mode,context)
                 item = self._lifecycle(symbol, c, now_ms, stamp, event_key=event_key, transition=transition,
                                   entry_evidence=evidence and pressure_ok and intelligence_ok and (entry_authorized or not notify), notify=False)
@@ -1173,6 +1175,7 @@ class WorkerRuntime:
         self.scanner.market_intelligence_frames = ()
         self.scanner.market_intelligence_instance = None
         self.scanner.market_intelligence_generation = None
+        self.scanner.market_intelligence_roster_revision = None
         self.checkpoint_path = checkpoint_path if advanced_entry else None
         self.checkpoint_next = 0.0
         self.checkpoint_saved = None
@@ -1250,6 +1253,7 @@ class WorkerRuntime:
             self.scanner.market_intelligence_frames = read_mailbox()
             self.scanner.market_intelligence_instance = (frame or {}).get("market_intelligence_instance")
             self.scanner.market_intelligence_generation = (frame or {}).get("market_intelligence_generation")
+            self.scanner.market_intelligence_roster_revision = (frame or {}).get("market_intelligence_roster_revision")
         result = self.scanner.step(frame, now_ms, unchanged_input=unchanged)
         # Prior completed frame only. Rebuild optional daily evidence below.
         self.scanner.advanced_daily.clear()

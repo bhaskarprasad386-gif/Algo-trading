@@ -14,6 +14,7 @@ from math import isfinite
 from pathlib import Path
 
 from .market_intelligence_live import DEFAULT_MAILBOX, MAX_FRAME_BYTES, NANO
+from .market_intelligence_trigger import qualified_microstructure
 
 SCANNERS = {"VPT_X","EARLY_IMPULSE_PRO","VOLATILITY_PULSE_PRO"}
 MAX_CONTEXT_AGE_NS = 2*NANO
@@ -46,42 +47,11 @@ def _valid_number(v):
     return type(v) in (int,float) and isfinite(v)
 
 
-def _micro(rows, direction, cutoff):
-    sign = 1 if direction=="BUY" else -1
-    accepted = []
-    # Last continuous suffix up to the actual decision source. No future quote
-    # and no carry of a failed spread/pressure sample.
-    previous = None
-    for item in rows:
-        if not isinstance(item,(tuple,list)) or len(item)!=6:
-            return None
-        stamp,price,bid,ask,bq,aq=item
-        if type(stamp) is not int or stamp<=0 or (previous is not None and stamp<=previous):
-            return None
-        previous=stamp
-        if stamp>cutoff:
-            break
-        if cutoff-stamp>2*NANO:
-            continue
-        if (not all(_valid_number(v) for v in (price,bid,ask,bq,aq)) or not 0<bid<=ask
-                or bq<0 or aq<0 or bq+aq<=0 or (ask-bid)/((ask+bid)/2)>.001
-                or sign*(bq-aq)/(bq+aq)<.20):
-            accepted=[]
-            continue
-        if accepted and stamp-accepted[-1][0]>NANO:
-            accepted=[]
-        accepted.append((stamp,bid,ask))
-    if (len(accepted)<2 or cutoff-accepted[-1][0]>NANO
-            or not NANO<=accepted[-1][0]-accepted[0][0]<=2*NANO):
-        return None
-    return {"persistence_ns":accepted[-1][0]-accepted[0][0],
-            "last_quote_ns":accepted[-1][0],"samples":len(accepted),
-            "provenance":"BOOK_IMBALANCE_PROXY_NOT_ACTUAL_AGGRESSOR_SIDE"}
-
 
 def assess_context(frames, *, scanner, underlying, direction, now_ns, source_ns,
                    future_key, future_expiry, generation=None, instance=None,
-                   option_expiry=None, native_confirmed=False, native_evidence=None, require_native_alignment=False, expected_future_source_ns=None):
+                   option_expiry=None, native_confirmed=False, native_evidence=None, require_native_alignment=False,
+                   expected_future_source_ns=None, require_directional=True, roster_revision=None):
     base={"scanner":scanner,"status":"BLOCKED","reason":"SHARED_CONTEXT_UNAVAILABLE"}
     if (scanner not in SCANNERS or underlying not in {"NIFTY","BANKNIFTY"}
             or direction not in {"BUY","SELL"} or type(now_ns) is not int
@@ -94,7 +64,8 @@ def assess_context(frames, *, scanner, underlying, direction, now_ns, source_ns,
                  and type(f.get("generation")) is int and type(f.get("roster_revision")) is int and 0<=source_ns-f["as_of_ns"]<=MAX_CONTEXT_AGE_NS
                  and 0<=now_ns-f["as_of_ns"]<=MAX_CONTEXT_AGE_NS
                  and (generation is None or f.get("generation")==generation)
-                 and (instance is None or f.get("instance")==instance))
+                 and (instance is None or f.get("instance")==instance)
+                 and (roster_revision is None or f.get("roster_revision")==roster_revision))
     if not frames:
         return base
     frame=max(frames,key=lambda f:f["as_of_ns"])
@@ -120,10 +91,13 @@ def assess_context(frames, *, scanner, underlying, direction, now_ns, source_ns,
             return dict(base,reason="NATIVE_FUTURE_SOURCE_NOT_ALIGNED")
         legs=native_evidence.get("legs",())
         quotes=data.get("option_quotes",())
-        if len(legs)!=2 or {leg.get("side") for leg in legs}!={"CE","PE"}:
+        if (not isinstance(legs,(list,tuple)) or len(legs)!=2
+                or not all(isinstance(leg,dict) for leg in legs)
+                or {leg.get("side") for leg in legs}!={"CE","PE"}
+                or not isinstance(quotes,(list,tuple))):
             return dict(base,reason="NATIVE_PAIR_IDENTITY_MISMATCH")
         for leg in legs:
-            matches=[q for q in quotes if q.get("token")==leg.get("token")
+            matches=[q for q in quotes if isinstance(q,dict) and q.get("token")==leg.get("token")
                      and q.get("strike")==leg.get("strike") and q.get("side")==leg.get("side")
                      and _expiry(q.get("expiry"))==_expiry(option_expiry)]
             if (len(matches)!=1 or type(leg.get("quote_ns")) is not int
@@ -132,15 +106,43 @@ def assess_context(frames, *, scanner, underlying, direction, now_ns, source_ns,
                     or matches[0]["quote_ns"]!=leg["quote_ns"]
                     or matches[0]["bid"]!=leg["bid"] or matches[0]["ask"]!=leg["ask"]):
                 return dict(base,reason="NATIVE_OPTION_SHARED_QUOTE_NOT_ALIGNED")
+            native_rows=data.get("native_iv",())
+            if require_directional and (not isinstance(native_rows,(list,tuple)) or not any(
+                    isinstance(r,dict) and r.get("token")==leg.get("token") and r.get("side")==leg.get("side")
+                    and r.get("strike")==leg.get("strike") and r.get("iv_ns")==leg.get("iv_ns")
+                    and r.get("iv")==leg.get("iv") and r.get("quote_ns")==leg.get("quote_ns")
+                    and r.get("source")=="ANGEL_ONE" and _expiry(r.get("expiry"))==_expiry(option_expiry)
+                    for r in native_rows)):
+                return dict(base,reason="NATIVE_CAPTURE_NOT_IN_SHARED_SNAPSHOT",stage="PRE_ARM")
+    directional = data.get("directional")
+    scanner_state = directional.get(scanner) if isinstance(directional,dict) else None
+    decision = scanner_state.get(direction,{}) if isinstance(scanner_state,dict) else {}
+    if not isinstance(decision,dict):
+        decision = {}
+    since = 0
+    if require_directional:
+        stage = decision.get("state","OBSERVING")
+        since = decision.get("confirmed_since_ns")
+        if (stage != "CONFIRMED" or type(since) is not int
+                or not 0 < since <= frame["as_of_ns"]
+                or decision.get("as_of_ns") != frame["as_of_ns"]):
+            return dict(base,reason=decision.get("reason","SCANNER_DIRECTIONAL_CONTEXT_UNAVAILABLE"),
+                        stage=stage,coverage_ns=coverage)
+        if scanner=="VOLATILITY_PULSE_PRO" and (
+                not require_native_alignment or native_evidence.get("change_status")!="ALIGNED_NATIVE_CHANGE"):
+            return dict(base,reason="NATIVE_IV_CHANGE_UNAVAILABLE",stage="PRE_ARM",coverage_ns=coverage)
     raw=data.get("micro")
-    micro=_micro(raw,direction,source_ns) if isinstance(raw,(list,tuple)) else None
+    micro=qualified_microstructure(raw,direction,source_ns,confirmed_since_ns=since) if isinstance(raw,(list,tuple)) else None
     if micro is None:
-        return dict(base,reason="MICROSTRUCTURE_NOT_CONFIRMED",coverage_ns=coverage)
+        return dict(base,reason="MICROSTRUCTURE_NOT_CONFIRMED",stage="CONFIRMED",coverage_ns=coverage)
     # The existing VPT/reversal, impulse/breakout and IV rules have already
     # independently confirmed direction. This gate never generates a candidate.
     result={"scanner":scanner,"status":"CONFIRMED","reason":"SHARED_CAUSAL_CONTEXT_AND_MICROSTRUCTURE",
             "coverage_ns":coverage,"as_of_ns":frame["as_of_ns"],"generation":frame["generation"],
             "roster_revision":frame["roster_revision"],"micro":micro,
+            "stage":"EARLY_ENTRY","directional":decision if require_directional else None,
+            "positioning":data.get("positioning"),"option_context":data.get("option_context"),
+            "live_price_zones":data.get("live_price_zones",[]),"rollover_reference":data.get("rollover_reference"),
             "oi_time_quality":data.get("oi_time_quality"),
             "previous_oi":data.get("previous_oi"),"packet_oi_change":data.get("packet_oi_change"),
             "futures_zones":data.get("futures_zones",[]),"basis":data.get("basis"),
@@ -172,6 +174,17 @@ def alert_evidence_lines(context):
     change=context.get("packet_oi_change")
     if isinstance(change,dict) and type(change.get("delta")) is int:
         lines.append(f"Observed packet OI change: {change['delta']:+d}; update rate UNKNOWN")
+    positioning=context.get("positioning")
+    if isinstance(positioning,dict) and positioning.get("status")=="OBSERVED_PACKET_CANDIDATE" and isinstance(positioning.get("classification"),str):
+        lines.append("Futures positioning: "+positioning["classification"].replace("_"," ").lower()+" (inferred)")
+    decision=context.get("directional")
+    if isinstance(decision,dict) and decision.get("state")=="CONFIRMED":
+        lines.append("Scanner-specific structure and observed volume confirmed")
+    options=context.get("option_context")
+    if isinstance(options,dict):
+        synthetic=options.get("synthetic")
+        if isinstance(synthetic,dict) and synthetic.get("status")=="SECONDARY_ONLY_UNADJUSTED_CARRY":
+            lines.append(f"Synthetic basis range: {synthetic['basis_low']:.2f} to {synthetic['basis_high']:.2f} (unadjusted carry)")
     zones=context.get("previous_price_zones") or []
     for zone in zones[:3]:
         if zone.get("name") in {"PDH","PDL","VWAP_PROXY"} and _valid_number(zone.get("level")):

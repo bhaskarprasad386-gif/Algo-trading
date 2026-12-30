@@ -1155,6 +1155,14 @@ class SharedIndexMarketDataRunner:
             return self.register_consumer(name,callback,capacity=capacity)
         self._consumer_hub.register(name,callback,capacity=capacity,primary_live=True)
 
+    def offer_market_intelligence_native_iv(self, rows, *, sampled_ns):
+        """Forward existing sampler evidence only; non-durable monitor path."""
+        lane = getattr(self,"_market_intelligence_lane",None)
+        if lane is None or not self.primary_live_ready():
+            return False
+        enabled,generation = self.strategy_epoch_snapshot()
+        return enabled and lane.offer_native_iv(rows,generation,sampled_ns=sampled_ns)
+
     def market_intelligence_frames(self):
         lane = getattr(self,"_market_intelligence_lane",None)
         return lane.read_frames() if lane is not None and self.primary_live_ready() else ()

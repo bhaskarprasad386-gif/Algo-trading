@@ -168,3 +168,38 @@ class IndependentTrigger:
         self._setup = None
         self._persistence_start = self._last_quote_ns = None
         return TriggerTransition("EARLY_ENTRY", "QUOTE_PRESSURE_PROXY_CONFIRMED", event_id)
+
+
+def qualified_microstructure(rows, direction, cutoff, *, confirmed_since_ns=0):
+    """Qualify already-observed quote suffix after causal confirmation."""
+    sign = 1 if direction=="BUY" else -1
+    accepted = []
+    # Last continuous suffix up to the actual decision source. No future quote
+    # and no carry of a failed spread/pressure sample.
+    previous = None
+    for item in rows:
+        if not isinstance(item,(tuple,list)) or len(item)!=6:
+            return None
+        stamp,price,bid,ask,bq,aq=item
+        if type(stamp) is not int or stamp<=0 or (previous is not None and stamp<=previous):
+            return None
+        previous=stamp
+        if stamp>cutoff:
+            break
+        if cutoff-stamp>2*SECOND or stamp<confirmed_since_ns:
+            continue
+        if (not all((type(v) in (int,float) and isfinite(v)) for v in (price,bid,ask,bq,aq)) or not 0<bid<=ask
+                or bq<0 or aq<0 or bq+aq<=0 or (ask-bid)/((ask+bid)/2)>.001
+                or sign*(bq-aq)/(bq+aq)<.20):
+            accepted=[]
+            continue
+        if accepted and stamp-accepted[-1][0]>SECOND:
+            accepted=[]
+        accepted.append((stamp,bid,ask))
+    if (len(accepted)<2 or cutoff-accepted[-1][0]>SECOND
+            or not SECOND<=accepted[-1][0]-accepted[0][0]<=2*SECOND):
+        return None
+    return {"persistence_ns":accepted[-1][0]-accepted[0][0],
+            "first_quote_ns":accepted[0][0],"last_quote_ns":accepted[-1][0],"samples":len(accepted),
+            "provenance":"BOOK_IMBALANCE_PROXY_NOT_ACTUAL_AGGRESSOR_SIDE"}
+
