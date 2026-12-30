@@ -11,6 +11,7 @@ from math import isfinite
 
 MIN_WINDOW_NS = 5 * 60 * 1_000_000_000
 MAX_WINDOW_NS = 60 * 60 * 1_000_000_000
+MAX_CONTIGUOUS_GAP_NS = 60 * 1_000_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,10 +130,20 @@ class RollingMarketObservation:
         changes = tuple(x for x in self._oi_changes if cutoff <= x.timestamp_ns <= now_ns)
         coverage = rows[-1].timestamp_ns - rows[0].timestamp_ns if rows else 0
         fresh = bool(rows) and now_ns - rows[-1].timestamp_ns <= 60_000_000_000
-        eligible = coverage >= MIN_WINDOW_NS and fresh and not self._gap
+        # Check the newest contiguous observation run, not just first/last
+        # timestamps. A long missing interval cannot masquerade as 5m of
+        # continuous data, even when the retained window spans 60m.
+        contiguous_start = rows[-1].timestamp_ns if rows else 0
+        for i in range(len(rows) - 1, 0, -1):
+            if rows[i].timestamp_ns - rows[i - 1].timestamp_ns > MAX_CONTIGUOUS_GAP_NS:
+                break
+            contiguous_start = rows[i - 1].timestamp_ns
+        contiguous_coverage = rows[-1].timestamp_ns - contiguous_start if rows else 0
+        eligible = contiguous_coverage >= MIN_WINDOW_NS and fresh and not self._gap
         status = ("OBSERVATION_GAP" if self._gap else
                   "STALE" if rows and not fresh else
-                  "READY" if eligible else "WARMING")
+                  "READY" if eligible else
+                  "OBSERVATION_DISCONTINUITY" if coverage >= MIN_WINDOW_NS and fresh else "WARMING")
         return ObservationSnapshot(now_ns, coverage, eligible, rows, changes,
                                    (self._last_oi[0] if self._last_oi and
                                     0 <= now_ns - self._last_oi[0] <= 60_000_000_000

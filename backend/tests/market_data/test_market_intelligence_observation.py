@@ -9,14 +9,36 @@ START = 1_800_000_000 * SECOND
 
 def test_five_minute_eligibility_and_one_hour_cutoff():
     state = RollingMarketObservation()
-    assert state.observe(Observation(START, 100.0))
-    assert not state.snapshot(START).eligible
-    assert state.observe(Observation(START + MIN_WINDOW_NS, 101.0))
-    assert state.snapshot(START + MIN_WINDOW_NS).eligible
-    assert state.observe(Observation(START + MAX_WINDOW_NS + SECOND, 102.0))
+    for minute in range(61):
+        assert state.observe(Observation(START + minute * 60 * SECOND, 100.0 + minute))
+    assert state.snapshot(START + 60 * 60 * SECOND).eligible
+    assert state.observe(Observation(START + MAX_WINDOW_NS + SECOND, 200.0))
     snapshot = state.snapshot(START + MAX_WINDOW_NS + SECOND)
-    assert snapshot.observations[0].timestamp_ns == START + MIN_WINDOW_NS
-    assert snapshot.eligible  # remaining 55m still qualifies
+    assert snapshot.observations[0].timestamp_ns == START + 60 * SECOND
+    assert snapshot.eligible
+
+
+def test_sparse_five_minute_span_does_not_count_as_continuous():
+    state = RollingMarketObservation()
+    assert state.observe(Observation(START, 100.0))
+    assert state.observe(Observation(START + MIN_WINDOW_NS, 101.0))
+    snapshot = state.snapshot(START + MIN_WINDOW_NS)
+    assert not snapshot.eligible
+    assert snapshot.status == "OBSERVATION_DISCONTINUITY"
+
+
+def test_continuity_rebuilds_after_missing_interval_without_erasing_history():
+    state = RollingMarketObservation()
+    for minute in range(6):
+        assert state.observe(Observation(START + minute * 60 * SECOND, 100.0))
+    assert state.snapshot(START + 5 * 60 * SECOND).eligible
+    assert state.observe(Observation(START + 20 * 60 * SECOND, 101.0))
+    assert state.snapshot(START + 20 * 60 * SECOND).status == "OBSERVATION_DISCONTINUITY"
+    for minute in range(21, 26):
+        assert state.observe(Observation(START + minute * 60 * SECOND, 101.0))
+    recovered = state.snapshot(START + 25 * 60 * SECOND)
+    assert recovered.eligible
+    assert recovered.coverage_ns == 25 * 60 * SECOND
 
 
 def test_oi_delta_only_on_new_provenance_and_value():
