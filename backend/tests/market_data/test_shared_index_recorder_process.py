@@ -1,8 +1,9 @@
 """Actual spawned-process ownership, ACK, crash and restart regressions."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread
-from time import monotonic, sleep, time_ns
+from time import monotonic, monotonic_ns, sleep, time_ns
 from types import SimpleNamespace
 import multiprocessing
 import os
@@ -14,7 +15,7 @@ from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataR
 from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_recorder_process import (
-    SharedIndexRecorderProcess, _receive, _send,
+    SharedIndexRecorderProcess, _IPCCollectionPressure, IPC_PRESSURED_COLLECTION_SECONDS, _receive, _send,
 )
 from app.market_data.shared_index_runtime_factory import create_shared_index_observation_journal
 from app.market_data.shared_index_spool_recorder import SpoolRecorderError
@@ -1386,3 +1387,17 @@ def test_microbatch_ipc_window_is_scoped_and_urgent_core_still_flushes(tmp_path)
             assert ticket.result(5) == (True, None)
     finally:
         proxy.close()
+
+
+def test_aged_microbatch_does_not_wait_for_another_collection_window():
+    """A delayed batch must not accumulate another optional fsync wait."""
+    proxy = SharedIndexRecorderProcess.__new__(SharedIndexRecorderProcess)
+    proxy._collection_pressure = _IPCCollectionPressure()
+    proxy._pending = deque([{
+        "microbatch": True,
+        "enqueued_ns": monotonic_ns() - int(IPC_PRESSURED_COLLECTION_SECONDS * 1e9) - 10_000_000,
+        "records": (_record(1),),
+    }])
+    assert proxy._effective_collection_window_locked() == 0.
+    proxy._pending[0]["enqueued_ns"] = monotonic_ns()
+    assert proxy._effective_collection_window_locked() == IPC_PRESSURED_COLLECTION_SECONDS
