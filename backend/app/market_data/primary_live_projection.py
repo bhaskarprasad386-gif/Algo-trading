@@ -22,6 +22,9 @@ class PrimaryLiveProjection:
         self.roster = self.applied = None
         self.error = None
         self.processed = self.rejected = self.overflow = self.max_lag_ns = 0
+        # End-to-end local ingress-offer to primary projection completion.
+        # This is independent of recorder fsync and SQLite materialization.
+        self.over_500ms_count = self.invalid_clock_count = 0
         self.sessions = {}
         self.retired = {}
 
@@ -109,7 +112,12 @@ class PrimaryLiveProjection:
         if self.state.on_record(record) and self.ready():
             self.publish(record,roster[0])
             self.processed += 1
-        self.max_lag_ns = max(self.max_lag_ns,monotonic_ns()-queued)
+        elapsed_ns = monotonic_ns() - queued
+        if elapsed_ns < 0:
+            self.invalid_clock_count += 1
+        else:
+            self.max_lag_ns = max(self.max_lag_ns, elapsed_ns)
+            self.over_500ms_count += int(elapsed_ns > 500_000_000)
 
     def _run(self):
         while not self.stop_event.is_set():
@@ -134,4 +142,7 @@ class PrimaryLiveProjection:
     def snapshot(self):
         return {"ready":self.ready(),"error":self.error,"queue_depth":self.queue.qsize(),
                 "overflow":self.overflow,"processed":self.processed,"rejected":self.rejected,
-                "max_lag_ns":self.max_lag_ns}
+                "max_lag_ns":self.max_lag_ns,
+                "over_500ms_count":self.over_500ms_count,
+                "invalid_clock_count":self.invalid_clock_count,
+                "latency_scope":"PRIMARY_OFFER_TO_PROJECTION_COMPLETION_NOT_TELEGRAM"}
