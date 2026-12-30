@@ -654,4 +654,3 @@ class SharedIndexDurableSpool:
 
     def __exit__(self, *_exc: Any) -> None:
         self.close()
-

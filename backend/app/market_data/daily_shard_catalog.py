@@ -196,10 +196,12 @@ class DailyMarketDataShardCatalog:
                                             # FULL-sync batch. Smaller new-shard pages
                                             # reduce WAL write amplification without
                                             # changing indexes, receipt semantics or
-                                            # durability. Unmanaged/legacy DBs retain
+                                            # durability. 1 KiB pages also limit sparse
+                                            # index leaf rewrites with depth payloads.
+                                            # Unmanaged/legacy DBs retain
                                             # their existing layout.
                                             new_database_page_size=(
-                                                2048 if self._wal_autocheckpoint == 0 else None
+                                                1024 if self._wal_autocheckpoint == 0 else None
                                             ))
                 self._catalogs[path] = catalog
                 if self._shared_replay_receipts:

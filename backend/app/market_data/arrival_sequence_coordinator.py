@@ -47,6 +47,12 @@ class SQLiteArrivalSequenceCoordinator:
         self._owner_pid = getpid()
         self._ledger_lock = Lock()
         self._connection: sqlite3.Connection | None = None
+        # Keep receive-ID reservations on their own WAL connection. A FULL
+        # fsync of that namespace must not hold the event allocator's Python
+        # mutex while it validates a previously reserved ordered range.
+        # SQLite still serializes actual writes to the same durable ledger.
+        self._receive_ledger_lock = Lock()
+        self._receive_connection: sqlite3.Connection | None = None
         # Only accessed under the ordered interprocess lock. A competing
         # allocator invalidates the cached range via its durable high watermark.
         self._ordered_reservations: dict[tuple[str, str], tuple[int, int]] = {}
@@ -109,6 +115,33 @@ class SQLiteArrivalSequenceCoordinator:
             with connection:
                 yield connection
 
+    @contextmanager
+    def _receive_ledger_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Separate receive namespace connection, with unchanged FULL-sync durability."""
+        self._assert_owner()
+        with self._receive_ledger_lock:
+            if self._connection is None:
+                raise RuntimeError("arrival sequence coordinator is closed")
+            if self._receive_connection is None:
+                # The ledger was initialized in WAL mode by the owner. Do not
+                # change its journal mode or create a replacement on reopen.
+                connection = sqlite3.connect(
+                    self.database_path.resolve().as_uri() + "?mode=rw",
+                    uri=True, timeout=30.0, check_same_thread=False,
+                )
+                try:
+                    mode = connection.execute("PRAGMA journal_mode").fetchone()
+                    if mode is None or str(mode[0]).lower() != "wal":
+                        raise RuntimeError("arrival sequence ledger is not in WAL mode")
+                    connection.execute(f"PRAGMA synchronous={self.synchronous}")
+                    connection.execute("PRAGMA busy_timeout=30000")
+                except BaseException:
+                    connection.close()
+                    raise
+                self._receive_connection = connection
+            with self._receive_connection as connection:
+                yield connection
+
     def initialize_replay_roster(self, baseline, *, valid):
         from .shared_replay_roster import initialize
         with self._ledger_transaction() as db:
@@ -127,7 +160,12 @@ class SQLiteArrivalSequenceCoordinator:
     def close(self) -> None:
         """Close this process's ledger after the caller has drained writers."""
         self._assert_owner()
-        with self._ledger_lock:
+        # Close after append, prefetch and event workers have drained.
+        # Never permit a lazy receive connection to reopen a closed ledger.
+        with self._receive_ledger_lock, self._ledger_lock:
+            if self._receive_connection is not None:
+                self._receive_connection.close()
+                self._receive_connection = None
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
@@ -201,7 +239,10 @@ class SQLiteArrivalSequenceCoordinator:
         # Only batch callers opt into this detail. Collect elapsed clocks
         # locally; never invoke profiling callbacks inside either writer lock.
         mutex_started = perf_counter() if phases is not None else None
-        with self._ledger_transaction() as connection:
+        transaction = (self._receive_ledger_transaction
+                       if (source, timeframe) == ("shared-index-receive-identity", "tick")
+                       else self._ledger_transaction)
+        with transaction() as connection:
             if phases is not None:
                 phases["sequence_ledger_mutex_wait"] = perf_counter() - mutex_started
                 phase_started = perf_counter()

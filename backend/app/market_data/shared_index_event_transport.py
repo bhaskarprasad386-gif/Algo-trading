@@ -55,10 +55,12 @@ PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({
 })
 # Retain the ordinary 2048 pending-record budget for all lanes and custom
 # transports. A production continuation/microbatch options lane has a bounded
-# additional 2048-record burst reserve (about 1.2s at 1700 options/s).
+# additional 4096-record burst reserve (about 3.6s total at 1700 options/s).
+# The prior 4096 total slots overflowed during a measured 2.55s disk stall.
+# This bounds loss protection, not the time a record may meet its latency SLO.
 # This is memory headroom, not an ACK, latency gate or durable acceptance.
 PRODUCTION_PENDING_CAPACITY = 2048
-PRODUCTION_OPTIONS_RESERVE = 2048
+PRODUCTION_OPTIONS_RESERVE = 4096
 PRODUCTION_OPTIONS_CATCHUP_DEPTH = 512
 OPTION_BACKLOG_AGE_NS = 8_000_000
 # Give ACK reconciliation a head start without starving eligible new claims.
@@ -223,12 +225,14 @@ class _KeyedLaneQueue:
     """
 
     def __init__(self, capacity: int, partitions: int, active_limit: int, batch_limit: int = 1,
-                 *, catchup_batch_limit: int | None = None, catchup_depth: int = 0):
+                 *, catchup_batch_limit: int | None = None, catchup_depth: int = 0,
+                 backlog_batch_only: bool = False):
         self._capacity = capacity
         self._active_limit = active_limit
         self._batch_limit = batch_limit
         self._catchup_batch_limit = catchup_batch_limit or batch_limit
         self._catchup_depth = catchup_depth
+        self._backlog_batch_only = backlog_batch_only
         self._catchup_claims = 0
         self._catchup_events = 0
         self._completed: deque[_Resumption | _BatchResumption] = deque()
@@ -308,7 +312,13 @@ class _KeyedLaneQueue:
                 # Keep each claim within one owner/provider epoch. A newer
                 # epoch stays queued until the old claim reconciles its ACK.
                 limit = self._batch_limit
-                if (self._catchup_batch_limit > limit
+                if self._backlog_batch_only and (
+                        not pending or monotonic_ns() - event.enqueued_at_ns < OPTION_BACKLOG_AGE_NS):
+                    # Legacy single-receipt profiles keep their original
+                    # fast path. Only an already queued and aged same-key
+                    # prefix can use bounded catch-up; never wait to fill it.
+                    limit = 1
+                if (not self._backlog_batch_only and self._catchup_batch_limit > limit
                         and len(self._arrival_order) >= self._catchup_depth
                         and monotonic_ns() - event.enqueued_at_ns >= OPTION_BACKLOG_AGE_NS):
                     limit = self._catchup_batch_limit
@@ -319,7 +329,7 @@ class _KeyedLaneQueue:
                         break
                     group.append(pending.popleft())
                 claimed = tuple(group)
-                if len(claimed) > self._batch_limit:
+                if len(claimed) > (1 if self._backlog_batch_only else self._batch_limit):
                     self._catchup_claims += 1
                     self._catchup_events += len(claimed)
                 for item in claimed:
@@ -419,6 +429,7 @@ class _KeyedLaneQueue:
                 "active_event_capacity": self._active_limit * self._catchup_batch_limit,
                 "active_events": sum(len(work) if isinstance(work, tuple) else 1 for work in self._active.values()),
                 "microbatch_limit": self._batch_limit,
+                "backlog_batch_only": self._backlog_batch_only,
                 "catchup_microbatch_limit": self._catchup_batch_limit,
                 "catchup_claims": self._catchup_claims,
                 "catchup_events": self._catchup_events,
@@ -453,6 +464,7 @@ class SharedIndexEventTransport:
         batch_handler: Callable[[tuple[MarketDataEvent, ...]], Any] | None = None,
         synchronous_batch_handler: Callable[[tuple[MarketDataEvent, ...]], Any] | None = None,
         microbatch_limits: Mapping[str, int] | None = None,
+        backlog_batch_only: bool = False,
         handler_stall_seconds: float = 15.0,
         on_sequence_gap: Callable[..., Any] | None = None,
         on_sequence_observation: Callable[..., Any] | None = None,
@@ -517,6 +529,9 @@ class SharedIndexEventTransport:
             ) for lane, limit in microbatch_limits.items())
         ):
             raise ValueError("microbatch requires continuation or explicit synchronous batch mode and lane limits between 2 and 8 (futures: 2 and 16)")
+        if type(backlog_batch_only) is not bool or (backlog_batch_only and grouped_handler is None):
+            raise ValueError("backlog-only batching requires a configured durable batch handler")
+        self._backlog_batch_only = backlog_batch_only
         self._batch_handler = grouped_handler
         self._synchronous_batch_admission = synchronous_batch_handler is not None
         self._microbatch_limits = dict(microbatch_limits) if microbatch_limits is not None else None
@@ -524,7 +539,7 @@ class SharedIndexEventTransport:
         # Only the existing production continuation profile gets the burst
         # reserve and catch-up policy. Smaller custom/test configurations and
         # synchronous or fixed FIFO transports preserve their exact bounds.
-        production_catchup = (capacity_per_lane == PRODUCTION_PENDING_CAPACITY
+        production_catchup = (not backlog_batch_only and capacity_per_lane == PRODUCTION_PENDING_CAPACITY
                               and keyed_dispatch and self._continuation_limits == PRODUCTION_CONTINUATION_LIMITS
                               and self._microbatch_limits == PRODUCTION_MICROBATCH_LIMITS
                               and counts == PRODUCTION_PARTITION_COUNTS)
@@ -540,7 +555,8 @@ class SharedIndexEventTransport:
                                     group_limits[lane],
                                     catchup_batch_limit=(MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE
                                                          if production_catchup and lane == "options" else None),
-                                    catchup_depth=PRODUCTION_OPTIONS_CATCHUP_DEPTH),) if keyed_dispatch
+                                    catchup_depth=PRODUCTION_OPTIONS_CATCHUP_DEPTH,
+                                    backlog_batch_only=backlog_batch_only),) if keyed_dispatch
                    else tuple(Queue(maxsize=self._lane_capacity[lane]) for _ in range(counts[lane])))
             for lane in LANES
         }
@@ -1168,8 +1184,24 @@ class SharedIndexEventTransport:
                             metrics["max_queue_lag_ns"] = max(metrics["max_queue_lag_ns"], lag_ns)
                         owns_handler = True
                     try:
-                        result = _invoke_admission_handler(self._batch_handler, events,
-                                                           lane=lane, enqueued_ns=events[0].enqueued_at_ns)
+                        single = self._backlog_batch_only and count == 1
+                        if single:
+                            # Fresh work still goes through the original
+                            # single-event handler in both legacy modes.
+                            result = _invoke_admission_handler(self._handler, events[0],
+                                                               lane=lane, enqueued_ns=events[0].enqueued_at_ns)
+                            if isinstance(result, DeferredAdmission):
+                                if self._synchronous_batch_admission:
+                                    raise RuntimeError("synchronous single handler returned a continuation")
+                                admission = result
+                                result = DeferredBatchAdmission(
+                                    admission.ticket, (True,),
+                                    lambda _index, fence_reason, admission=admission: admission.resume(fence_reason))
+                            else:
+                                result = (result is not False,)
+                        else:
+                            result = _invoke_admission_handler(self._batch_handler, events,
+                                                               lane=lane, enqueued_ns=events[0].enqueued_at_ns)
                         if isinstance(result, DeferredBatchAdmission):
                             if (not isinstance(result.ticket, AdmissionTicket) or len(result.admitted) != count
                                     or not any(result.admitted)):
@@ -1201,7 +1233,8 @@ class SharedIndexEventTransport:
                                     raise
                                 handed_off = True
                                 continue
-                        elif not isinstance(result, tuple) or len(result) != count or any(value is not False for value in result):
+                        elif (not isinstance(result, tuple) or len(result) != count
+                              or (not single and any(value is not False for value in result))):
                             raise RuntimeError("microbatch must return a durable receipt or preflight declines")
                     except BaseException as exc:
                         self._mark_batch_error(lane, exc, count)
@@ -1436,6 +1469,7 @@ class SharedIndexEventTransport:
                 "continuation_limits": dict(self._continuation_limits) if self._continuation_limits is not None else None,
                 "microbatch_limits": dict(self._microbatch_limits) if self._microbatch_limits is not None else None,
                 "synchronous_batch_admission": self._synchronous_batch_admission,
+                "backlog_batch_only": self._backlog_batch_only,
                 "total_worker_count": sum(workers_by_lane.values()),
                 "lanes": result,
             }

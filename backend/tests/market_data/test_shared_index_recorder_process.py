@@ -1,8 +1,9 @@
 """Actual spawned-process ownership, ACK, crash and restart regressions."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread
-from time import monotonic, sleep, time_ns
+from time import monotonic, monotonic_ns, sleep, time_ns
 from types import SimpleNamespace
 import multiprocessing
 import os
@@ -14,7 +15,7 @@ from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataR
 from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_recorder_process import (
-    SharedIndexRecorderProcess, _receive, _send,
+    SharedIndexRecorderProcess, _IPCCollectionPressure, IPC_PRESSURED_COLLECTION_SECONDS, _receive, _send,
 )
 from app.market_data.shared_index_runtime_factory import create_shared_index_observation_journal
 from app.market_data.shared_index_spool_recorder import SpoolRecorderError
@@ -1021,7 +1022,7 @@ def test_pressure_collection_shortens_for_late_core_receipt(tmp_path):
             window = proxy._effective_collection_window_locked()
             assert window == .008
             original = _ipc_dispatch_deadline(older, window)
-            proxy._pending.append({"records": (future,), "synchronous": False})
+            proxy._pending.append({"records": (future,), "synchronous": False, "urgent_core": True})
             proxy._pending_records = 2
             window = proxy._effective_collection_window_locked()
             assert window == .002
@@ -1055,8 +1056,10 @@ def test_aged_core_wakes_existing_fifo_group_without_changing_durable_ack(tmp_pa
                 CORE_ADMISSION_ENQUEUED_NS.reset(token)
             assert [request["records"][0] for request in proxy._pending] == [option, future]
             assert proxy._pending[0]["deadline"] == original_deadline
-            assert proxy._effective_collection_window_locked() == 0.
-            assert _ipc_dispatch_deadline(proxy._pending[0], 0.) <= monotonic()
+            # A mixed cohort retains the normal absolute 2ms cap rather
+            # than issuing an immediate undersized fsync on every aged core.
+            assert proxy._effective_collection_window_locked() == .002
+            assert _ipc_dispatch_deadline(proxy._pending[0], .002) <= original_deadline
             assert not first.done() and not second.done()
         assert first.result(5)[0] is True and second.result(5)[0] is True
         _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 2)
@@ -1095,7 +1098,7 @@ def test_delayed_synchronous_options_keep_normal_collection_window(tmp_path):
         proxy.close()
 
 
-def test_slow_sync_urgent_core_preserves_absolute_cohort_window(tmp_path):
+def test_urgent_core_preserves_absolute_short_cohort_window(tmp_path):
     from benchmarks.benchmark_shared_index_production_paced import record
     from app.market_data.shared_index_recorder_process import _ipc_dispatch_deadline
     proxy = _new(tmp_path)
@@ -1107,12 +1110,17 @@ def test_slow_sync_urgent_core_preserves_absolute_cohort_window(tmp_path):
         with proxy._receipt_guard():
             proxy._pending.extend((older, core))
             proxy._pending_records = 2
-            assert proxy._effective_collection_window_locked() == 0.
+            assert proxy._effective_collection_window_locked() == .002
             proxy._collection_pressure.observe(9_000_000)
             assert proxy._effective_collection_window_locked() == .002
             assert _ipc_dispatch_deadline(older, .002) == pytest.approx(10.002)
             assert older["deadline"] == 10.100
             core["synchronous"] = False
+            assert proxy._effective_collection_window_locked() == .002
+            proxy._pending.popleft()
+            proxy._pending_records = 1
+            assert proxy._effective_collection_window_locked() == .002
+            proxy._collection_pressure.active = False
             assert proxy._effective_collection_window_locked() == 0.
             proxy._pending.clear()
             proxy._pending_records = 0
@@ -1190,7 +1198,7 @@ def test_embedded_live_only_recorder_recovers_every_acked_record_without_replay(
         persisted = []
         for path in tmp_path.glob("journal_????_??_??.sqlite3"):
             with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-                assert db.execute("PRAGMA page_size").fetchone() == (2048,)
+                assert db.execute("PRAGMA page_size").fetchone() == (1024,)
                 persisted.extend(db.execute(
                     "SELECT sequence, instrument FROM data_catalog WHERE source='shared-index-runner' ORDER BY sequence"
                 ))
@@ -1255,7 +1263,10 @@ def test_pressured_continuation_core_flushes_without_wait_and_prioritizes_core_f
                     "records": (row,),
                 })
             proxy._pending_records = 4
+            assert proxy._effective_collection_window_locked() == 0.008
+            proxy._pending[-1]["urgent_core"] = True
             assert proxy._effective_collection_window_locked() == 0.002
+            proxy._pending[-1]["urgent_core"] = False
             batch, records = proxy._claim_ipc_batch_locked()
             assert [r.instrument.value for r in records] == [
                 fut1.instrument.value,
@@ -1373,9 +1384,51 @@ def test_microbatch_ipc_window_is_scoped_and_urgent_core_still_flushes(tmp_path)
             assert proxy._effective_collection_window_locked() == .002
             _invoke_admission_handler(submit, (record("futures", 1),), lane="futures",
                                       enqueued_ns=monotonic_ns() - 20_000_000)
-            assert proxy._effective_collection_window_locked() == 0.
+            assert proxy._effective_collection_window_locked() == .002
             assert proxy._pending[0]["deadline"] == deadline
         for ticket in tickets:
             assert ticket.result(5) == (True, None)
+    finally:
+        proxy.close()
+
+
+def test_aged_microbatch_does_not_wait_for_another_collection_window():
+    """A delayed batch must not accumulate another optional fsync wait."""
+    proxy = SharedIndexRecorderProcess.__new__(SharedIndexRecorderProcess)
+    proxy._collection_pressure = _IPCCollectionPressure()
+    proxy._pending = deque([{
+        "microbatch": True,
+        "enqueued_ns": monotonic_ns() - int(IPC_PRESSURED_COLLECTION_SECONDS * 1e9) - 10_000_000,
+        "records": (_record(1),),
+    }])
+    assert proxy._effective_collection_window_locked() == 0.
+    proxy._pending[0]["enqueued_ns"] = monotonic_ns()
+    assert proxy._effective_collection_window_locked() == IPC_PRESSURED_COLLECTION_SECONDS
+
+
+def test_pressured_ipc_keeps_8ms_window_for_non_urgent_core_without_early_wake(tmp_path):
+    from time import monotonic_ns
+    from app.market_data.shared_index_admission_continuation import CORE_ADMISSION_ENQUEUED_NS
+    from app.market_data.shared_index_recorder_process import IPC_URGENT_CORE_QUEUE_AGE_NS
+    from benchmarks.benchmark_shared_index_production_paced import record
+
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        with proxy._condition:
+            proxy._collection_pressure.active = True
+            t1 = proxy.submit_admission(record("options", 0))
+            assert proxy._effective_collection_window_locked() == .008
+            t2 = proxy.submit_admission(record("futures", 0))
+            assert proxy._effective_collection_window_locked() == .008
+            token = CORE_ADMISSION_ENQUEUED_NS.set(monotonic_ns() - IPC_URGENT_CORE_QUEUE_AGE_NS - 1)
+            try:
+                t3 = proxy.submit_admission(record("spot", 0))
+            finally:
+                CORE_ADMISSION_ENQUEUED_NS.reset(token)
+            assert proxy._effective_collection_window_locked() == .002
+        for ticket in (t1, t2, t3):
+            assert ticket.result(5) == (True, None)
+        _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 3)
     finally:
         proxy.close()

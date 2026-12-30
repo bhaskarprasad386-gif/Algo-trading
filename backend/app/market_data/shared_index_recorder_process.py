@@ -468,30 +468,36 @@ class SharedIndexRecorderProcess:
                    for record in records)
 
     def _effective_collection_window_locked(self):
-        # An already delayed core claim must not pay another optional
-        # collection wait. Flush the existing FIFO prefix, including any
-        # earlier options, without changing its durable receipt deadline.
+        # An aged core-only claim should leave immediately when healthy.
+        # Do not force a stream of undersized fsyncs merely because every
+        # core key is catching up. Mixed cohorts, and pressure in either
+        # synchronous or continuation mode, keep the existing short
+        # absolute window. It is anchored to the oldest IPC enqueue, so an
+        # already-aged group never waits anew and no ACK deadline changes.
         if any(item.get("urgent_core", False) for item in self._pending):
-            # Synchronous lane workers release their next claims only after
-            # this exchange. Under slow exchanges, immediate tiny core-only
-            # fsyncs can trap options behind a repeating series of small
-            # batches. Keep the original unpressured 2ms absolute group cap
-            # for synchronous cohorts; no fresh wait on an already aged group.
-            if self._collection_pressure.active and all(
-                    item.get("synchronous") for item in self._pending):
+            mixed = any(not self._group_is_core(item) for item in self._pending)
+            if self._collection_pressure.active or mixed:
                 return IPC_APPEND_COLLECTION_SECONDS
             return 0.
         # Only same-key microbatch workers can recover multiple arrivals
         # per ACK. Use the existing 8ms absolute cap for their fresh groups.
         # A mixed cohort must still honor the shorter single-event window.
         if self._pending and all(item.get("microbatch") for item in self._pending):
+            # A microbatch that has already waited the pressured collection
+            # window must be dispatched without another optional delay.
+            # This bounds queue residence without changing ACK durability.
+            oldest_ns = min(item["enqueued_ns"] for item in self._pending)
+            if monotonic_ns() - oldest_ns >= IPC_URGENT_CORE_QUEUE_AGE_NS:
+                return 0.
             return IPC_PRESSURED_COLLECTION_SECONDS
-        # A nonblocking continuation still holds a per-key claim until ACK.
-        # At 100 ticks/s per futures key, an 8ms wait plus IPC/fsync overhead
-        # can exceed the interarrival period even on healthy storage. Never
-        # apply the longer options-only collection window to a core receipt.
+        # Under measured storage pressure, nonblocking continuation core
+        # arrivals share the 8ms pressured collection window so mixed ingress
+        # does not fracture into 2ms undersized fsyncs. Synchronous cohorts
+        # (where workers block per receipt), urgent_core, and delayed_option
+        # still shorten the window to 2ms.
         if self._collection_pressure.active and any(
-                item.get("delayed_option") or item.get("is_core") or self._has_core_records(item["records"])
+                item.get("delayed_option")
+                or (item.get("synchronous") and (item.get("is_core") or self._has_core_records(item["records"])))
                 for item in self._pending):
             return IPC_APPEND_COLLECTION_SECONDS
         return self._collection_pressure.window
@@ -904,7 +910,7 @@ class SharedIndexRecorderProcess:
                                              effective_target)
                     or effective_target < self._ready_group_target
                     or urgent_core or shorten_window
-                    or (self._collection_pressure.active and is_core and not microbatch)):
+                    or (self._collection_pressure.active and synchronous and is_core)):
                 self._condition.notify()
         return ticket
 

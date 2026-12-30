@@ -137,12 +137,13 @@ shared_index_market_data_runner = SharedIndexMarketDataRunner(
         settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED) else None,
     submit_batch_admission=_submit_shared_index_batch if (
         settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED or
-        settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED) else None,
+        settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED) else None,
     submit_sync_batch_admission=_submit_shared_index_batch if not (
-        settings.SHARED_INDEX_RECORDER_PROCESS_ENABLED or
         settings.SHARED_INDEX_EMBEDDED_RECEIPT_ADMISSION_ENABLED or
         settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED or
         settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED) else None,
+    backlog_batch_only=(settings.SHARED_INDEX_RECORDER_PROCESS_ENABLED and
+                        not settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED),
 )
 shared_index_lifecycle_worker = SerializedLifecycleWorker()
 
@@ -157,6 +158,8 @@ def _shared_index_runner_health_snapshot() -> dict:
         "sqlite_commit_before_live_publication_required": False,
         "nonblocking_continuation_configured": settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED,
         "dedicated_recorder_configured": settings.SHARED_INDEX_RECORDER_PROCESS_ENABLED,
+        "backlog_batch_only_configured": (settings.SHARED_INDEX_RECORDER_PROCESS_ENABLED
+                                          and not settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED),
         "external_replay_configured": bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
         "secondary_ingress_spool_enabled": False,
     }
