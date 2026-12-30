@@ -189,3 +189,22 @@ def test_previous_packet_zone_roundtrip(tmp_path, intelligence_case):
     store=SessionReferenceStore(tmp_path/"ref")
     store.finalize(job[1],now_ns=job[2])
     assert store.load(intelligence_case.DAY)==job[1]
+
+
+def test_primary_latency_budget_is_independent_of_recorder(monkeypatch, intelligence_case):
+    import app.market_data.primary_live_projection as module
+    d = intelligence_case.roster()[0]
+    p = PrimaryLiveProjection(State, lambda *_: None)
+    p.configure(1, intelligence_case.roster())
+    # Deterministic local completion clocks: 501ms is visible, never a
+    # recorder-ACK deadline or reason to drop a valid live observation.
+    monkeypatch.setattr(module, "monotonic_ns", lambda: 1_501_000_000)
+    r = intelligence_case.record(d, intelligence_case.START)
+    p._consume(p.roster, r, 1_000_000_000)
+    snap = p.snapshot()
+    assert snap["processed"] == 1
+    assert snap["over_500ms_count"] == 1
+    assert snap["max_lag_ns"] == 501_000_000
+    assert snap["invalid_clock_count"] == 0
+    assert snap["latency_scope"] == "PRIMARY_OFFER_TO_PROJECTION_COMPLETION_NOT_TELEGRAM"
+    assert p.read_state().rows[d.key.value] is r
