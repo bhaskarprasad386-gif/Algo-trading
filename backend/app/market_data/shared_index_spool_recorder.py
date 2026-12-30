@@ -1675,7 +1675,9 @@ class SharedIndexSpoolRecorder:
                         batch_limit = self._commit_limit_while_checkpoint_locked()
                         if not batch_limit:
                             self._metrics["checkpoint_independent_bound_waits"] += 1
-                    pressure_expansion = batch_limit > self._batch_size and not self._previous_commit_full
+                    expansion = batch_limit > self._batch_size and not self._previous_commit_full
+                    pressure_expansion = expansion and self._storage_pressure_recent_locked()
+                    ready_expansion = expansion and not pressure_expansion
                 if not batch_limit:
                     self._join_independent_checkpoint()
                     continue
@@ -1882,6 +1884,9 @@ class SharedIndexSpoolRecorder:
                     if pressure_expansion and len(frames) > self._batch_size:
                         self._metrics["commit_storage_pressure_expanded_batches"] += 1
                         self._metrics["commit_storage_pressure_extra_frames"] += len(frames) - self._batch_size
+                    if ready_expansion and len(frames) > self._batch_size:
+                        self._metrics["commit_ready_backlog_expanded_batches"] += 1
+                        self._metrics["commit_ready_backlog_extra_frames"] += len(frames) - self._batch_size
                     self._previous_commit_full = len(frames) >= self._batch_size
                     self._metrics["commit_backlog_expanded_batches"] += int(len(frames) > self._batch_size)
                     self._metrics["commit_backlog_extra_frames"] += max(0, len(frames) - self._batch_size)
