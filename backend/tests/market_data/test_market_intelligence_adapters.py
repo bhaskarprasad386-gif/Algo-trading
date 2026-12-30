@@ -92,3 +92,11 @@ def test_projection_mismatch_fails_closed_for_all_three():
     for view in adapt_all(invalid, now_ns=invalid.as_of_ns):
         assert "INVALID_5M_PROJECTION" in view.missing
         assert view.status == "INCOMPLETE"
+
+
+def test_sparse_candles_fail_closed_in_each_scanner():
+    snapshot = _snapshot()
+    for view in adapt_all(snapshot, now_ns=snapshot.as_of_ns):
+        assert "CONTINUOUS_1M_CANDLE" in view.missing
+        assert "CONTINUOUS_5M_CANDLE" in view.missing
+        assert view.status == "INCOMPLETE"

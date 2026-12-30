@@ -28,6 +28,7 @@ class Candle:
     traded_volume: int | None
     sample_count: int
     complete: bool
+    quality: str = "UNVERIFIED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,9 +94,18 @@ def project_candles(observations: Iterable[Observation], *,
         volume = None if start in invalid_volume_buckets else volume_by_bucket.get(start)
         if volume is None:
             quality = "PARTIAL_OR_UNAVAILABLE"
+        # A closed bucket is not proof of continuous market observations.
+        maximum_gap_ns = MINUTE_NS if interval_minutes == 5 else MINUTE_NS // 2
+        max_gap = max((right.timestamp_ns - left.timestamp_ns
+                       for left, right in zip(group, group[1:])), default=period)
+        observed_span = group[-1].timestamp_ns - group[0].timestamp_ns
+        quality_flag = ("CONTINUOUS" if len(group) >= 2
+                        and max_gap <= maximum_gap_ns
+                        and observed_span >= period // 2
+                        else "SPARSE")
         candle = Candle(start, end, group[0].price,
                         max(r.price for r in group), min(r.price for r in group),
-                        group[-1].price, volume, len(group), is_complete)
+                        group[-1].price, volume, len(group), is_complete, quality_flag)
         if is_complete:
             complete.append(candle)
         else:

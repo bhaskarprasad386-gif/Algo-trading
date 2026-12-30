@@ -52,3 +52,16 @@ def test_order_and_interval_guards():
         project_candles((row, row), now_ns=BASE, interval_minutes=1)
     with pytest.raises(ValueError):
         project_candles((row,), now_ns=BASE, interval_minutes=2)
+
+
+def test_sparse_completed_candle_is_not_indicator_ready():
+    rows = [Observation(BASE, 100), Observation(BASE + 4 * MINUTE_NS, 102)]
+    five = project_candles(rows, now_ns=BASE + 5 * MINUTE_NS, interval_minutes=5)
+    assert five.completed[0].complete
+    assert five.completed[0].quality == "SPARSE"
+
+
+def test_continuous_five_minute_candle_has_intraperiod_coverage():
+    rows = [Observation(BASE + minute * MINUTE_NS, 100 + minute) for minute in range(5)]
+    five = project_candles(rows, now_ns=BASE + 5 * MINUTE_NS, interval_minutes=5)
+    assert five.completed[0].quality == "CONTINUOUS"
