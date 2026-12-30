@@ -618,18 +618,22 @@ class SharedIndexSpoolRecorder:
         if (self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
                 and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                 and self._append_recently_active_locked()):
-            # Do not postpone the first SQLite visibility of a new
-            # checkpoint interval. During active, already durable backlog,
-            # amortize FULL-sync transactions but leave the pre-existing
-            # checkpoint deadline and frame watermark unchanged.
+            # A just-completed slow I/O operation is evidence of shared
+            # storage contention even when the cursor has no dirty frames
+            # yet (startup or immediately after a successful checkpoint).
+            # Independent history does not need first-prefix low latency:
+            # amortize the first FULL-sync transaction too. Keep the same
+            # existing 48ms cap, frame watermark and recovery debt.
             if (self._checkpoint_interval_seconds > 0
-                    and self._checkpoint_dirty_since is not None
                     and self._storage_pressure_recent_locked()):
                 if self._checkpoint_dirty_frames >= self._checkpoint_max_frames:
                     return 0.
-                remaining = max(0., self._checkpoint_dirty_since
-                                + self._checkpoint_interval_seconds - monotonic())
-                return min(self.PRESSURED_COMMIT_BATCH_WAIT_SECONDS, remaining)
+                if self._checkpoint_dirty_since is not None:
+                    remaining = max(0., self._checkpoint_dirty_since
+                                    + self._checkpoint_interval_seconds - monotonic())
+                    return min(self.PRESSURED_COMMIT_BATCH_WAIT_SECONDS, remaining)
+                if getattr(self, "_independent_checkpoint", False):
+                    return self.PRESSURED_COMMIT_BATCH_WAIT_SECONDS
             return self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS
         return self._batch_wait_seconds
 
@@ -637,15 +641,16 @@ class SharedIndexSpoolRecorder:
         """Amortize two FULL-sync SQL transactions on a young durable prefix.
 
         Only the default pressured policy may collect toward the existing
-        backlog target. The pre-existing age/deadline limit still controls
-        *time* spent gathering and the bounded transaction limit controls size.
+        backlog target. The monotonic collection and checkpoint deadlines
+        bound time; the existing transaction limit bounds size.
         """
         target = self._batch_size
         if (batch_limit > target
                 and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
                 and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
-                and self._checkpoint_dirty_since is not None
+                and (self._checkpoint_dirty_since is not None
+                     or getattr(self, "_independent_checkpoint", False))
                 and self._storage_pressure_recent_locked()):
             target = self.BACKLOG_COMMIT_BATCH_SIZE
         return min(batch_limit, target)
@@ -1634,7 +1639,7 @@ class SharedIndexSpoolRecorder:
                         or self._metrics["spool_appended"] - appended >= target - len(frames)):
                     self._metrics["commit_collection_target_ready_count"] += 1
                     return
-                if self._failed_error is not None:
+                if self._failed_error is not None or self._stop.is_set():
                     return
                 due = self._checkpoint_due_at_locked()
                 if due is not None:

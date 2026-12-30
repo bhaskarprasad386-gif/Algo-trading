@@ -309,17 +309,26 @@ def test_historical_catalog_payload_json_canonical_with_sorted_inner_payload():
     assert HistoricalCatalog._payload_json(payload_sorted) == HistoricalCatalog._payload_json(payload_unsorted)
 
 
-def test_single_aged_frame_preserves_materialization_headroom(tmp_path):
+def test_single_aged_frame_remains_durable_and_history_age_is_telemetry(tmp_path):
+    from dataclasses import replace
     from time import time_ns
     from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+    from benchmarks.benchmark_shared_index_production_paced import record
 
+    committed = []
     recorder = SharedIndexSpoolRecorder(
         str(tmp_path / "spool.log"),
-        lambda batch: tuple(True for _ in batch),
+        lambda batch: committed.extend(batch) or tuple(True for _ in batch),
+        checkpoint_interval_seconds=.25, independent_checkpoint=True,
     )
     try:
-        age_300ms = time_ns() - 300_000_000
-        frames = [(0, 1, {"record": {"received_at_wall_ns": age_300ms}, "received_at_ns": age_300ms})]
-        assert recorder._limit_collection_by_ingress_age(frames, 0.024) == 0.0
+        aged = replace(record("spot", 0), received_at_wall_ns=time_ns() - 800_000_000)
+        recorder.append(aged)
+        assert not committed
+        recorder.start()
+        recorder.close()
+        assert len(committed) == 1
+        assert recorder.snapshot()["historical_materialization_over_budget_count"] == 1
+        assert recorder.snapshot()["commit_ingress_age_collection_shortened"] == 0
     finally:
         recorder.close()
