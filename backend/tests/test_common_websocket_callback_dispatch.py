@@ -619,3 +619,42 @@ def test_coalesced_close_scheduling_failure_retains_owned_transport_for_retry():
         assert not manager._failure_recovery_pending_groups
     finally:
         manager.close()
+
+def test_health_probe_cannot_hold_sdk_ingress_lock():
+    from threading import Thread
+
+    manager = CommonWebSocketManager(async_callback_dispatch=True, callback_dispatch_capacity=8)
+    group = SocketGroup(mode=3, shard=0)
+    entered, release, delivered = Event(), Event(), Event()
+
+    class SlowHealthSocket(_Socket):
+        @property
+        def health(self):
+            entered.set()
+            release.wait(5)
+            return {"connected": self.connected}
+
+    socket = SlowHealthSocket()
+    _install_current(manager, group, socket)
+    manager._socket_tokens[group] = {(1, "123")}
+    manager._install_callback_adapter(group, 1)
+    manager._on_data = lambda *_: delivered.set()
+    result = []
+    probe = Thread(target=lambda: result.append(manager.health_snapshot()))
+    ingress = Thread(target=lambda: manager._dispatch_transport_data(
+        group, socket, {"token": "123", "exchange_type": 1}, 1))
+    try:
+        probe.start()
+        assert entered.wait(1)
+        ingress.start()
+        assert delivered.wait(1), "diagnostic SDK health blocked ingress"
+        _install_current(manager, group, _Socket(), generation=2)
+    finally:
+        release.set()
+        probe.join(5)
+        if ingress.ident is not None:
+            ingress.join(5)
+        manager.close()
+    assert result
+    assert "3:0" not in result[0]["connected_groups"]
+    assert result[0]["socket_health_by_group"]["3:0"]["health_read_error"] == "SOCKET_GENERATION_CHANGED_DURING_SAMPLE"
