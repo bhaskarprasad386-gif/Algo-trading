@@ -60,13 +60,15 @@ def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
         missing.append("VALID_5M_OBSERVATION")
     if not snapshot.candles_1m.completed:
         missing.append("CLOSED_1M_CANDLE")
-    elif snapshot.candles_1m.completed[-1].quality != "CONTINUOUS":
+    elif (snapshot.candles_1m.completed[-1].quality != "CONTINUOUS"
+          or not 0 <= now_ns - snapshot.candles_1m.completed[-1].end_ns <= 60_000_000_000):
         missing.append("CONTINUOUS_1M_CANDLE")
     else:
         evidence.append("CLOSED_1M_CANDLE")
     if not snapshot.candles_5m.completed:
         missing.append("CLOSED_5M_CANDLE")
-    elif snapshot.candles_5m.completed[-1].quality != "CONTINUOUS":
+    elif (snapshot.candles_5m.completed[-1].quality != "CONTINUOUS"
+          or not 0 <= now_ns - snapshot.candles_5m.completed[-1].end_ns <= 300_000_000_000):
         missing.append("CONTINUOUS_5M_CANDLE")
     else:
         evidence.append("CLOSED_5M_CANDLE")

@@ -101,3 +101,24 @@ def test_sparse_candles_fail_closed_in_each_scanner():
         assert "CONTINUOUS_1M_CANDLE" in view.missing
         assert "CONTINUOUS_5M_CANDLE" in view.missing
         assert view.status == "INCOMPLETE"
+
+
+def test_adapters_reject_stale_completed_candles_even_in_forged_ready_snapshot():
+    from dataclasses import replace
+    snapshot = _snapshot()
+    one = snapshot.candles_1m
+    five = snapshot.candles_5m
+    assert one.completed and five.completed
+    # Force quality to CONTINUOUS: the independent time gate must still
+    # reject evidence that is older than its timeframe.
+    old_one = replace(one.completed[-1], quality="CONTINUOUS",
+                      end_ns=snapshot.as_of_ns - 61_000_000_000)
+    old_five = replace(five.completed[-1], quality="CONTINUOUS",
+                       end_ns=snapshot.as_of_ns - 301_000_000_000)
+    invalid = replace(snapshot, status="READY",
+                      candles_1m=replace(one, completed=one.completed[:-1] + (old_one,)),
+                      candles_5m=replace(five, completed=five.completed[:-1] + (old_five,)))
+    for view in adapt_all(invalid, now_ns=invalid.as_of_ns):
+        assert "CONTINUOUS_1M_CANDLE" in view.missing
+        assert "CONTINUOUS_5M_CANDLE" in view.missing
+        assert view.status == "INCOMPLETE"
