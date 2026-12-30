@@ -78,9 +78,22 @@ class LiveMarketIntelligence:
                          for contract in roster.options}
         self._last_option: dict[ContractIdentity, tuple[int,int]] = {}
         self._option_changes: dict[ContractIdentity, StrikeOILevel] = {}
+        self._option_source: dict[ContractIdentity,int] = {}
         self._fenced = False
         self._latest_source_ns = 0
         self.rejected = 0
+
+    def reconfigure_options(self, roster: IntelligenceRoster) -> None:
+        """ATM rotation retains continuous futures evidence; retire only changed options."""
+        if (roster.future != self.roster.future or roster.session_day != self.roster.session_day
+                or roster.generation != self.roster.generation):
+            raise ValueError("new futures identity needs fresh coordinator")
+        self._options = {c: self._options.get(c) or RollingMarketObservation(
+            max_events=self._max_option_events, **self._policy) for c in roster.options}
+        self._last_option = {c:v for c,v in self._last_option.items() if c in self._options}
+        self._option_changes = {c:v for c,v in self._option_changes.items() if c in self._options}
+        self._option_source = {c:v for c,v in self._option_source.items() if c in self._options}
+        self.roster = roster
 
     def mark_gap(self) -> None:
         """Owner calls on explicit delivery/queue gaps; reset requires fresh roster."""
@@ -97,7 +110,19 @@ class LiveMarketIntelligence:
             accepted = self._future.observe(row)
         else:
             state = self._options[contract]
+            if (not isinstance(row, Observation) or type(row.timestamp_ns) is not int
+                    or row.timestamp_ns <= self._option_source.get(contract,0)):
+                self.rejected += 1
+                return False
+            if row.oi_timestamp_ns is None:
+                # No trusted OI timing; option quote/premium carried by the
+                # owner separately. Do not fill a 60m OI journal with it.
+                self._option_source[contract] = row.timestamp_ns
+                self._latest_source_ns = max(self._latest_source_ns,row.timestamp_ns)
+                return True
             accepted = state.observe(row)
+            if accepted:
+                self._option_source[contract] = row.timestamp_ns
             if accepted:
                 trusted = state.trusted_oi(row.timestamp_ns)
                 if state.degraded:

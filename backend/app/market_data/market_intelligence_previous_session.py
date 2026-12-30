@@ -100,7 +100,8 @@ class PreviousSessionOIReferences:
         for key, reference in references.items():
             if (key != reference.contract or
                     reference.session_day != expected_previous_session or
-                    reference.provenance != "NEAR_CLOSE_OBSERVED_NOT_OFFICIAL_EOD" or
+                    reference.provenance not in {"NEAR_CLOSE_OBSERVED_NOT_OFFICIAL_EOD",
+                        "BROKER_PACKET_OBSERVED_OI_NOT_UPDATE_TIME"} or
                     type(reference.oi) is not int or reference.oi < 0 or
                     type(reference.price) not in (int, float) or not isfinite(reference.price)
                     or reference.price <= 0 or type(reference.session_close_ns) is not int

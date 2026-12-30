@@ -28,12 +28,20 @@ class SessionReference:
     # Optional explicitly observed session-level price context; do not infer
     # official reference values from the rolling 60-minute window.
     price_context: tuple[SessionPriceContext, ...] = ()
+    contract_metadata: tuple[SessionContractMetadata, ...] = ()
 
     @property
     def complete(self) -> bool:
         return (bool(self.expected_contracts)
                 and {r.contract for r in self.observations} == set(self.expected_contracts)
                 and len(self.observations) == len(self.expected_contracts))
+
+
+@dataclass(frozen=True, slots=True)
+class SessionContractMetadata:
+    contract: ContractIdentity
+    symbol: str
+    lot_size: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +58,12 @@ def _validated(reference: SessionReference) -> PreviousSessionOIReferences:
             or reference.close_ns <= 0 or not reference.complete
             or len(set(reference.expected_contracts)) != len(reference.expected_contracts)
             or any(r.session_close_ns != reference.close_ns for r in reference.observations)
+            or (reference.contract_metadata and (
+                len(reference.contract_metadata) != len(reference.expected_contracts)
+                or {r.contract for r in reference.contract_metadata} != set(reference.expected_contracts)
+                or any(not isinstance(r.symbol,str) or not r.symbol.strip()
+                       or (r.lot_size is not None and (type(r.lot_size) is not int or r.lot_size <= 0))
+                       for r in reference.contract_metadata)))
             or len({c.contract for c in reference.price_context}) != len(reference.price_context)
             or any(c.contract not in reference.expected_contracts
                    or type(c.high) not in (float, int) or type(c.low) not in (float, int)
@@ -132,8 +146,12 @@ class SessionReferenceStore:
             for row in raw["price_context"]:
                 row["contract"] = ContractIdentity(**row["contract"])
                 contexts.append(SessionPriceContext(**row))
+            metadata = []
+            for row in raw.get("contract_metadata", []):
+                row["contract"] = ContractIdentity(**row["contract"])
+                metadata.append(SessionContractMetadata(**row))
             reference = SessionReference(expected_previous_session, raw["close_ns"], contracts,
-                                         tuple(refs), tuple(contexts))
+                                         tuple(refs), tuple(contexts), tuple(metadata))
             _validated(reference)
             return reference
         except (OSError, ValueError, TypeError, KeyError, OverflowError):

@@ -474,6 +474,11 @@ class SharedIndexMarketDataRunner:
             on_sequence_observation=self._on_sequence_observation,
         )
         self._consumer_hub = SharedIndexConsumerHub()
+        # Explicit opt-in can be enabled only after shadow qualification.
+        # Never substitute intelligence for the existing durable admission.
+        from .market_intelligence_live import configured_mode
+        self._market_intelligence_mode = configured_mode()
+        self._market_intelligence_lane = None
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
         controller_kwargs = {
             "lifecycle": self.lifecycle,
@@ -900,16 +905,20 @@ class SharedIndexMarketDataRunner:
     def _sync_state_universe(self) -> None:
         # Bound tick-state keys to the currently owned contracts after rotations.
         # Cache entries for retired strikes must not consume the 50-key cap.
+        lane = getattr(self,"_market_intelligence_lane",None)
         if self._admission_roster_dictionary is None:
             self.state.retain_instruments(self.lifecycle.active_keys())
-            return
-        # Control-plane only: publish immutable metadata before its reference
-        # becomes visible at preflight. Never do dictionary I/O on tick workers
-        # or under the state lock. On failure the new roster is not installed.
-        descriptors = self.lifecycle.active_descriptor_roster()
-        digest = self._admission_roster_dictionary.register(descriptors)
-        self.state.retain_instruments(tuple(item.key for item in descriptors),
-                                      descriptor_sha256=digest)
+        else:
+            # Register before publishing the new roster to either lane.
+            descriptors = self.lifecycle.active_descriptor_roster()
+            digest = self._admission_roster_dictionary.register(descriptors)
+            self.state.retain_instruments(tuple(item.key for item in descriptors),
+                                          descriptor_sha256=digest)
+        if lane is not None:
+            try:
+                lane.configure(self._run_generation, self.lifecycle.active_descriptor_roster())
+            except Exception:
+                lane.fence("INTELLIGENCE_ROSTER_UNAVAILABLE")
 
     def _process_control_batch(self, records: dict[str, Any], generation: int) -> None:
         """Run contract selection and subscription maintenance away from broker callbacks."""
@@ -953,13 +962,28 @@ class SharedIndexMarketDataRunner:
             if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
                 return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
             if outcome is TransportAdmission.LANE_FENCED:
+                lane = getattr(self,"_market_intelligence_lane",None)
+                if lane is not None:
+                    lane.fence("MARKET_INGRESS_FENCED")
                 return NormalizedCallbackDisposition.LANE_FENCED_REJECTED
             if outcome is TransportAdmission.REJECTED:
+                lane = getattr(self,"_market_intelligence_lane",None)
+                if lane is not None:
+                    lane.fence("MARKET_INGRESS_REJECTED")
                 return NormalizedCallbackDisposition.ADMISSION_REJECTED
             if outcome is not TransportAdmission.ACCEPTED:
                 # Surface bounded-transport rejection to the existing callback
                 # error counters; never report a dropped normalized event as delivered.
                 raise RuntimeError("shared index event transport rejected a normalized observation")
+            # Independent shadow ingress: queue admission != durable ACK. This
+            # executes after successful transport enqueue and before the
+            # recorder ticket continuation; the recorder path is unchanged.
+            lane = getattr(self,"_market_intelligence_lane",None)
+            if lane is not None:
+                try:
+                    lane.offer(record,generation)
+                except Exception:
+                    lane.fence("INTELLIGENCE_OFFER_FAILED")
         finally:
             with self._ingress_condition:
                 self._callbacks_inflight -= 1
@@ -1039,6 +1063,38 @@ class SharedIndexMarketDataRunner:
             # executing the callback. Atomic with the OFF ingress fence.
             self._control_worker.submit(underlying, record, event.owner_generation)
         return True
+
+    def market_intelligence_frames(self):
+        lane = getattr(self,"_market_intelligence_lane",None)
+        return lane.read_frames() if lane is not None else ()
+
+    def market_intelligence_health(self):
+        lane = getattr(self,"_market_intelligence_lane",None)
+        return {"mode":getattr(self,"_market_intelligence_mode","off"),
+                **(lane.snapshot() if lane is not None else {"enabled":False})}
+
+    def _start_market_intelligence(self, generation):
+        if getattr(self,"_market_intelligence_mode","off") == "off":
+            return
+        from pathlib import Path
+        from os import environ
+        from .market_intelligence_live import MarketIntelligenceLiveLane,DEFAULT_MAILBOX
+        old = self._market_intelligence_lane
+        if old is not None and not old.stop(timeout=0):
+            old.fence("PREVIOUS_INTELLIGENCE_WORKER_NOT_DRAINED")
+            return
+        lane = MarketIntelligenceLiveLane(
+            mailbox=Path(environ.get("ALGO_MARKET_INTELLIGENCE_MAILBOX",DEFAULT_MAILBOX)),
+            reference_directory=Path(environ.get("ALGO_MARKET_INTELLIGENCE_REFERENCE_DIR",
+                                                  "/var/lib/algo-trading/market-intelligence")))
+        try:
+            lane.configure(generation,self.lifecycle.active_descriptor_roster())
+            lane.start()
+            self._market_intelligence_lane = lane
+        except Exception:
+            lane.fence("INTELLIGENCE_START_FAILED")
+            lane.stop(timeout=0)
+            self._market_intelligence_lane = lane
 
     def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
         """Register a read-only consumer with an independent bounded delivery lane."""
@@ -1366,6 +1422,7 @@ class SharedIndexMarketDataRunner:
                 # Durable readers must be allowed to consume spot/futures ticks
                 # before the first spot pair triggers option bootstrap.
                 self._sync_state_universe()
+                self._start_market_intelligence(generation)
                 self._futures_expiries = future_expiries
                 local_now = datetime.now(IST)
                 self._futures_selection_date = local_now.date()
@@ -1423,6 +1480,9 @@ class SharedIndexMarketDataRunner:
 
     def _cleanup_failed_start(self) -> None:
         """Fence startup failures without clearing data under in-flight workers."""
+        lane = getattr(self,"_market_intelligence_lane",None)
+        if lane is not None:
+            lane.stop(timeout=0)
         failures = []
         outcomes = {}
         for name, worker in (
@@ -1473,6 +1533,9 @@ class SharedIndexMarketDataRunner:
                 if gate is not None:
                     gate.decided.set()
                 self._spot_records.clear()
+            lane = getattr(self,"_market_intelligence_lane",None)
+            if lane is not None:
+                lane.fence("OWNER_STOPPED")
             self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
@@ -1493,6 +1556,8 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.notify_all()
             raise TimeoutError("shared index ingress callbacks did not drain; ownership retained")
 
+        if lane is not None:
+            lane.stop(timeout=0)
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
         # Stop the recovery control-plane even when ingress misses its
         # drain deadline. _running is already fenced, so late transport
@@ -1927,6 +1992,7 @@ class SharedIndexMarketDataRunner:
             "control_worker": control_worker_snapshot,
             "event_transport": event_transport_snapshot,
             "consumer_hub": consumer_hub_snapshot,
+            "market_intelligence": self.market_intelligence_health(),
             "pipeline_observability": pipeline_observability,
             "instrument_recovery": (
                 self._instrument_recovery.snapshot()
@@ -2127,4 +2193,5 @@ class SharedIndexMarketDataRunner:
 
 
 __all__ = ["SharedIndexMarketDataRunner", "choose_locked_expiry"]
+
 

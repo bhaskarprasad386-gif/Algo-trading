@@ -54,3 +54,67 @@ No existing CI gates changed.
    unless explicitly requested.
 
 The foundation is **not** a deployed strategy and must not be advertised as one.
+
+## Next integration increment (opt-in; not a production release)
+
+- The existing shared runner offers already normalized/transport-accepted
+  observations to a bounded intelligence queue before recorder durable
+  admission. Queue overflow fences **only** intelligence and is visible in
+  runner health. The original journal and durable consumer paths are intact.
+  This proves the new path is structurally independent; the existing scanners'
+  primary tapes/consumer callbacks still use their legacy durable admission,
+  so full end-to-end scanner independence is not yet demonstrated.
+- Live owner maintains a generation/contract/session-bound state, 5–60m
+  continuous context, independently published bounded history, current futures
+  quote-book persistence, spot/basis and observed packet OI deltas. ATM option
+  rotation retains unchanged futures history. Snapshot clients receive
+  independent copies; future-dated, stale, wrong-contract and wrong-generation
+  evidence cannot confirm entries. Quote-book imbalance is an inferred proxy,
+  not aggressor-side trade data. Thresholds are provisional.
+- Closing reference finalization is initiated by the existing live worker,
+  not a cron job. A separate I/O worker persists the complete near-close
+  observations for both futures and all 48 selected options, with symbol and
+  lot-size metadata when supplied. Missing/incomplete references stay
+  unavailable. Observed packet OI is explicitly NOT official exchange EOD or
+  a dedicated OI-update timestamp; its velocity/acceleration remain unknown.
+  Session-wide high/low and last-price weighted VWAP proxy are optional and
+  excluded if full-session continuity is unverified. Full prior-day zone
+  lifecycle/reinforcement remains outstanding.
+- VPT-X (local IPC), Early Impulse Pro (production hub adapter) and IV
+  Volatility Pulse Pro (alert orchestrator) each read the same generation-
+  tagged context at their existing independent publication boundaries.
+  IV additionally validates a native CE/PE pair at the candidate strike and
+  exact option expiry. Existing rule authority, invalidation, no-chase and
+  conflict arbitration stay in place. This wiring is a causal confirmation
+  gate, not a replacement of all scanner-specific directional calculations.
+- Existing Telegram paths carry observation coverage, quote-book persistence
+  and verified observed OI evidence; existing identity/cooldown/dedup remain
+  the authority. Enforce mode blocks new pre-entry warning delivery in the
+  VPT-X and Early Impulse adapters. No new Telegram sender, socket, automated
+  backup, backtest, historical recovery, replay or order execution is added.
+- Configuration: `ALGO_MARKET_INTELLIGENCE_MODE=off|observe|enforce`, default
+  `off` (unchanged production authority); observe preserves existing entry
+  decisions and adds evidence; enforce rejects unconfirmed shared context.
+  Do not activate enforce before live forward validation, calibrated expiry-day
+  decay guards and operational qualification. IPC default
+  `/run/algo-vptx-feed/market-intelligence.json`, reference directory default
+  `/var/lib/algo-trading/market-intelligence`; both are configurable with
+  `ALGO_MARKET_INTELLIGENCE_MAILBOX` and
+  `ALGO_MARKET_INTELLIGENCE_REFERENCE_DIR`. Provision permissions explicitly
+  before enabling observe. IPC writing and EOD reference I/O are separate.
+- Regression coverage adds all three independent gate identities, causal and
+  stale rejection, insufficient warmup, ATM rotation, retired generation,
+  bounded overflow, immutable consumer copies, complete/incomplete close,
+  exact-date durable read after restart and mailbox progress while reference
+  I/O is blocked. Local targeted tests: 63 passed; full repository CI and
+  actual runner/scanner/Telegram end-to-end integration remain to be verified.
+  The local historical checkout was not the exact PR tree; its broader test
+  collection exposed dependency-version mismatch. Do not treat it as a
+  production acceptance result. Existing mandatory CI gates were not changed.
+
+Remaining before full blueprint acceptance: full recorder-independent primary
+scanner feeds, validated broker OI timestamp provenance and native IV alignment
+within the central snapshot; complete directional/zone lifecycle and
+expiry-sensitive decay calibration; full live-process acceptance including
+durable outbox restart/cooldown and verified CI. No merge or deployment solely
+on the strength of these targeted tests.

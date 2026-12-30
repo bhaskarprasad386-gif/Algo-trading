@@ -313,6 +313,11 @@ class IVSkewFlipRuntime:
             frame_capture=research_capture,
             require_combined_futures=True,
             oi_memory_lane=self._oi_memory_lane,
+            market_intelligence_mode=getattr(shared_runner,"_market_intelligence_mode","off"),
+            market_intelligence_reader=(lambda: (
+                shared_runner.strategy_epoch_snapshot()[1],shared_runner.market_intelligence_frames()))
+                if shared_runner is not None and callable(getattr(shared_runner,"market_intelligence_frames",None))
+                else None,
             max_iv_age_ns=getattr(broker_iv_cache, "max_age_ns", None),
             max_iv_comparison_interval_ns=getattr(broker_iv_cache, "max_momentum_interval_ns", None))
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal, enforce_session_identity=shared_runner is not None)
@@ -1948,6 +1953,9 @@ class IVSkewFlipRuntime:
                 f"<b>Reason:</b> {escape(str(payload.get('reason') or 'Conditions satisfied')[:700])}",
                 f"<b>Alert ID:</b> {int(payload.get('event_id') or 0)} • Alert only; no order placed",
             ]
+            if metadata.get("market_intelligence") is not None:
+                from app.market_data.market_intelligence_admission import alert_evidence_lines
+                lines.extend(escape(line) for line in alert_evidence_lines(metadata.get("market_intelligence")))
             if underlying == "BANKNIFTY":
                 lines.insert(2, "<b>Calibration:</b> Pilot thresholds scaled to the 100-point strike grid; forward validation pending")
         body = json.dumps({"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "HTML", "disable_web_page_preview": True}).encode("utf-8")
@@ -2955,3 +2963,4 @@ class IVSkewFlipRuntime:
 
 
 __all__ = ["IVSkewFlipRuntime"]
+

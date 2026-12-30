@@ -98,6 +98,8 @@ class EarlyImpulseHubAdapter:
         self.runner = runner
         self.consumer_name = consumer_name
         self._on_signal = on_signal
+        self._mi_mode = getattr(runner,"_market_intelligence_mode","off")
+        self._mi_context = None
         self._session_open = session_open
         self._alert_callback_errors = 0
         if confirmation_only is not None and type(confirmation_only) is not bool:
@@ -494,6 +496,17 @@ class EarlyImpulseHubAdapter:
                 row = option_row(record, previous, epoch=plan.epoch, generation=self._generation)
                 if self.signal_runner.on_option_quote(row, plan.epoch):
                     result = self.signal_runner.evaluate_latest_option(plan.epoch, received, publish=False)
+            if result is not None and self._mi_mode != "off":
+                from app.market_data.market_intelligence_admission import assess_context,publication_allowed
+                future = next((i for i in plan.identities if i[2]=="future"),None)
+                frames_reader = getattr(self.runner,"market_intelligence_frames",None)
+                self._mi_context = assess_context(frames_reader() if callable(frames_reader) else (),
+                    scanner="EARLY_IMPULSE_PRO",underlying=plan.underlying,direction=result.get("direction"),
+                    now_ns=time_ns(),source_ns=exchanged,future_key=future[0] if future else None,
+                    future_expiry=future[4] if future else None,generation=plan.epoch)
+                result["market_intelligence"] = self._mi_context
+                if not publication_allowed(self._mi_mode,self._mi_context):
+                    result["publication_ready"] = False
             if result is not None and result.get("eligible") and (result.get("publication_ready", True) or self._early_warnings):
                 # Feature evaluation is complete before acquiring the owner
                 # epoch lock. Only exact current universe and final local
@@ -507,7 +520,7 @@ class EarlyImpulseHubAdapter:
                         current = False
                     if current:
                         entry = self.signal_runner.commit_candidate(result) if result.get("publication_ready", True) else False
-                        warning = (not entry and self._early_warnings and self.signal_runner.commit_warning(result))
+                        warning = (not entry and self._mi_mode != "enforce" and self._early_warnings and self.signal_runner.commit_warning(result))
                         if entry or warning:
                             admitted = {key: result.get(key) for key in (
                                 "underlying", "direction", "score", "grade", "entry", "invalidation", "target_1", "timestamp"
@@ -515,6 +528,8 @@ class EarlyImpulseHubAdapter:
                             if self._confirmation_only:
                                 for key in ("decision_policy", "confirmation_gates", "noise_floor", "pressure_sequence"):
                                     admitted[key] = result[key]
+                            if self._mi_mode != "off":
+                                admitted["market_intelligence"] = result.get("market_intelligence")
                             if warning:
                                 admitted["stage"] = "PRE_IMPULSE_WARNING"
                             if environ.get("EARLY_IMPULSE_DURABLE_DELIVERY") == "1":
@@ -630,3 +645,4 @@ class EarlyImpulseHubAdapter:
         """Capture status and retained history against the same local admission fence."""
         with self._lock:
             return self.snapshot(), self.signal_runner.store.snapshot()
+

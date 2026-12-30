@@ -87,8 +87,11 @@ class IVEarlyEntryAlertEngine:
                  max_iv_age_ns: int | None = None,
                  max_iv_comparison_interval_ns: int | None = None,
                  require_combined_futures: bool = False,
-                 oi_memory_lane=None) -> None:
+                 oi_memory_lane=None, market_intelligence_reader=None,
+                 market_intelligence_mode="off") -> None:
         self.store = store
+        self._mi_reader = market_intelligence_reader
+        self._mi_mode = market_intelligence_mode
         self._require_combined_futures = require_combined_futures
         self._max_iv_age_ns = max_iv_age_ns
         self._max_iv_comparison_interval_ns = max_iv_comparison_interval_ns
@@ -507,6 +510,35 @@ class IVEarlyEntryAlertEngine:
                        "_directional_publication_guard": True,
                        "directional_context": directional.get(candidate.direction, {})})
                       for candidate in candidates]
+        if self._mi_mode != "off" and candidates:
+            from app.market_data.market_intelligence_admission import assess_context, publication_allowed
+            context = futures_context if isinstance(futures_context,dict) else {}
+            latest = context.get("latest") if isinstance(context.get("latest"),dict) else {}
+            future_stamp = latest.get("future_timestamp_ns")
+            generation,frames = self._mi_reader() if callable(self._mi_reader) else (None,())
+            gated=[]
+            for candidate in candidates:
+                pair = by_strike.get(float(candidate.strike), {})
+                native_pair = _native_pair_coverage({candidate.strike: pair},live_rows,now_ns)["complete_native_pairs"] == 1
+                shared=assess_context(frames,scanner="VOLATILITY_PULSE_PRO",underlying=underlying,
+                    direction="BUY" if candidate.direction=="BULLISH" else "SELL",
+                    now_ns=now_ns,source_ns=max(live_spot_stamp,future_stamp) if type(future_stamp) is int else None,
+                    future_key=f"NFO:NFO:{context.get('future_token')}" if context.get("future_token") else None,
+                    future_expiry=context.get("future_expiry"),generation=generation,
+                    option_expiry=expiry,native_confirmed=native_pair)
+                if publication_allowed(self._mi_mode,shared):
+                    gated.append(replace(candidate,metadata={**candidate.metadata,"market_intelligence":shared}))
+                else:
+                    reasons.append(shared["reason"])
+            # Do not let the new gate arbitrate existing opposite candidates
+            # into a unilateral entry. Native conflicts remain conflicts.
+            if len({c.direction for c in candidates}) <= 1:
+                candidates=gated
+                if not candidates:
+                    publication_block="SHARED_MARKET_INTELLIGENCE_GATE"
+            else:
+                # Preserve existing conflict handling without alert authority.
+                pass
         # Warning is observational only and suppressed on opposing pressure,
         # closed sessions or any qualified entry. Never arbitrate a conflict
         # into a directional warning.
@@ -652,4 +684,5 @@ class IVEarlyEntryAlertEngine:
 
 
 __all__ = ["IVEarlyEntryAlertEngine"]
+
 
