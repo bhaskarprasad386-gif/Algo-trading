@@ -156,6 +156,35 @@ class IndependentCheckpointTests(unittest.TestCase):
                 recorder._wal_checkpoint = original
                 journal.close()
 
+    def test_durable_collection_ends_on_ready_target_or_new_io_pressure(self):
+        from app.market_data import shared_index_spool_recorder as module
+        with TemporaryDirectory() as root:
+            journal = self.make_journal(root)
+            recorder = journal._spool_recorder
+            try:
+                now = time_ns()
+                frame = (0, 1, {"record": {"received_at_wall_ns": now - 180_000_000}, "received_at_ns": now})
+                def publish_target(_timeout):
+                    with recorder._lock:
+                        recorder._metrics["spool_appended"] = 7
+                with patch.object(module, "time_ns", return_value=now), patch.object(
+                        recorder._wake, "wait", side_effect=publish_target) as waiter:
+                    recorder._wait_for_durable_collection([frame], .048, 8, 0)
+                    waiter.assert_called_once()
+                self.assertEqual(recorder.snapshot()["commit_collection_target_ready_count"], 1)
+                def slow_append(_timeout):
+                    with recorder._lock:
+                        recorder._observe_storage_pressure_locked(350_000_000, phase="append")
+                with patch.object(module, "time_ns", return_value=now), patch.object(
+                        recorder._wake, "wait", side_effect=slow_append) as waiter:
+                    recorder._wait_for_durable_collection([frame], .048, 8, 7)
+                    waiter.assert_called_once()
+                self.assertEqual(recorder.snapshot()["commit_collection_new_pressure_exit_count"], 1)
+                self.assertEqual(recorder._recent_historical_stall[1], 350_000_000)
+                self.assertEqual(recorder._limit_collection_by_ingress_age([frame], .048), 0.)
+            finally:
+                journal.close()
+
     def test_receive_ledger_fsync_does_not_lock_cached_ordered_sequence(self):
         with TemporaryDirectory() as root:
             ledger = SQLiteArrivalSequenceCoordinator(Path(root) / "journal.sqlite3")
@@ -317,21 +346,21 @@ class IndependentCheckpointTests(unittest.TestCase):
             journal = self.make_journal(root)
             recorder = journal._spool_recorder
             entered, release = Event(), Event()
-            original_wait = recorder._stop.wait
             waits = []
 
-            def collect(seconds):
+            def collect(_frames, seconds, _target, _appended, *, late_recovery=False):
+                self.assertTrue(late_recovery)
                 if not waits:
                     waits.append(seconds)
                     entered.set()
                     if not release.wait(5):
                         raise RuntimeError("collection test gate timed out")
-                return original_wait(0)
+                return None
 
             def late_record(i):
                 return replace(record("spot", 0), provider_session_id="late-test",
                                provider_sequence_number=i, received_at_wall_ns=time_ns() - 1_000_000_000)
-            recorder._stop.wait = collect
+            recorder._wait_for_durable_collection = collect
             try:
                 # Prime and start the materializer before the small late
                 # append; no slow start is included in the 12ms receipt cap.

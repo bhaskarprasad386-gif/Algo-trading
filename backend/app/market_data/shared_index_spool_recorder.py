@@ -348,6 +348,8 @@ class SharedIndexSpoolRecorder:
             "storage_pressure_slow_wal_checkpoint_count": 0,
             "wal_checkpoint_cursor_overlap_deferrals": 0,
             "commit_empty_tail_read_skips": 0,
+            "commit_collection_target_ready_count": 0,
+            "commit_collection_new_pressure_exit_count": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "historical_materialization_count": 0,
             "historical_materialization_ingress_timestamp_count": 0,
@@ -535,7 +537,8 @@ class SharedIndexSpoolRecorder:
             now = monotonic()
             self._last_storage_pressure_at = now
             self._metrics[f"storage_pressure_slow_{phase}_count"] += 1
-            if phase in ("commit", "checkpoint", "wal_checkpoint"):
+            if phase in ("commit", "checkpoint", "wal_checkpoint") or (
+                    phase == "append" and elapsed_ns > self.HISTORICAL_MATERIALIZATION_BUDGET_NS // 2):
                 previous = getattr(self, "_recent_historical_stall", None)
                 if (previous is None or now - previous[0] > self.COMMIT_PRESSURE_WINDOW_SECONDS
                         or elapsed_ns >= previous[1]):
@@ -1592,6 +1595,40 @@ class SharedIndexSpoolRecorder:
                 return False
         return True
 
+    def _wait_for_durable_collection(self, frames, wait: float, target: int, appended: int,
+                                     *, late_recovery: bool = False) -> None:
+        """End optional coalescing when the durable target is ready or headroom shrinks.
+
+        Only the materializer consumes its wake event. The producer count is
+        a monotonic hint, not a delivery receipt: the actual suffix is always
+        reread from the verified spool. Capturing the count after the first
+        read is conservative if an append raced that read. No additional
+        timed wait is started when the target is reached, pressure changes,
+        or shutdown is requested. Older/custom policies retain their window.
+        """
+        deadline = monotonic() + wait
+        while not self._stop.is_set():
+            self._wake.clear()
+            with self._lock:
+                if self._metrics["spool_appended"] - appended >= target - len(frames):
+                    self._metrics["commit_collection_target_ready_count"] += 1
+                    return
+                if self._failed_error is not None:
+                    return
+                remaining = max(0., deadline - monotonic())
+                if not remaining:
+                    return
+                # A newly completed slow storage operation can invalidate
+                # the headroom estimate made before collection. Preserve the
+                # original late-recovery cap and original ingress clocks.
+                allowed = (self._late_ingress_recovery_wait(frames, remaining)
+                           if late_recovery else self._limit_collection_by_ingress_age(frames, remaining))
+                if allowed <= 0:
+                    self._metrics["commit_collection_new_pressure_exit_count"] += 1
+                    return
+                deadline = min(deadline, monotonic() + allowed)
+            self._wake.wait(max(0., deadline - monotonic()))
+
     def _run(self) -> None:
         while True:
             try:
@@ -1652,6 +1689,7 @@ class SharedIndexSpoolRecorder:
                 recovery_wait = 0.
                 with self._lock:
                     collection_limit = self._collection_target_locked(batch_limit)
+                    collection_appended = self._metrics["spool_appended"]
                     if (age_limited_wait == 0. and len(frames) < collection_limit
                             and self._independent_checkpoint
                             and self._storage_pressure_recent_locked()):
@@ -1659,10 +1697,15 @@ class SharedIndexSpoolRecorder:
                 collection_wait = max(age_limited_wait, recovery_wait)
                 if (len(frames) < collection_limit and collection_wait > 0
                         and not self._stop.is_set()):
-                    # The append wake event is usually already set and would
-                    # immediately end the collection window. Only retirement
-                    # interrupts this bounded window; no callback waits for it.
-                    self._stop.wait(collection_wait)
+                    # Production collection has a fixed absolute deadline,
+                    # but ready durable work or newly measured pressure may
+                    # end it early. No callback waits on this materializer.
+                    if self._independent_checkpoint:
+                        self._wait_for_durable_collection(
+                            frames, collection_wait, collection_limit, collection_appended,
+                            late_recovery=bool(recovery_wait))
+                    else:
+                        self._stop.wait(collection_wait)
                     # Read just the new suffix; never decode existing frames twice.
                     # We waited only because the original target was short.
                     # If pressure already selected a larger bounded target,
