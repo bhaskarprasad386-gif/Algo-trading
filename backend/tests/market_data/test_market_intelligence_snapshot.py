@@ -23,13 +23,12 @@ def test_publisher_revision_candles_and_readiness():
     rolling.observe(Observation(START+MIN_WINDOW_NS, 102, oi=120,
                                 oi_timestamp_ns=START+MIN_WINDOW_NS))
     snap = publisher.publish(observations=rolling, now_ns=START+MIN_WINDOW_NS)
-    assert snap.status == "READY"
+    assert snap.status == "OBSERVATION_DISCONTINUITY"
     assert snap.revision == 1
     assert snap.schema_version == 1
     assert snap.candles_1m.completed
     assert snap.candles_5m.completed
-    assert snap.futures_zones
-    assert snap.futures_zones[0].classification == "LONG_BUILDUP_CANDIDATE"
+    assert not snap.futures_zones
     with pytest.raises(ValueError):
         publisher.publish(observations=rolling, now_ns=START+MIN_WINDOW_NS)
     with pytest.raises((AttributeError, TypeError)):
@@ -60,3 +59,16 @@ def test_publisher_contract_identity_guard():
     contract = ContractIdentity("NIFTY", "NFO", "123", "2027-01-28", "FUTURE")
     with pytest.raises(ValueError):
         MarketIntelligencePublisher(underlying="BANKNIFTY", contract=contract)
+
+
+def test_continuous_candles_publish_ready_snapshot():
+    contract = ContractIdentity("NIFTY", "NFO", "123", "2027-01-28", "FUTURE")
+    publisher = MarketIntelligencePublisher(underlying="NIFTY", contract=contract)
+    rolling = RollingMarketObservation()
+    for second in range(0, 361, 10):
+        assert rolling.observe(Observation(START + second * SECOND, 100 + second / 100))
+    snap = publisher.publish(observations=rolling, now_ns=START + 360 * SECOND)
+    assert snap.observation.eligible
+    assert snap.candles_1m.completed[-1].quality == "CONTINUOUS"
+    assert snap.candles_5m.completed[-1].quality == "CONTINUOUS"
+    assert snap.status == "READY"

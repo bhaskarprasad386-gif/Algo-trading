@@ -90,6 +90,8 @@ class MarketIntelligencePublisher:
         latest_candles_continuous = (
             bool(one.completed) and one.completed[-1].quality == "CONTINUOUS"
             and bool(five.completed) and five.completed[-1].quality == "CONTINUOUS"
+            and 0 <= now_ns - one.completed[-1].end_ns <= 60_000_000_000
+            and 0 <= now_ns - five.completed[-1].end_ns <= 300_000_000_000
         )
         status = ("READY" if observed.eligible and one.eligible_5m
                   and five.eligible_5m and latest_candles_continuous
