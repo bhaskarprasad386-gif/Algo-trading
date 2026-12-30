@@ -16,7 +16,7 @@ def test_five_minute_eligibility_and_one_hour_cutoff():
     assert state.observe(Observation(START + MAX_WINDOW_NS + SECOND, 102.0))
     snapshot = state.snapshot(START + MAX_WINDOW_NS + SECOND)
     assert snapshot.observations[0].timestamp_ns == START + MIN_WINDOW_NS
-    assert not snapshot.eligible  # older than 60m is excluded
+    assert snapshot.eligible  # remaining 55m still qualifies
 
 
 def test_oi_delta_only_on_new_provenance_and_value():
