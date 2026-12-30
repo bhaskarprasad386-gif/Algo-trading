@@ -102,6 +102,8 @@ def project_candles(observations: Iterable[Observation], *,
         quality_flag = ("CONTINUOUS" if len(group) >= 2
                         and max_gap <= maximum_gap_ns
                         and observed_span >= period // 2
+                        and group[0].timestamp_ns - start <= maximum_gap_ns
+                        and end - group[-1].timestamp_ns <= maximum_gap_ns
                         else "SPARSE")
         candle = Candle(start, end, group[0].price,
                         max(r.price for r in group), min(r.price for r in group),
@@ -115,3 +117,4 @@ def project_candles(observations: Iterable[Observation], *,
     return CandleProjection(now_ns, interval_minutes, tuple(complete), developing,
                             coverage, coverage >= MIN_WINDOW_NS and fresh,
                             quality)
+

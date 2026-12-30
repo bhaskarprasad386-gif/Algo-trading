@@ -50,6 +50,7 @@ class PreviousSessionOI:
     oi: int
     price: float
     provenance: str = "NEAR_CLOSE_OBSERVED_NOT_OFFICIAL_EOD"
+    volume: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +84,9 @@ def capture_near_close_reference(
             or session_close_ns - observation.oi_timestamp_ns > CLOSE_REFERENCE_MAX_AGE_NS):
         return None
     return PreviousSessionOI(contract, session_day, observation.oi_timestamp_ns,
-                             session_close_ns, observation.oi, observation.price)
+                             session_close_ns, observation.oi, observation.price,
+                             volume=observation.volume if type(observation.volume) is int
+                             and observation.volume >= 0 else None)
 
 
 class PreviousSessionOIReferences:
@@ -99,6 +102,10 @@ class PreviousSessionOIReferences:
                     reference.session_day != expected_previous_session or
                     reference.provenance != "NEAR_CLOSE_OBSERVED_NOT_OFFICIAL_EOD" or
                     type(reference.oi) is not int or reference.oi < 0 or
+                    type(reference.price) not in (int, float) or not isfinite(reference.price)
+                    or reference.price <= 0 or type(reference.session_close_ns) is not int
+                    or (reference.volume is not None and
+                        (type(reference.volume) is not int or reference.volume < 0)) or
                     type(reference.observed_at_ns) is not int or
                     not 0 <= reference.session_close_ns-reference.observed_at_ns <= CLOSE_REFERENCE_MAX_AGE_NS):
                 raise ValueError("invalid or mismatched previous-session reference")
@@ -129,3 +136,4 @@ class PreviousSessionOIReferences:
                                      reference.oi, delta,
                                      100 * delta/reference.oi if reference.oi else None,
                                      reference.observed_at_ns)
+

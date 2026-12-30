@@ -20,6 +20,10 @@ from .market_intelligence_zones import (
     FuturesZoneEvidence, StrikeOILevel, futures_zone_from_change,
 )
 
+from .market_intelligence_windows import (
+    WINDOWS, WindowPressure, ClosedCandleIndicators, window_pressure, closed_indicators,
+)
+
 SCHEMA_VERSION = 1
 
 
@@ -38,6 +42,9 @@ class MarketIntelligenceSnapshot:
     option_strike_oi: tuple[StrikeOILevel, ...]
     status: str
     authorization: str = "OBSERVATION_ONLY_NO_SIGNAL_AUTHORITY"
+    option_contracts: tuple[ContractIdentity, ...] = ()
+    windows: tuple[WindowPressure, ...] = ()
+    closed_indicators: tuple[ClosedCandleIndicators, ...] = ()
 
 
 class MarketIntelligencePublisher:
@@ -58,7 +65,8 @@ class MarketIntelligencePublisher:
     def publish(self, *, observations: RollingMarketObservation,
                 now_ns: int,
                 previous_session: PreviousSessionOIReferences | None = None,
-                option_strikes: tuple[StrikeOILevel, ...] = ()) -> MarketIntelligenceSnapshot:
+                option_strikes: tuple[StrikeOILevel, ...] = (),
+                option_contracts: tuple[ContractIdentity, ...] = ()) -> MarketIntelligenceSnapshot:
         if type(now_ns) is not int or now_ns <= 0:
             raise ValueError("snapshot timestamp must be positive integer nanoseconds")
         if self._last_as_of_ns is not None and now_ns <= self._last_as_of_ns:
@@ -73,6 +81,18 @@ class MarketIntelligencePublisher:
                or item.delta != item.current_oi - item.previous_oi
                for item in option_strikes):
             raise ValueError("invalid option strike evidence")
+        # The live resolver, not the futures expiry or calendar guesses, must
+        # supply the active option roster. No roster means no IV readiness.
+        if any(not isinstance(contract, ContractIdentity)
+               or contract.underlying != self.underlying
+               or contract.instrument_kind != "OPTION"
+               for contract in option_contracts):
+            raise ValueError("invalid option contract roster")
+        if (len({contract.expiry for contract in option_contracts}) > 1
+                or len({contract.token for contract in option_contracts}) != len(option_contracts)
+                or len({(contract.strike, contract.option_type)
+                        for contract in option_contracts}) != len(option_contracts)):
+            raise ValueError("ambiguous option contract roster")
         observed = observations.snapshot(now_ns)
         one = project_candles(observed.observations, now_ns=now_ns, interval_minutes=1)
         five = project_candles(observed.observations, now_ns=now_ns, interval_minutes=5)
@@ -80,10 +100,9 @@ class MarketIntelligencePublisher:
         if previous_session is not None:
             if not isinstance(previous_session.session_day, date):
                 raise ValueError("invalid previous session")
-            latest = observed.observations[-1] if observed.observations else None
             previous = previous_session.compare(
-                self.contract, current_oi=latest.oi if latest else None,
-                current_oi_timestamp_ns=latest.oi_timestamp_ns if latest else None,
+                self.contract, current_oi=observed.last_oi,
+                current_oi_timestamp_ns=observed.last_oi_timestamp_ns,
                 now_ns=now_ns)
         zones = ()
         if self.contract.instrument_kind == "FUTURE" and observed.eligible:
@@ -110,4 +129,8 @@ class MarketIntelligencePublisher:
         self._last_as_of_ns = now_ns
         return MarketIntelligenceSnapshot(
             SCHEMA_VERSION, self._revision, self.underlying, self.contract, now_ns,
-            observed, one, five, previous, zones, tuple(option_strikes), status)
+            observed, one, five, previous, zones, tuple(option_strikes), status,
+            option_contracts=tuple(option_contracts),
+            windows=tuple(window_pressure(observed, minutes) for minutes in WINDOWS),
+            closed_indicators=(closed_indicators(one), closed_indicators(five)))
+

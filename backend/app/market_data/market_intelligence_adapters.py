@@ -101,9 +101,16 @@ def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
     else:
         # Strike OI is advisory, never a substitute for native broker IV.
         # Reject cross-underlying, cross-expiry, stale or future-dated OI.
+        active = {(contract.underlying, contract.expiry, contract.strike,
+                   contract.option_type, contract.token)
+                  for contract in snapshot.option_contracts
+                  if contract.instrument_kind == "OPTION"}
         valid_strikes = tuple(item for item in snapshot.option_strike_oi
                               if item.underlying == snapshot.underlying
-                              and item.expiry == snapshot.contract.expiry
+                              and (item.underlying, item.expiry, item.strike,
+                                   item.option_type, item.token) in active
+                              and item.delta == item.current_oi - item.previous_oi
+                              and item.current_timestamp_ns <= snapshot.as_of_ns
                               and item.option_type in {"CE", "PE"}
                               and item.previous_timestamp_ns < item.current_timestamp_ns
                               and 0 <= now_ns - item.current_timestamp_ns <= 60_000_000_000)
@@ -126,3 +133,4 @@ def adapt_all(snapshot: MarketIntelligenceSnapshot, *,
               now_ns: int) -> tuple[ScannerIntelligenceView, ...]:
     return tuple(adapt_for_scanner(snapshot, name, now_ns=now_ns)
                  for name in ("VPT_X", "EARLY_IMPULSE_PRO", "VOLATILITY_PULSE_PRO"))
+

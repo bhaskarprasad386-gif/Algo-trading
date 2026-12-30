@@ -58,15 +58,22 @@ def test_iv_strike_evidence_must_match_expiry_and_freshness():
     from app.market_data.market_intelligence_zones import StrikeOILevel
     snapshot = _snapshot()
     mismatch = StrikeOILevel("NIFTY", "2027-02-25", 26000, "CE", "99",
-                             100, 110, START, START+MIN_WINDOW_NS)
+                             100, 110, START, START+MIN_WINDOW_NS, 10)
+    weekly = ContractIdentity("NIFTY", "NFO", "99", "2027-01-07", "OPTION", 26000, "CE")
+    snapshot = replace(snapshot, option_contracts=(weekly,))
     view = adapt_for_scanner(replace(snapshot, option_strike_oi=(mismatch,)),
                              "VOLATILITY_PULSE_PRO", now_ns=snapshot.as_of_ns)
     assert "FRESH_MATCHED_STRIKE_OI_EVIDENCE" in view.missing
-    matched = replace(mismatch, expiry=snapshot.contract.expiry)
+    matched = replace(mismatch, expiry=weekly.expiry)
     view = adapt_for_scanner(replace(snapshot, option_strike_oi=(matched,)),
                              "VOLATILITY_PULSE_PRO", now_ns=snapshot.as_of_ns)
     assert "FRESH_MATCHED_STRIKE_OI_EVIDENCE" in view.evidence
     assert "BROKER_NATIVE_IV_EXTERNAL_CONFIRMATION" in view.missing
+    for invalid in (replace(matched, expiry=snapshot.contract.expiry),
+                    replace(matched, token="retired"), replace(matched, delta=99)):
+        assert "FRESH_MATCHED_STRIKE_OI_EVIDENCE" in adapt_for_scanner(
+            replace(snapshot, option_strike_oi=(invalid,)), "VOLATILITY_PULSE_PRO",
+            now_ns=snapshot.as_of_ns).missing
     stale = replace(matched, current_timestamp_ns=START+1)
     view = adapt_for_scanner(replace(snapshot, option_strike_oi=(stale,)),
                              "VOLATILITY_PULSE_PRO", now_ns=snapshot.as_of_ns)
@@ -150,3 +157,4 @@ def test_futures_zone_requires_matching_contract_and_recent_source_time():
     candidate = replace(snapshot, futures_zones=(zone,))
     assert "FUTURES_POSITIONING_ZONE" in adapt_for_scanner(
         candidate, "VPT_X", now_ns=candidate.as_of_ns).evidence
+
