@@ -90,7 +90,7 @@ def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
         else:
             evidence.append("FUTURES_POSITIONING_ZONE")
     elif scanner == "EARLY_IMPULSE_PRO":
-        if not snapshot.futures_zones:
+        if not valid_futures_zones:
             missing.append("FUTURES_OI_PRICE_ASSOCIATION")
         else:
             evidence.append("FUTURES_OI_PRICE_ASSOCIATION")

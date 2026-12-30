@@ -146,6 +146,7 @@ def test_futures_zone_requires_matching_contract_and_recent_source_time():
         ):
             view = adapt_for_scanner(candidate, scanner, now_ns=candidate.as_of_ns)
             assert requirement in view.missing
+            assert requirement not in view.evidence
     candidate = replace(snapshot, futures_zones=(zone,))
     assert "FUTURES_POSITIONING_ZONE" in adapt_for_scanner(
         candidate, "VPT_X", now_ns=candidate.as_of_ns).evidence
