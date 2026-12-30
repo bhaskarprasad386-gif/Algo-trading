@@ -50,3 +50,23 @@ def test_stale_and_future_snapshot_fail_closed():
 def test_unknown_scanner_rejected():
     with pytest.raises(ValueError):
         adapt_for_scanner(_snapshot(), "SYNTHETIC_FUTURE", now_ns=START)
+
+
+def test_iv_strike_evidence_must_match_expiry_and_freshness():
+    from dataclasses import replace
+    from app.market_data.market_intelligence_zones import StrikeOILevel
+    snapshot = _snapshot()
+    mismatch = StrikeOILevel("NIFTY", "2027-02-25", 26000, "CE", "99",
+                             100, 110, START, START+MIN_WINDOW_NS)
+    view = adapt_for_scanner(replace(snapshot, option_strike_oi=(mismatch,)),
+                             "VOLATILITY_PULSE_PRO", now_ns=snapshot.as_of_ns)
+    assert "FRESH_MATCHED_STRIKE_OI_EVIDENCE" in view.missing
+    matched = replace(mismatch, expiry=snapshot.contract.expiry)
+    view = adapt_for_scanner(replace(snapshot, option_strike_oi=(matched,)),
+                             "VOLATILITY_PULSE_PRO", now_ns=snapshot.as_of_ns)
+    assert "FRESH_MATCHED_STRIKE_OI_EVIDENCE" in view.evidence
+    assert "BROKER_NATIVE_IV_EXTERNAL_CONFIRMATION" in view.missing
+    stale = replace(matched, current_timestamp_ns=START+1)
+    view = adapt_for_scanner(replace(snapshot, option_strike_oi=(stale,)),
+                             "VOLATILITY_PULSE_PRO", now_ns=snapshot.as_of_ns)
+    assert "FRESH_MATCHED_STRIKE_OI_EVIDENCE" in view.missing

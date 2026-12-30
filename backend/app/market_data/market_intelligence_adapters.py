@@ -67,10 +67,18 @@ def adapt_for_scanner(snapshot: MarketIntelligenceSnapshot, scanner: str, *,
         else:
             evidence.append("PREVIOUS_SESSION_OI_REFERENCE")
     else:
-        if not snapshot.option_strike_oi:
-            missing.append("STRIKE_OI_EVIDENCE")
+        # Strike OI is advisory, never a substitute for native broker IV.
+        # Reject cross-underlying, cross-expiry, stale or future-dated OI.
+        valid_strikes = tuple(item for item in snapshot.option_strike_oi
+                              if item.underlying == snapshot.underlying
+                              and item.expiry == snapshot.contract.expiry
+                              and item.option_type in {"CE", "PE"}
+                              and item.previous_timestamp_ns < item.current_timestamp_ns
+                              and 0 <= now_ns - item.current_timestamp_ns <= 60_000_000_000)
+        if not valid_strikes:
+            missing.append("FRESH_MATCHED_STRIKE_OI_EVIDENCE")
         else:
-            evidence.append("STRIKE_OI_EVIDENCE")
+            evidence.append("FRESH_MATCHED_STRIKE_OI_EVIDENCE")
         # Native IV is deliberately not synthesized from this snapshot.
         missing.append("BROKER_NATIVE_IV_EXTERNAL_CONFIRMATION")
     return ScannerIntelligenceView(
