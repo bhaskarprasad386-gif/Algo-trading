@@ -46,6 +46,11 @@ def paired_trend_from_observations(ce_rows, pe_rows, *, now_ns: int,
     if any(name is not None and name != underlying for name in underlyings):
         return {"authorization": "OBSERVATION_ONLY",
                 "status": "PAIR_UNDERLYING_MISMATCH"}
+    # A broker contract token identifies one option side. A CE/PE pair
+    # sharing the same token is corrupted identity, never valid evidence.
+    if str(ce_rows[0].token) == str(pe_rows[0].token):
+        return {"authorization": "OBSERVATION_ONLY",
+                "status": "PAIR_TOKEN_COLLISION"}
     ce, pe = points(ce_rows), points(pe_rows)
     if ce is None or pe is None:
         return {"authorization": "OBSERVATION_ONLY", "status": "INVALID_NATIVE_IV_PROVENANCE"}
