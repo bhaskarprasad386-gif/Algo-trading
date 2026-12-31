@@ -38,6 +38,40 @@ class RecorderStartupIsolationTests(unittest.TestCase):
         logger.exception.assert_not_called()
 
 
+class RecorderRecoveryOwnershipTests(unittest.TestCase):
+    def test_failed_startup_recovers_same_owner_before_unfencing(self):
+        from app.market_data.shared_index_recovery_controller import recover_shared_index_recorder
+        journal = Mock()
+        journal.recorder_snapshot.side_effect = [
+            {"enabled": True, "failed": True, "running": False},
+            {"enabled": True, "failed": False, "running": True},
+        ]
+        journal.retry_spool_recorder.return_value = True
+        self.assertEqual(recover_shared_index_recorder(journal), (False, True))
+        journal.retry_spool_recorder.assert_called_once_with()
+        self.assertEqual(journal.recorder_snapshot.call_count, 2)
+
+    def test_retry_claim_without_readiness_remains_fenced(self):
+        from app.market_data.shared_index_recovery_controller import recover_shared_index_recorder
+        journal = Mock()
+        journal.recorder_snapshot.side_effect = [
+            {"enabled": True, "failed": True, "running": False},
+            {"enabled": True, "failed": False, "running": False},
+        ]
+        journal.retry_spool_recorder.return_value = True
+        self.assertEqual(recover_shared_index_recorder(journal), (True, True))
+
+    def test_failed_retry_remains_fenced(self):
+        from app.market_data.shared_index_recovery_controller import recover_shared_index_recorder
+        journal = Mock()
+        journal.recorder_snapshot.side_effect = [
+            {"enabled": True, "failed": True, "running": False},
+            {"enabled": True, "failed": True, "running": False},
+        ]
+        journal.retry_spool_recorder.return_value = False
+        self.assertEqual(recover_shared_index_recorder(journal), (True, False))
+
+
 class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
     async def exercise(self, initial, *, stop_failures=0, iterations=2, rows=({"token": "1"},), retained=True, recorder_states=None, local_results=None):
         runner = Mock()
