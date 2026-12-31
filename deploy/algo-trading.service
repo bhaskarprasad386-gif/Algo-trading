@@ -25,7 +25,8 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=120
 KillSignal=SIGTERM
-KillMode=control-group
+# TERM only the owner: it drains recorder IPC; systemd still KILLs remaining cgroup members on exit/timeout.
+KillMode=mixed
 FinalKillSignal=SIGKILL
 SendSIGKILL=yes
 
