@@ -10,6 +10,7 @@ from .data_adapter import contract_identity, option_observation
 from .oi_memory import OISessionMemory
 from .quant_observation import atm_premium_scale
 from .native_iv_trend_adapter import paired_trend_from_observations
+from .wall_dissolution import WallPoint, observe_wall_dissolution
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
@@ -89,12 +90,14 @@ class IVEarlyEntryAlertEngine:
                  max_iv_comparison_interval_ns: int | None = None,
                  require_combined_futures: bool = False,
                  oi_memory_lane=None, market_intelligence_reader=None,
-                 market_intelligence_mode="off", gradual_iv_shadow=False) -> None:
+                 market_intelligence_mode="off", gradual_iv_shadow=False,
+                 wall_dissolution_shadow=False) -> None:
         self.store = store
         self._mi_reader = market_intelligence_reader
         self._mi_mode = market_intelligence_mode
         self._require_combined_futures = require_combined_futures
         self._gradual_iv_shadow = bool(gradual_iv_shadow)
+        self._wall_dissolution_shadow = bool(wall_dissolution_shadow)
         self._max_iv_age_ns = max_iv_age_ns
         self._max_iv_comparison_interval_ns = max_iv_comparison_interval_ns
         # Injection only, disabled in normal production construction.
@@ -451,6 +454,39 @@ class IVEarlyEntryAlertEngine:
                 eligible, key=lambda item: (-item[0], float(item[1][-1].strike)))]
 
         ce_walls, pe_walls = wall_histories("CE"), wall_histories("PE")
+        wall_dissolution_shadow = {"status": "DISABLED",
+                                   "authorization": "OBSERVATION_ONLY"}
+        if self._wall_dissolution_shadow:
+            wall_shadow_counts = Counter()
+            wall_shadow_observed = []
+            for wall_rows in (*ce_walls, *pe_walls):
+                previous, current_wall = wall_rows[-2:]
+                try:
+                    def wall_point(row):
+                        return WallPoint(
+                            token=str(row.token), expiry=row.expiry,
+                            session=str(window[0]), option_type=row.option_type,
+                            strike=float(row.strike), oi=row.oi,
+                            oi_observed_ns=row.oi_timestamp_ns,
+                            quote_ns=row.source_timestamp_ns,
+                            premium=float(row.ask), spot=float(row.spot_price))
+                    observation = observe_wall_dissolution(
+                        wall_point(previous), wall_point(current_wall),
+                        now_ns=now_ns)
+                except Exception:
+                    wall_shadow_counts["SHADOW_ERROR"] += 1
+                    continue
+                wall_shadow_counts[observation["status"]] += 1
+                if observation["status"] == "OBSERVED":
+                    wall_shadow_observed.append({
+                        "strike": current_wall.strike,
+                        "option_type": current_wall.option_type,
+                        "weakening_hypothesis": observation["weakening_hypothesis"],
+                        "oi_change": observation["wall_oi_change"]})
+            wall_dissolution_shadow = {
+                "status": "OBSERVATION_ONLY", "authorization": "OBSERVATION_ONLY",
+                "counts": dict(wall_shadow_counts),
+                "observed_walls": wall_shadow_observed[:16]}
         wall_evaluations = {"BULLISH": 0, "BEARISH": 0}
         for direction in ("BULLISH", "BEARISH"):
             histories = pe_walls if direction == "BULLISH" else ce_walls
@@ -695,6 +731,7 @@ class IVEarlyEntryAlertEngine:
                 "native_pair_coverage": {**pair_coverage, "ambiguous_strikes": ambiguous_strikes,
                                          "authorization": "DIAGNOSTIC_ONLY"},
                 "gradual_iv_shadow": gradual_shadow,
+                "wall_dissolution_shadow": wall_dissolution_shadow,
                 "oi_intelligence": oi_intelligence,
                 "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
                 "wall_evaluations": wall_evaluations,
