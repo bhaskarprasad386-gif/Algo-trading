@@ -450,6 +450,9 @@ class IVOneSecondSampler:
             thread = getattr(self, "_thread", None)
             if thread is not None and thread.is_alive():
                 raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
+            p_thread = getattr(self, "_persistence_thread", None)
+            if p_thread is not None and p_thread.is_alive():
+                raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
             if getattr(self, "_durable_history_pipeline", None) is not None:
                 if self._durable_history_pipeline is pipeline:
                     return
@@ -461,6 +464,9 @@ class IVOneSecondSampler:
         with self._sample_lock:
             thread = getattr(self, "_thread", None)
             if thread is not None and thread.is_alive():
+                raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
+            p_thread = getattr(self, "_persistence_thread", None)
+            if p_thread is not None and p_thread.is_alive():
                 raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
             if getattr(self, "_durable_history_pipeline", None) is not pipeline:
                 raise RuntimeError("IV_DURABLE_HISTORY_OWNER_MISMATCH")
@@ -1521,6 +1527,12 @@ class IVOneSecondSampler:
             if delay == 0.0 and monotonic() - next_run > self.interval_seconds:
                 next_run = monotonic()
 
+    def persistence_pending_ownership(self) -> bool:
+        """Return True while the async persistence worker or uncommitted work is still owned."""
+        with self._lock:
+            p_alive = self._persistence_thread is not None and self._persistence_thread.is_alive()
+            return bool(p_alive or self._pending_history or self._pending_projections)
+
     def stop(self, timeout_seconds: float = 2.0) -> None:
         self._stop.set()
         thread = self._thread
@@ -1531,14 +1543,23 @@ class IVOneSecondSampler:
         p_thread = self._persistence_thread
         if p_thread is not None and p_thread.is_alive():
             p_thread.join(timeout=max(0.0, timeout_seconds))
-        if p_thread is None or not p_thread.is_alive():
+        p_still_alive = p_thread is not None and p_thread.is_alive()
+        if not p_still_alive:
             # Final synchronous drain if thread exited cleanly with remaining items
             self._drain_pending_persistence()
         with self._lock:
             if thread is None or not thread.is_alive():
                 self._thread = None
-            if p_thread is None or not p_thread.is_alive():
+            if not p_still_alive:
                 self._persistence_thread = None
+            has_uncommitted = bool(self._pending_history or self._pending_projections)
+            drain_error = self._history_persistence_error
+        if p_still_alive:
+            raise RuntimeError("IV_PERSISTENCE_WORKER_STOP_TIMEOUT")
+        if has_uncommitted:
+            raise RuntimeError(
+                f"IV_PERSISTENCE_STOP_DRAIN_FAILED: {drain_error or 'UNCOMMITTED_OBSERVATIONS'}"
+            )
 
 
 __all__ = ["SpotSnapshot", "OptionMetricSample", "IVOneSecondSampler"]

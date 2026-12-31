@@ -37,6 +37,7 @@ class _Descriptor:
     lot_size: int | None
     exchange: str = "NFO"
     segment: str = "NFO"
+    expiry_type: str = "WEEKLY"
 
 
 class _Runner:
@@ -67,6 +68,12 @@ class _Runner:
     def option_descriptors(self):
         return tuple(self._descriptors)
 
+    def future_descriptors(self):
+        return ()
+
+    def snapshot(self):
+        return {"futures_active": False}
+
     def strategy_live_state(self):
         return self.state
 
@@ -78,6 +85,7 @@ def _make_universe(underlying: str, expiry: str, base_token: int, atm: float, st
     contracts = []
     descriptors = []
     idx = 0
+    expiry_type = "WEEKLY" if underlying == "NIFTY" else "MONTHLY"
     for strike in strikes:
         for side in ("CE", "PE"):
             tok = str(base_token + idx)
@@ -91,7 +99,7 @@ def _make_universe(underlying: str, expiry: str, base_token: int, atm: float, st
             descriptors.append(_Descriptor(
                 key=InstrumentKey("NFO", "NFO", tok), symbol=sym,
                 instrument_type="option", underlying=underlying, expiry=expiry,
-                strike=strike, option_type=side, lot_size=lot,
+                strike=strike, option_type=side, lot_size=lot, expiry_type=expiry_type,
             ))
     uni = ResolvedOptionUniverse(
         underlying=underlying,
@@ -795,4 +803,461 @@ def test_signal_output_parity_incremental_vs_full_history():
     assert inc_sig == full_sig
     assert inc_sig.status == "SIGNAL"
     assert inc_sig.direction in {"BULLISH", "BEARISH"}
+
+
+def test_shutdown_retains_ownership_on_failed_write_and_drains_on_retry(tmp_path):
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    db_path = tmp_path / "shutdown_fail.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    IVOptionObservation.__table__.create(engine)
+    IVSpotObservation.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+
+    base_ns = time_ns() - 5_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    uni, desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc])
+    state.on_record(_make_opt_record("NIFTY", uni.contracts[0], base_ns, ltp=100.0))
+
+    runner = _Runner(state, desc)
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY")
+    adapter.start(uni)
+
+    sampler = IVOneSecondSampler(
+        quote_source=adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, base_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_datetime=lambda: fixed_dt,
+        history_session_factory=factory,
+    )
+    sampler._history_loaded = True
+    orig_persist = sampler._persist_history
+    fail_writes = [True]
+
+    def flaky_persist(samples):
+        if fail_writes[0]:
+            raise RuntimeError("SIMULATED_DB_OUTAGE")
+        return orig_persist(samples)
+
+    sampler._persist_history = flaky_persist
+
+    class _FakeSpot:
+        def stop(self):
+            pass
+        def snapshot(self):
+            return {"status": "LIVE", "spot": {}}
+
+    class _FakeFuture:
+        def stop(self):
+            pass
+
+    class _FakeMaster:
+        def refresh(self, **_kwargs):
+            return ()
+
+    attachment_stopped = [False]
+    class _FakeAttachment:
+        def stop(self):
+            attachment_stopped[0] = True
+            return True
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=_FakeMaster(),
+        spot_feed=_FakeSpot(),
+        clock_datetime=lambda: fixed_dt,
+    )
+    runtime._started = True
+    runtime._samplers["NIFTY_WEEKLY"] = sampler
+    runtime._option_feeds["NIFTY_WEEKLY"] = adapter
+    runtime._durable_iv_attachments["NIFTY_WEEKLY"] = _FakeAttachment()
+
+    sampler.start()
+    sleep(0.15)
+
+    # First stop fails to drain -> must retain sampler, attachment, and feed!
+    snap1 = runtime.stop()
+    try:
+        assert snap1["status"] == "STOPPING"
+        assert "IV_PERSISTENCE_STOP_DRAIN_FAILED" in runtime._last_error["CLEANUP"]
+        assert "NIFTY_WEEKLY" in runtime._samplers
+        assert "NIFTY_WEEKLY" in runtime._durable_iv_attachments
+        assert adapter._started is True
+        assert attachment_stopped[0] is False
+
+        # Recover DB and retry stop -> drains cleanly and releases ownership
+        fail_writes[0] = False
+        snap2 = runtime.stop()
+        assert snap2["status"] == "STOPPED"
+        assert not runtime._samplers
+        assert not runtime._durable_iv_attachments
+        assert adapter._started is False
+        assert attachment_stopped[0] is True
+        with factory() as db:
+            assert db.query(IVOptionObservation).count() == 1
+    finally:
+        engine.dispose()
+
+
+def test_shutdown_retains_ownership_on_persistence_writer_timeout(tmp_path):
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    db_path = tmp_path / "writer_timeout.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    IVOptionObservation.__table__.create(engine)
+    IVSpotObservation.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+
+    base_ns = time_ns() - 5_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    uni, desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc])
+    state.on_record(_make_opt_record("NIFTY", uni.contracts[0], base_ns, ltp=100.0))
+
+    runner = _Runner(state, desc)
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY")
+    adapter.start(uni)
+
+    sampler = IVOneSecondSampler(
+        quote_source=adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, base_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_datetime=lambda: fixed_dt,
+        history_session_factory=factory,
+    )
+    sampler._history_loaded = True
+    orig_stop = sampler.stop
+    sampler.stop = lambda: orig_stop(timeout_seconds=0.1)
+
+    entered_write = Event()
+    release_write = Event()
+    orig_persist = sampler._persist_history
+
+    def blocked_persist(samples):
+        entered_write.set()
+        release_write.wait(timeout=5.0)
+        return orig_persist(samples)
+
+    sampler._persist_history = blocked_persist
+
+    class _FakeSpot:
+        def stop(self):
+            pass
+        def snapshot(self):
+            return {"status": "LIVE", "spot": {}}
+
+    class _FakeFuture:
+        def stop(self):
+            pass
+
+    class _FakeMaster:
+        def refresh(self, **_kwargs):
+            return ()
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=_FakeMaster(),
+        spot_feed=_FakeSpot(),
+        clock_datetime=lambda: fixed_dt,
+    )
+    runtime._started = True
+    runtime._samplers["NIFTY_WEEKLY"] = sampler
+    runtime._option_feeds["NIFTY_WEEKLY"] = adapter
+
+    sampler.start()
+    try:
+        assert entered_write.wait(timeout=2.0)
+        snap1 = runtime.stop()
+        assert snap1["status"] == "STOPPING"
+        assert "IV_PERSISTENCE_WORKER_STOP_TIMEOUT" in runtime._last_error["CLEANUP"]
+        assert "NIFTY_WEEKLY" in runtime._samplers
+        assert adapter._started is True
+
+        release_write.set()
+        deadline = monotonic() + 3.0
+        while sampler._persistence_thread is not None and sampler._persistence_thread.is_alive() and monotonic() < deadline:
+            sleep(0.05)
+
+        snap2 = runtime.stop()
+        assert snap2["status"] == "STOPPED"
+        assert not runtime._samplers
+        assert adapter._started is False
+        with factory() as db:
+            assert db.query(IVOptionObservation).count() == 1
+    finally:
+        release_write.set()
+        engine.dispose()
+
+
+def test_expiry_rollover_aborts_safely_while_persistence_active_and_retries(tmp_path):
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    db_path = tmp_path / "rollover_guard.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    IVOptionObservation.__table__.create(engine)
+    IVSpotObservation.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+
+    base_ns = time_ns() - 5_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    uni1, desc1 = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    uni2, desc2 = _make_universe("NIFTY", "2027-01-07", 20000, 24100.0, 50.0)
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc1])
+    state.on_record(_make_opt_record("NIFTY", uni1.contracts[0], base_ns, ltp=100.0))
+
+    runner = _Runner(state, desc1)
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY")
+    adapter.start(uni1)
+
+    sampler = IVOneSecondSampler(
+        quote_source=adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, base_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_datetime=lambda: fixed_dt,
+        history_session_factory=factory,
+    )
+    sampler._history_loaded = True
+    orig_persist = sampler._persist_history
+    fail_writes = [True]
+
+    def flaky_persist(samples):
+        if fail_writes[0]:
+            raise RuntimeError("ROLLOVER_DB_LOCKED")
+        return orig_persist(samples)
+
+    sampler._persist_history = flaky_persist
+
+    attachment_stopped = [False]
+    class _FakeAttachment:
+        def start(self):
+            pass
+        def stop(self):
+            attachment_stopped[0] = True
+            return True
+
+    class _FakeSpot:
+        def stop(self):
+            pass
+        def snapshot(self):
+            return {"status": "LIVE", "spot": {}}
+
+    class _FakeFuture:
+        def stop(self):
+            pass
+
+    class _FakeMaster:
+        def refresh(self, **_kwargs):
+            return ()
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=_FakeMaster(),
+        spot_feed=_FakeSpot(),
+        shared_runner=runner,
+        clock_datetime=lambda: fixed_dt,
+    )
+    runtime._started = True
+    runtime._rows_by_stream["NIFTY_WEEKLY"] = ()
+    runtime._samplers["NIFTY_WEEKLY"] = sampler
+    runtime._option_feeds["NIFTY_WEEKLY"] = adapter
+    runtime._universe_tokens["NIFTY_WEEKLY"] = uni1.tokens
+    runtime._durable_iv_attachments["NIFTY_WEEKLY"] = _FakeAttachment()
+
+    sampler.start()
+    sleep(0.15)
+
+    # Attempt rollover to uni2 while persistence fails -> must abort without retiring sampler or stopping attachment!
+    runner._descriptors = desc2
+    state.retain_instruments([d.key for d in desc2])
+    cfg = ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8)
+    runtime._refresh_stream("NIFTY_WEEKLY", cfg, SpotSnapshot(24100.0, base_ns), fixed_dt)
+    try:
+        assert runtime._last_error["NIFTY_WEEKLY"] == "IV_PERSISTENCE_STOP_DRAIN_FAILED"
+        assert runtime._samplers["NIFTY_WEEKLY"] is sampler
+        assert "NIFTY_WEEKLY" not in runtime._retired_sampler_handover
+        assert "NIFTY_WEEKLY" in runtime._durable_iv_attachments
+        assert attachment_stopped[0] is False
+
+        # Recover DB and retry rollover -> drains old sampler, stops old attachment, attaches uni2
+        fail_writes[0] = False
+        runtime._refresh_stream("NIFTY_WEEKLY", cfg, SpotSnapshot(24100.0, base_ns), fixed_dt)
+        assert attachment_stopped[0] is True
+        assert runtime._samplers["NIFTY_WEEKLY"] is not sampler
+        assert "NIFTY_WEEKLY" not in runtime._last_error
+        with factory() as db:
+            assert db.query(IVOptionObservation).count() == 1
+    finally:
+        for s in list(runtime._samplers.values()):
+            s.stop(timeout_seconds=3.0)
+        engine.dispose()
+
+
+def test_async_sampler_start_paused_persistence_sigkill_before_staging_recovers_from_durable_source(tmp_path):
+    import subprocess
+    import sys
+
+    db_path = tmp_path / "async_crash_dest.db"
+    spool_path = tmp_path / "spool" / "async_crash_spool.db"
+    journal_path = tmp_path / "durable_source_journal.db"
+    paused_flag = tmp_path / "paused_before_stage.flag"
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    IVOptionObservation.__table__.create(engine)
+    IVSpotObservation.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+
+    # Durable source journal (simulating SharedIndexMarketDataRunner's durable journal)
+    # where projection ACK only occurs after durable spool staging.
+    import sqlite3
+    jdb = sqlite3.connect(journal_path)
+    jdb.execute("CREATE TABLE journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT, strike REAL, option_type TEXT, ts INTEGER, ltp REAL, acked INTEGER DEFAULT 0)")
+    base_ns = time_ns() - 5_000_000_000
+    for i in range(4):
+        jdb.execute(
+            "INSERT INTO journal(token, strike, option_type, ts, ltp, acked) VALUES (?, ?, ?, ?, ?, 0)",
+            ("10000", 24000.0, "CE", base_ns + i * 1_000_000_000, 110.0 + i),
+        )
+    jdb.commit()
+    jdb.close()
+
+    script = f"""
+import sqlite3
+import sys
+from datetime import datetime
+from pathlib import Path
+from threading import Event
+from time import sleep
+from zoneinfo import ZoneInfo
+sys.path.insert(0, "backend")
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from app.scanner.iv_skew_flip.durable_spool import DurableIVSpool
+from app.scanner.iv_skew_flip.engine import OptionQuote, ScannerConfig
+from app.scanner.iv_skew_flip.sampler import IVOneSecondSampler, SpotSnapshot
+from app.scanner.iv_skew_flip.spool_integration import DurableIVHistoryPipeline
+
+eng = create_engine("sqlite:///{db_path}")
+fac = sessionmaker(bind=eng)
+spool = DurableIVSpool("{spool_path}")
+pipe = DurableIVHistoryPipeline(spool=spool, session_factory=fac, batch_size=64)
+
+class DurableProjectionSource:
+    _universe = type("U", (), {{"expiry": "2026-12-31"}})()
+    def __init__(self):
+        self.ev = Event()
+    def latest_quotes(self):
+        with sqlite3.connect("{journal_path}") as c:
+            rows = c.execute("SELECT token, strike, option_type, ts, ltp FROM journal WHERE acked=0 ORDER BY seq").fetchall()
+        return tuple(
+            OptionQuote("NIFTY", "2026-12-31", r[1], r[2], r[3], r[4], r[4] - 0.5, r[4] + 0.5, 1000, 10, r[0])
+            for r in rows
+        )
+    def projection_batch(self):
+        q = self.latest_quotes()
+        return (self.ev, q) if q else None
+    def acknowledge_projection(self, ev):
+        with sqlite3.connect("{journal_path}") as c:
+            c.execute("UPDATE journal SET acked=1")
+            c.commit()
+        ev.set()
+        return True
+
+src = DurableProjectionSource()
+dt = datetime(2026, 12, 31, 11, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+live_ready = Event()
+sampler = IVOneSecondSampler(
+    quote_source=src,
+    spot_provider=lambda: SpotSnapshot(24000.0, {base_ns} + 5_000_000_000),
+    config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+    clock_datetime=lambda: dt,
+    history_session_factory=fac,
+    on_signal_change=lambda _s: live_ready.set(),
+)
+sampler._history_loaded = True
+sampler.configure_durable_history(pipe)
+
+# Pause persistence BEFORE durable spool staging!
+def paused_stage(samples, acknowledge_source):
+    Path("{paused_flag}").write_text("PAUSED_BEFORE_STAGING")
+    Event().wait(30.0)
+
+sampler._stage_durable_history = paused_stage
+sampler.start()
+assert live_ready.wait(timeout=2.0)
+sleep(30.0)
+"""
+    proc = subprocess.Popen([sys.executable, "-c", script])
+    try:
+        deadline = monotonic() + 10.0
+        while not paused_flag.exists() and monotonic() < deadline:
+            sleep(0.05)
+        assert paused_flag.exists(), "Persistence worker never reached paused pre-staging gate"
+        # SIGKILL while sampler.start() is active and persistence is paused BEFORE durable staging!
+        proc.kill()
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    # Verify nothing reached spool yet, AND durable source still holds all 4 unacknowledged rows
+    recovered_spool = DurableIVSpool(spool_path)
+    assert recovered_spool.pending_count() == 0
+
+    # Restart recovery: replay unacknowledged observations from durable source through spool -> destination DB
+    recovered_pipe = DurableIVHistoryPipeline(spool=recovered_spool, session_factory=factory, batch_size=64)
+    recovered_pipe.start()
+    try:
+        with sqlite3.connect(journal_path) as c:
+            unacked = c.execute("SELECT token, strike, option_type, ts, ltp FROM journal WHERE acked=0 ORDER BY seq").fetchall()
+        assert len(unacked) == 4
+        recovered_quotes = tuple(
+            OptionQuote("NIFTY", "2026-12-31", r[1], r[2], r[3], r[4], r[4] - 0.5, r[4] + 0.5, 1000, 10, r[0])
+            for r in unacked
+        )
+        ack_ev = Event()
+        class _ReplaySource:
+            _universe = type("U", (), {"expiry": "2026-12-31"})()
+            def latest_quotes(self):
+                return recovered_quotes
+            def projection_batch(self):
+                return (ack_ev, recovered_quotes)
+            def acknowledge_projection(self, ev):
+                with sqlite3.connect(journal_path) as c:
+                    c.execute("UPDATE journal SET acked=1")
+                    c.commit()
+                ev.set()
+                return True
+
+        recovered_sampler = IVOneSecondSampler(
+            quote_source=_ReplaySource(),
+            spot_provider=lambda: SpotSnapshot(24000.0, base_ns + 5_000_000_000),
+            config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+            clock_datetime=lambda: datetime(2026, 12, 31, 11, 0, tzinfo=IST),
+            history_session_factory=factory,
+        )
+        recovered_sampler._history_loaded = True
+        recovered_sampler.configure_durable_history(recovered_pipe)
+        recovered_sampler.start()
+        try:
+            deadline = monotonic() + 5.0
+            while not ack_ev.is_set() and monotonic() < deadline:
+                sleep(0.05)
+            assert ack_ev.is_set()
+        finally:
+            recovered_sampler.stop(timeout_seconds=3.0)
+
+        deadline = monotonic() + 5.0
+        while recovered_spool.pending_count() > 0 and monotonic() < deadline:
+            sleep(0.05)
+        assert recovered_spool.pending_count() == 0
+        with factory() as db:
+            rows = db.query(IVOptionObservation).order_by(IVOptionObservation.source_timestamp_ns).all()
+            assert len(rows) == 4
+            assert [r.ltp for r in rows] == [110.0, 111.0, 112.0, 113.0]
+    finally:
+        assert recovered_pipe.stop(timeout=5.0)
+        engine.dispose()
+
 
