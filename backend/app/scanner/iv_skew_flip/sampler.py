@@ -149,6 +149,12 @@ class IVOneSecondSampler:
         self._sample_deadline_misses = 0
         self._sample_over_500ms_count = 0
         self._last_error: str | None = None
+        self._persistence_lock = RLock()
+        self._persistence_wakeup = Event()
+        self._persistence_stop = Event()
+        self._persistence_thread: Thread | None = None
+        self._pending_projections: deque[tuple[Any, set[tuple[str, int]], dict[tuple[str, int], OptionMetricSample], str | None, int]] = deque()
+        self._pending_projection_ids: set[int] = set()
 
     @staticmethod
     def _spot(value: SpotSnapshot | tuple[float, int] | None) -> SpotSnapshot | None:
@@ -444,6 +450,9 @@ class IVOneSecondSampler:
             thread = getattr(self, "_thread", None)
             if thread is not None and thread.is_alive():
                 raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
+            p_thread = getattr(self, "_persistence_thread", None)
+            if p_thread is not None and p_thread.is_alive():
+                raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
             if getattr(self, "_durable_history_pipeline", None) is not None:
                 if self._durable_history_pipeline is pipeline:
                     return
@@ -455,6 +464,9 @@ class IVOneSecondSampler:
         with self._sample_lock:
             thread = getattr(self, "_thread", None)
             if thread is not None and thread.is_alive():
+                raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
+            p_thread = getattr(self, "_persistence_thread", None)
+            if p_thread is not None and p_thread.is_alive():
                 raise RuntimeError("IV_DURABLE_HISTORY_REQUIRES_STOPPED_SAMPLER")
             if getattr(self, "_durable_history_pipeline", None) is not pipeline:
                 raise RuntimeError("IV_DURABLE_HISTORY_OWNER_MISMATCH")
@@ -585,6 +597,8 @@ class IVOneSecondSampler:
         now: datetime | None = None,
         spot: SpotSnapshot | tuple[float, int] | None = None,
         build_snapshot: bool = True,
+        persist_async: bool = False,
+        notify_live: bool = False,
     ) -> dict[str, Any] | None:
         sampled_at = self.clock_ns() if now_ns is None else now_ns
         sampled_datetime = self.clock_datetime() if now is None else now
@@ -636,31 +650,67 @@ class IVOneSecondSampler:
         projection_reader = getattr(self.quote_source, "projection_batch", None)
         projection = projection_reader() if callable(projection_reader) else None
         projection_keys = set() if projection is None else {(q.token, q.timestamp_ns) for q in projection[1]}
-        history_reader = getattr(self.quote_source, "sampling_observations", None)
-        if not callable(history_reader):
-            history_reader = getattr(self.quote_source, "observation_history", None)
-        source_has_history = callable(history_reader)
-        quotes: tuple[OptionQuote, ...] = tuple(history_reader() if source_has_history else self.quote_source.latest_quotes())
-        if projection is not None:
-            # Keep all page identities even if bounded state/history rotated.
-            merged = {(q.token, q.timestamp_ns): q for q in projection[1]}
-            merged.update({(q.token, q.timestamp_ns): q for q in quotes})
-            quotes = tuple(merged.values())
-        if self.quote_enricher is not None and quotes:
-            # Broker Greeks are a current captured snapshot, not historical
-            # option-tick payload. Enrich only each token's newest source event;
-            # never backfill today's IV onto an older delayed observation.
-            latest_by_token: dict[str, OptionQuote] = {}
-            for quote in quotes:
-                if (not quote.token or isinstance(quote.timestamp_ns, bool)
-                        or not isinstance(quote.timestamp_ns, int) or quote.timestamp_ns <= 0):
-                    continue
-                previous = latest_by_token.get(quote.token or "")
-                if previous is None or quote.timestamp_ns > previous.timestamp_ns:
-                    latest_by_token[quote.token or ""] = quote
-            enriched_latest = self.quote_enricher(tuple(latest_by_token.values()), sampled_at)
-            enriched_by_source = {(quote.token, quote.timestamp_ns): quote for quote in enriched_latest}
-            quotes = tuple(enriched_by_source.get((quote.token, quote.timestamp_ns), quote) for quote in quotes)
+        inc_reader = getattr(self.quote_source, "incremental_sampling_observations", None)
+        if callable(inc_reader):
+            new_obs, latest_obs, is_incremental = inc_reader()
+        else:
+            history_reader = getattr(self.quote_source, "sampling_observations", None)
+            if not callable(history_reader):
+                history_reader = getattr(self.quote_source, "observation_history", None)
+            source_has_history = callable(history_reader)
+            new_obs = tuple(history_reader() if source_has_history else self.quote_source.latest_quotes())
+            latest_obs = ()
+            is_incremental = False
+
+        if is_incremental:
+            merged_inc: dict[tuple[str, int], OptionQuote] = {}
+            if projection is not None:
+                for q in projection[1]:
+                    merged_inc[(q.token, q.timestamp_ns)] = q
+            for q in new_obs:
+                merged_inc[(q.token, q.timestamp_ns)] = q
+            for q in latest_obs:
+                merged_inc[(q.token, q.timestamp_ns)] = q
+            if self.quote_enricher is not None and merged_inc:
+                # Enrich only each token's newest source event; never backfill
+                # today's IV onto an older delayed observation.
+                latest_by_token_inc: dict[str, OptionQuote] = {}
+                source_for_latest = latest_obs if (projection is None and latest_obs) else merged_inc.values()
+                for quote in source_for_latest:
+                    if (not quote.token or isinstance(quote.timestamp_ns, bool)
+                            or not isinstance(quote.timestamp_ns, int) or quote.timestamp_ns <= 0):
+                        continue
+                    prev_q = latest_by_token_inc.get(quote.token)
+                    if prev_q is None or quote.timestamp_ns > prev_q.timestamp_ns:
+                        latest_by_token_inc[quote.token] = quote
+                if latest_by_token_inc:
+                    enriched_latest = self.quote_enricher(tuple(latest_by_token_inc.values()), sampled_at)
+                    for eq in enriched_latest:
+                        merged_inc[(eq.token, eq.timestamp_ns)] = eq
+            quotes_seq = tuple(merged_inc.values())
+        else:
+            quotes_seq = new_obs
+            if projection is not None:
+                # Keep all page identities even if bounded state/history rotated.
+                merged = {(q.token, q.timestamp_ns): q for q in projection[1]}
+                merged.update({(q.token, q.timestamp_ns): q for q in quotes_seq})
+                quotes_seq = tuple(merged.values())
+            if self.quote_enricher is not None and quotes_seq:
+                # Broker Greeks are a current captured snapshot, not historical
+                # option-tick payload. Enrich only each token's newest source event;
+                # never backfill today's IV onto an older delayed observation.
+                latest_by_token: dict[str, OptionQuote] = {}
+                for quote in quotes_seq:
+                    if (not quote.token or isinstance(quote.timestamp_ns, bool)
+                            or not isinstance(quote.timestamp_ns, int) or quote.timestamp_ns <= 0):
+                        continue
+                    previous = latest_by_token.get(quote.token or "")
+                    if previous is None or quote.timestamp_ns > previous.timestamp_ns:
+                        latest_by_token[quote.token or ""] = quote
+                enriched_latest = self.quote_enricher(tuple(latest_by_token.values()), sampled_at)
+                enriched_by_source = {(quote.token, quote.timestamp_ns): quote for quote in enriched_latest}
+                quotes_seq = tuple(enriched_by_source.get((quote.token, quote.timestamp_ns), quote) for quote in quotes_seq)
+
         updates: dict[str, OptionMetricSample] = {}
         new_history: list[tuple[str, OptionMetricSample]] = []
         projection_samples: dict[tuple[str, int], OptionMetricSample] = {}
@@ -672,17 +722,19 @@ class IVOneSecondSampler:
             for token, rows in self._history.items():
                 if len(self._history_source_ids[token]) != len(rows):
                     self._history_source_ids[token] = {item.source_timestamp_ns for item in rows}
+            history_ids_ref = self._history_source_ids
+            pending_ref = self._pending_history
         latest_timestamps = {}
-        for quote in quotes:
+        for quote in quotes_seq:
             if isinstance(quote.timestamp_ns, int) and not isinstance(quote.timestamp_ns, bool):
                 latest_timestamps[quote.token] = max(latest_timestamps.get(quote.token, 0), quote.timestamp_ns)
-        for quote in quotes:
+        for quote in quotes_seq:
             if not isinstance(quote.timestamp_ns, int) or isinstance(quote.timestamp_ns, bool):
                 continue
             source_key = (quote.token, quote.timestamp_ns)
             if (source_key not in projection_keys
-                    and (quote.timestamp_ns in self._history_source_ids.get(quote.token, ())
-                         or source_key in self._pending_history)
+                    and (quote.timestamp_ns in history_ids_ref.get(quote.token, ())
+                         or source_key in pending_ref)
                     and quote.timestamp_ns != latest_timestamps.get(quote.token)):
                 continue
             if quote.underlying.upper() != self.config.symbol or quote.expiry != configured_expiry:
@@ -693,16 +745,20 @@ class IVOneSecondSampler:
                 or not isinstance(quote.timestamp_ns, int)
                 or quote.timestamp_ns <= 0
                 or sampled_at < quote.timestamp_ns
-            ): 
+            ):
                 continue
             mark = quote.mark
             # Broker Greeks IV retains its own response-capture timestamp.
             # A valid latest capture remains eligible regardless of capture age.
             iv_timestamp_ns = quote.iv_timestamp_ns
-            broker_iv_valid = valid_native_iv(
-                quote.broker_iv, quote.iv_source, iv_timestamp_ns, sampled_at, maximum=5.0,
-            )
-            iv = round(float(quote.broker_iv) * 100.0, 4) if broker_iv_valid else None
+            if quote.broker_iv is None:
+                broker_iv_valid = False
+                iv = None
+            else:
+                broker_iv_valid = valid_native_iv(
+                    quote.broker_iv, quote.iv_source, iv_timestamp_ns, sampled_at, maximum=5.0,
+                )
+                iv = round(float(quote.broker_iv) * 100.0, 4) if broker_iv_valid else None
             sample = OptionMetricSample(
                 token=quote.token, underlying=quote.underlying, expiry=quote.expiry,
                 strike=quote.strike, option_type=quote.option_type,
@@ -734,11 +790,13 @@ class IVOneSecondSampler:
             if source_key in projection_keys:
                 projection_samples[source_key] = sample
 
-        # Serialize source-cursor checks, durable inserts and in-memory history
-        # updates. Concurrent refreshes must not race past the same source tick.
+        sorted_new_history = (
+            sorted(new_history, key=lambda pair: (pair[1].source_timestamp_ns, pair[0]))
+            if len(new_history) > 1 else new_history
+        )
+        # Publish live evaluation state immediately under _lock, before any
+        # SQL/spool persistence I/O, so live scanner evaluation is never blocked.
         with self._lock:
-            # Live snapshots remain monotonic, while delayed source events still
-            # enter historical persistence. Deduplicate by token + source timestamp.
             for token, sample in tuple(updates.items()):
                 watermark = self._last_source_timestamp.get(token, 0)
                 current = self._latest.get(token)
@@ -748,7 +806,7 @@ class IVOneSecondSampler:
                     updates.pop(token, None)
             unique_history = []
             seen_keys = set()
-            for token, sample in sorted(new_history, key=lambda pair: (pair[1].source_timestamp_ns, pair[0])):
+            for token, sample in sorted_new_history:
                 key = (token, sample.source_timestamp_ns)
                 if (key not in seen_keys and key not in self._pending_history
                         and sample.source_timestamp_ns not in self._history_source_ids.get(token, ())):
@@ -756,12 +814,9 @@ class IVOneSecondSampler:
                     seen_keys.add(key)
             new_history = unique_history
             pending_history = list(new_history)
-            cutoff_ns = sampled_at - self.history_limit * 1_000_000_000
             if self.history_session_factory is not None:
                 for token, sample in pending_history:
                     self._pending_history.setdefault((token, sample.source_timestamp_ns), sample)
-                # Reinsert page keys idempotently even when present in memory:
-                # the previous delivery may not have committed.
                 for key, sample in projection_samples.items():
                     existing = self._pending_history.get(key)
                     if existing is not None and (
@@ -769,126 +824,15 @@ class IVOneSecondSampler:
                     ) != (sample.underlying, sample.expiry, sample.strike, sample.option_type):
                         raise RuntimeError("IV_PENDING_SOURCE_IDENTITY_CONFLICT")
                     self._pending_history.setdefault(key, sample)
-                # Delayed observations are not discarded merely because their
-                # source timestamp is older than the in-memory rolling window.
-                # Bound outage memory by count, not by an arbitrary age gate.
-                # Preserve all uncommitted historical observations.
-                # Never silently discard records under backlog pressure.
-                # Production enablement requires bounded durable-spool
-                # integration to avoid unbounded memory growth.
                 if len(self._pending_history) > self.HISTORY_PENDING_MEMORY_TARGET:
                     self._history_persistence_error = (
                         "IV_HISTORY_BACKLOG_ABOVE_MEMORY_TARGET"
                     )
-                if callable(projection_reader):
-                    # One sampler cycle must not retry a 50k-row outage backlog
-                    # in a single transaction. Reserve space for the entire
-                    # current durable projection, then drain older pending rows
-                    # in insertion order. Do not evict deferred work or ack a
-                    # partially committed projection. The normal runner caps
-                    # matching records at 1,536, leaving at least 512 retry slots.
-                    selected = {key: self._pending_history[key] for key in projection_samples}
-                    batch_limit = max(self.HISTORY_WRITE_BATCH_SIZE, len(selected))
-                    for key, sample in self._pending_history.items():
-                        if len(selected) >= batch_limit:
-                            break
-                        selected.setdefault(key, sample)
-                    persistence_batch = tuple(selected.values())
-                else:
-                    persistence_batch = tuple(islice(self._pending_history.values(), self.HISTORY_WRITE_BATCH_SIZE))
-            else:
-                persistence_batch = tuple(sample for _, sample in pending_history)
-            self._last_history_persistence_batch_size = len(persistence_batch)
-        # Keep the state lock out of the SQL transaction. The dedicated
-        # sample lock above preserves one-cycle-at-a-time cursor ordering.
-        write_started = monotonic()
-        try:
-            (
-                    (
-                        lambda result: result.staged + result.already_staged
-                    )(self._stage_durable_history(
-                        list(persistence_batch),
-                        acknowledge_source=lambda: None,
-                    ))
-                    if getattr(self, "_durable_history_pipeline", None)
-                    is not None
-                    else self._persist_history(list(persistence_batch))
-                )
-            persistence_error = None
-            active_contracts = getattr(getattr(self.quote_source, "_universe", None), "contracts", None)
-            active_identities = None if active_contracts is None else {
-                str(contract.token): (contract.strike, contract.option_type)
-                for contract in active_contracts
-            }
-            with self._lock:
-                if self.history_session_factory is not None and persistence_batch:
-                    self._last_durable_batch_at_ns = self.clock_ns()
-                    self._last_durable_batch_rows = len(persistence_batch)
-                    self._last_durable_batch_destination = (
-                        "SPOOL_STAGED" if getattr(self, "_durable_history_pipeline", None) is not None
-                        else "SQL_COMMITTED"
-                    )
-                for sample in persistence_batch:
-                    key = (sample.token, sample.source_timestamp_ns)
-                    if self.history_session_factory is not None:
-                        self._pending_history.pop(key, None)
-                    # Retired contract SQL retries cannot move the new
-                    # attachment's live source cursor.
-                    if sample.expiry == configured_expiry and (
-                        active_identities is None or
-                        active_identities.get(sample.token) == (sample.strike, sample.option_type)
-                    ):
-                        self._last_source_timestamp[sample.token] = max(
-                            self._last_source_timestamp.get(sample.token, 0),
-                            sample.source_timestamp_ns,
-                        )
-            if projection is not None and self.history_session_factory is not None:
-                persisted_keys = {(sample.token, sample.source_timestamp_ns) for sample in persistence_batch}
-                if projection_keys <= persisted_keys and projection_keys <= set(projection_samples):
-                    # A retired page must not be reported as acknowledged.
-                    # Older injected adapters return None; the production
-                    # adapter returns an explicit acceptance boolean.
-                    if self.quote_source.acknowledge_projection(projection[0]) is False:
-                        with self._lock:
-                            self._projection_ack_rejections += 1
-                        persistence_error = "IV_PROJECTION_ACK_SUPERSEDED"
-                else:
-                    persistence_error = "IV_PROJECTION_INCOMPLETE"
-        except Exception as exc:
-            # Keep failed source-time rows queued for the next cycle. Without
-            # this queue, a later tick would replace an earlier failed write
-            # and silently lose durable observations during a DB outage.
-            # Keep raw driver text out of the API snapshot; it can contain connection details.
-            persistence_error = f"{type(exc).__name__}"
-        finally:
-            with self._lock:
-                self._history_stage_max_ms["write"] = max(
-                    self._history_stage_max_ms["write"], (monotonic() - write_started) * 1000)
-        # Do not issue a second database transaction when the durable write
-        # already failed. The next successful persistence cycle will also run
-        # retention maintenance; this avoids amplifying DB outages with a
-        # separate prune connection on every sampler tick.
-        if persistence_error is None and not getattr(
-            getattr(self, "_durable_history_pipeline", None), "isolated_maintenance", False,
-        ):
-            prune_started = monotonic()
-            try:
-                self._prune_durable_history(sampled_at)
-            except Exception:
-                # Retention maintenance must never interrupt the live feed/sampler.
-                pass
-            finally:
-                with self._lock:
-                    self._history_stage_max_ms["prune"] = max(
-                        self._history_stage_max_ms["prune"], (monotonic() - prune_started) * 1000)
-        with self._lock:
-            self._history_persistence_error = persistence_error
+
             changes: dict[str, dict[str, float | int | None]] = {}
             for token, sample in updates.items():
                 previous = self._previous_cycle.get(token)
                 source_elapsed_ns = 0 if previous is None else sample.source_timestamp_ns - previous.source_timestamp_ns
-                # Use measured source-event spacing, not the assumed one-second
-                # sampler cadence. Repeated source timestamps produce no delta.
                 if previous is not None and (source_elapsed_ns > 0 or (sample.oi_timestamp_ns or 0) > (previous.oi_timestamp_ns or 0) or sample.spot_timestamp_ns > previous.spot_timestamp_ns):
                     new_option_tick = source_elapsed_ns > 0
                     elapsed_ns = source_elapsed_ns if source_elapsed_ns > 0 else max(0, sample.sampled_at_ns - previous.sampled_at_ns)
@@ -927,10 +871,145 @@ class IVOneSecondSampler:
                 if sample.iv is not None:
                     self._last_valid_iv[token] = sample
             self._merge_pending_history_locked(pending_history, sampled_at)
-
             self._last_sampled_at_ns = sampled_at
             self._last_error = None if updates else "no valid option observations available"
+
+        if notify_live:
+            self._notify_signal_change()
+
+        if persist_async and self._persistence_thread is not None and self._persistence_thread.is_alive():
+            if projection is not None and self.history_session_factory is not None:
+                proj_id = id(projection[0])
+                with self._lock:
+                    if not projection[0].is_set() and proj_id not in self._pending_projection_ids:
+                        self._pending_projection_ids.add(proj_id)
+                        self._pending_projections.append(
+                            (projection, projection_keys, projection_samples, configured_expiry, sampled_at)
+                        )
+            self._persistence_wakeup.set()
+            return self.snapshot() if build_snapshot else None
+
+        self._flush_persistence_once(
+            sampled_at=sampled_at,
+            configured_expiry=configured_expiry,
+            projection=projection,
+            projection_keys=projection_keys,
+            projection_samples=projection_samples,
+        )
         return self.snapshot() if build_snapshot else None
+
+    def _flush_persistence_once(
+        self,
+        *,
+        sampled_at: int,
+        configured_expiry: str | None,
+        projection: Any = None,
+        projection_keys: set[tuple[str, int]] | None = None,
+        projection_samples: dict[tuple[str, int], OptionMetricSample] | None = None,
+    ) -> bool:
+        """Persist one bounded batch of pending history outside _lock."""
+        projection_keys = projection_keys or set()
+        projection_samples = projection_samples or {}
+        with self._persistence_lock:
+            pipeline = getattr(self, "_durable_history_pipeline", None)
+            with self._lock:
+                if self.history_session_factory is None:
+                    return False
+                if not self._pending_history and projection is None:
+                    self._last_history_persistence_batch_size = 0
+                    return False
+                if pipeline is not None or getattr(self.quote_source, "projection_batch", None) is not None:
+                    selected = {key: self._pending_history[key] for key in projection_samples if key in self._pending_history}
+                    batch_limit = max(self.HISTORY_WRITE_BATCH_SIZE, len(selected))
+                    for key, sample in self._pending_history.items():
+                        if len(selected) >= batch_limit:
+                            break
+                        selected.setdefault(key, sample)
+                    persistence_batch = tuple(selected.values())
+                else:
+                    persistence_batch = tuple(islice(self._pending_history.values(), self.HISTORY_WRITE_BATCH_SIZE))
+                self._last_history_persistence_batch_size = len(persistence_batch)
+                already_persisted_projection_keys = {
+                    key for key in projection_keys
+                    if key in projection_samples and key not in self._pending_history
+                }
+
+            write_started = monotonic()
+            projection_settled = False
+            try:
+                if persistence_batch:
+                    if pipeline is not None:
+                        result = self._stage_durable_history(
+                            list(persistence_batch),
+                            acknowledge_source=lambda: None,
+                        )
+                        _ = result.staged + result.already_staged
+                    else:
+                        self._persist_history(list(persistence_batch))
+                persistence_error = None
+                active_contracts = getattr(getattr(self.quote_source, "_universe", None), "contracts", None)
+                active_identities = None if active_contracts is None else {
+                    str(contract.token): (contract.strike, contract.option_type)
+                    for contract in active_contracts
+                }
+                with self._lock:
+                    if self.history_session_factory is not None and persistence_batch:
+                        self._last_durable_batch_at_ns = self.clock_ns()
+                        self._last_durable_batch_rows = len(persistence_batch)
+                        self._last_durable_batch_destination = (
+                            "SPOOL_STAGED" if pipeline is not None else "SQL_COMMITTED"
+                        )
+                    for sample in persistence_batch:
+                        key = (sample.token, sample.source_timestamp_ns)
+                        if self.history_session_factory is not None:
+                            self._pending_history.pop(key, None)
+                        if sample.expiry == configured_expiry and (
+                            active_identities is None or
+                            active_identities.get(sample.token) == (sample.strike, sample.option_type)
+                        ):
+                            self._last_source_timestamp[sample.token] = max(
+                                self._last_source_timestamp.get(sample.token, 0),
+                                sample.source_timestamp_ns,
+                            )
+                if projection is not None and self.history_session_factory is not None:
+                    persisted_keys = (
+                        {(sample.token, sample.source_timestamp_ns) for sample in persistence_batch}
+                        | already_persisted_projection_keys
+                    )
+                    if projection_keys <= persisted_keys and projection_keys <= set(projection_samples):
+                        if self.quote_source.acknowledge_projection(projection[0]) is False:
+                            with self._lock:
+                                self._projection_ack_rejections += 1
+                            persistence_error = "IV_PROJECTION_ACK_SUPERSEDED"
+                        projection_settled = True
+                    else:
+                        persistence_error = "IV_PROJECTION_INCOMPLETE"
+            except Exception as exc:
+                persistence_error = f"{type(exc).__name__}"
+            finally:
+                with self._lock:
+                    self._history_stage_max_ms["write"] = max(
+                        self._history_stage_max_ms["write"], (monotonic() - write_started) * 1000)
+
+            if persistence_error is None and not getattr(pipeline, "isolated_maintenance", False):
+                prune_started = monotonic()
+                try:
+                    self._prune_durable_history(sampled_at)
+                except Exception:
+                    pass
+                finally:
+                    with self._lock:
+                        self._history_stage_max_ms["prune"] = max(
+                            self._history_stage_max_ms["prune"], (monotonic() - prune_started) * 1000)
+
+            with self._lock:
+                self._history_persistence_error = persistence_error
+                if projection is not None and (projection_settled or projection[0].is_set()):
+                    if self._pending_projections and self._pending_projections[0][0] is projection:
+                        self._pending_projections.popleft()
+                    self._pending_projection_ids.discard(id(projection[0]))
+                more_pending = bool(self._pending_history or self._pending_projections)
+            return persistence_error is None and more_pending
 
     def _merge_pending_history_locked(
         self, pending_history: list[tuple[str, OptionMetricSample]], sampled_at: int,
@@ -1248,8 +1327,8 @@ class IVOneSecondSampler:
                 ),
                 "oi_timestamp_ns": item.oi_timestamp_ns,
                 "oi_age_ms": (
-                    round((self.clock_ns() - item.oi_timestamp_ns) / 1_000_000, 2)
-                    if item.oi_timestamp_ns is not None and self.clock_ns() >= item.oi_timestamp_ns
+                    round((snapshot_now_ns - item.oi_timestamp_ns) / 1_000_000, 2)
+                    if item.oi_timestamp_ns is not None and snapshot_now_ns >= item.oi_timestamp_ns
                     else None
                 ),
                 "oi_stale": (
@@ -1373,8 +1452,49 @@ class IVOneSecondSampler:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            if self.history_session_factory is not None:
+                if self._persistence_thread is None or not self._persistence_thread.is_alive():
+                    self._persistence_stop.clear()
+                    self._persistence_thread = Thread(
+                        target=self._run_persistence,
+                        name="iv-skew-history-writer",
+                        daemon=True,
+                    )
+                    self._persistence_thread.start()
             self._thread = Thread(target=self._run, name="iv-skew-one-second-sampler", daemon=True)
             self._thread.start()
+
+    def _drain_pending_persistence(self) -> None:
+        while True:
+            proj_args = None
+            with self._lock:
+                if self._pending_projections:
+                    proj_args = self._pending_projections[0]
+                has_pending = bool(self._pending_history)
+            if proj_args is None and not has_pending:
+                break
+            if proj_args is not None:
+                projection, p_keys, p_samples, expiry, sampled_at = proj_args
+            else:
+                projection, p_keys, p_samples, expiry, sampled_at = None, None, None, self.configured_expiry, self.clock_ns()
+            more = self._flush_persistence_once(
+                sampled_at=sampled_at,
+                configured_expiry=expiry,
+                projection=projection,
+                projection_keys=p_keys,
+                projection_samples=p_samples,
+            )
+            if not more:
+                break
+
+    def _run_persistence(self) -> None:
+        while True:
+            if not self._persistence_stop.is_set():
+                self._persistence_wakeup.wait(0.25)
+                self._persistence_wakeup.clear()
+            self._drain_pending_persistence()
+            if self._persistence_stop.is_set():
+                return
 
     def _run(self) -> None:
         next_run = monotonic()
@@ -1382,8 +1502,11 @@ class IVOneSecondSampler:
             cycle_started = monotonic()
             try:
                 with self._sample_lock:
-                    self._sample_once_serialized(build_snapshot=False)
-                self._notify_signal_change()
+                    self._sample_once_serialized(
+                        build_snapshot=False,
+                        persist_async=True,
+                        notify_live=True,
+                    )
             except Exception as exc:  # keep sampler alive; surface error in health
                 with self._lock:
                     self._latest.clear()
@@ -1404,14 +1527,39 @@ class IVOneSecondSampler:
             if delay == 0.0 and monotonic() - next_run > self.interval_seconds:
                 next_run = monotonic()
 
+    def persistence_pending_ownership(self) -> bool:
+        """Return True while the async persistence worker or uncommitted work is still owned."""
+        with self._lock:
+            p_alive = self._persistence_thread is not None and self._persistence_thread.is_alive()
+            return bool(p_alive or self._pending_history or self._pending_projections)
+
     def stop(self, timeout_seconds: float = 2.0) -> None:
         self._stop.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=max(0.0, timeout_seconds))
+        self._persistence_stop.set()
+        self._persistence_wakeup.set()
+        p_thread = self._persistence_thread
+        if p_thread is not None and p_thread.is_alive():
+            p_thread.join(timeout=max(0.0, timeout_seconds))
+        p_still_alive = p_thread is not None and p_thread.is_alive()
+        if not p_still_alive:
+            # Final synchronous drain if thread exited cleanly with remaining items
+            self._drain_pending_persistence()
         with self._lock:
             if thread is None or not thread.is_alive():
                 self._thread = None
+            if not p_still_alive:
+                self._persistence_thread = None
+            has_uncommitted = bool(self._pending_history or self._pending_projections)
+            drain_error = self._history_persistence_error
+        if p_still_alive:
+            raise RuntimeError("IV_PERSISTENCE_WORKER_STOP_TIMEOUT")
+        if has_uncommitted:
+            raise RuntimeError(
+                f"IV_PERSISTENCE_STOP_DRAIN_FAILED: {drain_error or 'UNCOMMITTED_OBSERVATIONS'}"
+            )
 
 
 __all__ = ["SpotSnapshot", "OptionMetricSample", "IVOneSecondSampler"]

@@ -676,6 +676,12 @@ class IVSkewFlipRuntime:
                     old_thread = getattr(sampler, "_thread", None)
                     if old_thread is not None and old_thread.is_alive():
                         raise RuntimeError("SHARED_RUNNER_SAMPLER_STOP_TIMEOUT")
+                    old_persistence = getattr(sampler, "_persistence_thread", None)
+                    if old_persistence is not None and old_persistence.is_alive() is True:
+                        raise RuntimeError("IV_PERSISTENCE_WORKER_STOP_TIMEOUT")
+                    pending_ownership = getattr(sampler, "persistence_pending_ownership", None)
+                    if callable(pending_ownership) and pending_ownership() is True:
+                        raise RuntimeError("IV_PERSISTENCE_OWNERSHIP_PENDING")
                     # Stop the old drain only after its producer has quiesced.
                     # Retain ownership on failure so cleanup can retry safely.
                     attachment = self._durable_iv_attachments.get(symbol)
@@ -788,7 +794,7 @@ class IVSkewFlipRuntime:
             message = str(exc)
             prefix = message.split(":", 1)[0].strip()
             code = type(exc).__name__
-            if prefix.startswith("SHARED_RUNNER_") and prefix.isidentifier() and len(prefix) <= 80:
+            if (prefix.startswith("SHARED_RUNNER_") or prefix.startswith("IV_PERSISTENCE_")) and prefix.isidentifier() and len(prefix) <= 80:
                 code = prefix
             elif isinstance(exc, LookupError) and "not uniformly spaced" in message:
                 code = "NON_UNIFORM_SELECTED_STRIKE_WINDOW"
@@ -2845,6 +2851,15 @@ class IVSkewFlipRuntime:
             sampler_thread = getattr(sampler, "_thread", None)
             if sampler_thread is not None and sampler_thread.is_alive():
                 cleanup_errors[f"sampler:{name}"] = "SHARED_RUNNER_SAMPLER_STOP_TIMEOUT"
+            persistence_thread = getattr(sampler, "_persistence_thread", None)
+            if persistence_thread is not None and persistence_thread.is_alive() is True:
+                cleanup_errors[f"sampler:{name}"] = "IV_PERSISTENCE_WORKER_STOP_TIMEOUT"
+            pending_ownership = getattr(sampler, "persistence_pending_ownership", None)
+            if callable(pending_ownership) and pending_ownership() is True:
+                cleanup_errors.setdefault(
+                    f"sampler:{name}",
+                    "IV_PERSISTENCE_OWNERSHIP_PENDING",
+                )
         if cleanup_errors:
             # A sampler may still own a SQL transaction or a page ACK. Keep
             # all dependent feeds and references until every sampler quiesces.
