@@ -506,8 +506,13 @@ jobs:
         include:
           - name: Run paced live ingress with independent external replay processes
             args: --external-consumers --rate 1000 --seconds 4 --p99-budget-ms 500
+          # Production qualification must exercise the isolated recorder and
+          # continuation-based durable admission. The embedded synchronous
+          # fallback remains covered by the dedicated embedded-receipt job;
+          # do not use it as the production live-path profile under replay/API
+          # pressure because its caller waits on recorder I/O.
           - name: Run paced live ingress with external replay and read-only API traffic
-            args: --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 500
+            args: --recorder-process --continuation-admission --microbatch-admission --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 500
           - name: Run mixed ingress under injected slow background checkpoint
             args: --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 500 --checkpoint-delay-ms 5
           - name: Run sustained two-core mixed ingress with budgeted workers and API

@@ -19,13 +19,59 @@ from time import monotonic, sleep
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from sqlalchemy import Column, Float, Index, Integer, JSON, MetaData, String, Table, Text, delete, func, insert, literal, select, update
-from sqlalchemy.exc import IntegrityError, OperationalError
+from pathlib import Path
 
-from app.core.database import engine
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy import Column, Float, Index, Integer, JSON, MetaData, String, Table, Text, create_engine, delete, event, func, insert, literal, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.pool import StaticPool
+
+from app.core.database import engine as _app_engine
 from app.core.bounded_read_executor import BoundedReadExecutor, ReadExecutorBusy, ReadExecutorTimeout
-from time import monotonic
+
+
+def _resolve_page_push_database_url() -> str:
+    configured = str(os.getenv("SCANNER_PAGE_WS_DATABASE_URL", "") or "").strip()
+    if configured:
+        return configured
+    if _app_engine.url.get_backend_name() == "sqlite":
+        database = str(_app_engine.url.database or "").strip()
+        if not database or database == ":memory:":
+            return "sqlite:///:memory:"
+        target = Path(database).resolve().with_name("scanner_page_push.sqlite3")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return f"sqlite:///{target}"
+    return "sqlite:///:memory:"
+
+
+def _create_page_push_engine():
+    url = _resolve_page_push_database_url()
+    is_memory = url == "sqlite:///:memory:" or ":memory:" in url
+    kwargs: dict[str, Any] = {"connect_args": {"check_same_thread": False}}
+    if is_memory:
+        kwargs["poolclass"] = StaticPool
+    else:
+        kwargs["pool_pre_ping"] = True
+        kwargs["pool_size"] = 4
+        kwargs["max_overflow"] = 4
+    page_engine = create_engine(url, **kwargs)
+
+    @event.listens_for(page_engine, "connect")
+    def _configure_page_push_sqlite(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA wal_autocheckpoint=1000")
+            cursor.execute("PRAGMA journal_size_limit=67108864")
+        finally:
+            cursor.close()
+
+    return page_engine
+
+
+engine = _create_page_push_engine()
 
 router = APIRouter(tags=["page-push"])
 PAGE_CHANNELS = frozenset({
@@ -310,9 +356,8 @@ def _json_safe(value: Any) -> Any:
 
 @contextmanager
 def _page_write_transaction():
-    # Browser-only deltas must not occupy shared application connections
-    # for the global five-second SQLite busy timeout. Restore the exact
-    # previous connection setting before returning it to the pool.
+    # Keep page-push SQLite writes fail-fast (100ms) even on the isolated DB,
+    # and restore the previous connection busy_timeout before returning to pool.
     if engine.dialect.name != "sqlite":
         with engine.begin() as connection:
             yield connection
@@ -336,7 +381,6 @@ def _page_write_transaction():
                 finally:
                     cursor.close()
             except Exception:
-                # Never return a connection with altered settings to the pool.
                 connection.invalidate()
                 _log.exception("Could not restore page writer busy timeout")
 

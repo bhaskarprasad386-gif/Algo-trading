@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from threading import Barrier
 from unittest.mock import MagicMock
 
@@ -81,6 +83,12 @@ class _FakeRunnerManager:
         return {"connected_sockets": 1}
 
 
+# Synthetic master expiry must remain active when the same regression runs
+# after market close on expiry day, or in subsequent sessions. The test is
+# about ingress sequence validation, not selecting expired instruments.
+_ACTIVE_FUTURE_EXPIRY = (datetime.now(ZoneInfo("Asia/Kolkata")).date() + timedelta(days=31)).isoformat()
+
+
 def _rows():
     return [
         {
@@ -89,7 +97,7 @@ def _rows():
             "exch_seg": "NFO",
             "instrumenttype": "FUTIDX",
             "token": "50001",
-            "expiry": "2026-12-31",
+            "expiry": _ACTIVE_FUTURE_EXPIRY,
             "lotsize": "75",
         },
         {
@@ -98,7 +106,7 @@ def _rows():
             "exch_seg": "NFO",
             "instrumenttype": "FUTIDX",
             "token": "50002",
-            "expiry": "2026-12-31",
+            "expiry": _ACTIVE_FUTURE_EXPIRY,
             "lotsize": "15",
         },
         {
@@ -126,7 +134,7 @@ def _fut_descriptor(token: str = "50001", symbol: str = "NIFTY26DEC24FUT") -> In
         exchange="NFO",
         segment="NFO",
         underlying="NIFTY",
-        expiry="2026-12-31",
+        expiry=_ACTIVE_FUTURE_EXPIRY,
         lot_size=75,
     )
 
@@ -159,8 +167,9 @@ def test_same_sequence_changed_payload_and_missing_exchange_ts_do_not_raise_or_d
 
     manager = CommonWebSocketManager(registry, socket_factory=_DummySocket)
     runner = SharedIndexMarketDataRunner(instrument_master=_FakeMaster(_rows()), manager=_FakeRunnerManager())
-    runner.start(_rows())
+    started = runner.start(_rows())
     try:
+        assert started["enabled"] is True, started.get("start_error")
         # Wire runner's _on_record as the normalized callback on CommonWebSocketManager
         manager.register_normalized_callback(runner.lifecycle.FUTURES_CONSUMER, runner._on_record)
         group = SocketGroup(3, 0)
@@ -252,8 +261,9 @@ def test_same_sequence_changed_payload_and_missing_exchange_ts_do_not_raise_or_d
 
 def test_out_of_order_and_delayed_futures_ticks():
     runner = SharedIndexMarketDataRunner(instrument_master=_FakeMaster(_rows()), manager=_FakeRunnerManager())
-    runner.start(_rows())
+    started = runner.start(_rows())
     try:
+        assert started["enabled"] is True, started.get("start_error")
         key = InstrumentKey("NFO", "NFO", "50001")
         now = time.time_ns()
         t1 = MarketDataRecord(
@@ -266,7 +276,7 @@ def test_out_of_order_and_delayed_futures_ticks():
             provider_sequence_number=20,
             ltp=24000.0,
             underlying="NIFTY",
-            expiry="2026-12-31",
+            expiry=_ACTIVE_FUTURE_EXPIRY,
             lot_size=75,
         )
         # Out-of-order sequence (seq=19 < 20) -> ADMISSION_REJECTED, no RuntimeError

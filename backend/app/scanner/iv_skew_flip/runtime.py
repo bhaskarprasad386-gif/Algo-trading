@@ -6,6 +6,7 @@ from app.market_data.shared_index_expiry import (
 )
 
 from datetime import date, datetime, time as datetime_time, timedelta
+from collections import deque
 import json
 import inspect
 from threading import Event, RLock, Thread, local
@@ -152,6 +153,7 @@ class IVSkewFlipRuntime:
         research_capture: Any | None = None,
         durable_iv_attachment_factory: Callable[[str, IVOneSecondSampler], Any] | None = None,
         oi_memory_path: str | None = None,
+        alert_persistence_path: str | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -298,6 +300,8 @@ class IVSkewFlipRuntime:
         self._blocked_streams: dict[str, str] = {}
         self._early_move_detectors = {stream_id: IVEarlyMoveDetector() for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         self._early_move: dict[str, dict[str, Any]] = {}
+        self._early_move_retry = deque()
+        self._early_move_retry_rejected = 0
         self.ai_shadow_lane = ai_shadow_lane
         self.research_capture = research_capture
         self._oi_memory_lane = None
@@ -308,8 +312,17 @@ class IVSkewFlipRuntime:
             except (ValueError, TypeError) as exc:
                 # Advisory configuration must never block native IV startup.
                 self._oi_memory_init_error = type(exc).__name__
+        alert_store = AlertCooldownStore(SessionLocal, cooldown_seconds=600)
+        self._alert_persistence = None
+        if alert_persistence_path is not None:
+            from .alerts.async_persistence import AsyncIVAlertPersistence
+            self._alert_persistence = AsyncIVAlertPersistence(
+                alert_persistence_path, alert_store, self._persist_early_move_event,
+                on_committed=self._on_alert_persistence_committed,
+            )
+            alert_store = self._alert_persistence
         self._early_entry_alerts = IVEarlyEntryAlertEngine(
-            AlertCooldownStore(SessionLocal, cooldown_seconds=600), ai_shadow_lane=ai_shadow_lane,
+            alert_store, ai_shadow_lane=ai_shadow_lane,
             frame_capture=research_capture,
             require_combined_futures=True,
             oi_memory_lane=self._oi_memory_lane,
@@ -440,6 +453,8 @@ class IVSkewFlipRuntime:
                 self.research_capture.start()
             except Exception:
                 pass
+        if self._alert_persistence is not None:
+            self._alert_persistence.start()
         with self._lock:
             self._rows_by_stream = rows
             self._future_contracts = future_contracts
@@ -1028,6 +1043,56 @@ class IVSkewFlipRuntime:
         finally:
             session.close()
 
+    def _on_alert_persistence_committed(self, candidate, result, operation, context):
+        """Only a committed store receipt can wake the Telegram outbox."""
+        if operation != "record" or result.get("accepted") is not True:
+            return
+        self._wake_telegram_for_accepted_alerts({"accepted_alerts": (result,)})
+        if self.ai_shadow_lane is not None:
+            try:
+                self.ai_shadow_lane.offer(
+                    candidate, event_id=result["event_id"],
+                    now_ns=context.get("now_ns", candidate.observed_at_ns),
+                    spot_price=context.get("spot_price", candidate.spot),
+                    spot_timestamp_ns=context.get("spot_timestamp_ns"),
+                )
+            except Exception:
+                # Optional model telemetry cannot revoke the durable event.
+                pass
+
+    def _retry_early_move_events(self):
+        # Refresh/stop owns the serialized producer; no SQL or disk waits.
+        while self._early_move_retry:
+            item = self._early_move_retry[0]
+            if self._alert_persistence.early_move(*item) != "PENDING":
+                return False
+            self._early_move_retry.popleft()
+        return True
+
+    def _enqueue_early_move_event(self, stream_id, config, spot_price, result):
+        lane = self._alert_persistence
+        if lane is not None:
+            # Keep transitions in source order when the staging queue is full.
+            item = (stream_id, config, float(spot_price), dict(result))
+            if self._retry_early_move_events():
+                status = lane.early_move(*item)
+                if status == "PENDING":
+                    return status
+                if status == "INVALID_PAYLOAD":
+                    return status
+            if len(self._early_move_retry) < 2048:
+                self._early_move_retry.append(item)
+                return "RETRY_PENDING"
+            self._early_move_retry_rejected += 1
+            return "RETRY_CAPACITY_EXHAUSTED"
+        # Explicit isolated/offline runtime (no production persistence path).
+        # Preserve synchronous API behavior for research and injected tests.
+        try:
+            self._persist_early_move_event(stream_id, config, spot_price, result)
+            return "SAVED"
+        except Exception as exc:
+            return "ERROR:" + type(exc).__name__
+
     def _apply_equity_pressure_confirmation(self, underlying: str, result: dict[str, Any]) -> dict[str, Any]:
         """Require same-direction, fresh constituent pressure when dual-index mode is enabled."""
         if not self.equity_pressure_enabled or not self.equity_baskets:
@@ -1387,6 +1452,8 @@ class IVSkewFlipRuntime:
             return False
 
     def _evaluate_early_move(self, now_ns: int) -> tuple[dict, dict]:
+        if self._alert_persistence is not None:
+            self._retry_early_move_events()
         """Run the short-window alert path and capture bounded readiness evidence."""
         notice_proofs, notice_reasons = {}, {}
         window = session_window(self.clock_datetime()) if self.shared_runner is not None else None
@@ -1505,13 +1572,10 @@ class IVSkewFlipRuntime:
                 )
                 self._early_move[stream_id] = result
                 if is_transition and result.get("state") in {"PRE_MOVE", "CONFIRMED", "INVALIDATED"}:
-                    try:
-                        self._persist_early_move_event(stream_id, config, spot.price, result)
-                        result["history_persistence"] = "SAVED"
-                    except Exception as exc:
-                        # Persistence health must not suppress a valid live detector alert.
-                        result["history_persistence"] = "ERROR"
-                        result["history_persistence_error"] = f"{type(exc).__name__}: {exc}"
+                    status = self._enqueue_early_move_event(stream_id, config, spot.price, result)
+                    result["history_persistence"] = ("QUEUED" if status == "PENDING" else status)
+                    if status not in {"PENDING", "SAVED"}:
+                        result["history_persistence_error"] = status
                     self._early_move[stream_id] = result
             except Exception as exc:
                 notice_proofs.pop(stream_id, None)
@@ -2701,6 +2765,10 @@ class IVSkewFlipRuntime:
             "oi_intelligence_by_underlying": self._oi_memory_snapshot(),
             "early_entry_alerts": self._early_entry_alerts.snapshot("NIFTY"),
             "early_entry_alerts_by_underlying": self._early_entry_alerts.snapshot_all(),
+            "alert_persistence": ({**self._alert_persistence.health(),
+                                    "early_move_retry_pending": len(self._early_move_retry),
+                                    "early_move_retry_rejected": self._early_move_retry_rejected}
+                                  if self._alert_persistence is not None else {"mode": "INLINE_ISOLATED"}),
             "telegram_delivery": {**self._telegram_delivery,
                                   "worker_alive": bool(self._telegram_thread and self._telegram_thread.is_alive()),
                                   "provider_pause_until_ns": self._telegram_pause_until_ns or None,
@@ -2819,6 +2887,14 @@ class IVSkewFlipRuntime:
                 self._stopping = True
             return self.snapshot()
         try:
+            # Producers are quiesced before closing pending-write admission.
+            # A failed drain retains runtime, feeds and spool ownership for OFF retry.
+            if self._alert_persistence is not None and (
+                    not self._retry_early_move_events() or not self._alert_persistence.stop()):
+                with self._lock:
+                    self._stopping = True
+                    self._last_error["CLEANUP"] = "IV_ALERT_PERSISTENCE_STOP_DRAIN_PENDING"
+                return self.snapshot()
             return self._stop_resources_locked()
         finally:
             self._refresh_serial_lock.release()

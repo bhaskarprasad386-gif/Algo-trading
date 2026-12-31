@@ -376,6 +376,17 @@ class AlertCooldownStore:
             try:
                 with session.begin():
                     self._lock_direction_scope(session, candidate)
+                    # A crash after destination commit but before pending-spool
+                    # ACK must never create another event/outbox, even if the
+                    # original alert has since been invalidated or expired.
+                    previous_identity = session.query(IVEarlyEntryAlertEvent).filter_by(
+                        cooldown_key=key, strategy=candidate.strategy,
+                        observed_at_ns=candidate.observed_at_ns,
+                    ).filter(IVEarlyEntryAlertEvent.state != AlertState.CONFLICT.value).first()
+                    if previous_identity is not None:
+                        # Preserve the existing same-setup rejection vocabulary.
+                        return {"accepted": False, "reason": "DUPLICATE_SETUP",
+                                "cooldown_key": key, "event_id": int(previous_identity.id)}
                     state = session.get(IVEarlyEntryCooldown, key)
                     if state is not None:
                         # Acquire the row write lock before reading the latest
@@ -530,6 +541,16 @@ class AlertCooldownStore:
         key = self.key(candidate)
         session = self.session_factory()
         try:
+            self._lock_direction_scope(session, candidate)
+            previous = session.query(IVEarlyEntryAlertEvent).filter_by(
+                cooldown_key=key, strategy=candidate.strategy,
+                observed_at_ns=candidate.observed_at_ns, state=AlertState.CONFLICT.value,
+            ).first()
+            if previous is not None:
+                event_id = int(previous.id)
+                session.rollback()
+                return {"accepted": False, "event_id": event_id,
+                        "state": "CONFLICT", "reason": "DUPLICATE_CONFLICT"}
             row = IVEarlyEntryAlertEvent(
                 strategy=candidate.strategy, underlying=candidate.underlying,
                 expiry=candidate.expiry, strike=candidate.strike,

@@ -1115,6 +1115,21 @@ def _configured_durable_iv_attachment_factory():
     return factory
 
 
+def _iv_alert_persistence_path():
+    """Independent pending-write DB; never use a live main DB as the spool."""
+    database = engine.url.database
+    if engine.url.get_backend_name() != "sqlite" or not database or database == ":memory:":
+        return None  # isolated/in-memory test and non-VPS configurations
+    directory = (Path(environ.get("IV_DURABLE_SPOOL_DIR", "/var/lib/algo-native-iv-spool"))
+                 if environ.get("IV_DURABLE_SPOOL_ENABLED", "").strip() == "1"
+                 else Path(database).resolve().parent)
+    path = directory.resolve() / "iv-alert-pending-writes.sqlite3"
+    if (path.resolve() == Path(database).resolve()
+            or (path.exists() and Path(database).exists() and path.samefile(database))):
+        raise RuntimeError("IV_ALERT_SPOOL_DATABASE_ALIAS")
+    return str(path)
+
+
 def _start_iv_skew_flip_runtime():
     global iv_skew_flip_runtime
     runner_health = shared_index_market_data_runner.health_snapshot()
@@ -1173,6 +1188,7 @@ def _start_iv_skew_flip_runtime():
             observation_journal=None,
             durable_iv_attachment_factory=_configured_durable_iv_attachment_factory(),
             oi_memory_path=settings.IV_OI_MEMORY_PATH,
+            alert_persistence_path=_iv_alert_persistence_path(),
         )
         runtime.set_page_update_callback(
             lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {

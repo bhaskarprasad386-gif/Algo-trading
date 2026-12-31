@@ -5,14 +5,15 @@ from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalReco
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_event_transport import (
     MarketDataEvent, _KeyedLaneQueue, OPTION_BACKLOG_AGE_NS,
+    PRODUCTION_OPTIONS_CATCHUP_DEPTH,
 )
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
 
-def _record(n, *, session="session-1"):
+def _record(n, *, session="session-1", instrument_id="2020"):
     stamp = time_ns()
     return MarketDataRecord(
-        instrument=InstrumentKey("NFO", "NFO", "2020"),
+        instrument=InstrumentKey("NFO", "NFO", instrument_id),
         symbol="NIFTY", instrument_type=InstrumentType.OPTION,
         timestamp_ns=stamp, received_at_wall_ns=stamp,
         provider_session_id=session, provider_sequence_number=n,
@@ -20,8 +21,8 @@ def _record(n, *, session="session-1"):
     )
 
 
-def _event(n, *, enqueued, session="session-1"):
-    record = _record(n, session=session)
+def _event(n, *, enqueued, session="session-1", instrument_id="2020"):
+    record = _record(n, session=session, instrument_id=instrument_id)
     return MarketDataEvent(
         lane="options", partition=0, instrument_key=record.instrument.value,
         event_id=str(n), provider_session_id=session,
@@ -46,6 +47,29 @@ def test_aged_key_drains_full_ready_prefix_below_global_burst_threshold():
     assert tuple(event.provider_sequence_number for event in tail) == (17,)
     queue.task_done(tail)
     assert queue.empty()
+
+
+
+def test_global_options_backlog_triggers_before_previous_512_event_threshold():
+    # Reproduce the production shape: 256 aged events spread across 128 keys,
+    # only two queued per key. Per-key batching alone cannot trigger, so the
+    # global threshold must start bounded catch-up before the old 512 mark.
+    assert PRODUCTION_OPTIONS_CATCHUP_DEPTH == 256
+    queue = _KeyedLaneQueue(6144, 12, 64, 8, catchup_batch_limit=16,
+                            catchup_depth=PRODUCTION_OPTIONS_CATCHUP_DEPTH)
+    aged = monotonic_ns() - 2 * OPTION_BACKLOG_AGE_NS
+    for key in range(128):
+        for sequence in (1, 2):
+            queue.put_nowait(_event(sequence, enqueued=aged,
+                                    instrument_id=f"key-{key}"))
+    assert queue.qsize() == 256
+    claim = queue.get(timeout=0)
+    assert isinstance(claim, tuple)
+    assert len(claim) == 2
+    assert claim[0].instrument_key == claim[1].instrument_key
+    assert [item.provider_sequence_number for item in claim] == [1, 2]
+    queue.task_done(claim)
+
 
 
 def test_catchup_respects_fresh_events_and_provider_epoch_boundaries():

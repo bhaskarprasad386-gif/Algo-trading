@@ -484,7 +484,7 @@ class SharedIndexMarketDataRunner:
             backlog_batch_only=backlog_batch_only,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
-            on_ingress_accepted=self._offer_primary_ingress if self.primary_live_enabled else None,
+            on_live_ingress=self._offer_primary_ingress if self.primary_live_enabled else None,
         )
         self._consumer_hub = SharedIndexConsumerHub()
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
@@ -979,20 +979,19 @@ class SharedIndexMarketDataRunner:
             if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
                 return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
             if outcome is TransportAdmission.LANE_FENCED:
-                primary = getattr(self,"_primary_live",None)
-                if primary is not None:
-                    primary.fence("MARKET_INGRESS_LANE_FENCED")
-                lane = getattr(self,"_market_intelligence_lane",None)
-                if lane is not None:
-                    lane.fence("MARKET_INGRESS_FENCED")
+                # The separately validated primary path was already handled
+                # by the transport. A durable refusal is still a refusal and
+                # must remain visible in delivery-loss accounting.
+                if not getattr(self, "primary_live_enabled", False):
+                    lane = getattr(self, "_market_intelligence_lane", None)
+                    if lane is not None:
+                        lane.fence("MARKET_INGRESS_FENCED")
                 return NormalizedCallbackDisposition.LANE_FENCED_REJECTED
             if outcome is TransportAdmission.REJECTED:
-                primary = getattr(self,"_primary_live",None)
-                if primary is not None:
-                    primary.fence("MARKET_INGRESS_REJECTED")
-                lane = getattr(self,"_market_intelligence_lane",None)
-                if lane is not None:
-                    lane.fence("MARKET_INGRESS_REJECTED")
+                if not getattr(self, "primary_live_enabled", False):
+                    lane = getattr(self, "_market_intelligence_lane", None)
+                    if lane is not None:
+                        lane.fence("MARKET_INGRESS_REJECTED")
                 return NormalizedCallbackDisposition.ADMISSION_REJECTED
             if outcome is not TransportAdmission.ACCEPTED:
                 # Surface bounded-transport rejection to the existing callback
@@ -1106,9 +1105,11 @@ class SharedIndexMarketDataRunner:
             if primary is None or intelligence is None:
                 return  # startup has not committed its scanner roster
             try:
-                if event.sequence_status == "GAP":
-                    primary.fence("PRIMARY_PROVIDER_SEQUENCE_GAP")
-                    intelligence.fence("PRIMARY_PROVIDER_SEQUENCE_GAP")
+                if event.sequence_status in {"GAP", "STALE_EPOCH", "DUPLICATE", "OUT_OF_ORDER"}:
+                    reason = "PRIMARY_PROVIDER_SEQUENCE_GAP" if event.sequence_status == "GAP" else (
+                        "PRIMARY_PROVIDER_" + event.sequence_status)
+                    primary.fence(reason)
+                    intelligence.fence(reason)
                     return
                 if not primary.offer(event.record,event.owner_generation):
                     intelligence.fence("PRIMARY_LIVE_NOT_ADMITTED")
@@ -1279,12 +1280,19 @@ class SharedIndexMarketDataRunner:
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
 
-    def recover_event_transport_lanes(self, *, lanes: Iterable[str]) -> dict[str, Any]:
+    def clear_durable_admission_fence(self, *, expected_admission_errors: int | None = None) -> bool:
+        """Clear transient durable-admission failure after the recorder recovers."""
+        return self.state.clear_durable_admission_failed(expected_admission_errors=expected_admission_errors)
+
+    def recover_event_transport_lanes(
+        self, *, lanes: Iterable[str], clear_durable_fence: bool = False,
+        expected_admission_errors: int | None = None,
+    ) -> dict[str, Any]:
         """Rebuild only degraded event workers, through the existing lifecycle owner.
 
-        Shared durable admission failure remains a global fault, never a lane
-        retry. Broker ownership, state, hub, and strategy subscriptions are
-        unchanged on this path.
+        Shared durable admission failure remains a global fault unless the
+        caller explicitly confirms the durable recorder has recovered. Broker
+        ownership, state, hub, and strategy subscriptions are unchanged.
         """
         requested = tuple(dict.fromkeys(lanes))
         if not requested or any(lane not in LANES for lane in requested):
@@ -1292,6 +1300,9 @@ class SharedIndexMarketDataRunner:
         with self._callback_condition:
             if not self._running or self._stopping:
                 return {"status": "RUNNER_NOT_ACTIVE", "lanes": {}}
+            if clear_durable_fence and not self.state.clear_durable_admission_failed(
+                    expected_admission_errors=expected_admission_errors):
+                return {"status": "SHARED_ADMISSION_FAILED", "lanes": {}}
             if self.state.durable_admission_failed():
                 return {"status": "SHARED_ADMISSION_FAILED", "lanes": {}}
             results = {

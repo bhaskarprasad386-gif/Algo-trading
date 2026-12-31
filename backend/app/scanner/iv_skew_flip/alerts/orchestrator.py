@@ -157,11 +157,18 @@ class IVEarlyEntryAlertEngine:
             or now_ns < last_expiry_sweep_ns
             or now_ns - last_expiry_sweep_ns >= self._expiry_sweep_interval_ns
         )
+        from .async_persistence import AsyncIVAlertPersistence, PersistenceBackpressure
+        maintenance_block = None
         expired_count = 0
         if should_sweep_expiry:
-            expired_count = self.store.expire_session_alerts(now=now)
-            # Advance only after a successful store operation so failures are retried.
-            self._last_expiry_sweep_ns = now_ns
+            try:
+                expired_count = self.store.expire_session_alerts(now=now)
+            except PersistenceBackpressure:
+                maintenance_block = "ALERT_PERSISTENCE_BACKPRESSURE"
+            else:
+                # Advance only after durable-store ownership or explicit
+                # pending-write admission. A refusal must be retried.
+                self._last_expiry_sweep_ns = now_ns
         live_spot_stamp = int(getattr(spot, "timestamp_ns", 0) or 0)
         live_spot_price = float(getattr(spot, "price", 0) or 0)
         invalidated_count = 0
@@ -172,11 +179,15 @@ class IVEarlyEntryAlertEngine:
         if (0 < live_spot_stamp <= now_ns and live_spot_stamp > previous_spot_stamp
                 and live_spot_price > 0
                 and not aggregator.conflicts_with_spot(live_spot_stamp, live_spot_price)):
-            invalidated_count = self.store.invalidate_breached_oi_walls(
-                spot=live_spot_price, observed_at_ns=live_spot_stamp,
-                underlying=underlying,
-            )
-            self._last_spot_invalidation_ns[underlying] = live_spot_stamp
+            try:
+                invalidated_count = self.store.invalidate_breached_oi_walls(
+                    spot=live_spot_price, observed_at_ns=live_spot_stamp,
+                    underlying=underlying,
+                )
+            except PersistenceBackpressure:
+                maintenance_block = "ALERT_PERSISTENCE_BACKPRESSURE"
+            else:
+                self._last_spot_invalidation_ns[underlying] = live_spot_stamp
         # Lifecycle transitions update durable rows before strategy sampling.
         # Refresh the cached per-index history immediately, including when the
         # sampler is degraded and the evaluation returns WATCH below; otherwise
@@ -553,6 +564,12 @@ class IVEarlyEntryAlertEngine:
             else:
                 # Preserve existing conflict handling without alert authority.
                 pass
+        if maintenance_block:
+            # Compute strategy evidence despite storage pressure, but never
+            # publish a candidate ahead of necessary lifecycle operations.
+            reasons.append(maintenance_block)
+            publication_block = maintenance_block
+            candidates = []
         # Warning is observational only and suppressed on opposing pressure,
         # closed sessions or any qualified entry. Never arbitrate a conflict
         # into a directional warning.
@@ -579,7 +596,13 @@ class IVEarlyEntryAlertEngine:
                 conflict_records.append(self.store.record_conflict(candidate))
         else:
             for candidate in candidates:
-                persisted.append(self.store.record(candidate))
+                if isinstance(self.store, AsyncIVAlertPersistence):
+                    persisted.append(self.store.record(candidate, context={
+                        "now_ns": now_ns, "spot_price": live_spot_price,
+                        "spot_timestamp_ns": live_spot_stamp,
+                    }))
+                else:
+                    persisted.append(self.store.record(candidate))
         if self._ai_shadow_lane is not None and not conflicts:
             for candidate, decision in zip(candidates,persisted):
                 if decision.get("accepted"):
@@ -669,6 +692,29 @@ class IVEarlyEntryAlertEngine:
             "state": "WATCH", "underlying": symbol,
             "signals_allowed": False, "reason": "NOT_EVALUATED",
         }))
+        # The production store exposes only in-memory receipt/history views.
+        # Snapshot callers cannot re-enter SQL or authorize pending candidates.
+        async_health = getattr(self.store, "health", None)
+        decision_at = getattr(self.store, "decision_at", None)
+        if callable(async_health) and callable(decision_at):
+            health = async_health()
+            result["persistence"] = health
+            if symbol in health["history_ready"]:
+                result["alerts"] = self.store.latest(limit=30, underlying=symbol)
+                result["history_recovery"] = "RESTORED"
+            else:
+                result["history_recovery"] = "RETRY_PENDING"
+            stamp = result.get("evaluated_at_ns")
+            if (type(stamp) is int and result.get("evaluation_diagnostics", {}).get("status") == "EVALUATED"
+                    and not result.get("evaluation_diagnostics", {}).get("publication_block")
+                    and result.get("accepted_alerts")):
+                receipts = decision_at(symbol, stamp)
+                if receipts:
+                    result["accepted_alerts"] = receipts
+                    if any(item.get("accepted") is True for item in receipts):
+                        result["state"] = "EARLY_ENTRY"
+                        result["signals_allowed"] = True
+            return result
         if symbol not in self._history_loaded:
             from time import monotonic
             if monotonic() >= self._history_retry_after.get(symbol, 0.0):
