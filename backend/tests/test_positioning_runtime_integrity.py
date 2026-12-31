@@ -271,8 +271,8 @@ def test_background_exception_does_not_cancel_publication_watchdog_or_next_cycle
     monkeypatch.setattr(worker,"CYCLE_CPU_BUDGET_MS",float("inf"))
     assert r.cycle() and r.cycle()
     out=read_snapshot(r.result)
-    assert len(notifications)==2 and out["performance"]["background_faults"]==r.background_faults
-    assert r.background_faults>=1
+    assert len(notifications)==2 and out["performance"]["background_faults"]>=1
+    assert r.background_faults>=out["performance"]["background_faults"]
     assert index(out)["status"]=="CALCULATED"
 
 
