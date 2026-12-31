@@ -408,12 +408,20 @@ class IVEarlyEntryAlertEngine:
         if self._gradual_iv_shadow:
             counts = Counter()
             observed = []
-            for strike, pair in by_strike.items():
-                if "CE" not in pair or "PE" not in pair:
-                    continue
+            # Shadow work is bounded independently of sampler/history size.
+            # Deterministic strike order prevents input ordering from changing
+            # which pairs are inspected; never alter live strategy candidates.
+            max_shadow_pairs = 16
+            max_shadow_captures_per_leg = 32
+            eligible_strikes = sorted(strike for strike, pair in by_strike.items()
+                                      if "CE" in pair and "PE" in pair)
+            for strike in eligible_strikes[:max_shadow_pairs]:
+                pair = by_strike[strike]
                 ce_token, pe_token = pair["CE"], pair["PE"]
-                ce_history = (*token_rows.get(ce_token, ()), live_rows[ce_token])
-                pe_history = (*token_rows.get(pe_token, ()), live_rows[pe_token])
+                ce_history = (*token_rows.get(ce_token, ())[-(max_shadow_captures_per_leg-1):],
+                              live_rows[ce_token])
+                pe_history = (*token_rows.get(pe_token, ())[-(max_shadow_captures_per_leg-1):],
+                              live_rows[pe_token])
                 try:
                     observation = paired_trend_from_observations(
                         ce_history, pe_history, now_ns=now_ns,
@@ -428,7 +436,10 @@ class IVEarlyEntryAlertEngine:
                         "divergence_pp": observation["directional_divergence_pp"]})
             gradual_shadow = {"status": "OBSERVATION_ONLY",
                 "authorization": "OBSERVATION_ONLY",
-                "counts": dict(counts), "observed_pairs": observed[:16]}
+                "counts": dict(counts), "observed_pairs": observed,
+                "eligible_pairs": len(eligible_strikes),
+                "evaluated_pairs": min(len(eligible_strikes), max_shadow_pairs),
+                "truncated_pairs": max(0, len(eligible_strikes)-max_shadow_pairs)}
         # Rank current-roster walls by OI, but qualify each independently.
         # A distant or invalid high-OI wall must not hide a smaller valid
         # support/resistance rejection. At most one qualified wall per side
