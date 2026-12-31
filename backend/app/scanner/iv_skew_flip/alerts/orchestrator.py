@@ -34,6 +34,22 @@ def _unambiguous_current_samples(samples, underlying, expiry):
     return {str(row.token):row for row in rows if row.strike not in ambiguous}, sorted(ambiguous)
 
 
+
+def _bounded_shadow_pairs(by_strike, token_rows, live_rows, *,
+                          max_pairs=16, max_captures_per_leg=32):
+    """Yield deterministic, bounded shadow-only CE/PE histories."""
+    eligible = sorted(strike for strike, pair in by_strike.items()
+                      if "CE" in pair and "PE" in pair)
+    for strike in eligible[:max_pairs]:
+        pair = by_strike[strike]
+        ce_token, pe_token = pair["CE"], pair["PE"]
+        ce_history = (*token_rows.get(ce_token, ())[-(max_captures_per_leg-1):],
+                      live_rows[ce_token])
+        pe_history = (*token_rows.get(pe_token, ())[-(max_captures_per_leg-1):],
+                      live_rows[pe_token])
+        yield strike, ce_history, pe_history, len(eligible)
+
+
 def _native_pair_coverage(by_strike, live_rows, now_ns):
     """Coverage only, never an extra eligibility or capture-age gate."""
     counts = Counter(complete_native_pairs=0, incomplete_native_pairs=0, missing_quote_leg_pairs=0)
@@ -408,20 +424,9 @@ class IVEarlyEntryAlertEngine:
         if self._gradual_iv_shadow:
             counts = Counter()
             observed = []
-            # Shadow work is bounded independently of sampler/history size.
-            # Deterministic strike order prevents input ordering from changing
-            # which pairs are inspected; never alter live strategy candidates.
-            max_shadow_pairs = 16
-            max_shadow_captures_per_leg = 32
-            eligible_strikes = sorted(strike for strike, pair in by_strike.items()
-                                      if "CE" in pair and "PE" in pair)
-            for strike in eligible_strikes[:max_shadow_pairs]:
-                pair = by_strike[strike]
-                ce_token, pe_token = pair["CE"], pair["PE"]
-                ce_history = (*token_rows.get(ce_token, ())[-(max_shadow_captures_per_leg-1):],
-                              live_rows[ce_token])
-                pe_history = (*token_rows.get(pe_token, ())[-(max_shadow_captures_per_leg-1):],
-                              live_rows[pe_token])
+            eligible_count = sum("CE" in pair and "PE" in pair for pair in by_strike.values())
+            for strike, ce_history, pe_history, _ in _bounded_shadow_pairs(
+                    by_strike, token_rows, live_rows):
                 try:
                     observation = paired_trend_from_observations(
                         ce_history, pe_history, now_ns=now_ns,
@@ -437,9 +442,9 @@ class IVEarlyEntryAlertEngine:
             gradual_shadow = {"status": "OBSERVATION_ONLY",
                 "authorization": "OBSERVATION_ONLY",
                 "counts": dict(counts), "observed_pairs": observed,
-                "eligible_pairs": len(eligible_strikes),
-                "evaluated_pairs": min(len(eligible_strikes), max_shadow_pairs),
-                "truncated_pairs": max(0, len(eligible_strikes)-max_shadow_pairs)}
+                "eligible_pairs": eligible_count,
+                "evaluated_pairs": min(eligible_count, 16),
+                "truncated_pairs": max(0, eligible_count-16)}
         # Rank current-roster walls by OI, but qualify each independently.
         # A distant or invalid high-OI wall must not hide a smaller valid
         # support/resistance rejection. At most one qualified wall per side
