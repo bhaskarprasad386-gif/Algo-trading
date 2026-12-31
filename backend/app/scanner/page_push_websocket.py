@@ -356,8 +356,33 @@ def _json_safe(value: Any) -> Any:
 
 @contextmanager
 def _page_write_transaction():
-    with engine.begin() as connection:
-        yield connection
+    # Keep page-push SQLite writes fail-fast (100ms) even on the isolated DB,
+    # and restore the previous connection busy_timeout before returning to pool.
+    if engine.dialect.name != "sqlite":
+        with engine.begin() as connection:
+            yield connection
+        return
+    with engine.connect() as connection:
+        raw = connection.connection.driver_connection
+        cursor = raw.cursor()
+        try:
+            old_timeout = int(cursor.execute("PRAGMA busy_timeout").fetchone()[0])
+            cursor.execute("PRAGMA busy_timeout=100")
+        finally:
+            cursor.close()
+        try:
+            with connection.begin():
+                yield connection
+        finally:
+            try:
+                cursor = raw.cursor()
+                try:
+                    cursor.execute(f"PRAGMA busy_timeout={old_timeout}")
+                finally:
+                    cursor.close()
+            except Exception:
+                connection.invalidate()
+                _log.exception("Could not restore page writer busy timeout")
 
 
 def _persist_page_update(page: str, event: str, data: dict[str, Any]) -> bool:

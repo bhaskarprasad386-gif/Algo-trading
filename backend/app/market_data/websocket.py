@@ -742,10 +742,11 @@ class MarketDataWebSocket:
             app_logger.error(f"Angel One WebSocket reconnect failed: {exc}")
             if not stopping:
                 delay = min(60.0, self._reconnect_delay_seconds * (2 ** min(failures - 1, 5)))
-                if time.sleep is not _ORIGINAL_TIME_SLEEP:
+                stop_event = getattr(self, "_stop_event", None)
+                if time.sleep is not _ORIGINAL_TIME_SLEEP or stop_event is None:
                     time.sleep(delay)
-                    retry_after_exit = not self._stop_event.is_set()
-                elif not self._stop_event.wait(delay):
+                    retry_after_exit = stop_event is None or not stop_event.is_set()
+                elif not stop_event.wait(delay):
                     retry_after_exit = True
         finally:
             with self._reconnect_lock:
@@ -1031,7 +1032,9 @@ class MarketDataWebSocket:
         """Stop reconnects, close the SDK socket, and verify transport termination."""
         with self._lock:
             self._stopping = True
-            self._stop_event.set()
+            stop_event = getattr(self, "_stop_event", None)
+            if stop_event is not None:
+                stop_event.set()
             self._lifecycle_generation += 1
             self._connected = False
             self._connecting = False

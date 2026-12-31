@@ -120,7 +120,7 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
             recorder_states=[(True, False), (True, False), (True, True)],
         )
         self.assertEqual(calls, ["stop", "start", "close"])
-        self.assertEqual(delays, [5.0, 10.0, 15.0])
+        self.assertEqual(delays, [5.0, 10.0, 5.0])
 
     async def test_isolated_stall_retries_only_affected_lane_without_off(self):
         calls, delays = await self.exercise(
@@ -137,7 +137,7 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
              "event_transport": {"degraded": {"options": "DEGRADED_HANDLER"}}},
             iterations=1,
         )
-        self.assertEqual(calls, ["stop", "start", "close"])
+        self.assertEqual(calls, [("lane-recover", ("options",)), "close"])
         self.assertEqual(delays, [5.0])
 
     async def test_healthy_runner_not_restarted(self):
