@@ -9,6 +9,7 @@ from .aggregation import SourceMinuteAggregator
 from .data_adapter import contract_identity, option_observation
 from .oi_memory import OISessionMemory
 from .quant_observation import atm_premium_scale
+from .native_iv_trend_adapter import paired_trend_from_observations
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
@@ -88,11 +89,12 @@ class IVEarlyEntryAlertEngine:
                  max_iv_comparison_interval_ns: int | None = None,
                  require_combined_futures: bool = False,
                  oi_memory_lane=None, market_intelligence_reader=None,
-                 market_intelligence_mode="off") -> None:
+                 market_intelligence_mode="off", gradual_iv_shadow=False) -> None:
         self.store = store
         self._mi_reader = market_intelligence_reader
         self._mi_mode = market_intelligence_mode
         self._require_combined_futures = require_combined_futures
+        self._gradual_iv_shadow = bool(gradual_iv_shadow)
         self._max_iv_age_ns = max_iv_age_ns
         self._max_iv_comparison_interval_ns = max_iv_comparison_interval_ns
         # Injection only, disabled in normal production construction.
@@ -397,6 +399,28 @@ class IVEarlyEntryAlertEngine:
                     reasons.extend(result.reasons)
                     reason_counts["IV_VOLUME_MOMENTUM"].update(result.reasons)
 
+        # Opt-in shadow diagnostics only: no candidates, gates, persistence,
+        # Telegram, or order side effects. Default OFF to protect live latency.
+        gradual_shadow = {"status": "DISABLED", "authorization": "OBSERVATION_ONLY"}
+        if self._gradual_iv_shadow:
+            counts = Counter()
+            observed = []
+            for strike, pair in by_strike.items():
+                if "CE" not in pair or "PE" not in pair:
+                    continue
+                ce_token, pe_token = pair["CE"], pair["PE"]
+                ce_history = (*token_rows.get(ce_token, ()), live_rows[ce_token])
+                pe_history = (*token_rows.get(pe_token, ()), live_rows[pe_token])
+                observation = paired_trend_from_observations(
+                    ce_history, pe_history, now_ns=now_ns,
+                    session=str(window[0]), expiry=expiry)
+                counts[observation["status"]] += 1
+                if observation["status"] == "OBSERVED":
+                    observed.append({"strike": strike,
+                        "divergence_pp": observation["directional_divergence_pp"]})
+            gradual_shadow = {"status": "OBSERVATION_ONLY",
+                "authorization": "OBSERVATION_ONLY",
+                "counts": dict(counts), "observed_pairs": observed[:16]}
         # Rank current-roster walls by OI, but qualify each independently.
         # A distant or invalid high-OI wall must not hide a smaller valid
         # support/resistance rejection. At most one qualified wall per side
@@ -665,6 +689,7 @@ class IVEarlyEntryAlertEngine:
                 "active_option_samples": len(current), "matched_pairs": pair_count,
                 "native_pair_coverage": {**pair_coverage, "ambiguous_strikes": ambiguous_strikes,
                                          "authorization": "DIAGNOSTIC_ONLY"},
+                "gradual_iv_shadow": gradual_shadow,
                 "oi_intelligence": oi_intelligence,
                 "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
                 "wall_evaluations": wall_evaluations,
