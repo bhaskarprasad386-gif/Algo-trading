@@ -23,13 +23,15 @@ class WallPoint:
 
 def observe_wall_dissolution(previous: WallPoint, current: WallPoint, *,
                              now_ns: int, max_quote_age_seconds: int = 10,
-                             max_oi_interval_seconds: int = 600):
+                             max_oi_interval_seconds: int = 600,
+                             max_oi_age_seconds: int = 600):
     base = {"authorization": "OBSERVATION_ONLY", "status": "UNAVAILABLE",
             "wall_oi_change": None, "wall_oi_change_pct": None,
             "premium_change": None, "price_near_wall": None}
     if (type(now_ns) is not int or now_ns <= 0
             or type(max_quote_age_seconds) is not int or max_quote_age_seconds <= 0
-            or type(max_oi_interval_seconds) is not int or max_oi_interval_seconds <= 0):
+            or type(max_oi_interval_seconds) is not int or max_oi_interval_seconds <= 0
+            or type(max_oi_age_seconds) is not int or max_oi_age_seconds <= 0):
         return {**base, "status": "INVALID_ARGUMENTS"}
     for p in (previous, current):
         if (not p.token or not p.expiry or not p.session or p.option_type not in ("CE", "PE")
@@ -51,6 +53,8 @@ def observe_wall_dissolution(previous: WallPoint, current: WallPoint, *,
         return {**base, "status": "OI_COVERAGE_GAP"}
     if now_ns-current.quote_ns > max_quote_age_seconds * 1_000_000_000:
         return {**base, "status": "STALE_QUOTE"}
+    if now_ns-current.oi_observed_ns > max_oi_age_seconds * 1_000_000_000:
+        return {**base, "status": "STALE_OI_CAPTURE"}
     delta = current.oi-previous.oi
     pct = 100*delta/previous.oi if previous.oi > 0 else None
     premium_change = current.premium-previous.premium
