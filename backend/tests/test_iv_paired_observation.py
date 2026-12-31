@@ -40,7 +40,7 @@ def test_misaligned_start_intervals_cannot_claim_divergence():
     ce = [IVPoint(i*S, 12+i/100, "CE", "2027-01-07", "2026-12-31")
           for i in (1,61,121,181,241)]
     pe = [IVPoint(i*S, 11+i/100, "PE", "2027-01-07", "2026-12-31")
-          for i in (61,121,181,241)]
+          for i in (62,121,181,241)]
     r = observe_paired_iv(ce, pe, now_ns=241*S)
     assert r["status"] == "PAIR_START_CAPTURE_SKEW"
     assert r["authorization"] == "OBSERVATION_ONLY"
