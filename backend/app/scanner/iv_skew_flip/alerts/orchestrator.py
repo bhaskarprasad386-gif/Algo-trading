@@ -91,13 +91,14 @@ class IVEarlyEntryAlertEngine:
                  require_combined_futures: bool = False,
                  oi_memory_lane=None, market_intelligence_reader=None,
                  market_intelligence_mode="off", gradual_iv_shadow=False,
-                 wall_dissolution_shadow=False) -> None:
+                 wall_dissolution_shadow=False, india_vix_advisory=None) -> None:
         self.store = store
         self._mi_reader = market_intelligence_reader
         self._mi_mode = market_intelligence_mode
         self._require_combined_futures = require_combined_futures
         self._gradual_iv_shadow = bool(gradual_iv_shadow)
         self._wall_dissolution_shadow = bool(wall_dissolution_shadow)
+        self._india_vix_advisory = india_vix_advisory
         self._max_iv_age_ns = max_iv_age_ns
         self._max_iv_comparison_interval_ns = max_iv_comparison_interval_ns
         # Injection only, disabled in normal production construction.
@@ -141,6 +142,20 @@ class IVEarlyEntryAlertEngine:
                   "evaluation_diagnostics": {"status": "BLOCKED", "reason": reason}}
         self._last_results[stream_id] = result
         return result
+
+    def _vix_diagnostics(self, now_ns: int) -> dict[str, Any]:
+        """Read-only, fail-closed diagnostics; never influences alert decisions."""
+        lane = self._india_vix_advisory
+        if lane is None:
+            return {"authorization": "OBSERVATION_ONLY", "status": "DISABLED"}
+        try:
+            result = lane.snapshot(now_ns=now_ns)
+            if (not isinstance(result, dict)
+                    or result.get("authorization") != "OBSERVATION_ONLY"):
+                return {"authorization": "OBSERVATION_ONLY", "status": "INVALID_SNAPSHOT"}
+            return result
+        except Exception:
+            return {"authorization": "OBSERVATION_ONLY", "status": "SHADOW_ERROR"}
 
     def evaluate(
         self, *, sampler: Any, spot: Any, expiry: str, now: datetime, now_ns: int,
@@ -732,6 +747,7 @@ class IVEarlyEntryAlertEngine:
                                          "authorization": "DIAGNOSTIC_ONLY"},
                 "gradual_iv_shadow": gradual_shadow,
                 "wall_dissolution_shadow": wall_dissolution_shadow,
+                "india_vix_shadow": self._vix_diagnostics(now_ns),
                 "oi_intelligence": oi_intelligence,
                 "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
                 "wall_evaluations": wall_evaluations,
