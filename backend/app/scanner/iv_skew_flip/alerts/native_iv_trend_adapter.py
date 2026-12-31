@@ -8,7 +8,7 @@ from .paired_iv import observe_paired_iv
 from ..iv_provenance import valid_native_iv
 
 def paired_trend_from_observations(ce_rows, pe_rows, *, now_ns: int,
-                                   session: str, expiry: str):
+                                   session: str, expiry: str, underlying: str | None = None):
     """Only distinct, consistent native IV captures are eligible."""
     def points(rows):
         by_timestamp = {}
@@ -36,14 +36,16 @@ def paired_trend_from_observations(ce_rows, pe_rows, *, now_ns: int,
     if any(row.strike != ce_rows[0].strike for row in ce_rows) or any(
             row.strike != pe_rows[0].strike for row in pe_rows) or ce_rows[0].strike != pe_rows[0].strike:
         return {"authorization": "OBSERVATION_ONLY", "status": "PAIR_STRIKE_MISMATCH"}
-    # Identical strike/expiry alone is insufficient: never pair different indices.
+    # Normalized observations may omit underlying; require the trusted
+    # sampler context explicitly and reject any conflicting row identity.
+    if underlying not in ("NIFTY", "BANKNIFTY"):
+        return {"authorization": "OBSERVATION_ONLY",
+                "status": "PAIR_UNDERLYING_MISSING"}
     underlyings = [getattr(row, "underlying", None)
                    for row in (*ce_rows, *pe_rows)]
-    if any(name is not None for name in underlyings):
-        if (any(name not in ("NIFTY", "BANKNIFTY") for name in underlyings)
-                or len(set(underlyings)) != 1):
-            return {"authorization": "OBSERVATION_ONLY",
-                    "status": "PAIR_UNDERLYING_MISMATCH"}
+    if any(name is not None and name != underlying for name in underlyings):
+        return {"authorization": "OBSERVATION_ONLY",
+                "status": "PAIR_UNDERLYING_MISMATCH"}
     ce, pe = points(ce_rows), points(pe_rows)
     if ce is None or pe is None:
         return {"authorization": "OBSERVATION_ONLY", "status": "INVALID_NATIVE_IV_PROVENANCE"}
