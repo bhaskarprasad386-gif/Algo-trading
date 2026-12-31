@@ -97,13 +97,33 @@ class AsyncIVAlertPersistence:
             self._metrics["accepted"] += 1
         return "PENDING"
 
+    @staticmethod
+    def _record_admission_receipt(status):
+        # Queue admission is intentionally non-blocking, but it is NOT a
+        # crash-durable receipt: the stage worker has not necessarily committed
+        # the item to SQLite yet. Never expose that volatile interval as a
+        # generic PENDING/durable acceptance to callers.
+        if status == "PENDING":
+            return {
+                "accepted": False,
+                "durable": False,
+                "admission": "VOLATILE_QUEUE",
+                "reason": "PERSISTENCE_VOLATILE_PENDING",
+            }
+        return {
+            "accepted": False,
+            "durable": False,
+            "admission": "REJECTED",
+            "reason": "PERSISTENCE_" + status,
+        }
+
     def record(self, candidate, *, context=None):
         status = self._offer("record", {"candidate": asdict(candidate), "context": context or {}})
-        return {"accepted": False, "reason": "PERSISTENCE_" + status}
+        return self._record_admission_receipt(status)
 
     def record_conflict(self, candidate):
         status = self._offer("record_conflict", asdict(candidate))
-        return {"accepted": False, "reason": "PERSISTENCE_" + status}
+        return self._record_admission_receipt(status)
 
     def expire_session_alerts(self, *, now):
         if self._offer("expire", {"now": now.isoformat()}) != "PENDING":
