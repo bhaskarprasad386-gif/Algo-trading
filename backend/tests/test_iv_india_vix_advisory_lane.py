@@ -30,3 +30,16 @@ def test_snapshot_freshness_checked_without_new_tick():
     lane=IndiaVIXAdvisoryLane(expected_token="abc",enabled=True)
     lane.on_verified_shared_tick(tick(1),now_ns=S)
     assert lane.snapshot(now_ns=100*S)["status"]=="STALE_SOURCE"
+
+def test_snapshot_isolation_prevents_external_mutation():
+    lane=IndiaVIXAdvisoryLane(expected_token="abc",enabled=True)
+    lane.on_verified_shared_tick(tick(1),now_ns=S)
+    lane.on_verified_shared_tick(tick(301,ltp=13.4),now_ns=301*S)
+    first=lane.snapshot(now_ns=301*S)
+    first["windows"]["5m"]["status"]="TAMPERED"
+    assert lane.snapshot(now_ns=301*S)["windows"]["5m"]["status"]=="OBSERVED"
+
+def test_clock_regression_invalidates_cached_observation():
+    lane=IndiaVIXAdvisoryLane(expected_token="abc",enabled=True)
+    lane.on_verified_shared_tick(tick(100),now_ns=100*S)
+    assert lane.snapshot(now_ns=99*S)["status"]=="STALE_SOURCE"
