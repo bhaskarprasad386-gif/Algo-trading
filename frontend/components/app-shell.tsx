@@ -2,13 +2,14 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Activity, Bell, ChartNoAxesCombined, Home, Menu, Settings2, X } from "lucide-react";
+import { Activity, Bell, ChartNoAxesCombined, Eye, Home, Menu, Settings2, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { themeOptions, useTheme, type ThemeName } from "@/components/theme-provider";
 import { PagePushProvider } from "@/components/page-push-provider";
 
 const nav = [
   { href: "/", label: "Dashboard", icon: Home },
+  { href: "/visual-intelligence", label: "Visual Intelligence", icon: Eye },
   { href: "/strategies/early-impulse", label: "Early Impulse Pro", icon: Activity },
   { href: "/strategies/short-covering-long-unwinding", label: "Four-regime Positioning", icon: Activity },
   { href: "/strategies/vpt-x", label: "VPT-X Reversal Scanner", icon: Activity },

@@ -163,6 +163,40 @@ class Settings(BaseSettings):
     # Durable Universal backtest result ledger (separate from legacy/Cash-Future ledgers)
     BACKTEST_RESULT_LEDGER_DB: str = "./backtest_result_ledger.sqlite3"
 
+    # Visual Market Intelligence (VMI) — additive, isolated, shadow-mode by default
+    VMI_ENABLED: bool = True
+    VMI_AUTO_ENABLED: bool = True
+    VMI_AUTO_SHADOW_MODE: bool = True
+    VMI_MANUAL_ENABLED: bool = True
+    VMI_AI_SCANNER_INFLUENCE_ENABLED: bool = False
+    VMI_AUTO_TRADING_ENABLED: bool = False
+    VMI_DB_PATH: str = "./vmi_intelligence.sqlite3"
+    VMI_UPLOAD_DIR: str = "./var/vmi_uploads"
+    VMI_CHART_CACHE_DIR: str = "./var/vmi_charts"
+    VMI_MAX_UPLOAD_BYTES: int = 5 * 1024 * 1024
+    VMI_MAX_UPLOAD_PIXELS: int = 16_000_000
+    VMI_MAX_UPLOAD_COUNT: int = 3
+    VMI_RETENTION_DAYS: int = 7
+    VMI_AUTO_QUEUE_MAX: int = 16
+    VMI_MANUAL_QUEUE_MAX: int = 8
+    VMI_MAX_CONCURRENT_RENDERS: int = 1
+    VMI_MAX_CONCURRENT_AI: int = 1
+    VMI_CPU_LOAD_LIMIT_RATIO: float = 0.85
+    VMI_MIN_FREE_MEMORY_MB: int = 512
+    # Vision AI provider settings (server-side only)
+    VMI_VISION_PROVIDER: str = "gemini"
+    GEMINI_API_KEY: str = ""
+    GEMINI_VISION_MODEL: str = "gemini-2.5-flash"
+    VMI_ALT_VISION_BASE_URL: str = ""
+    VMI_ALT_VISION_API_KEY: str = ""
+    VMI_ALT_VISION_MODEL: str = ""
+    VMI_AI_TIMEOUT_SECONDS: float = 20.0
+    VMI_AI_MAX_RETRIES: int = 2
+    VMI_AI_RPM_LIMIT: int = 10
+    VMI_AI_RPD_LIMIT: int = 250
+    VMI_CIRCUIT_BREAKER_THRESHOLD: int = 3
+    VMI_CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = 120.0
+
     @model_validator(mode="after")
     def validate_security_config(self):
         if self.SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE:

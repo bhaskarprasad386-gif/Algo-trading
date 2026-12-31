@@ -1,0 +1,732 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from "react";
+import { AlertTriangle, CheckCircle2, Eye, GitCompare, HeartPulse, ImagePlus, RefreshCw, ShieldAlert, Upload } from "lucide-react";
+import { Card, PageTitle, StatusDot } from "@/components/ui";
+import { appConfig } from "@/lib/config";
+
+type Instrument = "NIFTY" | "BANKNIFTY";
+type Timeframe = "5m" | "15m" | "1h" | "1d";
+type AnalysisType = "FULL_STRUCTURE" | "DIVERGENCE" | "BREAKOUT_REVERSAL";
+type TabId = "auto" | "manual" | "results" | "compare" | "health";
+
+interface PatternCandidate {
+  pattern: string;
+  direction: string;
+  confidence_score: number;
+  region_label: string;
+  evidence: string;
+  uncertainty: string;
+}
+
+interface VMIAnalysisResult {
+  analysis_id: string;
+  instrument: Instrument;
+  timeframe: Timeframe;
+  source: "AUTO_GENERATED" | "MANUAL_VISUAL";
+  analysis_type: AnalysisType;
+  chart_timestamp_ns: number;
+  analysis_timestamp_ns: number;
+  provider: { provider: string; model: string; model_version: string };
+  data_coverage: {
+    status: string;
+    candle_count: number;
+    complete_candle_count: number;
+    missing_interval_count: number;
+    freshness_seconds: number | null;
+    has_derivatives: boolean;
+    derivatives_scope: string;
+    notes: string[];
+  };
+  summary: string;
+  bias: string;
+  pattern_candidates: PatternCandidate[];
+  supporting_evidence: {
+    price_structure: string[];
+    momentum_signals: string[];
+    derivatives_context: string[];
+    data_limitations: string[];
+  };
+  numerical_validation: {
+    status: string;
+    checked_claims: number;
+    discrepancies: string[];
+    notes: string;
+  };
+  confidence_score: number;
+  uncertainty_notes: string;
+  is_calibrated_probability: boolean;
+  research_only: boolean;
+  image_hash: string;
+  chart_available: boolean;
+  numerical_facts: Record<string, unknown>;
+}
+
+interface VMIStatusResponse {
+  enabled: boolean;
+  auto_enabled: boolean;
+  auto_shadow_mode: boolean;
+  manual_enabled: boolean;
+  ai_scanner_influence_enabled: boolean;
+  auto_trading_enabled: boolean;
+  auto_queue_depth: number;
+  auto_queue_max: number;
+  dropped_auto_jobs: number;
+  skipped_under_pressure: number;
+  completed_auto: number;
+  completed_manual: number;
+  last_error: string | null;
+  system_pressure: {
+    cpu_count: number;
+    load_1m: number;
+    load_ratio: number;
+    mem_available_mb: number | null;
+    under_pressure: boolean;
+  };
+  provider_health: {
+    primary_provider: string;
+    primary_model: string;
+    fallback_configured: boolean;
+    circuit_breaker: { state: string; consecutive_failures: number; cooldown_remaining_seconds: number };
+    quota: { rpm_used: number; rpm_limit: number; rpd_used: number; rpd_limit: number };
+    cache_entries: number;
+  };
+}
+
+interface CompareResponse {
+  instrument: Instrument;
+  timeframe: Timeframe;
+  auto: VMIAnalysisResult | null;
+  manual: VMIAnalysisResult | null;
+  comparison: {
+    both_available: boolean;
+    bias_aligned: boolean | null;
+    shared_patterns: string[];
+    auto_only_patterns: string[];
+    manual_only_patterns: string[];
+    research_only: boolean;
+  };
+}
+
+function fmtIst(ns: number): string {
+  if (!ns) return "—";
+  return new Date(ns / 1_000_000).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST";
+}
+
+function statusTone(status: string): string {
+  if (status === "VALID" || status === "VERIFIED" || status === "CLOSED") return "theme-success";
+  if (status === "PARTIAL" || status === "INSUFFICIENT_HISTORY" || status === "VISUAL_ONLY") return "theme-warning";
+  return "theme-danger";
+}
+
+export default function VisualIntelligencePage() {
+  const [tab, setTab] = useState<TabId>("auto");
+  const [instrument, setInstrument] = useState<Instrument>("NIFTY");
+  const [timeframe, setTimeframe] = useState<Timeframe>("5m");
+  const [sourceFilter, setSourceFilter] = useState<"ALL" | "AUTO_GENERATED" | "MANUAL_VISUAL">("ALL");
+
+  const [statusData, setStatusData] = useState<VMIStatusResponse | null>(null);
+  const [analyses, setAnalyses] = useState<VMIAnalysisResult[]>([]);
+  const [compareData, setCompareData] = useState<CompareResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Manual Upload state
+  const [authToken, setAuthToken] = useState("");
+  const [analysisType, setAnalysisType] = useState<AnalysisType>("FULL_STRUCTURE");
+  const [chartTimestampIso, setChartTimestampIso] = useState("");
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [previews, setPreviews] = useState<string[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [manualResult, setManualResult] = useState<VMIAnalysisResult | null>(null);
+  const [manualError, setManualError] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem("vmi_owner_token");
+      if (saved) setAuthToken(saved);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [statusRes, listRes, cmpRes] = await Promise.all([
+        fetch(`${appConfig.apiBaseUrl}/api/v1/vmi/status`, { cache: "no-store" }),
+        fetch(`${appConfig.apiBaseUrl}/api/v1/vmi/analyses?instrument=${instrument}&timeframe=${timeframe}&limit=25`, { cache: "no-store" }),
+        fetch(`${appConfig.apiBaseUrl}/api/v1/vmi/compare?instrument=${instrument}&timeframe=${timeframe}`, { cache: "no-store" }),
+      ]);
+      if (statusRes.ok) setStatusData(await statusRes.json());
+      if (listRes.ok) setAnalyses(await listRes.json());
+      if (cmpRes.ok) setCompareData(await cmpRes.json());
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to reach VMI backend");
+    } finally {
+      setLoading(false);
+    }
+  }, [instrument, timeframe]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  useEffect(() => {
+    const urls = selectedFiles.map((f) => URL.createObjectURL(f));
+    setPreviews(urls);
+    return () => {
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [selectedFiles]);
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    setManualError(null);
+    const files = Array.from(e.target.files ?? []).slice(0, 3);
+    setSelectedFiles(files);
+  };
+
+  const handleManualSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setManualError(null);
+    setManualResult(null);
+    if (selectedFiles.length === 0) {
+      setManualError("Select 1 to 3 PNG, JPEG, or WEBP chart screenshots.");
+      return;
+    }
+    if (!authToken.trim()) {
+      setManualError("Bearer access token is required for manual chart upload.");
+      return;
+    }
+    try {
+      window.sessionStorage.setItem("vmi_owner_token", authToken.trim());
+    } catch {
+      // ignore
+    }
+
+    const form = new FormData();
+    form.append("instrument", instrument);
+    form.append("timeframe", timeframe);
+    form.append("analysis_type", analysisType);
+    if (chartTimestampIso.trim()) {
+      form.append("chart_timestamp_iso", chartTimestampIso.trim());
+    }
+    selectedFiles.forEach((f) => form.append("files", f));
+
+    setUploading(true);
+    try {
+      const res = await fetch(`${appConfig.apiBaseUrl}/api/v1/vmi/manual/upload`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${authToken.trim()}` },
+        body: form,
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Upload rejected (HTTP ${res.status})`);
+      }
+      const data: VMIAnalysisResult = await res.json();
+      setManualResult(data);
+      await refreshAll();
+    } catch (err) {
+      setManualError(err instanceof Error ? err.message : "Manual upload failed");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleGenerateAutoChart = async (runAi: boolean) => {
+    if (!authToken.trim()) {
+      setErrorMsg("Enter a Bearer access token in the Manual Upload tab to trigger on-demand chart generation.");
+      return;
+    }
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(
+        `${appConfig.apiBaseUrl}/api/v1/vmi/charts/generate?instrument=${instrument}&timeframe=${timeframe}&run_ai=${runAi}`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${authToken.trim()}` },
+        },
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Chart generation failed (HTTP ${res.status})`);
+      }
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Chart generation failed");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const latestAuto = useMemo(
+    () => analyses.find((a) => a.source === "AUTO_GENERATED") ?? null,
+    [analyses],
+  );
+
+  const filteredAnalyses = useMemo(
+    () => (sourceFilter === "ALL" ? analyses : analyses.filter((a) => a.source === sourceFilter)),
+    [analyses, sourceFilter],
+  );
+
+  const tabs: { id: TabId; label: string; icon: typeof Eye }[] = [
+    { id: "auto", label: "Automatic Charts", icon: Eye },
+    { id: "manual", label: "Manual Upload", icon: Upload },
+    { id: "results", label: "AI Analysis Results", icon: CheckCircle2 },
+    { id: "compare", label: "Manual vs Auto", icon: GitCompare },
+    { id: "health", label: "Data Quality & Health", icon: HeartPulse },
+  ];
+
+  return (
+    <div className="space-y-5">
+      <PageTitle
+        eyebrow="Research-Only Visual Layer"
+        title="Visual Market Intelligence (VMI)"
+        description="Unified candlestick rendering, strict data-quality validation, and Gemini Vision analysis for NIFTY & BANKNIFTY. Live scanners, Angel One feed, and order routing remain completely isolated."
+      />
+
+      {/* Safety & Filter Bar */}
+      <Card className="p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {(["NIFTY", "BANKNIFTY"] as Instrument[]).map((inst) => (
+              <button
+                key={inst}
+                onClick={() => setInstrument(inst)}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  instrument === inst ? "theme-accent-bg theme-accent theme-border" : "theme-surface-2 theme-muted theme-border"
+                }`}
+              >
+                {inst}
+              </button>
+            ))}
+            <span className="mx-1 h-4 w-px theme-border" />
+            {(["5m", "15m", "1h", "1d"] as Timeframe[]).map((tf) => (
+              <button
+                key={tf}
+                onClick={() => setTimeframe(tf)}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  timeframe === tf ? "theme-accent-bg theme-accent theme-border" : "theme-surface-2 theme-muted theme-border"
+                }`}
+              >
+                {tf.toUpperCase()}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 rounded-full border theme-border theme-surface-2 px-3 py-1 font-semibold theme-warning">
+              <ShieldAlert size={13} />
+              {statusData?.auto_shadow_mode ? "SHADOW MODE" : "ACTIVE"} · LIVE ORDERS OFF
+            </span>
+            <button
+              onClick={() => void refreshAll()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-lg border theme-border theme-surface-2 px-3 py-1.5 font-semibold theme-text hover:opacity-90"
+            >
+              <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
+              Refresh
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-wrap gap-2 border-t theme-border pt-3">
+          {tabs.map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setTab(t.id)}
+                className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                  active ? "theme-accent-bg theme-accent" : "theme-surface-2 theme-muted hover:theme-text"
+                }`}
+              >
+                <Icon size={14} />
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+      </Card>
+
+      {errorMsg ? (
+        <Card className="border-red-500/40 p-4 text-xs theme-danger">
+          <div className="flex items-center gap-2 font-semibold">
+            <AlertTriangle size={15} /> {errorMsg}
+          </div>
+        </Card>
+      ) : null}
+
+      {/* 1. Automatic Charts */}
+      {tab === "auto" && (
+        <Card className="p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold theme-text">
+                Automatic Chart — {instrument} ({timeframe.toUpperCase()})
+              </h2>
+              <p className="text-xs theme-muted">
+                Generated from recorded market observations and approved shared-cache snapshots.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={() => void handleGenerateAutoChart(false)}
+                className="rounded-lg border theme-border theme-surface-2 px-3 py-1.5 text-xs font-semibold theme-text"
+              >
+                Render Chart Only
+              </button>
+              <button
+                onClick={() => void handleGenerateAutoChart(true)}
+                className="rounded-lg theme-accent-bg px-3 py-1.5 text-xs font-semibold theme-accent"
+              >
+                Render + Run Vision AI
+              </button>
+            </div>
+          </div>
+
+          {latestAuto ? (
+            <div className="space-y-4">
+              {latestAuto.data_coverage.status !== "VALID" && (
+                <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs theme-warning">
+                  <AlertTriangle size={15} />
+                  <span>
+                    Data Quality: <strong>{latestAuto.data_coverage.status}</strong> — {latestAuto.data_coverage.notes.join(" ")}
+                  </span>
+                </div>
+              )}
+
+              {latestAuto.chart_available ? (
+                <div className="overflow-hidden rounded-xl border theme-border bg-[#07111F]">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={`${appConfig.apiBaseUrl}/api/v1/vmi/charts/image/${latestAuto.analysis_id}`}
+                    alt={`${instrument} ${timeframe} VMI Chart`}
+                    className="w-full h-auto object-contain"
+                  />
+                </div>
+              ) : (
+                <div className="rounded-xl border theme-border theme-surface-2 p-6 text-center text-xs theme-muted">
+                  No PNG image stored for this record.
+                </div>
+              )}
+
+              <div className="grid gap-4 md:grid-cols-3">
+                <div className="rounded-xl border theme-border theme-surface-2 p-3 text-xs">
+                  <div className="theme-subtle">Data Coverage</div>
+                  <div className={`mt-1 text-sm font-bold ${statusTone(latestAuto.data_coverage.status)}`}>
+                    {latestAuto.data_coverage.status}
+                  </div>
+                  <div className="mt-1 theme-muted">
+                    Candles: {latestAuto.data_coverage.complete_candle_count} complete · Gaps: {latestAuto.data_coverage.missing_interval_count}
+                  </div>
+                </div>
+                <div className="rounded-xl border theme-border theme-surface-2 p-3 text-xs">
+                  <div className="theme-subtle">AI Bias &amp; Numerical Check</div>
+                  <div className="mt-1 text-sm font-bold theme-text">{latestAuto.bias}</div>
+                  <div className={`mt-1 font-semibold ${statusTone(latestAuto.numerical_validation.status)}`}>
+                    {latestAuto.numerical_validation.status}
+                  </div>
+                </div>
+                <div className="rounded-xl border theme-border theme-surface-2 p-3 text-xs">
+                  <div className="theme-subtle">Timestamps</div>
+                  <div className="mt-1 theme-text">Chart: {fmtIst(latestAuto.chart_timestamp_ns)}</div>
+                  <div className="mt-1 theme-muted">Analyzed: {fmtIst(latestAuto.analysis_timestamp_ns)}</div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl border theme-border theme-surface-2 p-8 text-center text-xs theme-muted">
+              No automatic VMI chart generated yet for {instrument} ({timeframe.toUpperCase()}).
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* 2. Manual Upload */}
+      {tab === "manual" && (
+        <Card className="p-5 space-y-5">
+          <div>
+            <h2 className="text-base font-semibold theme-text">Manual Chart Screenshot Upload</h2>
+            <p className="text-xs theme-muted">
+              Upload 1–3 PNG, JPEG, or WEBP screenshots from TradingView or Angel One. Results are marked{" "}
+              <strong className="theme-warning">MANUAL_VISUAL</strong> and remain research-only (no live orders or Telegram entry alerts).
+            </p>
+          </div>
+
+          <form onSubmit={handleManualSubmit} className="grid gap-4 md:grid-cols-2">
+            <div className="space-y-3">
+              <label className="block text-xs">
+                <span className="font-semibold theme-text">Owner / API Bearer Token</span>
+                <input
+                  type="password"
+                  value={authToken}
+                  onChange={(e) => setAuthToken(e.target.value)}
+                  placeholder="Enter Bearer token"
+                  className="mt-1 w-full rounded-lg border theme-border theme-surface-2 px-3 py-2 text-xs theme-text outline-none"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block text-xs">
+                  <span className="font-semibold theme-text">Analysis Type</span>
+                  <select
+                    value={analysisType}
+                    onChange={(e) => setAnalysisType(e.target.value as AnalysisType)}
+                    className="mt-1 w-full rounded-lg border theme-border theme-surface-2 px-3 py-2 text-xs theme-text"
+                  >
+                    <option value="FULL_STRUCTURE">Full Structure</option>
+                    <option value="DIVERGENCE">Divergence</option>
+                    <option value="BREAKOUT_REVERSAL">Breakout / Reversal</option>
+                  </select>
+                </label>
+
+                <label className="block text-xs">
+                  <span className="font-semibold theme-text">Chart Timestamp (optional ISO)</span>
+                  <input
+                    type="text"
+                    value={chartTimestampIso}
+                    onChange={(e) => setChartTimestampIso(e.target.value)}
+                    placeholder="2026-12-31T14:30:00+05:30"
+                    className="mt-1 w-full rounded-lg border theme-border theme-surface-2 px-3 py-2 text-xs theme-text"
+                  />
+                </label>
+              </div>
+
+              <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed theme-border theme-surface-2 p-5 text-center hover:opacity-90">
+                <ImagePlus size={22} className="theme-accent" />
+                <span className="mt-2 text-xs font-semibold theme-text">
+                  Select up to 3 chart images (PNG / JPEG / WEBP, max 5 MB each)
+                </span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  multiple
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+              </label>
+
+              <button
+                type="submit"
+                disabled={uploading}
+                className="w-full rounded-xl theme-accent-bg px-4 py-2.5 text-xs font-bold theme-accent disabled:opacity-50"
+              >
+                {uploading ? "Validating & Analyzing..." : `Analyze ${instrument} (${timeframe.toUpperCase()}) Screenshot`}
+              </button>
+
+              {manualError ? (
+                <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs theme-danger">
+                  {manualError}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="space-y-3">
+              <div className="text-xs font-semibold theme-text">Preview ({previews.length}/3)</div>
+              {previews.length > 0 ? (
+                <div className="grid gap-3">
+                  {previews.map((src, idx) => (
+                    <div key={src} className="overflow-hidden rounded-xl border theme-border bg-[#07111F] p-2">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={src} alt={`Upload preview ${idx + 1}`} className="max-h-48 w-full object-contain" />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-xl border theme-border theme-surface-2 p-8 text-center text-xs theme-muted">
+                  Selected screenshots will appear here before submission.
+                </div>
+              )}
+            </div>
+          </form>
+
+          {manualResult ? (
+            <div className="rounded-xl border theme-border theme-surface-2 p-4 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold theme-text">
+                  {manualResult.source} · {manualResult.instrument} {manualResult.timeframe.toUpperCase()} · Bias: {manualResult.bias}
+                </span>
+                <span className="rounded-full border theme-border px-2.5 py-0.5 font-semibold theme-warning">
+                  {manualResult.numerical_validation.status} (Research-Only)
+                </span>
+              </div>
+              <p className="theme-text">{manualResult.summary}</p>
+              <p className="theme-muted">Uncertainty: {manualResult.uncertainty_notes}</p>
+            </div>
+          ) : null}
+        </Card>
+      )}
+
+      {/* 3. AI Analysis Results */}
+      {tab === "results" && (
+        <Card className="p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base font-semibold theme-text">AI Analysis History</h2>
+            <div className="flex gap-2">
+              {(["ALL", "AUTO_GENERATED", "MANUAL_VISUAL"] as const).map((src) => (
+                <button
+                  key={src}
+                  onClick={() => setSourceFilter(src)}
+                  className={`rounded-lg border px-3 py-1 text-[11px] font-semibold ${
+                    sourceFilter === src ? "theme-accent-bg theme-accent theme-border" : "theme-surface-2 theme-muted theme-border"
+                  }`}
+                >
+                  {src}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {filteredAnalyses.length === 0 ? (
+              <div className="rounded-xl border theme-border theme-surface-2 p-6 text-center text-xs theme-muted">
+                No VMI analysis records found for this filter.
+              </div>
+            ) : (
+              filteredAnalyses.map((item) => (
+                <div key={item.analysis_id} className="rounded-xl border theme-border theme-surface-2 p-4 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-md border theme-border px-2 py-0.5 font-bold theme-accent">{item.source}</span>
+                      <span className="font-bold theme-text">
+                        {item.instrument} · {item.timeframe.toUpperCase()} · {item.bias}
+                      </span>
+                      <span className={`font-semibold ${statusTone(item.numerical_validation.status)}`}>
+                        {item.numerical_validation.status}
+                      </span>
+                    </div>
+                    <span className="theme-muted">{fmtIst(item.analysis_timestamp_ns)}</span>
+                  </div>
+                  <p className="theme-text">{item.summary}</p>
+                  {item.pattern_candidates.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {item.pattern_candidates.map((p, idx) => (
+                        <span key={`${p.pattern}-${idx}`} className="rounded-md border theme-border theme-surface px-2 py-0.5 text-[11px] theme-text">
+                          {p.pattern} ({p.direction}) · {(p.confidence_score * 100).toFixed(0)}%
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="text-[11px] theme-muted">
+                    Model: {item.provider.provider}/{item.provider.model} ({item.provider.model_version}) · Uncertainty: {item.uncertainty_notes}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </Card>
+      )}
+
+      {/* 4. Manual vs Auto Comparison */}
+      {tab === "compare" && (
+        <Card className="p-5 space-y-4">
+          <h2 className="text-base font-semibold theme-text">
+            Manual vs Automatic Comparison — {instrument} ({timeframe.toUpperCase()})
+          </h2>
+          {compareData ? (
+            <div className="space-y-4 text-xs">
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="rounded-xl border theme-border theme-surface-2 p-3">
+                  <div className="theme-subtle">Both Modes Available</div>
+                  <div className="mt-1 text-sm font-bold theme-text">
+                    {compareData.comparison.both_available ? "YES" : "NO"}
+                  </div>
+                </div>
+                <div className="rounded-xl border theme-border theme-surface-2 p-3">
+                  <div className="theme-subtle">Bias Alignment</div>
+                  <div className="mt-1 text-sm font-bold theme-text">
+                    {compareData.comparison.bias_aligned === null
+                      ? "N/A"
+                      : compareData.comparison.bias_aligned
+                        ? "ALIGNED"
+                        : "DIVERGENT"}
+                  </div>
+                </div>
+                <div className="rounded-xl border theme-border theme-surface-2 p-3">
+                  <div className="theme-subtle">Shared Patterns</div>
+                  <div className="mt-1 font-semibold theme-text">
+                    {compareData.comparison.shared_patterns.join(", ") || "None"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="rounded-xl border theme-border theme-surface-2 p-4 space-y-2">
+                  <div className="font-bold theme-accent">Latest AUTO_GENERATED</div>
+                  {compareData.auto ? (
+                    <>
+                      <div className="font-semibold theme-text">Bias: {compareData.auto.bias} ({compareData.auto.numerical_validation.status})</div>
+                      <p className="theme-muted">{compareData.auto.summary}</p>
+                    </>
+                  ) : (
+                    <p className="theme-muted">No automatic analysis available.</p>
+                  )}
+                </div>
+                <div className="rounded-xl border theme-border theme-surface-2 p-4 space-y-2">
+                  <div className="font-bold theme-warning">Latest MANUAL_VISUAL (Research-Only)</div>
+                  {compareData.manual ? (
+                    <>
+                      <div className="font-semibold theme-text">Bias: {compareData.manual.bias} ({compareData.manual.numerical_validation.status})</div>
+                      <p className="theme-muted">{compareData.manual.summary}</p>
+                    </>
+                  ) : (
+                    <p className="theme-muted">No manual analysis uploaded.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs theme-muted">Loading comparison...</div>
+          )}
+        </Card>
+      )}
+
+      {/* 5. Data Quality & Provider Health */}
+      {tab === "health" && (
+        <Card className="p-5 space-y-4">
+          <h2 className="text-base font-semibold theme-text">VMI Isolation, Data Quality &amp; Provider Health</h2>
+          {statusData ? (
+            <div className="grid gap-4 md:grid-cols-3 text-xs">
+              <div className="rounded-xl border theme-border theme-surface-2 p-4 space-y-1.5">
+                <div className="font-bold theme-text flex items-center gap-2">
+                  <StatusDot live={statusData.enabled} /> Worker &amp; Safety Flags
+                </div>
+                <div className="theme-muted">Auto Shadow Mode: {String(statusData.auto_shadow_mode)}</div>
+                <div className="theme-muted">AI Scanner Influence: {String(statusData.ai_scanner_influence_enabled)}</div>
+                <div className="theme-muted">Auto Trading: {String(statusData.auto_trading_enabled)}</div>
+                <div className="theme-muted">Queue: {statusData.auto_queue_depth}/{statusData.auto_queue_max} (dropped: {statusData.dropped_auto_jobs})</div>
+              </div>
+              <div className="rounded-xl border theme-border theme-surface-2 p-4 space-y-1.5">
+                <div className="font-bold theme-text">System Resource Guard</div>
+                <div className="theme-muted">CPUs: {statusData.system_pressure.cpu_count} · Load 1m: {statusData.system_pressure.load_1m}</div>
+                <div className="theme-muted">Free RAM: {statusData.system_pressure.mem_available_mb ?? "N/A"} MB</div>
+                <div className="theme-muted">Pressure Skips: {statusData.skipped_under_pressure}</div>
+                <div className={statusData.system_pressure.under_pressure ? "theme-danger font-semibold" : "theme-success font-semibold"}>
+                  {statusData.system_pressure.under_pressure ? "UNDER PRESSURE (Auto VMI Paused)" : "HEALTHY"}
+                </div>
+              </div>
+              <div className="rounded-xl border theme-border theme-surface-2 p-4 space-y-1.5">
+                <div className="font-bold theme-text">Vision Provider &amp; Quota</div>
+                <div className="theme-muted">Primary: {statusData.provider_health.primary_provider} ({statusData.provider_health.primary_model})</div>
+                <div className={`font-semibold ${statusTone(statusData.provider_health.circuit_breaker.state)}`}>
+                  Circuit Breaker: {statusData.provider_health.circuit_breaker.state}
+                </div>
+                <div className="theme-muted">
+                  Quota: {statusData.provider_health.quota.rpm_used}/{statusData.provider_health.quota.rpm_limit} RPM ·{" "}
+                  {statusData.provider_health.quota.rpd_used}/{statusData.provider_health.quota.rpd_limit} RPD
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs theme-muted">Loading provider health...</div>
+          )}
+        </Card>
+      )}
+    </div>
+  );
+}
