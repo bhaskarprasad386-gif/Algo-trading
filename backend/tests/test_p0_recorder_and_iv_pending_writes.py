@@ -84,6 +84,21 @@ def candidate(strike=25000., stamp=1_800_000_000_000_000_000):
                           stamp, 25001., 105., .25, 3., "test")
 
 
+
+def test_record_receipt_does_not_claim_queue_admission_is_durable(tmp_path):
+    lane = AsyncIVAlertPersistence(tmp_path / "pending.db", Mock(), lambda *args: None)
+    lane.start()
+    try:
+        receipt = lane.record(candidate())
+        assert receipt == {
+            "accepted": False,
+            "durable": False,
+            "admission": "VOLATILE_QUEUE",
+            "reason": "PERSISTENCE_VOLATILE_PENDING",
+        }
+    finally:
+        assert lane.stop(timeout=5)
+
 def make_store(path):
     engine = create_engine("sqlite:///" + str(path), connect_args={"timeout": .1})
     Base.metadata.create_all(engine, tables=[
@@ -104,7 +119,7 @@ def test_locked_destination_does_not_block_live_and_shutdown_keeps_fifo(tmp_path
     lane.start()
     try:
         started = monotonic()
-        assert lane.record(candidate())["reason"] == "PERSISTENCE_PENDING"
+        assert lane.record(candidate())["reason"] == "PERSISTENCE_VOLATILE_PENDING"
         assert monotonic() - started < .5
         assert lane.latest(underlying="NIFTY") == []
         eventually(lambda: lane.health()["staged"] == 1)
@@ -136,7 +151,7 @@ def test_commit_before_ack_retry_is_idempotent(tmp_path):
                                   spool_factory=FailFirstAck)
     lane.start()
     try:
-        assert lane.record(candidate())["reason"] == "PERSISTENCE_PENDING"
+        assert lane.record(candidate())["reason"] == "PERSISTENCE_VOLATILE_PENDING"
         eventually(lambda: ack_failed.is_set())
         eventually(lambda: lane.health()["materialized"] == 1)
     finally:
@@ -158,9 +173,9 @@ def test_bounded_ingress_explicit_refusal_and_retained_accepted_fifo(tmp_path):
                                   capacity=1, spool_factory=PausedSpool)
     lane.start()
     try:
-        assert lane.record(candidate())["reason"] == "PERSISTENCE_PENDING"
+        assert lane.record(candidate())["reason"] == "PERSISTENCE_VOLATILE_PENDING"
         assert entered.wait(4)
-        assert lane.record(candidate(25050.))["reason"] == "PERSISTENCE_PENDING"
+        assert lane.record(candidate(25050.))["reason"] == "PERSISTENCE_VOLATILE_PENDING"
         assert lane.record(candidate(25100.))["reason"] == "PERSISTENCE_QUEUE_FULL"
         assert lane.health()["rejected"] == 1
         assert not lane.stop(timeout=.05)
