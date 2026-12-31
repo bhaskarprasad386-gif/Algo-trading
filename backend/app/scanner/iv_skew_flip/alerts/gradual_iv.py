@@ -33,6 +33,8 @@ def observe_gradual_iv(points, *, now_ns, window_seconds=300,
         return {**base, "status": "INVALID_CAPTURE_SEQUENCE"}
     if not points:
         return base
+    if any(not isinstance(p, IVPoint) for p in points):
+        return {**base, "status": "INVALID_CAPTURE"}
     if any(type(p.capture_ns) is not int or not 0 < p.capture_ns <= now_ns
            or type(p.iv) not in (int, float) or not isfinite(p.iv) or p.iv <= 0
            or not p.token or not p.expiry or not p.session for p in points):
