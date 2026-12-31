@@ -78,3 +78,19 @@ def test_native_pair_rejects_invalid_sampler_context():
     r=paired_trend_from_observations(ce,pe,now_ns=181*S,
         session="2026-12-31",expiry="2027-01-25",underlying="FINNIFTY")
     assert r["status"]=="PAIR_UNDERLYING_MISSING"
+
+def test_native_pair_rejects_ce_pe_token_collision():
+    ce=[row("CE",12,i,token="12345") for i in range(4)]
+    pe=[row("PE",11,i,token="12345") for i in range(4)]
+    r=paired_trend_from_observations(ce,pe,now_ns=181*S,
+        session="2026-12-31",expiry="2027-01-25",underlying="NIFTY")
+    assert r=={"authorization":"OBSERVATION_ONLY","status":"PAIR_TOKEN_COLLISION"}
+
+def test_native_pair_accepts_distinct_side_tokens():
+    ce=[row("CE",v,i,token="12345") for i,v in enumerate((12,12.05,12.1,12.15))]
+    pe=[row("PE",v,i,token="67890") for i,v in enumerate((11,10.99,10.98,10.97))]
+    with patch("app.scanner.iv_skew_flip.alerts.native_iv_trend_adapter.valid_native_iv",
+               return_value=True):
+        r=paired_trend_from_observations(ce,pe,now_ns=181*S,
+            session="2026-12-31",expiry="2027-01-25",underlying="NIFTY")
+    assert r["status"]=="OBSERVED"
