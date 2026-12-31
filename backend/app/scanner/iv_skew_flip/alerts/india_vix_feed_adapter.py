@@ -23,7 +23,8 @@ def adapt_verified_vix_tick(tick: VerifiedVIXTick, *,
                             expected_token: str, now_ns: int):
     base = {"authorization": "OBSERVATION_ONLY", "status": "UNAVAILABLE",
             "point": None}
-    if (not expected_token or not tick.instrument_master_verified
+    if (type(tick.instrument_master_verified) is not bool
+            or not expected_token or not tick.instrument_master_verified
             or tick.exchange != "NSE" or tick.symbol != "INDIA VIX"
             or tick.token != expected_token
             or tick.feed_owner != "ANGEL_ONE_SHARED_RUNNER"):
