@@ -1432,3 +1432,131 @@ def test_pressured_ipc_keeps_8ms_window_for_non_urgent_core_without_early_wake(t
         _wait(lambda: proxy.recorder_snapshot()["sqlite_committed"] == 3)
     finally:
         proxy.close()
+
+
+def _signal_shutdown_owner(pipe, path):
+    import signal
+    from dataclasses import replace
+
+    stop = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    proxy = _new(Path(path))
+    proxy.start()
+    base = _record(0)
+    records = [replace(base, timestamp_ns=base.timestamp_ns + i, ltp=100+i)
+               for i in range(32)]
+    tickets = [proxy.submit_batch_admission(tuple(records[i:i+4]))
+               for i in range(0, len(records), 4)]
+    pipe.send((proxy.recorder_snapshot()["process_pid"], base.timestamp_ns))
+    if not stop.wait(10):
+        raise RuntimeError("main process did not receive SIGTERM")
+    proxy.close(timeout=10)
+    pipe.send([ticket.result(timeout=1) for ticket in tickets])
+    pipe.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process signal regression")
+def test_main_sigterm_drains_real_child_and_reconciles_fifo(tmp_path):
+    import signal
+
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=False)
+    outer = ctx.Process(target=_signal_shutdown_owner, args=(child, str(tmp_path)))
+    outer.start()
+    child.close()
+    try:
+        assert parent.poll(10)
+        pid, start = parent.recv()
+        assert pid != outer.pid
+        # systemd mixed sends TERM only to the main PID, not its child.
+        os.kill(outer.pid, signal.SIGTERM)
+        assert parent.poll(15)
+        assert parent.recv() == [(True, None)] * 8
+        outer.join(5)
+        assert outer.exitcode == 0
+        rows = []
+        for path in tmp_path.glob("journal_????_??_??.sqlite3"):
+            with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+                rows.extend(db.execute("SELECT sequence, timestamp_ns FROM data_catalog "
+                                       "WHERE source='shared-index-runner' ORDER BY sequence"))
+        assert [stamp for _, stamp in sorted(rows)] == list(range(start, start+32))
+        assert len({seq for seq, _ in rows}) == 32
+        with SharedIndexDurableSpool(tmp_path / "journal.spool"):
+            pass
+    finally:
+        if outer.is_alive():
+            outer.kill()
+        outer.join(5)
+        outer.close()
+        parent.close()
+
+
+def _hung_close_child(pipe, *args):
+    _send(pipe, ("ready", ({"recorder": {"running": True, "failed": False}}, {"committed_sequence": 0})))
+    while True:
+        command, data = _receive(pipe)
+        if command == "append":
+            _send(pipe, ("ack", (len(data), None)))
+        elif command == "close":
+            if args[-1]:
+                _send(pipe, ("closed", None))
+            sleep(30)
+        elif command == "status":
+            _send(pipe, ("status", ({"recorder": {"running": True, "failed": False}}, {"committed_sequence": 0})))
+
+
+@pytest.mark.parametrize("ack_close", [False, True])
+def test_close_hung_child_is_fenced_and_reaped_even_after_close_ack(tmp_path, ack_close):
+    proxy = _new(tmp_path, _child_target=_hung_close_child, checkpoint_delay_ms=int(ack_close))
+    proxy.start()
+    ticket = proxy.submit_batch_admission((_record(1),))
+    assert ticket.result(timeout=5) == (True, None)
+    started = monotonic()
+    with pytest.raises(SpoolRecorderError, match="close"):
+        proxy.close(timeout=2)
+    assert monotonic() - started < 3
+    assert proxy._process is None and proxy._io is None and proxy._watchdog is None
+    assert ticket.result(timeout=1) == (True, None)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process signal regression")
+def test_child_sigterm_is_not_mistaken_for_graceful_ipc_close(tmp_path):
+    import signal
+
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        assert proxy.admit(_record(1))
+        _wait(lambda: _count_events(tmp_path) == 1)
+        os.kill(proxy.recorder_snapshot()["process_pid"], signal.SIGTERM)
+        _wait(lambda: proxy.recorder_snapshot()["failed"])
+        with pytest.raises(SpoolRecorderError):
+            proxy.admit(_record(2))
+    finally:
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+    assert _count_events(tmp_path) == 1
+    assert proxy._process is None
+    with SharedIndexDurableSpool(tmp_path / "journal.spool"):
+        pass
+
+
+def _close_budget_child(pipe, *_args):
+    _send(pipe, ("ready", ({"recorder": {"running": True, "failed": False}}, {"committed_sequence": 0})))
+    while True:
+        command, data = _receive(pipe)
+        if command == "close":
+            if not 10 < data <= 20:
+                _send(pipe, ("error", "parent did not propagate graceful drain budget"))
+            else:
+                _send(pipe, ("closed", None))
+            return
+        if command == "status":
+            _send(pipe, ("status", ({"recorder": {"running": True, "failed": False}}, {"committed_sequence": 0})))
+
+
+def test_shutdown_propagates_parent_drain_budget_not_10s_journal_default(tmp_path):
+    proxy = _new(tmp_path, _child_target=_close_budget_child)
+    proxy.start()
+    proxy.close(timeout=20)
+    assert proxy._process is None

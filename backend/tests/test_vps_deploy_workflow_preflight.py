@@ -23,3 +23,49 @@ def test_vps_deploy_fails_closed_before_remote_command_when_preflight_fails():
     failure_block = workflow[workflow.index("SSH_AUTH_PREFLIGHT_START") : remote_launch]
     assert failure_marker < remote_launch
     assert "exit 1" in failure_block
+
+
+def test_recorder_owning_units_use_mixed_shutdown():
+    root = WORKFLOW_PATH.parents[2]
+    for relative in ("deploy/algo-trading.service", "deploy/systemd/algo-market-data.service.example"):
+        unit = (root / relative).read_text()
+        assert re.search(r"^KillMode=mixed$", unit, re.M)
+        assert "KillMode=control-group" not in unit
+    backend = (root / "deploy/algo-trading.service").read_text()
+    assert "TimeoutStopSec=120" in backend and "SendSIGKILL=yes" in backend
+    assert "KillSignal=SIGTERM" in backend and "FinalKillSignal=SIGKILL" in backend
+    bootstrap = (root / "deploy/bootstrap-vps.sh").read_text()
+    assert bootstrap.index("RECORDER_SHUTDOWN_POLICY_INVALID") < bootstrap.index('systemctl restart "$SERVICE_NAME"')
+
+
+def test_intelligence_readiness_waits_for_worker_not_primary_ready():
+    import runpy
+    import pytest
+    root = WORKFLOW_PATH.parents[2]
+    gate = runpy.run_path(str(root / "deploy/wait-market-intelligence-ready.py"))
+    wait = gate["wait_ready"]
+    clock = [0.]
+    health = {"runner_status": "RUNNING", "runner_health": {"degraded": False},
+              "shared_runner": {"market_intelligence": {
+                  "mode": "observe", "enabled": False, "primary_ready": True}}}
+    def mode(*_):
+        return "observe"
+    def status(_):
+        if clock[0] >= 4:
+            health["shared_runner"]["market_intelligence"].update(
+                enabled=True, worker_alive=True, fenced=False, error=None,
+                mailbox_error=None, instance="test", roster_revision=1)
+        return health
+    def sleep(seconds):
+        clock[0] += seconds
+    assert wait(mode, status, timeout=10, now=lambda: clock[0], sleep=sleep) == "READY"
+    assert clock[0] == 4
+    health["shared_runner"]["market_intelligence"]["fenced"] = True
+    with pytest.raises(RuntimeError, match="LANE_FENCED"):
+        wait(mode, lambda _: health, timeout=5, now=lambda: clock[0], sleep=sleep)
+    assert wait(lambda *_: "off", lambda _: pytest.fail("off must not enable intelligence"),
+                now=lambda: clock[0], sleep=sleep) == "OFF"
+    with pytest.raises(RuntimeError, match="VPTX_MODE_MISMATCH"):
+        wait(lambda unit, _: "observe" if unit == "algo-trading.service" else "off",
+             lambda _: pytest.fail("mode mismatch must not pass"),
+             timeout=5, now=lambda: clock[0], sleep=sleep)

@@ -29,7 +29,8 @@ Restart=on-failure
 RestartPreventExitStatus=73 78
 RestartSec=5
 TimeoutStopSec=45
-KillMode=control-group
+# TERM only the owner: it drains recorder IPC; systemd still KILLs remaining cgroup members on exit/timeout.
+KillMode=mixed
 CPUAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes

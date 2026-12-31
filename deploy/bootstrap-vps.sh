@@ -128,6 +128,11 @@ log "Installing systemd service"
 install -m 0644 "$SERVICE_SRC" "$SERVICE_DST"
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
+# Fail before restart if an operator drop-in overrides recorder-safe shutdown.
+if [[ "$(systemctl show "$SERVICE_NAME" -p KillMode --value)" != mixed ]]; then
+  log "RECORDER_SHUTDOWN_POLICY_INVALID: effective KillMode must be mixed"
+  exit 1
+fi
 # Model IV is an optional isolated calculation lane; an existing explicitly
 # provisioned service must use this host's actual UID, not a baked-in value.
 # Never block native broker-IV or the Shared Runner on model service health.

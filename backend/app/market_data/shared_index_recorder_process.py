@@ -159,7 +159,11 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
         while True:
             command, data = _receive(pipe)
             if command == "close":
-                journal.close()
+                # The parent owns the shutdown deadline; historical drainage
+                # must not silently fall back to the journal's 10s default.
+                if type(data) not in (float, int) or not math.isfinite(data) or data <= 0:
+                    raise ValueError("invalid recorder close budget")
+                journal.close(timeout=data)
                 journal = None
                 _send(pipe, ("closed", None))
                 return
@@ -259,6 +263,7 @@ class SharedIndexRecorderProcess:
         self._pipe = None
         self._ready = Event()
         self._closing = False
+        self._close_deadline = None
         self._closed = False
         self._failed = None
         self._snapshot = {}
@@ -690,7 +695,11 @@ class SharedIndexRecorderProcess:
                         command = "append"
                     else:
                         command = "close" if self._closing else "status"
-                        data = None
+                        # Reserve time for child retirement and fault settlement.
+                        data = (self._close_deadline - monotonic()
+                                if command == "close" else None)
+                        if command == "close" and data <= 0:
+                            raise TimeoutError("recorder close deadline exceeded")
                     self._ipc_phase = command.upper() + "_EXCHANGE"
                 kind, result, send_ns, receive_ns, send_cpu, receive_cpu = self._exchange(command, data)
                 wakeups = []
@@ -739,7 +748,7 @@ class SharedIndexRecorderProcess:
                                 raise RuntimeError("invalid recorder status response")
                             self._apply_status_locked(result)
                         else:
-                            if kind != "closed":
+                            if kind != "closed" or result is not None:
                                 raise RuntimeError("recorder close was not acknowledged")
                             self._manifest = None
                             return
@@ -1069,16 +1078,29 @@ class SharedIndexRecorderProcess:
                 if self._closed:
                     return
                 self._closing = True
+                remaining = max(0, deadline - monotonic())
+                self._close_deadline = deadline - min(.5, remaining / 5)
                 self._check_locked()
                 failed = bool(self._failed)
                 self._condition.notify_all()
             worker = self._io
             if worker is not None and not failed:
-                remaining = max(0, deadline - monotonic())
-                worker.join(max(0, remaining - min(.5, remaining / 5)))
+                worker.join(max(0, self._close_deadline - monotonic()))
                 with self._receipt_guard():
                     if worker.is_alive():
                         self._fence_locked("recorder close deadline exceeded")
+                    failed = bool(self._failed)
+            # A close receipt is not enough if the child hangs or exits
+            # abnormally after sending it. Use the same reserved cleanup
+            # budget, fence, and forcibly reap rather than leaking ownership.
+            process = self._process
+            if process is not None and not failed:
+                process.join(max(0, self._close_deadline - monotonic()))
+                with self._receipt_guard():
+                    if process.is_alive():
+                        self._fence_locked("recorder child did not exit after close ACK")
+                    elif process.exitcode != 0:
+                        self._fence_locked(f"recorder child exit code {process.exitcode} after close ACK")
                     failed = bool(self._failed)
             self._retire_locked(deadline, force=failed)
             with self._condition:
