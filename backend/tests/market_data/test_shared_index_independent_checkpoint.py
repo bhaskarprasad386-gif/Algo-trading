@@ -368,6 +368,15 @@ class IndependentCheckpointTests(unittest.TestCase):
                 wait_for(lambda: recorder.snapshot()["running"])
                 with recorder._lock:
                     recorder._observe_storage_pressure_locked(40_000_000, phase="commit")
+                # This test exercises coalescing of a newly durable prefix,
+                # not the wall-clock receipt-age policy. The dedicated
+                # _late_ingress_recovery_wait tests cover the real 12ms cap.
+                # Pin a deterministic positive allowance here so slow CI
+                # filesystem fsyncs cannot consume the entire receipt budget
+                # before the materializer reaches the collection hook.
+                recorder._late_ingress_recovery_wait = (
+                    lambda frames, wait: min(wait, .010)
+                )
                 journal.admit_spool_batch((late_record(1),))
                 self.assertTrue(entered.wait(2))
                 self.assertGreater(waits[0], 0.)
