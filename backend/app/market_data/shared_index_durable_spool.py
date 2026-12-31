@@ -14,7 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 from threading import Lock, RLock
 from time import monotonic_ns, thread_time_ns
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 
 # Cumulative exceedance counters for actual append fsync wall time, not the
@@ -87,7 +87,8 @@ class SharedIndexDurableSpool:
     VERSION = 1
     MAX_FRAME_BYTES = 1024 * 1024
 
-    def __init__(self, path: str | os.PathLike[str], *, max_bytes: int = 1024 * 1024 * 1024) -> None:
+    def __init__(self, path: str | os.PathLike[str], *, max_bytes: int = 1024 * 1024 * 1024,
+                 _recovery_payload_callback: Callable[[dict[str, Any]], None] | None = None) -> None:
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
             raise ValueError("max_bytes must be a positive integer")
         self.max_bytes = max_bytes
@@ -130,7 +131,7 @@ class SharedIndexDurableSpool:
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
-            self._recover_tail()
+            self._recover_tail(_recovery_payload_callback)
             self._read_fd = self._fd
             self._durable_end = os.fstat(self._fd).st_size
         except Exception:
@@ -244,8 +245,13 @@ class SharedIndexDurableSpool:
         except Exception as exc:
             raise SpoolCorruptionError("invalid complete spool frame") from exc
 
-    def _recover_tail(self) -> None:
-        """Validate complete frames incrementally and truncate only a torn tail."""
+    def _recover_tail(self, payload_callback=None) -> None:
+        """Validate complete frames and optionally inspect each authenticated payload.
+
+        The callback runs only while opening the spool under its exclusive
+        owner lease, never on the append path. No metadata sidecar is trusted
+        and no complete frame is skipped to obtain the receive-ID floor.
+        """
         with self._lock:
             fcntl.flock(self._fd, fcntl.LOCK_EX)
             try:
@@ -269,7 +275,9 @@ class SharedIndexDurableSpool:
                         if boundary < 0:
                             break
                         raw = bytes(pending[consumed:boundary])
-                        self._decode_frame(raw)
+                        payload = self._decode_frame(raw)
+                        if payload_callback is not None:
+                            payload_callback(payload)
                         consumed = boundary + 1
                         valid_end = base + consumed
                     if consumed:

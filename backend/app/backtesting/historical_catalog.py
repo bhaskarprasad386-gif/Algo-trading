@@ -614,6 +614,39 @@ class HistoricalCatalog:
 
     def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
         """Return the greatest non-null sequence across a journal stream."""
+        # The shared-index stream has a small instrument universe but millions
+        # of rows. MAX over source/timeframe alone walks every matching tick.
+        # Seek the next distinct instrument in the existing sequence index and
+        # its exact per-stream maximum instead. A single statement preserves
+        # SQLite snapshot consistency and does not depend on source_watermarks
+        # (which may be incomplete for imported legacy rows).
+        index = "idx_data_catalog_source_instrument_timeframe_sequence"
+        if source == "shared-index-runner" and timeframe == "tick":
+            index_meta = next((row for row in self._db.execute("PRAGMA index_list(data_catalog)")
+                               if row[1] == index), None)
+            if index_meta is not None and not index_meta[4]:
+                keys = tuple((row[2], row[3], row[4]) for row in self._db.execute(
+                    f"PRAGMA index_xinfo({index})") if row[5])
+                if keys == tuple((key, 0, "BINARY") for key in (
+                        "source", "instrument", "timeframe", "sequence")):
+                    row = self._db.execute(f"""
+                        WITH RECURSIVE instruments(instrument) AS (
+                            SELECT (SELECT instrument FROM data_catalog INDEXED BY {index}
+                                    WHERE source=? ORDER BY instrument LIMIT 1)
+                            UNION ALL
+                            SELECT (SELECT instrument FROM data_catalog INDEXED BY {index}
+                                    WHERE source=? AND instrument>instruments.instrument
+                                    ORDER BY instrument LIMIT 1)
+                            FROM instruments WHERE instrument IS NOT NULL
+                        )
+                        SELECT COALESCE(MAX((
+                            SELECT MAX(sequence) FROM data_catalog INDEXED BY {index}
+                            WHERE source=? AND instrument=instruments.instrument AND timeframe=?
+                        )), 0) FROM instruments WHERE instrument IS NOT NULL
+                    """, (source, source, source, timeframe)).fetchone()
+                    return int(row[0] or 0)
+        # Older read-only shards may not have the sequence index. Preserve the
+        # complete exact scan rather than creating an index or guessing a floor.
         row = self._db.execute(
             "SELECT COALESCE(MAX(sequence), 0) FROM data_catalog WHERE source=? AND timeframe=?",
             (source, timeframe),

@@ -29,6 +29,15 @@ from .shared_index_spool_recorder import (
 MAX_BATCH = 64
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 STATUS_INTERVAL = .2
+# Fixed, bounded startup protocol. Progress never renews the absolute deadline
+# or authorizes admission; only a validated ready sample does.
+_STARTUP_STAGES = (
+    "SPAWNING", "OPEN_REPOSITORY", "OPEN_CONSUMER_CHECKPOINTS",
+    "OPEN_SEQUENCE_COORDINATOR", "SCAN_SEQUENCE_WATERMARKS",
+    "INITIALIZE_REPLAY_ROSTER", "SCAN_RECEIVE_IDENTITIES",
+    "OPEN_VALIDATE_SPOOL", "VALIDATE_SPOOL_CHECKPOINT", "SEED_RECEIVE_ALLOCATOR",
+    "START_RECORDER", "INITIAL_STATUS", "READY",
+)
 # A single collection window per oldest request, not a second child-side
 # wait. The pressured collector coalesces more records to amortize fsyncs.
 IPC_APPEND_COLLECTION_SECONDS = .002
@@ -126,7 +135,10 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
     journal = None
     try:
         _bind_parent_lifetime(parent_pid)
-        journal = SharedIndexObservationJournal(path, **options)
+        def progress(stage):
+            _send(pipe, ("startup_stage", stage))
+
+        journal = SharedIndexObservationJournal(path, **options, _startup_progress=progress)
         if checkpoint_delay_ms:
             # Synthetic benchmark injection only; not a production setting.
             recorder = journal._spool_recorder
@@ -135,6 +147,7 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
                 sleep(checkpoint_delay_ms / 1000)
                 return save(offset)
             recorder._save_checkpoint = delayed_checkpoint
+        progress("START_RECORDER")
         journal.start()
 
         status_metrics = {f"status_sample_{measure}": 0 for measure in
@@ -154,6 +167,7 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
             snapshot["recorder"].update(status_metrics)
             return snapshot, manifest
 
+        progress("INITIAL_STATUS")
         _send(pipe, ("ready", status()))
         last_status = monotonic()
         while True:
@@ -271,6 +285,10 @@ class SharedIndexRecorderProcess:
         self._last_reply = 0.
         self._last_status_reply = None
         self._ipc_phase = "NOT_STARTED"
+        self._startup_started_ns = None
+        self._startup_finished_ms = None
+        self._startup_stage = None
+        self._startup_stages_ms = {}
         self._last_fence_evidence = None
         self._generation = 0
         self._fault_wakeups = []
@@ -361,6 +379,8 @@ class SharedIndexRecorderProcess:
     def _fence_locked(self, error: str) -> None:
         if self._failed is None:
             self._failed = error[:300]
+            if self._startup_finished_ms is None:
+                self._startup_finished_ms = self._startup_elapsed_ms_locked()
             now_ns = monotonic_ns()
             def age_ms(requests):
                 return (round(max(0, now_ns - min(item["enqueued_ns"] for item in requests)) / 1e6, 3)
@@ -370,6 +390,9 @@ class SharedIndexRecorderProcess:
             self._last_fence_evidence = {
                 "reason": self._failed, "generation": self._generation,
                 "ipc_phase": self._ipc_phase,
+                "startup_stage": self._startup_stage,
+                "startup_stages_ms": dict(self._startup_stages_ms),
+                "startup_elapsed_ms": self._startup_elapsed_ms_locked(),
                 "pending_records": self._pending_records, "active_records": self._active_records,
                 "oldest_pending_age_ms": age_ms(self._pending),
                 "oldest_active_age_ms": age_ms(self._active),
@@ -626,14 +649,43 @@ class SharedIndexRecorderProcess:
         self._ipc_queue_wait_samples_ns.append(max_wait)
         return batch, tuple(records)
 
+    def _startup_elapsed_ms_locked(self):
+        if self._startup_started_ns is None:
+            return None
+        if self._startup_finished_ms is not None:
+            return self._startup_finished_ms
+        return round(max(0, monotonic_ns() - self._startup_started_ns) / 1e6, 3)
+
+    def _record_startup_stage_locked(self, stage):
+        if (not isinstance(stage, str) or stage not in _STARTUP_STAGES
+                or _STARTUP_STAGES.index(stage) <= _STARTUP_STAGES.index(self._startup_stage)):
+            raise SpoolRecorderError("invalid durable recorder startup stage")
+        elapsed = self._startup_elapsed_ms_locked()
+        self._startup_stage = stage
+        self._startup_stages_ms[stage] = elapsed
+        if stage == "READY":
+            self._startup_finished_ms = elapsed
+
     def _run_ipc(self) -> None:
         try:
             kind, sample = _receive(self._pipe)
+            while kind == "startup_stage":
+                with self._receipt_guard():
+                    if self._failed:
+                        return
+                    if sample == "READY":
+                        raise SpoolRecorderError("startup progress cannot authorize readiness")
+                    self._record_startup_stage_locked(sample)
+                kind, sample = _receive(self._pipe)
             if kind != "ready":
                 raise SpoolRecorderError(str(sample))
             with self._receipt_guard():
+                if self._failed:
+                    return
                 self._last_reply = monotonic()
                 self._apply_status_locked(sample)
+                if not self._failed:
+                    self._record_startup_stage_locked("READY")
                 self._ready.set()
             while True:
                 with self._receipt_guard():
@@ -811,6 +863,10 @@ class SharedIndexRecorderProcess:
             self._last_reply = 0.
             self._last_status_reply = None
             self._ipc_phase = "STARTING"
+            self._startup_started_ns = monotonic_ns()
+            self._startup_finished_ms = None
+            self._startup_stage = "SPAWNING"
+            self._startup_stages_ms = {"SPAWNING": 0.0}
             self._pipe = parent
             self._process = process
             self._generation += 1
@@ -842,7 +898,9 @@ class SharedIndexRecorderProcess:
         remaining = max(0, deadline - monotonic())
         if not self._ready.wait(max(0, remaining - min(.5, remaining / 5))):
             with self._receipt_guard():
-                self._fence_locked("durable recorder startup deadline exceeded")
+                self._fence_locked(
+                    f"durable recorder startup deadline exceeded at {self._startup_stage}"
+                )
         with self._condition:
             error = self._failed
         if error:
@@ -1022,6 +1080,9 @@ class SharedIndexRecorderProcess:
             "ipc_worker_alive": bool(self._io and self._io.is_alive()),
             "ipc_deadline_watchdog_alive": bool(self._watchdog and self._watchdog.is_alive()),
             "ipc_phase": self._ipc_phase,
+            "startup_stage": self._startup_stage,
+            "startup_stages_ms": dict(self._startup_stages_ms),
+            "startup_elapsed_ms": self._startup_elapsed_ms_locked(),
             "last_fence_evidence": self._last_fence_evidence,
             "ipc_fault_notifications_in_flight": self._fault_dispatches_inflight,
             "ipc_rtt_max_ms": round((self._metrics.get("ipc_send_max_ns", 0) + self._metrics.get("ipc_receive_max_ns", 0)) / 1_000_000.0, 3),

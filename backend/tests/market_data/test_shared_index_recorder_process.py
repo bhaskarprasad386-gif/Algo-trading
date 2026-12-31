@@ -1560,3 +1560,81 @@ def test_shutdown_propagates_parent_drain_budget_not_10s_journal_default(tmp_pat
     proxy.start()
     proxy.close(timeout=20)
     assert proxy._process is None
+
+
+def _stalled_startup_stage_child(pipe, *_args):
+    _send(pipe, ("startup_stage", "OPEN_REPOSITORY"))
+    _send(pipe, ("startup_stage", "SCAN_RECEIVE_IDENTITIES"))
+    sleep(30)
+
+
+def test_startup_progress_is_not_ready_and_survives_timeout(tmp_path):
+    proxy = _new(tmp_path, _child_target=_stalled_startup_stage_child,
+                 startup_timeout_seconds=2)
+    errors = []
+    def start():
+        try:
+            proxy.start()
+        except SpoolRecorderError as exc:
+            errors.append(str(exc))
+    thread = Thread(target=start)
+    thread.start()
+    try:
+        _wait(lambda: proxy.recorder_snapshot()["startup_stage"] == "SCAN_RECEIVE_IDENTITIES")
+        assert proxy.recorder_snapshot()["running"] is False
+        with pytest.raises(SpoolRecorderError, match="not accepting"):
+            proxy.submit_admission(_record(1))
+        thread.join(4)
+        assert not thread.is_alive()
+        assert errors == ["durable recorder startup deadline exceeded at SCAN_RECEIVE_IDENTITIES"]
+        sample = proxy.recorder_snapshot()
+        assert sample["running"] is False and sample["failed"] is True
+        assert sample["last_fence_evidence"]["startup_stage"] == "SCAN_RECEIVE_IDENTITIES"
+        assert "READY" not in sample["startup_stages_ms"]
+        assert sample["startup_elapsed_ms"] == sample["last_fence_evidence"]["startup_elapsed_ms"]
+        assert proxy._process is None and proxy._io is None
+    finally:
+        thread.join(4)
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+
+
+def test_live_only_actual_startup_reports_ordered_stage_evidence(tmp_path):
+    proxy = _new(tmp_path, live_only=True)
+    try:
+        proxy.start()
+        sample = proxy.recorder_snapshot()
+        stages = sample["startup_stages_ms"]
+        assert list(stages) == [
+            "SPAWNING", "OPEN_REPOSITORY", "OPEN_CONSUMER_CHECKPOINTS",
+            "OPEN_SEQUENCE_COORDINATOR", "SCAN_SEQUENCE_WATERMARKS",
+            "SCAN_RECEIVE_IDENTITIES", "OPEN_VALIDATE_SPOOL",
+            "VALIDATE_SPOOL_CHECKPOINT", "SEED_RECEIVE_ALLOCATOR",
+            "START_RECORDER", "INITIAL_STATUS", "READY",
+        ]
+        assert list(stages.values()) == sorted(stages.values())
+        assert sample["startup_stage"] == "READY"
+        assert sample["startup_elapsed_ms"] == stages["READY"]
+        assert sample["running"] is True and sample["failed"] is False
+        assert proxy.try_external_replay_manifest() is None
+        assert proxy.admit(_record(1))
+        _wait(lambda: _count_events(tmp_path) == 1)
+    finally:
+        proxy.close()
+
+
+def _false_ready_progress_child(pipe, *_args):
+    _send(pipe, ("startup_stage", "READY"))
+    sleep(30)
+
+
+def test_progress_cannot_forge_recorder_ready(tmp_path):
+    proxy = _new(tmp_path, _child_target=_false_ready_progress_child)
+    try:
+        with pytest.raises(SpoolRecorderError, match="progress cannot authorize readiness"):
+            proxy.start()
+        assert proxy.recorder_snapshot()["running"] is False
+        assert proxy.recorder_snapshot()["startup_stage"] == "SPAWNING"
+    finally:
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()

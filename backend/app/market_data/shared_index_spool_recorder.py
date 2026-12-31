@@ -171,6 +171,7 @@ class SharedIndexSpoolRecorder:
         hydrate_record: bool = True,
         wal_checkpoint: Callable[[], Any] | None = None,
         independent_checkpoint: bool = False,
+        _startup_progress: Callable[[str], None] | None = None,
     ) -> None:
         if not callable(commit_batch):
             raise TypeError("commit_batch must be callable")
@@ -242,8 +243,26 @@ class SharedIndexSpoolRecorder:
         self._wal_checkpoint_retry_at = 0.
         self._wal_checkpoint_error: str | None = None
         self._direct_started_ns = 0
+        maximum_identity = minimum_receive_identity_ns
+
+        def inspect_recovered_identity(payload):
+            nonlocal maximum_identity
+            identity = payload.get("receive_identity_ns", payload.get("received_at_ns"))
+            if isinstance(identity, bool) or not isinstance(identity, int) or identity <= 0:
+                raise SpoolRecorderError(
+                    "spool frame has invalid receive identity during allocator migration"
+                )
+            maximum_identity = max(maximum_identity, identity)
+
+        # Nonsegmented production spools already verify every complete frame
+        # under the owner lease in _recover_tail. Calculate the exact receive
+        # floor in that same pass instead of decoding the entire file twice.
+        # Segmented spools keep the original validated replay scan.
         self.spool = (SharedIndexSegmentedSpool(spool_path, max_bytes=max_spool_bytes, segment_bytes=segment_bytes)
-                      if segmented_spool else SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes))
+                      if segmented_spool else SharedIndexDurableSpool(
+                          spool_path, max_bytes=max_spool_bytes,
+                          _recovery_payload_callback=(inspect_recovered_identity
+                                                      if identity_coordinator is not None else None)))
         self.checkpoint_path = Path(str(spool_path) + ".checkpoint")
         self._commit_batch = commit_batch
         self._batch_size = batch_size
@@ -292,6 +311,8 @@ class SharedIndexSpoolRecorder:
         self._identity_next = 0
         self._identity_end = 0
         try:
+            if _startup_progress is not None:
+                _startup_progress("VALIDATE_SPOOL_CHECKPOINT")
             self._cursor = self._load_checkpoint()
         except BaseException:
             self.spool.close()
@@ -381,16 +402,11 @@ class SharedIndexSpoolRecorder:
             if self._identity_coordinator is not None:
                 # Include every still-spooled frame, not just the uncheckpointed
                 # suffix: compaction and checkpoint resets must not lower the seed.
-                maximum_identity = minimum_receive_identity_ns
-                for _offset, payload in self.spool.replay(after_offset=self.spool.start_offset if segmented_spool else 0):
-                    identity = payload.get(
-                        "receive_identity_ns", payload.get("received_at_ns")
-                    )
-                    if isinstance(identity, bool) or not isinstance(identity, int) or identity <= 0:
-                        raise SpoolRecorderError(
-                            "spool frame has invalid receive identity during allocator migration"
-                        )
-                    maximum_identity = max(maximum_identity, identity)
+                if _startup_progress is not None:
+                    _startup_progress("SEED_RECEIVE_ALLOCATOR")
+                if segmented_spool:
+                    for _offset, payload in self.spool.replay(after_offset=self.spool.start_offset):
+                        inspect_recovered_identity(payload)
                 self._identity_coordinator.ensure_at_least(
                     source=self._identity_source,
                     timeframe=self._identity_timeframe,
