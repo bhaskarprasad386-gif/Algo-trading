@@ -61,7 +61,10 @@ PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({
 # This is memory headroom, not an ACK, latency gate or durable acceptance.
 PRODUCTION_PENDING_CAPACITY = 2048
 PRODUCTION_OPTIONS_RESERVE = 4096
-PRODUCTION_OPTIONS_CATCHUP_DEPTH = 512
+# The previous 512-event trigger was missed by a measured 508-event options
+# backlog spread across many keys. Start bounded aged-prefix catch-up at
+# 256 queued options so per-key FIFO work can amortize recorder IPC earlier.
+PRODUCTION_OPTIONS_CATCHUP_DEPTH = 256
 OPTION_BACKLOG_AGE_NS = 8_000_000
 # Give ACK reconciliation a head start without starving eligible new claims.
 # Measured in work items (each bounded by its lane's normal or catch-up limit).
