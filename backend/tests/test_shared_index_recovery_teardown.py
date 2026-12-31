@@ -11,6 +11,33 @@ from unittest.mock import Mock
 
 
 
+class RecorderStartupIsolationTests(unittest.TestCase):
+    def test_timeout_keeps_same_journal_for_recovery(self):
+        from app.market_data.shared_index_recovery_controller import start_shared_index_recorder_isolated
+        from app.market_data.shared_index_spool_recorder import SpoolRecorderError
+        journal, logger = Mock(), Mock()
+        journal.start.side_effect = SpoolRecorderError("durable recorder startup deadline exceeded")
+        self.assertFalse(start_shared_index_recorder_isolated(journal, app_logger=logger))
+        journal.start.assert_called_once_with()
+        logger.exception.assert_called_once()
+        # No fallback journal, implicit retry, or replacement socket is created.
+
+    def test_ready_journal_returns_true(self):
+        from app.market_data.shared_index_recovery_controller import start_shared_index_recorder_isolated
+        journal, logger = Mock(), Mock()
+        self.assertTrue(start_shared_index_recorder_isolated(journal, app_logger=logger))
+        journal.start.assert_called_once_with()
+        logger.exception.assert_not_called()
+
+    def test_unrelated_startup_exception_is_not_hidden(self):
+        from app.market_data.shared_index_recovery_controller import start_shared_index_recorder_isolated
+        journal, logger = Mock(), Mock()
+        journal.start.side_effect = ValueError("invalid journal configuration")
+        with self.assertRaisesRegex(ValueError, "invalid journal configuration"):
+            start_shared_index_recorder_isolated(journal, app_logger=logger)
+        logger.exception.assert_not_called()
+
+
 class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
     async def exercise(self, initial, *, stop_failures=0, iterations=2, rows=({"token": "1"},), retained=True, recorder_states=None, local_results=None):
         runner = Mock()
