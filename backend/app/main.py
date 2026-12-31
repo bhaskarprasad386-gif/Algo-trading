@@ -410,19 +410,11 @@ async def lifespan(app: FastAPI):
             settings, external_replay_enabled=bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
             embedded_live_only=not bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
         )
-        # A slow/failed durable recorder must not abort the ASGI control plane.
-        # The shared-index recovery loop below retries the *same* fenced
-        # recorder owner; until its durable readiness is restored it does not
-        # authorize shared feed admission or start another broker socket.
-        # Never fall back to volatile recording or discard the journal.
-        from app.market_data.shared_index_spool_recorder import SpoolRecorderError
-        try:
-            shared_index_observation_journal.start()
-        except SpoolRecorderError:
-            app_logger.exception(
-                "Durable recorder startup failed; keeping its admission fenced "
-                "and delegating retry to shared-index recovery owner"
-            )
+        # Keep the ASGI control plane alive if durable recorder startup fails.
+        # The serialized recovery owner retries the same fenced journal;
+        # no volatile ACKs or additional broker sockets are authorized.
+        from app.market_data.shared_index_recovery_controller import start_shared_index_recorder_isolated
+        start_shared_index_recorder_isolated(shared_index_observation_journal, app_logger=app_logger)
     else:
         shared_index_observation_journal = None
     # A single market-data WebSocket owner is permitted in production:
