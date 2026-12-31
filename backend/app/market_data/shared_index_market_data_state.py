@@ -571,7 +571,8 @@ class SharedIndexMarketDataState:
             else:
                 token = str(getattr(getattr(record, "instrument", None), "token", "") or "") if not delayed else ""
                 raw_underlying = str(getattr(record, "underlying", "") or "")
-                kind = getattr(getattr(record, "instrument_type", None), "value", None)
+                raw_kind = getattr(record, "instrument_type", None)
+                kind = getattr(raw_kind, "value", raw_kind)
             if not delayed:
                 if token:
                     # Broker tokens are only unique within an exchange/segment.

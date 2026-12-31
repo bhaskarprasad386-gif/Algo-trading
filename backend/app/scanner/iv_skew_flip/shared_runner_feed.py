@@ -928,11 +928,15 @@ class IVSharedRunnerOptionFeedAdapter:
         with self._lock:
             if generation != self._attachment_generation or not self._started or self._universe is not universe:
                 return (), (), True
-            self._arrival_generation = delta["generation"]
-            self._arrival_seq = delta["seq"]
-            if delta.get("overrun"):
-                self._cursor_overruns += 1
-                self._live_window_unseen += int(delta.get("gap", 0) or 0)
+            same_cursor_base = (
+                self._arrival_generation == arrival_gen and self._arrival_seq == arrival_seq
+            )
+            if self._arrival_generation != delta["generation"] or delta["seq"] >= self._arrival_seq:
+                self._arrival_generation = delta["generation"]
+                self._arrival_seq = delta["seq"]
+                if delta.get("overrun") and same_cursor_base:
+                    self._cursor_overruns += 1
+                    self._live_window_unseen += int(delta.get("gap", 0) or 0)
             for token, (oi_val, oi_ts) in oi_updates.items():
                 if oi_ts > self._oi_timestamp_by_token.get(token, 0):
                     self._oi_by_token[token] = oi_val

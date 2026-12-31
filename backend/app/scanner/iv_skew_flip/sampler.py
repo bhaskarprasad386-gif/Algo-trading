@@ -154,6 +154,7 @@ class IVOneSecondSampler:
         self._persistence_stop = Event()
         self._persistence_thread: Thread | None = None
         self._pending_projections: deque[tuple[Any, set[tuple[str, int]], dict[tuple[str, int], OptionMetricSample], str | None, int]] = deque()
+        self._pending_projection_ids: set[int] = set()
 
     @staticmethod
     def _spot(value: SpotSnapshot | tuple[float, int] | None) -> SpotSnapshot | None:
@@ -656,25 +657,31 @@ class IVOneSecondSampler:
             is_incremental = False
 
         if is_incremental:
+            merged_inc: dict[tuple[str, int], OptionQuote] = {}
             if projection is not None:
-                merged_inc = {(q.token, q.timestamp_ns): q for q in projection[1]}
-                for q in new_obs:
+                for q in projection[1]:
                     merged_inc[(q.token, q.timestamp_ns)] = q
-                for q in latest_obs:
-                    merged_inc[(q.token, q.timestamp_ns)] = q
-                quotes_seq = tuple(merged_inc.values())
-            else:
-                # Only enrich latest_obs (at most ~30 contracts), never historical ticks.
-                if self.quote_enricher is not None and latest_obs:
-                    enriched_latest = self.quote_enricher(latest_obs, sampled_at)
-                    enriched_by_source = {(q.token, q.timestamp_ns): q for q in enriched_latest}
-                    latest_obs = tuple(enriched_by_source.get((q.token, q.timestamp_ns), q) for q in latest_obs)
-                    if new_obs:
-                        new_obs = tuple(enriched_by_source.get((q.token, q.timestamp_ns), q) for q in new_obs)
-                merged_inc = {(q.token, q.timestamp_ns): q for q in new_obs}
-                for q in latest_obs:
-                    merged_inc[(q.token, q.timestamp_ns)] = q
-                quotes_seq = tuple(merged_inc.values())
+            for q in new_obs:
+                merged_inc[(q.token, q.timestamp_ns)] = q
+            for q in latest_obs:
+                merged_inc[(q.token, q.timestamp_ns)] = q
+            if self.quote_enricher is not None and merged_inc:
+                # Enrich only each token's newest source event; never backfill
+                # today's IV onto an older delayed observation.
+                latest_by_token_inc: dict[str, OptionQuote] = {}
+                source_for_latest = latest_obs if (projection is None and latest_obs) else merged_inc.values()
+                for quote in source_for_latest:
+                    if (not quote.token or isinstance(quote.timestamp_ns, bool)
+                            or not isinstance(quote.timestamp_ns, int) or quote.timestamp_ns <= 0):
+                        continue
+                    prev_q = latest_by_token_inc.get(quote.token)
+                    if prev_q is None or quote.timestamp_ns > prev_q.timestamp_ns:
+                        latest_by_token_inc[quote.token] = quote
+                if latest_by_token_inc:
+                    enriched_latest = self.quote_enricher(tuple(latest_by_token_inc.values()), sampled_at)
+                    for eq in enriched_latest:
+                        merged_inc[(eq.token, eq.timestamp_ns)] = eq
+            quotes_seq = tuple(merged_inc.values())
         else:
             quotes_seq = new_obs
             if projection is not None:
@@ -866,10 +873,13 @@ class IVOneSecondSampler:
 
         if persist_async and self._persistence_thread is not None and self._persistence_thread.is_alive():
             if projection is not None and self.history_session_factory is not None:
+                proj_id = id(projection[0])
                 with self._lock:
-                    self._pending_projections.append(
-                        (projection, projection_keys, projection_samples, configured_expiry, sampled_at)
-                    )
+                    if not projection[0].is_set() and proj_id not in self._pending_projection_ids:
+                        self._pending_projection_ids.add(proj_id)
+                        self._pending_projections.append(
+                            (projection, projection_keys, projection_samples, configured_expiry, sampled_at)
+                        )
             self._persistence_wakeup.set()
             return self.snapshot() if build_snapshot else None
 
@@ -899,7 +909,7 @@ class IVOneSecondSampler:
             with self._lock:
                 if self.history_session_factory is None:
                     return False
-                if not self._pending_history:
+                if not self._pending_history and projection is None:
                     self._last_history_persistence_batch_size = 0
                     return False
                 if pipeline is not None or getattr(self.quote_source, "projection_batch", None) is not None:
@@ -913,17 +923,23 @@ class IVOneSecondSampler:
                 else:
                     persistence_batch = tuple(islice(self._pending_history.values(), self.HISTORY_WRITE_BATCH_SIZE))
                 self._last_history_persistence_batch_size = len(persistence_batch)
+                already_persisted_projection_keys = {
+                    key for key in projection_keys
+                    if key in projection_samples and key not in self._pending_history
+                }
 
             write_started = monotonic()
+            projection_settled = False
             try:
-                if pipeline is not None:
-                    result = self._stage_durable_history(
-                        list(persistence_batch),
-                        acknowledge_source=lambda: None,
-                    )
-                    _ = result.staged + result.already_staged
-                else:
-                    self._persist_history(list(persistence_batch))
+                if persistence_batch:
+                    if pipeline is not None:
+                        result = self._stage_durable_history(
+                            list(persistence_batch),
+                            acknowledge_source=lambda: None,
+                        )
+                        _ = result.staged + result.already_staged
+                    else:
+                        self._persist_history(list(persistence_batch))
                 persistence_error = None
                 active_contracts = getattr(getattr(self.quote_source, "_universe", None), "contracts", None)
                 active_identities = None if active_contracts is None else {
@@ -950,12 +966,16 @@ class IVOneSecondSampler:
                                 sample.source_timestamp_ns,
                             )
                 if projection is not None and self.history_session_factory is not None:
-                    persisted_keys = {(sample.token, sample.source_timestamp_ns) for sample in persistence_batch}
+                    persisted_keys = (
+                        {(sample.token, sample.source_timestamp_ns) for sample in persistence_batch}
+                        | already_persisted_projection_keys
+                    )
                     if projection_keys <= persisted_keys and projection_keys <= set(projection_samples):
                         if self.quote_source.acknowledge_projection(projection[0]) is False:
                             with self._lock:
                                 self._projection_ack_rejections += 1
                             persistence_error = "IV_PROJECTION_ACK_SUPERSEDED"
+                        projection_settled = True
                     else:
                         persistence_error = "IV_PROJECTION_INCOMPLETE"
             except Exception as exc:
@@ -978,7 +998,11 @@ class IVOneSecondSampler:
 
             with self._lock:
                 self._history_persistence_error = persistence_error
-                more_pending = bool(self._pending_history)
+                if projection is not None and (projection_settled or projection[0].is_set()):
+                    if self._pending_projections and self._pending_projections[0][0] is projection:
+                        self._pending_projections.popleft()
+                    self._pending_projection_ids.discard(id(projection[0]))
+                more_pending = bool(self._pending_history or self._pending_projections)
             return persistence_error is None and more_pending
 
     def _merge_pending_history_locked(
@@ -1422,7 +1446,7 @@ class IVOneSecondSampler:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
-            if self.history_session_factory is not None and getattr(self, "_durable_history_pipeline", None) is None:
+            if self.history_session_factory is not None:
                 if self._persistence_thread is None or not self._persistence_thread.is_alive():
                     self._persistence_stop.clear()
                     self._persistence_thread = Thread(
@@ -1434,31 +1458,37 @@ class IVOneSecondSampler:
             self._thread = Thread(target=self._run, name="iv-skew-one-second-sampler", daemon=True)
             self._thread.start()
 
+    def _drain_pending_persistence(self) -> None:
+        while True:
+            proj_args = None
+            with self._lock:
+                if self._pending_projections:
+                    proj_args = self._pending_projections[0]
+                has_pending = bool(self._pending_history)
+            if proj_args is None and not has_pending:
+                break
+            if proj_args is not None:
+                projection, p_keys, p_samples, expiry, sampled_at = proj_args
+            else:
+                projection, p_keys, p_samples, expiry, sampled_at = None, None, None, self.configured_expiry, self.clock_ns()
+            more = self._flush_persistence_once(
+                sampled_at=sampled_at,
+                configured_expiry=expiry,
+                projection=projection,
+                projection_keys=p_keys,
+                projection_samples=p_samples,
+            )
+            if not more:
+                break
+
     def _run_persistence(self) -> None:
-        while not self._persistence_stop.is_set():
-            self._persistence_wakeup.wait(0.25)
-            self._persistence_wakeup.clear()
-            while not self._persistence_stop.is_set():
-                proj_args = None
-                with self._lock:
-                    if self._pending_projections:
-                        proj_args = self._pending_projections.popleft()
-                    has_pending = bool(self._pending_history)
-                if proj_args is None and not has_pending:
-                    break
-                if proj_args is not None:
-                    projection, p_keys, p_samples, expiry, sampled_at = proj_args
-                else:
-                    projection, p_keys, p_samples, expiry, sampled_at = None, None, None, self.configured_expiry, self.clock_ns()
-                more = self._flush_persistence_once(
-                    sampled_at=sampled_at,
-                    configured_expiry=expiry,
-                    projection=projection,
-                    projection_keys=p_keys,
-                    projection_samples=p_samples,
-                )
-                if not more:
-                    break
+        while True:
+            if not self._persistence_stop.is_set():
+                self._persistence_wakeup.wait(0.25)
+                self._persistence_wakeup.clear()
+            self._drain_pending_persistence()
+            if self._persistence_stop.is_set():
+                return
 
     def _run(self) -> None:
         next_run = monotonic()
@@ -1501,6 +1531,9 @@ class IVOneSecondSampler:
         p_thread = self._persistence_thread
         if p_thread is not None and p_thread.is_alive():
             p_thread.join(timeout=max(0.0, timeout_seconds))
+        if p_thread is None or not p_thread.is_alive():
+            # Final synchronous drain if thread exited cleanly with remaining items
+            self._drain_pending_persistence()
         with self._lock:
             if thread is None or not thread.is_alive():
                 self._thread = None
