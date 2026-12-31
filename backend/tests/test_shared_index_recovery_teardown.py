@@ -143,6 +143,26 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ["close"])
         self.assertEqual(delays, [5.0])
 
+    async def test_cold_start_waits_for_durable_recorder_recovery(self):
+        # The ASGI lifespan may survive a child startup timeout, but the
+        # recovery owner must not start a socket while admission is fenced.
+        calls, delays = await self.exercise(
+            {"enabled": False, "consumer_hub": {"enabled": False}},
+            iterations=3,
+            recorder_states=[(True, False), (True, False), (False, True)],
+        )
+        self.assertEqual(calls, ["download", "start", "close"])
+        self.assertEqual(delays, [5.0, 10.0, 15.0])
+
+    async def test_permanent_recorder_failure_does_not_start_broker(self):
+        calls, delays = await self.exercise(
+            {"enabled": False, "consumer_hub": {"enabled": False}},
+            iterations=4,
+            recorder_states=[(True, False)] * 4,
+        )
+        self.assertEqual(calls, ["close"])
+        self.assertEqual(delays, [5.0, 10.0, 20.0, 40.0])
+
     async def test_healthy_runner_not_restarted(self):
         calls, _ = await self.exercise({"enabled": True}, iterations=1)
         self.assertEqual(calls, ["close"])
