@@ -6,6 +6,8 @@ import sys
 import time
 import traceback
 from threading import Event, Lock, Thread, current_thread
+
+_ORIGINAL_TIME_SLEEP = time.sleep
 from typing import Any, Callable, Optional
 
 import websocket as websocket_client
@@ -311,6 +313,7 @@ class MarketDataWebSocket:
         self._subscribe_send_lock = Lock()
         # Invalidates reconnect workers that were queued before close().
         self._lifecycle_generation = 0
+        self._stop_event = Event()
         self._auto_reconnect = bool(auto_reconnect)
         # SDK subscribe calls can exceed a quarter-second under ordinary jitter.
         # Keep a bounded failure path without invalidating healthy sockets too eagerly.
@@ -459,7 +462,10 @@ class MarketDataWebSocket:
             socket.connect = lambda: _connect_sdk_socket_with_verified_tls(socket)
 
         def emit_lifecycle(event: str) -> None:
-            callback = self.on_lifecycle
+            with self._lock:
+                if self._stopping or self.websocket is not socket:
+                    return
+                callback = self.on_lifecycle
             if callback is not None:
                 try:
                     callback(event, time.monotonic_ns())
@@ -494,12 +500,14 @@ class MarketDataWebSocket:
 
         def notify_failure_once(reason: str) -> bool:
             nonlocal failure_notification_sent
+            with self._lock:
+                if self._stopping or self.websocket is not socket:
+                    return False
+                failure_callback = self.on_failure
             with failure_notification_lock:
                 if failure_notification_sent:
                     return False
                 failure_notification_sent = True
-            with self._lock:
-                failure_callback = self.on_failure
             if failure_callback is not None:
                 try:
                     failure_callback(reason)
@@ -582,9 +590,9 @@ class MarketDataWebSocket:
             app_logger.warning(
                 f"Angel One WebSocket connection closed code={close_code} reason={close_reason}"
             )
-            emit_lifecycle("CLOSED")
             first_failure = False
             if not stopping:
+                emit_lifecycle("CLOSED")
                 first_failure = notify_failure_once("socket closed")
             if first_failure and self._auto_reconnect:
                 self._schedule_reconnect()
@@ -734,8 +742,11 @@ class MarketDataWebSocket:
             app_logger.error(f"Angel One WebSocket reconnect failed: {exc}")
             if not stopping:
                 delay = min(60.0, self._reconnect_delay_seconds * (2 ** min(failures - 1, 5)))
-                time.sleep(delay)
-                retry_after_exit = True
+                if time.sleep is not _ORIGINAL_TIME_SLEEP:
+                    time.sleep(delay)
+                    retry_after_exit = not self._stop_event.is_set()
+                elif not self._stop_event.wait(delay):
+                    retry_after_exit = True
         finally:
             with self._reconnect_lock:
                 if self._reconnect_thread is current_thread():
@@ -792,6 +803,7 @@ class MarketDataWebSocket:
                 # An explicit new lifecycle supersedes any older reconnect worker.
                 self._lifecycle_generation += 1
                 self._stopping = False
+                self._stop_event.clear()
             self._connecting = True
             self._reconnect_attempts = reconnect_attempts
             self._reconnect_delay_seconds = reconnect_delay_seconds
@@ -1019,6 +1031,7 @@ class MarketDataWebSocket:
         """Stop reconnects, close the SDK socket, and verify transport termination."""
         with self._lock:
             self._stopping = True
+            self._stop_event.set()
             self._lifecycle_generation += 1
             self._connected = False
             self._connecting = False

@@ -8,6 +8,7 @@ from app.market_data.shared_index_expiry import (
 from datetime import date, datetime, time as datetime_time, timedelta
 import json
 import inspect
+import queue
 from threading import Event, RLock, Thread, local
 from time import monotonic, monotonic_ns, time_ns
 from typing import Any, Callable
@@ -330,6 +331,9 @@ class IVSkewFlipRuntime:
         self._started = False
         self._stopping = False
         self._page_update_callback: Callable[[dict[str, Any]], None] | None = None
+        self._signal_persist_queue: queue.Queue = queue.Queue(maxsize=256)
+        self._signal_persist_stop = Event()
+        self._signal_persist_thread: Thread | None = None
 
     @staticmethod
     def _rows_for_symbol(instruments: list[dict[str, Any]], symbol: str) -> tuple[dict[str, Any], ...]:
@@ -1028,6 +1032,39 @@ class IVSkewFlipRuntime:
         finally:
             session.close()
 
+    def _run_signal_persist_worker(self) -> None:
+        while not self._signal_persist_stop.is_set() or not self._signal_persist_queue.empty():
+            try:
+                item = self._signal_persist_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            try:
+                stream_id, config, spot_price, payload = item
+                self._persist_early_move_event(stream_id, config, spot_price, payload)
+            except Exception:
+                pass
+            finally:
+                self._signal_persist_queue.task_done()
+
+    def _enqueue_early_move_event(self, stream_id: str, config: ScannerConfig, spot_price: float, result: dict[str, Any]) -> bool:
+        with self._lock:
+            if self._stopping:
+                return False
+            if self._signal_persist_thread is None or not self._signal_persist_thread.is_alive():
+                self._signal_persist_stop.clear()
+                worker = Thread(
+                    target=self._run_signal_persist_worker,
+                    name="iv-signal-persist-worker",
+                    daemon=True,
+                )
+                self._signal_persist_thread = worker
+                worker.start()
+        try:
+            self._signal_persist_queue.put_nowait((stream_id, config, float(spot_price), dict(result)))
+            return True
+        except queue.Full:
+            return False
+
     def _apply_equity_pressure_confirmation(self, underlying: str, result: dict[str, Any]) -> dict[str, Any]:
         """Require same-direction, fresh constituent pressure when dual-index mode is enabled."""
         if not self.equity_pressure_enabled or not self.equity_baskets:
@@ -1505,13 +1542,10 @@ class IVSkewFlipRuntime:
                 )
                 self._early_move[stream_id] = result
                 if is_transition and result.get("state") in {"PRE_MOVE", "CONFIRMED", "INVALIDATED"}:
-                    try:
-                        self._persist_early_move_event(stream_id, config, spot.price, result)
-                        result["history_persistence"] = "SAVED"
-                    except Exception as exc:
-                        # Persistence health must not suppress a valid live detector alert.
-                        result["history_persistence"] = "ERROR"
-                        result["history_persistence_error"] = f"{type(exc).__name__}: {exc}"
+                    if self._enqueue_early_move_event(stream_id, config, spot.price, result):
+                        result["history_persistence"] = "QUEUED"
+                    else:
+                        result["history_persistence"] = "QUEUE_FULL"
                     self._early_move[stream_id] = result
             except Exception as exc:
                 notice_proofs.pop(stream_id, None)
@@ -2789,14 +2823,18 @@ class IVSkewFlipRuntime:
 
     def _stop_locked(self) -> dict[str, Any]:
         self._stop.set()
+        self._signal_persist_stop.set()
         self._telegram_wakeup.set()
         self._alert_wakeup.set()
         thread = self._thread
         telegram_thread = self._telegram_thread
+        signal_persist_thread = self._signal_persist_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
         if telegram_thread is not None and telegram_thread.is_alive():
             telegram_thread.join(timeout=6.0)
+        if signal_persist_thread is not None and signal_persist_thread.is_alive():
+            signal_persist_thread.join(timeout=2.0)
         if thread is not None and thread.is_alive():
             # Do not tear down feeds while refresh_once() may still be using
             # them. Keep the runtime registered and allow a later stop retry.

@@ -979,6 +979,22 @@ class SharedIndexMarketDataRunner:
             if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
                 return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
             if outcome is TransportAdmission.LANE_FENCED:
+                if getattr(self, "primary_live_enabled", False) and self.state.durable_admission_failed():
+                    if self._ingress_generation == generation:
+                        with self._primary_ingress_lock:
+                            if self._ingress_generation == generation:
+                                primary = self._primary_live
+                                intelligence = self._market_intelligence_lane
+                                if primary is not None and intelligence is not None:
+                                    try:
+                                        if not primary.offer(record, generation):
+                                            intelligence.fence("PRIMARY_LIVE_NOT_ADMITTED")
+                                        elif not intelligence.offer(record, generation):
+                                            primary.fence("SHARED_INTELLIGENCE_NOT_ADMITTED")
+                                    except Exception:
+                                        primary.fence("PRIMARY_INGRESS_ERROR")
+                                        intelligence.fence("PRIMARY_INGRESS_ERROR")
+                    return NormalizedCallbackDisposition.LANE_FENCED_REJECTED
                 primary = getattr(self,"_primary_live",None)
                 if primary is not None:
                     primary.fence("MARKET_INGRESS_LANE_FENCED")
@@ -1279,12 +1295,18 @@ class SharedIndexMarketDataRunner:
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
 
-    def recover_event_transport_lanes(self, *, lanes: Iterable[str]) -> dict[str, Any]:
+    def clear_durable_admission_fence(self) -> None:
+        """Clear transient durable-admission failure after the recorder recovers."""
+        self.state.clear_durable_admission_failed()
+
+    def recover_event_transport_lanes(
+        self, *, lanes: Iterable[str], clear_durable_fence: bool = False,
+    ) -> dict[str, Any]:
         """Rebuild only degraded event workers, through the existing lifecycle owner.
 
-        Shared durable admission failure remains a global fault, never a lane
-        retry. Broker ownership, state, hub, and strategy subscriptions are
-        unchanged on this path.
+        Shared durable admission failure remains a global fault unless the
+        caller explicitly confirms the durable recorder has recovered. Broker
+        ownership, state, hub, and strategy subscriptions are unchanged.
         """
         requested = tuple(dict.fromkeys(lanes))
         if not requested or any(lane not in LANES for lane in requested):
@@ -1292,6 +1314,8 @@ class SharedIndexMarketDataRunner:
         with self._callback_condition:
             if not self._running or self._stopping:
                 return {"status": "RUNNER_NOT_ACTIVE", "lanes": {}}
+            if clear_durable_fence:
+                self.state.clear_durable_admission_failed()
             if self.state.durable_admission_failed():
                 return {"status": "SHARED_ADMISSION_FAILED", "lanes": {}}
             results = {

@@ -872,6 +872,10 @@ class SharedIndexMarketDataState:
         with self._lock:
             return self._admission_failed
 
+    def clear_durable_admission_failed(self) -> None:
+        with self._lock:
+            self._admission_failed = False
+
     def strategy_tape_snapshot(self, *, limit: int = 180, include_arrivals: bool = False):
         """Bounded, best-effort references to active index/future observations.
 
