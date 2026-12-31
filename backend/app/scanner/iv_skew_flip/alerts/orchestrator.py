@@ -417,7 +417,7 @@ class IVEarlyEntryAlertEngine:
                 try:
                     observation = paired_trend_from_observations(
                         ce_history, pe_history, now_ns=now_ns,
-                        session=str(window[0]), expiry=expiry)
+                        session=str(window[0]), expiry=expiry, underlying=underlying)
                 except Exception:
                     # Shadow research must never block live signal evaluation.
                     counts["SHADOW_ERROR"] += 1
