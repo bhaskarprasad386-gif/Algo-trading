@@ -72,8 +72,9 @@ class IndiaVIXRegime:
                 continue
             first = eligible[0]
             elapsed = (point.source_ns-first.source_ns)/NS
-            if elapsed < min(seconds, 60):
-                windows[str(seconds//60)+"m"] = {"status": "WARMING"}
+            if elapsed < seconds * 0.8:
+                windows[str(seconds//60)+"m"] = {"status": "WARMING", "observed_span_seconds": elapsed,
+                                               "required_span_seconds": seconds * 0.8}
                 continue
             delta = point.vix-first.vix
             windows[str(seconds//60)+"m"] = {
