@@ -677,10 +677,10 @@ class IVSkewFlipRuntime:
                     if old_thread is not None and old_thread.is_alive():
                         raise RuntimeError("SHARED_RUNNER_SAMPLER_STOP_TIMEOUT")
                     old_persistence = getattr(sampler, "_persistence_thread", None)
-                    if old_persistence is not None and old_persistence.is_alive():
+                    if old_persistence is not None and old_persistence.is_alive() is True:
                         raise RuntimeError("IV_PERSISTENCE_WORKER_STOP_TIMEOUT")
                     pending_ownership = getattr(sampler, "persistence_pending_ownership", None)
-                    if callable(pending_ownership) and pending_ownership():
+                    if callable(pending_ownership) and pending_ownership() is True:
                         raise RuntimeError("IV_PERSISTENCE_OWNERSHIP_PENDING")
                     # Stop the old drain only after its producer has quiesced.
                     # Retain ownership on failure so cleanup can retry safely.
@@ -2852,10 +2852,10 @@ class IVSkewFlipRuntime:
             if sampler_thread is not None and sampler_thread.is_alive():
                 cleanup_errors[f"sampler:{name}"] = "SHARED_RUNNER_SAMPLER_STOP_TIMEOUT"
             persistence_thread = getattr(sampler, "_persistence_thread", None)
-            if persistence_thread is not None and persistence_thread.is_alive():
+            if persistence_thread is not None and persistence_thread.is_alive() is True:
                 cleanup_errors[f"sampler:{name}"] = "IV_PERSISTENCE_WORKER_STOP_TIMEOUT"
             pending_ownership = getattr(sampler, "persistence_pending_ownership", None)
-            if callable(pending_ownership) and pending_ownership():
+            if callable(pending_ownership) and pending_ownership() is True:
                 cleanup_errors.setdefault(
                     f"sampler:{name}",
                     "IV_PERSISTENCE_OWNERSHIP_PENDING",
