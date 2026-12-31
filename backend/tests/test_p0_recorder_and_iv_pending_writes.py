@@ -171,3 +171,52 @@ def test_bounded_ingress_explicit_refusal_and_retained_accepted_fifo(tmp_path):
     # Same-direction cooldown policy may suppress a second outbox; both admitted
     # operations nevertheless run through the original store in FIFO order.
     assert lane.health()["durable_pending"] == 0
+
+
+def test_recorder_only_gap_never_requests_broker_resubscribe():
+    live, durable, gap_requests = [], [], []
+    def handler(event):
+        durable.append(event)
+        return True
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=16,
+        on_live_ingress=live.append,
+        on_sequence_gap=lambda *args, **kwargs: gap_requests.append(kwargs))
+    transport.start()
+    stamp = 1_800_000_000_000_000_000
+    record = MarketDataRecord(
+        InstrumentKey("NFO", "NFO", "1"), "NIFTY_TEST_CE", InstrumentType.OPTION,
+        stamp, exchange_timestamp_ns=stamp, provider_sequence_number=10,
+        provider_session_id="worker:3:2:1", ltp=100., underlying="NIFTY",
+        expiry="2027-01-05", strike=25000., option_type=OptionType.CALL)
+    try:
+        assert transport.enqueue_result(record) is TransportAdmission.ACCEPTED
+        eventually(lambda: len(durable) == 1)
+        with transport._lock:
+            transport._handler_failed.add("options")
+        for seq in (11, 12):
+            assert transport.enqueue_result(replace(record, provider_sequence_number=seq)) is TransportAdmission.LANE_FENCED
+        assert transport.recover_lane("options", timeout=2)["status"] == "RECOVERED"
+        assert transport.enqueue_result(replace(record, provider_sequence_number=13)) is TransportAdmission.ACCEPTED
+        eventually(lambda: len(durable) == 2)
+        assert durable[-1].sequence_status == "CONTIGUOUS"
+        assert not gap_requests
+        assert transport._metrics["options"]["durable_only_sequence_gaps"] == 1
+        # A real wire gap still requests the established broker recovery.
+        assert transport.enqueue_result(replace(record, provider_sequence_number=15)) is TransportAdmission.ACCEPTED
+        eventually(lambda: len(gap_requests) == 1)
+        assert gap_requests[0]["previous_sequence"] == 13
+        assert gap_requests[0]["current_sequence"] == 15
+        with transport._lock:
+            transport._handler_failed.add("options")
+        # Observe the new epoch only on the primary side.
+        assert transport.enqueue_result(replace(record, provider_session_id="worker:3:2:2",
+            provider_sequence_number=1)) is TransportAdmission.LANE_FENCED
+        assert transport.recover_lane("options", timeout=2)["status"] == "RECOVERED"
+        # The durable cursor still has epoch 1, but it cannot readmit it.
+        assert transport.enqueue_result(replace(record, provider_sequence_number=16)) is TransportAdmission.REJECTED
+        assert transport.enqueue_result(replace(record, provider_session_id="worker:3:2:2",
+            provider_sequence_number=2)) is TransportAdmission.ACCEPTED
+        eventually(lambda: len(durable) == 4)
+        assert durable[-1].provider_session_id == "worker:3:2:2"
+    finally:
+        transport.stop()
