@@ -56,13 +56,13 @@ def test_native_pair_rejects_cross_underlying_even_same_strike():
     assert result["status"]=="PAIR_UNDERLYING_MISMATCH"
     assert result["authorization"]=="OBSERVATION_ONLY"
 
-def test_native_pair_rejects_missing_underlying_on_one_leg():
+def test_native_pair_rejects_row_identity_conflicting_with_trusted_context():
     ce=[row("CE",12,i) for i in range(4)]
     pe=[row("PE",11,i) for i in range(4)]
     for item in ce:
         item.underlying="NIFTY"
     result=paired_trend_from_observations(ce,pe,now_ns=181*S,
-        session="2026-12-31",expiry="2027-01-25",underlying="NIFTY")
+        session="2026-12-31",expiry="2027-01-25",underlying="BANKNIFTY")
     assert result["status"]=="PAIR_UNDERLYING_MISMATCH"
 
 def test_native_pair_requires_trusted_underlying_context():
