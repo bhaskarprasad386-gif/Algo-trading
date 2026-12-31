@@ -23,6 +23,11 @@ def observe_paired_iv(ce_points, pe_points, *, now_ns, max_pair_skew_seconds=60,
     if (ce_points[-1].expiry != pe_points[-1].expiry
             or ce_points[-1].session != pe_points[-1].session):
         return {**result, "status": "PAIR_EXPIRY_OR_SESSION_MISMATCH"}
+    # Comparing different starting intervals can manufacture relative divergence.
+    start_skew = abs(ce["first_capture_ns"] - pe["first_capture_ns"])
+    if start_skew > max_pair_skew_seconds * 1_000_000_000:
+        return {**result, "status": "PAIR_START_CAPTURE_SKEW",
+                "pair_start_capture_skew_ns": start_skew}
     skew = abs(ce["last_capture_ns"] - pe["last_capture_ns"])
     if skew > max_pair_skew_seconds * 1_000_000_000:
         return {**result, "status": "PAIR_CAPTURE_SKEW"}
@@ -34,4 +39,5 @@ def observe_paired_iv(ce_points, pe_points, *, now_ns, max_pair_skew_seconds=60,
             "bullish_relative_iv": divergence > 0,
             "bearish_relative_iv": divergence < 0,
             "pair_capture_skew_ns": skew,
+            "pair_start_capture_skew_ns": start_skew,
             "evidence": "RELATIVE_IV_CHANGE_NOT_DIRECTIONAL_TRADE_PROOF"}
