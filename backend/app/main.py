@@ -415,9 +415,10 @@ async def lifespan(app: FastAPI):
         # recorder owner; until its durable readiness is restored it does not
         # authorize shared feed admission or start another broker socket.
         # Never fall back to volatile recording or discard the journal.
+        from app.market_data.shared_index_spool_recorder import SpoolRecorderError
         try:
             shared_index_observation_journal.start()
-        except Exception:
+        except SpoolRecorderError:
             app_logger.exception(
                 "Durable recorder startup failed; keeping its admission fenced "
                 "and delegating retry to shared-index recovery owner"
