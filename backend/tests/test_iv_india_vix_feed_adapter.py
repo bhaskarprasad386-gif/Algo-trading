@@ -32,3 +32,9 @@ def test_future_and_stale_ticks_rejected():
     for now in (99*S,200*S):
         r=adapt_verified_vix_tick(tick(),expected_token="verified-123",now_ns=now)
         assert r["status"]=="INVALID_OR_STALE_TICK"
+
+def test_truthy_non_boolean_master_verification_is_rejected():
+    r=adapt_verified_vix_tick(tick(instrument_master_verified="yes"),
+                              expected_token="verified-123",now_ns=101*S)
+    assert r["status"]=="UNVERIFIED_INSTRUMENT_OR_FEED"
+    assert r["point"] is None
