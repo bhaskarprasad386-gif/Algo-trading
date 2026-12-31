@@ -379,7 +379,7 @@ class ReadOnlyShardReader:
                 continue
             conn = None
             try:
-                uri = f"file:{path.resolve()}?mode=ro"
+                uri = f"{path.resolve().as_uri()}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, timeout=0.5, check_same_thread=False)
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("PRAGMA busy_timeout=250")

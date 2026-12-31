@@ -31,6 +31,7 @@ _ALLOWED_MIME_BY_FORMAT = {
     "JPEG": "image/jpeg",
     "WEBP": "image/webp",
 }
+_PIL_LIMIT_LOCK = threading.Lock()
 
 
 class ImageUploadSecurityError(ValueError):
@@ -75,29 +76,30 @@ def validate_and_sanitize_image_upload(
     if not _has_valid_magic_bytes(raw):
         raise ImageUploadSecurityError("Invalid image signature; only PNG, JPEG, and WEBP are accepted")
 
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = max_pixels
-    try:
-        with Image.open(io.BytesIO(raw)) as img:
-            fmt = (img.format or "").upper()
-            if fmt not in _ALLOWED_MIME_BY_FORMAT:
-                raise ImageUploadSecurityError(f"Unsupported image format: {fmt or 'UNKNOWN'}")
-            img.verify()
-        with Image.open(io.BytesIO(raw)) as img:
-            width, height = img.size
-            if width <= 0 or height <= 0 or (width * height) > max_pixels:
-                raise ImageUploadSecurityError(
-                    f"Image dimensions {width}x{height} exceed pixel limit ({max_pixels})"
-                )
-            img.load()
-    except Image.DecompressionBombError as exc:
-        raise ImageUploadSecurityError("Rejected potential decompression bomb image") from exc
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
-        if isinstance(exc, ImageUploadSecurityError):
-            raise
-        raise ImageUploadSecurityError(f"Malformed or unreadable image: {exc}") from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_limit
+    with _PIL_LIMIT_LOCK:
+        prev_limit = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = max_pixels
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                fmt = (img.format or "").upper()
+                if fmt not in _ALLOWED_MIME_BY_FORMAT:
+                    raise ImageUploadSecurityError(f"Unsupported image format: {fmt or 'UNKNOWN'}")
+                img.verify()
+            with Image.open(io.BytesIO(raw)) as img:
+                width, height = img.size
+                if width <= 0 or height <= 0 or (width * height) > max_pixels:
+                    raise ImageUploadSecurityError(
+                        f"Image dimensions {width}x{height} exceed pixel limit ({max_pixels})"
+                    )
+                img.load()
+        except Image.DecompressionBombError as exc:
+            raise ImageUploadSecurityError("Rejected potential decompression bomb image") from exc
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            if isinstance(exc, ImageUploadSecurityError):
+                raise
+            raise ImageUploadSecurityError(f"Malformed or unreadable image: {exc}") from exc
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_limit
 
     sha = hashlib.sha256(raw).hexdigest()
     return ValidatedImage(

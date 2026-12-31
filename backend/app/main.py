@@ -61,10 +61,9 @@ from app.market_data.provider_quote_parity_routes import router as provider_quot
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
 from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
 from app.vmi.routes import (
-    configure_vmi_runtime,
-    get_vmi_store,
     get_vmi_worker,
     router as vmi_router,
+    shutdown_vmi_runtime,
 )
 from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
 from app.scanner.early_impulse_alerts import EarlyImpulseAlerts
@@ -490,12 +489,9 @@ async def lifespan(app: FastAPI):
     finally:
         if settings.VMI_ENABLED:
             try:
-                await get_vmi_worker().stop(timeout_seconds=3.0)
-                get_vmi_store().close()
+                await shutdown_vmi_runtime(timeout_seconds=3.0)
             except Exception:
                 app_logger.exception("VMI worker shutdown failed")
-            finally:
-                configure_vmi_runtime(None, None)
         early_impulse_page_push_task.cancel()
         await asyncio.gather(early_impulse_page_push_task, return_exceptions=True)
         if _early_impulse_recovery_task is not None:

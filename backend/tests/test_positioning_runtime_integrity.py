@@ -263,6 +263,7 @@ def test_overload_defers_only_background_work_and_preserves_all_arrivals(tmp_pat
 
 def test_background_exception_does_not_cancel_publication_watchdog_or_next_cycle(tmp_path,monkeypatch):
     r,_=runtime_fixture(tmp_path);notifications=[]
+    monkeypatch.setattr(worker,"CYCLE_CPU_BUDGET_MS",10_000.0)
     monkeypatch.setattr(worker,"notify",notifications.append)
     def fail(frame):raise RuntimeError("synthetic optional background fault")
     monkeypatch.setattr(r.scanner,"recover_one",fail)

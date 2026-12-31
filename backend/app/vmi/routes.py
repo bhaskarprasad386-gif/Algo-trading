@@ -71,6 +71,19 @@ def configure_vmi_runtime(store: VMIStore | None, worker: VMIWorker | None) -> N
     _vmi_worker = worker
 
 
+async def shutdown_vmi_runtime(timeout_seconds: float = 3.0) -> None:
+    """Stop VMI worker and close store only if initialized."""
+    global _vmi_store, _vmi_worker
+    worker = _vmi_worker
+    store = _vmi_store
+    _vmi_worker = None
+    _vmi_store = None
+    if worker is not None:
+        await worker.stop(timeout_seconds=timeout_seconds)
+    if store is not None:
+        store.close()
+
+
 def require_vmi_access(authorization: str | None = Header(default=None)) -> str:
     """Authenticate VMI mutating/upload requests via owner or user Bearer JWT."""
     try:
@@ -107,6 +120,8 @@ def list_vmi_analyses(
 
 @router.get("/analyses/{analysis_id}", response_model=VMIAnalysisResult)
 def get_vmi_analysis(analysis_id: str) -> VMIAnalysisResult:
+    if not analysis_id or not analysis_id.isalnum() or len(analysis_id) > 64:
+        raise HTTPException(status_code=400, detail="Invalid analysis_id")
     store = get_vmi_store()
     res = store.get_analysis(analysis_id)
     if res is None:
@@ -116,6 +131,8 @@ def get_vmi_analysis(analysis_id: str) -> VMIAnalysisResult:
 
 @router.get("/charts/image/{analysis_id}")
 def get_vmi_chart_image(analysis_id: str) -> Response:
+    if not analysis_id or not analysis_id.isalnum() or len(analysis_id) > 64:
+        raise HTTPException(status_code=400, detail="Invalid analysis_id")
     store = get_vmi_store()
     png = store.get_chart_png_bytes(analysis_id)
     if png is None:
@@ -184,18 +201,22 @@ async def upload_manual_vmi_chart(
         chart_ts_ns = time.time_ns()
 
     validated_images = []
-    for upload in files:
-        raw = await upload.read(settings.VMI_MAX_UPLOAD_BYTES + 1)
-        try:
-            validated_images.append(
-                validate_and_sanitize_image_upload(
-                    raw,
-                    max_bytes=settings.VMI_MAX_UPLOAD_BYTES,
-                    max_pixels=settings.VMI_MAX_UPLOAD_PIXELS,
+    try:
+        for upload in files:
+            raw = await upload.read(settings.VMI_MAX_UPLOAD_BYTES + 1)
+            try:
+                validated_images.append(
+                    validate_and_sanitize_image_upload(
+                        raw,
+                        max_bytes=settings.VMI_MAX_UPLOAD_BYTES,
+                        max_pixels=settings.VMI_MAX_UPLOAD_PIXELS,
+                    )
                 )
-            )
-        except ImageUploadSecurityError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except ImageUploadSecurityError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        for upload in files:
+            await upload.close()
 
     worker = get_vmi_worker()
     try:
