@@ -21,9 +21,16 @@ def observe_gradual_iv(points, *, now_ns, window_seconds=300,
     base = {"authorization": "OBSERVATION_ONLY", "status": "WARMING",
             "slope_pp_per_minute": None, "net_change_pp": None,
             "positive_step_fraction": None, "distinct_captures": 0}
-    if (type(now_ns) is not int or now_ns <= 0 or window_seconds <= 0
-            or minimum_distinct < 3 or minimum_span_seconds <= 0):
+    if (type(now_ns) is not int or now_ns <= 0
+            or type(window_seconds) is not int or window_seconds <= 0
+            or type(minimum_distinct) is not int or minimum_distinct < 3
+            or type(minimum_span_seconds) is not int or minimum_span_seconds <= 0
+            or minimum_span_seconds > window_seconds):
         return {**base, "status": "INVALID_ARGUMENTS"}
+    if points is None:
+        return base
+    if not isinstance(points, (list, tuple)):
+        return {**base, "status": "INVALID_CAPTURE_SEQUENCE"}
     if not points:
         return base
     if any(type(p.capture_ns) is not int or not 0 < p.capture_ns <= now_ns
