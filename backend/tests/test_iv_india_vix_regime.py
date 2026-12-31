@@ -31,7 +31,7 @@ def test_bad_provenance_rejected():
 
 def test_relative_iv_never_authorizes():
     r=relative_strike_iv_to_vix(.8,.1)
-    assert r["relative_change_pp"]==.7
+    assert abs(r["relative_change_pp"]-.7)<1e-9
     assert r["authorization"]=="OBSERVATION_ONLY"
 
 def test_60m_needs_actual_coverage():
