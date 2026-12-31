@@ -411,9 +411,14 @@ class IVEarlyEntryAlertEngine:
                 ce_token, pe_token = pair["CE"], pair["PE"]
                 ce_history = (*token_rows.get(ce_token, ()), live_rows[ce_token])
                 pe_history = (*token_rows.get(pe_token, ()), live_rows[pe_token])
-                observation = paired_trend_from_observations(
-                    ce_history, pe_history, now_ns=now_ns,
-                    session=str(window[0]), expiry=expiry)
+                try:
+                    observation = paired_trend_from_observations(
+                        ce_history, pe_history, now_ns=now_ns,
+                        session=str(window[0]), expiry=expiry)
+                except Exception:
+                    # Shadow research must never block live signal evaluation.
+                    counts["SHADOW_ERROR"] += 1
+                    continue
                 counts[observation["status"]] += 1
                 if observation["status"] == "OBSERVED":
                     observed.append({"strike": strike,
