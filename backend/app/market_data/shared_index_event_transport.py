@@ -473,6 +473,7 @@ class SharedIndexEventTransport:
         on_sequence_gap: Callable[..., Any] | None = None,
         on_sequence_observation: Callable[..., Any] | None = None,
         on_ingress_accepted: Callable[[MarketDataEvent], None] | None = None,
+        on_live_ingress: Callable[[MarketDataEvent], None] | None = None,
     ) -> None:
         if not callable(handler):
             raise TypeError("handler must be callable")
@@ -505,6 +506,12 @@ class SharedIndexEventTransport:
         self._on_sequence_gap = on_sequence_gap
         self._on_sequence_observation = on_sequence_observation
         self._on_ingress_accepted = on_ingress_accepted
+        self._on_live_ingress = on_live_ingress
+        # Primary receives a different continuity stream from the durable
+        # transport during an outage. Neither cursor can authorize the other.
+        self._live_sequence_tracker = ProviderSequenceTracker() if on_live_ingress else None
+        self._live_epochs = {}
+        self._live_recent = OrderedDict()
         self._capacity_per_lane = capacity_per_lane
         self._partitions_per_lane = partitions_per_lane
         self._partition_counts = counts
@@ -592,6 +599,8 @@ class SharedIndexEventTransport:
                 "provider_sequence_unverified_duplicate_rejected": 0,
                 "provider_sequence_out_of_order_rejected": 0,
                 "provider_sequence_callback_errors": 0,
+                "primary_ingress_validated": 0, "primary_ingress_exact_duplicates": 0,
+                "primary_ingress_integrity_rejected": 0, "primary_ingress_callback_errors": 0,
                 "overflow_events": 0, "overflow_rejected": 0,
                 "overflow_discarded": 0, "handler_errors": 0,
                 "handler_failure_discarded": 0, "handler_failure_rejected": 0,
@@ -675,6 +684,10 @@ class SharedIndexEventTransport:
             self._recovering.clear()
             self._epochs.clear()
             self._recent_admitted.clear()
+            if self._on_live_ingress is not None:
+                self._live_sequence_tracker = ProviderSequenceTracker()
+                self._live_epochs.clear()
+                self._live_recent.clear()
             for lane in LANES:
                 self._last_error[lane] = None
             try:
@@ -817,6 +830,60 @@ class SharedIndexEventTransport:
         """Compatibility boolean: only actually enqueued events are True."""
         return self.enqueue_result(record, owner_generation=owner_generation) is TransportAdmission.ACCEPTED
 
+    def _offer_live_ingress_locked(self, record, lane, partition, instrument_key,
+                                   session_id, sequence, decoded_epoch, now_ns, owner_generation):
+        """Validate broker order independently before any recorder capacity/fence.
+
+        Runs under the same ingress mutex as the durable admission path. Only
+        immutable records enter the primary projection, never a bypass callback.
+        """
+        if self._on_live_ingress is None:
+            return
+        status = "STALE_EPOCH"
+        current_epoch = (self._live_epochs.get((lane, decoded_epoch[1]))
+                         if decoded_epoch is not None else None)
+        if (current_epoch is None or current_epoch[0] != decoded_epoch[0]
+                or decoded_epoch[2] >= current_epoch[1]):
+            if decoded_epoch is not None:
+                self._live_epochs[(lane, decoded_epoch[1])] = (decoded_epoch[0], decoded_epoch[2])
+            result = self._live_sequence_tracker.observe(
+                instrument_key, session_id, sequence, exchange_timestamp_ns=record.exchange_timestamp_ns)
+            status = result["status"]
+            if status == "DUPLICATE":
+                previous = self._live_recent.get(instrument_key)
+                if (previous is not None and record.exchange_timestamp_ns is not None
+                        and previous.provider_session_id == session_id
+                        and previous.provider_sequence_number == sequence
+                        and _same_source_content(record, previous)):
+                    self._metrics[lane]["primary_ingress_exact_duplicates"] += 1
+                    return
+        else:
+            result = {}
+        if status in {"GAP", "DUPLICATE", "OUT_OF_ORDER", "STALE_EPOCH"}:
+            self._metrics[lane]["primary_ingress_integrity_rejected"] += 1
+            if status != "GAP":
+                return
+        else:
+            self._metrics[lane]["primary_ingress_validated"] += 1
+            if sequence is not None and session_id:
+                self._live_recent[instrument_key] = record
+                self._live_recent.move_to_end(instrument_key)
+                if len(self._live_recent) > self._recent_admitted_limit:
+                    self._live_recent.popitem(last=False)
+        event = MarketDataEvent(
+            lane=lane, partition=partition, instrument_key=instrument_key,
+            event_id=self._event_id(record, instrument_key, session_id, sequence, now_ns),
+            provider_session_id=session_id, provider_sequence_number=sequence,
+            feed_epoch=(f"{decoded_epoch[0]}:{decoded_epoch[1]}:{decoded_epoch[2]}" if decoded_epoch else "unfenced"),
+            record=record, enqueued_at_ns=now_ns, owner_generation=owner_generation,
+            sequence_status=status, sequence_previous=result.get("previous"),
+            sequence_current=result.get("current"),
+            epoch_status="VERIFIED" if decoded_epoch is not None else "UNVERIFIABLE")
+        try:
+            self._on_live_ingress(event)
+        except Exception:
+            self._metrics[lane]["primary_ingress_callback_errors"] += 1
+
     def enqueue_result(self, record: Any, *, owner_generation: int = 0) -> TransportAdmission:
         """Distinguish a verified exact duplicate from every other rejection."""
         if type(record) is MarketDataRecord and type(record.instrument) is InstrumentKey:
@@ -860,6 +927,9 @@ class SharedIndexEventTransport:
         with self._lock:
             if not self._running:
                 return TransportAdmission.REJECTED
+            if self._on_live_ingress is not None:
+                self._offer_live_ingress_locked(record, lane, partition, instrument_key,
+                    session_id, sequence, decoded_epoch, now_ns, owner_generation)
             if lane in self._recovering:
                 self._metrics[lane]["recovery_rejected"] += 1
                 return TransportAdmission.LANE_FENCED

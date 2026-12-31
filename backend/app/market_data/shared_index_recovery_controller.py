@@ -15,14 +15,24 @@ def recover_shared_index_recorder(journal) -> tuple[bool, bool]:
     reader = getattr(journal, "recorder_snapshot", None)
     if not callable(reader):
         reader = lambda: journal.snapshot().get("recorder", {})
+    def healthy(state):
+        return (isinstance(state, dict) and state.get("failed") is False
+                and state.get("running", True) is True
+                and state.get("enabled", True) is True)
+
     recorder_state = reader()
-    failed = isinstance(recorder_state, dict) and recorder_state.get("failed") is True
+    # Explicit non-spool journal configurations have no recorder owner to
+    # restart. They must not prevent the shared runner from cold-starting.
+    if recorder_state == {"enabled": False}:
+        return False, False
     restarted = False
-    if failed:
-        restarted = journal.retry_spool_recorder()
-        if not restarted:
-            failed = bool(reader().get("failed"))
-    return failed, restarted
+    if isinstance(recorder_state, dict) and recorder_state.get("failed") is True:
+        restarted = bool(journal.retry_spool_recorder())
+        # A successful restart is not evidence of continuing health. Read the
+        # new owner, including its readiness/liveness, before releasing fencing.
+        recorder_state = reader()
+    return not healthy(recorder_state), restarted
+
 
 
 async def run_shared_index_recovery_loop(
@@ -102,7 +112,7 @@ async def run_shared_index_recovery_loop(
                 or recovery.get("worker_alive") is True
                 or any(consumer.get("worker_alive") for consumer in hub.get("consumers", {}).values())
             )
-            if recorder_failed and not recorder_restarted:
+            if recorder_failed:
                 # An isolated durable-recorder fault must NOT tear down healthy
                 # broker sockets or interrupt live scanner evaluation. Keep an
                 # active runner alive while the recorder recovers in-place; only
@@ -130,7 +140,15 @@ async def run_shared_index_recovery_loop(
                 if teardown_pending or retained_off:
                     degraded["lifecycle"] = "INCOMPLETE_OFF_RETRY_REQUIRED"
                 durable_fence_active = health.get("state", {}).get("durable_admission_failed") is True
-                clear_durable_fence = (recorder_restarted or durable_fence_active) and not recorder_failed
+                clear_durable_fence = journal is not None and (recorder_restarted or durable_fence_active) and not recorder_failed
+                if durable_fence_active and journal is None:
+                    # No recorder can establish recovery. Retain ownership and
+                    # the admission fence rather than reauthorizing blindly.
+                    await sleep(retry_delay)
+                    continue
+                state_errors = health.get("state", {}).get("durable_admission_errors")
+                fence_kwargs = ({"expected_admission_errors": state_errors}
+                                if type(state_errors) is int else {})
                 if recorder_failed:
                     degraded["durable_recorder"] = "FAILED"
                 if not degraded and not clear_durable_fence:
@@ -139,10 +157,14 @@ async def run_shared_index_recovery_loop(
                     continue
                 if clear_durable_fence and not degraded:
                     try:
-                        await shared_index_lifecycle_worker.run(
+                        cleared = await shared_index_lifecycle_worker.run(
                             shared_index_market_data_runner.clear_durable_admission_fence,
+                            **fence_kwargs,
                         )
-                        app_logger.warning("Cleared shared index durable admission fence after recorder recovery")
+                        if cleared is not False:
+                            app_logger.warning("Cleared shared index durable admission fence after recorder recovery")
+                        else:
+                            app_logger.warning("Recorder admission fault changed during recovery; retaining fence")
                         retry_delay = 5.0
                     except asyncio.CancelledError:
                         raise
@@ -161,6 +183,7 @@ async def run_shared_index_recovery_loop(
                             shared_index_market_data_runner.recover_event_transport_lanes,
                             lanes=tuple(sorted(degraded)),
                             clear_durable_fence=clear_durable_fence,
+                            **(fence_kwargs if clear_durable_fence else {}),
                         )
                         if local.get("status") == "RECOVERED":
                             app_logger.warning("Shared index lane-local event recovery completed: {}", local)

@@ -45,6 +45,9 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
                 if result["status"] == "RECOVERED":
                     runner.health_snapshot.return_value = {"enabled": True}
                 return result
+            elif function is runner.clear_durable_admission_fence:
+                calls.append("clear-fence")
+                return True
             elif function is runner.start:
                 calls.append("start")
                 self.assertEqual(kwargs["instrument_rows"], rows)
@@ -117,9 +120,9 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_fault_stops_once_and_does_not_churn_broker_sessions(self):
         calls, delays = await self.exercise(
             {"enabled": True}, iterations=3,
-            recorder_states=[(True, False), (True, False), (True, True)],
+            recorder_states=[(True, False), (True, False), (False, True)],
         )
-        self.assertEqual(calls, ["stop", "start", "close"])
+        self.assertEqual(calls, ["clear-fence", "close"])
         self.assertEqual(delays, [5.0, 10.0, 5.0])
 
     async def test_isolated_stall_retries_only_affected_lane_without_off(self):
@@ -131,13 +134,13 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [("lane-recover", ("options",))] * 3 + ["close"])
         self.assertEqual(delays, [5.0, 10.0, 5.0])
 
-    async def test_shared_admission_failure_still_requires_global_reset(self):
+    async def test_shared_admission_failure_without_recorder_retains_fence(self):
         calls, delays = await self.exercise(
             {"enabled": True, "state": {"durable_admission_failed": True},
              "event_transport": {"degraded": {"options": "DEGRADED_HANDLER"}}},
             iterations=1,
         )
-        self.assertEqual(calls, [("lane-recover", ("options",)), "close"])
+        self.assertEqual(calls, ["close"])
         self.assertEqual(delays, [5.0])
 
     async def test_healthy_runner_not_restarted(self):

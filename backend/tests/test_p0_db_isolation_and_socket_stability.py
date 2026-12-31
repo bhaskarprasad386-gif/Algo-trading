@@ -238,28 +238,36 @@ def test_websocket_retired_socket_never_emits_stale_callbacks() -> None:
     assert failure_events == []
 
 
-def test_iv_signal_persistence_fault_does_not_block_live_evaluation(monkeypatch) -> None:
-    """Locked SQLite or slow DB writes must not block IVSkewFlipRuntime live evaluation."""
+def test_iv_signal_persistence_fault_does_not_block_live_evaluation(tmp_path) -> None:
+    """Real async ownership retains a failed signal until destination recovery."""
     from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime, ScannerConfig
-
-    def _failing_persist(*_args, **_kwargs):
-        raise sqlite3.OperationalError("database is locked")
-
-    monkeypatch.setattr(IVSkewFlipRuntime, "_persist_early_move_event", staticmethod(_failing_persist))
+    from app.scanner.iv_skew_flip.alerts.async_persistence import AsyncIVAlertPersistence
+    recovered = threading.Event()
+    writes = []
+    def persist(*args):
+        if not recovered.is_set():
+            raise sqlite3.OperationalError("database is locked")
+        writes.append(args)
     rt = IVSkewFlipRuntime.__new__(IVSkewFlipRuntime)
-    rt._lock = threading.RLock()
-    rt._stopping = False
-    import queue
-    rt._signal_persist_queue = queue.Queue(maxsize=8)
-    rt._signal_persist_stop = threading.Event()
-    rt._signal_persist_thread = None
-
+    from collections import deque
+    rt._early_move_retry = deque()
+    rt._early_move_retry_rejected = 0
+    rt._alert_persistence = AsyncIVAlertPersistence(tmp_path / "pending.db", MagicMock(), persist)
+    rt._alert_persistence.start()
     cfg = ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8)
-    ok = rt._enqueue_early_move_event("NIFTY:WEEKLY", cfg, 24000.0, {"state": "PRE_MOVE", "direction": "BULLISH", "evidence_at_ns": 123})
-    assert ok is True
-    rt._signal_persist_stop.set()
-    if rt._signal_persist_thread is not None:
-        rt._signal_persist_thread.join(timeout=2.0)
+    try:
+        assert rt._enqueue_early_move_event("NIFTY_WEEKLY", cfg, 24000.0,
+            {"state": "PRE_MOVE", "direction": "BULLISH", "evidence_at_ns": 123}) == "PENDING"
+        deadline = time.monotonic() + 4
+        while not rt._alert_persistence.health()["destination_errors"] and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert rt._alert_persistence.health()["destination_errors"] > 0
+        assert not rt._alert_persistence.stop(timeout=.05)
+        assert not writes
+    finally:
+        recovered.set()
+        assert rt._alert_persistence.stop(timeout=5)
+    assert len(writes) == 1
 
 
 def test_scanner_parity_no_500ms_signal_rejection() -> None:
