@@ -469,7 +469,7 @@ class IVEarlyEntryAlertEngine:
                             strike=float(row.strike), oi=row.oi,
                             oi_observed_ns=row.oi_timestamp_ns,
                             quote_ns=row.source_timestamp_ns,
-                            premium=float(row.ask), spot=float(row.spot_price))
+                            premium=row.ask, spot=row.spot_price)
                     observation = observe_wall_dissolution(
                         wall_point(previous), wall_point(current_wall),
                         now_ns=now_ns)
