@@ -52,6 +52,8 @@ class AsyncIVAlertPersistence:
         self._metrics = dict(accepted=0, staged=0, materialized=0, rejected=0,
                              stage_errors=0, destination_errors=0, observer_errors=0)
         self._stage_error = self._destination_error = None
+        self._consecutive_stage_errors = 0
+        self._consecutive_destination_errors = 0
         self._durable_pending = None
 
     def start(self):
@@ -148,6 +150,9 @@ class AsyncIVAlertPersistence:
             return {**self._metrics, "memory_pending": len(self._pending),
                     "queue_depth": self._queue.qsize(), "durable_pending": self._durable_pending,
                     "stage_error": self._stage_error, "destination_error": self._destination_error,
+                    "consecutive_stage_errors": self._consecutive_stage_errors,
+                    "consecutive_destination_errors": self._consecutive_destination_errors,
+                    "degraded": bool(self._stage_error or self._destination_error),
                     "history_ready": sorted(self._history), "accepting": self._accepting,
                     "stage_alive": bool(self._stage_thread and self._stage_thread.is_alive()),
                     "destination_alive": bool(self._drain_thread and self._drain_thread.is_alive())}
@@ -159,20 +164,27 @@ class AsyncIVAlertPersistence:
 
     def _stage(self):
         # Keep the oldest un-staged item owned even if spool disk is full or
-        # temporarily inaccessible. Stop requests do not discard it.
+        # temporarily inaccessible. Stop requests exit boundedly while keeping
+        # _pending and _stage_error explicit so stop() returns False visibly.
         try:
+            stage_backoff = 0.1
             while self._spool is None:
                 try:
                     self._spool = self._spool_factory(self.path, max_pending=self._max_pending)
                     with self._lock:
                         self._stage_error = None
+                        self._consecutive_stage_errors = 0
                 except Exception as exc:
                     with self._lock:
                         self._stage_error = type(exc).__name__
                         self._metrics["stage_errors"] += 1
-                    Event().wait(.25)
+                        self._consecutive_stage_errors += 1
+                    if self._stop.wait(stage_backoff):
+                        return
+                    stage_backoff = min(2.0, stage_backoff * 2.0)
             self._ready.set()
             self._wake.set()
+            append_backoff = 0.1
             while not self._stop.is_set() or not self._queue.empty():
                 try:
                     identity, data = self._queue.get(timeout=.1)
@@ -185,11 +197,17 @@ class AsyncIVAlertPersistence:
                         with self._lock:
                             self._stage_error = type(exc).__name__
                             self._metrics["stage_errors"] += 1
-                        Event().wait(.25)
+                            self._consecutive_stage_errors += 1
+                        if self._stop.wait(append_backoff):
+                            append_backoff = min(0.5, append_backoff * 2.0)
+                            continue
+                        append_backoff = min(2.0, append_backoff * 2.0)
                     else:
+                        append_backoff = 0.1
                         with self._lock:
                             self._metrics["staged"] += 1
                             self._stage_error = None
+                            self._consecutive_stage_errors = 0
                             self._pending.discard(identity)
                         self._queue.task_done()
                         self._wake.set()
@@ -233,6 +251,7 @@ class AsyncIVAlertPersistence:
                 return
         last_history = 0.
         retry_after = 0.
+        dest_backoff = 0.1
         while True:
             self._wake.clear()
             try:
@@ -241,6 +260,7 @@ class AsyncIVAlertPersistence:
                     with self._lock:
                         self._durable_pending = 0
                         self._destination_error = None
+                        self._consecutive_destination_errors = 0
                     if self._stage_done.is_set():
                         # Stage may have committed its last item after peek()
                         # returned empty but before stage_done was set.
@@ -257,17 +277,20 @@ class AsyncIVAlertPersistence:
                 with self._lock:
                     self._durable_pending = pending
                 if monotonic() < retry_after:
-                    Event().wait(min(.1, max(0., retry_after - monotonic())))
+                    wait_for = min(.1, max(0., retry_after - monotonic()))
+                    Event().wait(wait_for)
                     continue
                 row_id, _identity, data = rows[0]
                 receipt = self._materialize(data)
                 # Acknowledge only after the existing store transaction has
                 # committed. All operation handlers are idempotent on retry.
                 self._spool.acknowledge([row_id])
+                dest_backoff = 0.1
                 with self._lock:
                     self._durable_pending = max(0, pending - 1)
                     self._metrics["materialized"] += 1
                     self._destination_error = None
+                    self._consecutive_destination_errors = 0
                     if receipt is not None and receipt[2] == "record":
                         candidate, result, _, _context = receipt
                         self._decisions.append((candidate.underlying, candidate.observed_at_ns, result))
@@ -284,9 +307,11 @@ class AsyncIVAlertPersistence:
             except Exception as exc:
                 with self._lock:
                     self._metrics["destination_errors"] += 1
+                    self._consecutive_destination_errors += 1
                     self._destination_error = type(exc).__name__
-                retry_after = monotonic() + .25
-                Event().wait(.25)
+                Event().wait(dest_backoff)
+                retry_after = monotonic() + dest_backoff
+                dest_backoff = min(0.5, dest_backoff * 2.0)
 
     def stop(self, timeout=2.0):
         with self._lock:
