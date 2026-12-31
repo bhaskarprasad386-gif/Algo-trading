@@ -96,18 +96,22 @@ def test_iv_recovery_dispatches_mutating_step_through_owned_worker(monkeypatch):
 
 @pytest.mark.parametrize("states,retry_result,expected", [
     ([False], False, (False, False)),
-    ([True], True, (True, True)),
+    ([True, False], True, (False, True)),
+    ([True, True], True, (True, True)),
     ([True, False], False, (False, False)),
     ([True, True], False, (True, False)),
 ])
-def test_recorder_recovery_preserves_existing_reset_contract(states, retry_result, expected):
+def test_recorder_recovery_rechecks_latest_health_before_releasing_fence(states, retry_result, expected):
     class Journal:
         def __init__(self):
             self.states = iter(states)
             self.retries = 0
+            self.reads = 0
 
         def snapshot(self):
-            return {"recorder": {"failed": next(self.states)}}
+            self.reads += 1
+            failed = next(self.states)
+            return {"recorder": {"failed": failed, "running": not failed}}
 
         def retry_spool_recorder(self):
             self.retries += 1
@@ -116,6 +120,7 @@ def test_recorder_recovery_preserves_existing_reset_contract(states, retry_resul
     journal = Journal()
     assert main._recover_shared_index_recorder(journal) == expected
     assert journal.retries == int(states[0])
+    assert journal.reads == len(states)
 
 
 def test_running_iv_recovery_poll_does_not_build_full_snapshot(monkeypatch):
