@@ -509,6 +509,8 @@ class Runtime:
         self.max_cycle_wall_ms=0.
         self.last_publish_ms=0.
         self.last_background_ms=0.
+        self.last_background_outcome="NOT_RUN"
+        self.background_attempts=0
         self.background_faults=0
         self.background_deferrals=0
         self.consecutive_background_deferrals=0
@@ -548,6 +550,8 @@ class Runtime:
         # Current calculation plus prior complete cycle (publication and
         # optional recovery included). A single publication cannot measure
         # its own write and post-publication work before it finishes.
+        # Background counters/outcome describe completed prior cycles; zero
+        # faults alone does not prove recovery ran (it may have been deferred).
         return {"cycles":self.cycles,"reused_frames":self.reused,"cycle_cpu_ms":round(cpu,3),
                 "max_cpu_ms":round(self.max_cpu_ms,3),
                 "previous_total_cpu_ms":round(self.last_cycle_total_cpu_ms,3),
@@ -559,6 +563,8 @@ class Runtime:
                 "cpu_budget_ms":CYCLE_CPU_BUDGET_MS,"over_budget_cycles":self.over_budget_cycles,
                 "peak_rss_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                 "background_deferrals":self.background_deferrals,"background_faults":self.background_faults,
+                "background_attempts":self.background_attempts,
+                "previous_background_outcome":self.last_background_outcome,
                 "input_bytes":self.reader.bytes_read,"input_faults":self.input_faults,
                 "option_read_faults":self.option_read_faults,"option_integrity_faults":self.scanner.options.faults,
                 "publication_faults":self.publication_faults,"publication_fallbacks":self.publication_fallbacks,
@@ -598,6 +604,7 @@ class Runtime:
         frame=None
         published=False
         publish_ms=background_ms=0.
+        background_outcome="NOT_RUN"
         try:
             try:
                 frame,unchanged=self.reader.read(self.feed)
@@ -640,12 +647,17 @@ class Runtime:
                         self.consecutive_background_deferrals<MAX_BACKGROUND_DEFERRALS):
                     self.background_deferrals+=1
                     self.consecutive_background_deferrals+=1
+                    background_outcome="DEFERRED"
                 else:
                     self.consecutive_background_deferrals=0
                     bg_started=time.perf_counter()
-                    try:self.scanner.recover_one(frame)
+                    self.background_attempts+=1
+                    try:
+                        self.scanner.recover_one(frame)
+                        background_outcome="COMPLETED"
                     except Exception:
                         self.background_faults+=1
+                        background_outcome="FAULT"
                         if time.monotonic()-self.last_background_log>=60:
                             logger.warning("Optional positioning recovery stage failed",exc_info=True)
                             self.last_background_log=time.monotonic()
@@ -658,6 +670,7 @@ class Runtime:
             self.last_cycle_wall_ms=wall
             self.last_publish_ms=publish_ms
             self.last_background_ms=background_ms
+            self.last_background_outcome=background_outcome
             self.max_cycle_total_cpu_ms=max(self.max_cycle_total_cpu_ms,total)
             self.max_cycle_wall_ms=max(self.max_cycle_wall_ms,wall)
             self.over_budget_cycles+=int(total>CYCLE_CPU_BUDGET_MS)

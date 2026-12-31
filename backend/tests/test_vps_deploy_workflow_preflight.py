@@ -46,8 +46,15 @@ def test_intelligence_readiness_waits_for_worker_not_primary_ready():
     wait = gate["wait_ready"]
     clock = [0.]
     health = {"runner_status": "RUNNING", "runner_health": {"degraded": False},
-              "shared_runner": {"market_intelligence": {
-                  "mode": "observe", "enabled": False, "primary_ready": True}}}
+              "shared_runner": {
+                  "admission_contract": {"dedicated_recorder_configured": True},
+                  "observation_journal": {"enabled": True, "recorder": {
+                      "running": True, "failed": False, "enabled": True,
+                      "process_isolated": True, "startup_stage": "READY",
+                      "ipc_worker_alive": True, "ipc_deadline_watchdog_alive": True,
+                      "spool": {"failed": False}}},
+                  "market_intelligence": {
+                      "mode": "observe", "enabled": False, "primary_ready": True}}}
     def mode(*_):
         return "observe"
     def status(_):
@@ -63,8 +70,15 @@ def test_intelligence_readiness_waits_for_worker_not_primary_ready():
     health["shared_runner"]["market_intelligence"]["fenced"] = True
     with pytest.raises(RuntimeError, match="LANE_FENCED"):
         wait(mode, lambda _: health, timeout=5, now=lambda: clock[0], sleep=sleep)
-    assert wait(lambda *_: "off", lambda _: pytest.fail("off must not enable intelligence"),
-                now=lambda: clock[0], sleep=sleep) == "OFF"
+    # OFF skips only intelligence/VPTX readiness, not mandatory recorder
+    # readiness. Even a fenced intelligence lane must not be enabled.
+    def off_mode(unit, _):
+        assert unit == "algo-trading.service"
+        return "off"
+    assert wait(off_mode, lambda _: health, now=lambda: clock[0], sleep=sleep) == "OFF"
+    health["shared_runner"]["observation_journal"]["recorder"]["failed"] = True
+    with pytest.raises(RuntimeError, match="DURABLE_RECORDER_FENCED"):
+        wait(off_mode, lambda _: health, timeout=5, now=lambda: clock[0], sleep=sleep)
     with pytest.raises(RuntimeError, match="VPTX_MODE_MISMATCH"):
         wait(lambda unit, _: "observe" if unit == "algo-trading.service" else "off",
              lambda _: pytest.fail("mode mismatch must not pass"),
