@@ -36,6 +36,14 @@ def paired_trend_from_observations(ce_rows, pe_rows, *, now_ns: int,
     if any(row.strike != ce_rows[0].strike for row in ce_rows) or any(
             row.strike != pe_rows[0].strike for row in pe_rows) or ce_rows[0].strike != pe_rows[0].strike:
         return {"authorization": "OBSERVATION_ONLY", "status": "PAIR_STRIKE_MISMATCH"}
+    # Identical strike/expiry alone is insufficient: never pair different indices.
+    underlyings = [getattr(row, "underlying", None)
+                   for row in (*ce_rows, *pe_rows)]
+    if any(name is not None for name in underlyings):
+        if (any(name not in ("NIFTY", "BANKNIFTY") for name in underlyings)
+                or len(set(underlyings)) != 1):
+            return {"authorization": "OBSERVATION_ONLY",
+                    "status": "PAIR_UNDERLYING_MISMATCH"}
     ce, pe = points(ce_rows), points(pe_rows)
     if ce is None or pe is None:
         return {"authorization": "OBSERVATION_ONLY", "status": "INVALID_NATIVE_IV_PROVENANCE"}
