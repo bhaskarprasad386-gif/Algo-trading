@@ -29,4 +29,4 @@ def test_short_observed_span_cannot_count_as_gradual():
 
 def test_old_captures_do_not_fill_window():
     assert observe_gradual_iv(rows([10,11,12,13,14,15,16]),
-        now_ns=361*S,window_seconds=180)["status"] == "WARMING"
+        now_ns=361*S,window_seconds=179)["status"] == "WARMING"
