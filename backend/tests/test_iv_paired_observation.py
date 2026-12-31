@@ -35,3 +35,18 @@ def test_repeated_capture_in_one_leg_fails_closed():
     ce[2] = IVPoint(ce[1].capture_ns,12.2,"token","2027-01-07","2026-12-31")
     r = observe_paired_iv(ce,series([11,11,11,11]),now_ns=181*S)
     assert r["status"] == "INCOMPLETE_PAIRED_HISTORY"
+
+def test_misaligned_start_intervals_cannot_claim_divergence():
+    ce = [IVPoint(i*S, 12+i/100, "CE", "2027-01-07", "2026-12-31")
+          for i in (1,61,121,181,241)]
+    pe = [IVPoint(i*S, 11+i/100, "PE", "2027-01-07", "2026-12-31")
+          for i in (61,121,181,241)]
+    r = observe_paired_iv(ce, pe, now_ns=241*S)
+    assert r["status"] == "PAIR_START_CAPTURE_SKEW"
+    assert r["authorization"] == "OBSERVATION_ONLY"
+
+def test_aligned_start_intervals_are_comparable():
+    r = observe_paired_iv(series([12,12.1,12.2,12.3]),
+                          series([11,11.1,11.2,11.3]), now_ns=181*S)
+    assert r["status"] == "OBSERVED"
+    assert r["pair_start_capture_skew_ns"] == 0
