@@ -6,6 +6,7 @@ from time import monotonic_ns, time_ns
 from typing import Any, Callable
 from collections import deque
 from bisect import bisect_left, bisect_right
+from itertools import islice
 from operator import attrgetter, itemgetter
 from uuid import uuid4
 
@@ -32,6 +33,7 @@ class SharedIndexMarketDataState:
     MAX_VOLUME_HISTORY = 128
     MAX_TICK_HISTORY = 512
     VPTX_ARRIVAL_CAPACITY = 512
+    OPTION_ARRIVAL_CAPACITY = 16384
 
 
 
@@ -112,6 +114,9 @@ class SharedIndexMarketDataState:
         self._tick_history: dict[str, deque[tuple[int, float | None, float | None, float | None, float | None, float | None]]] = {}
         self._observation_history: dict[str, deque[Any]] = {}
         self._option_observation_counts: dict[str, int] = {}
+        self._option_arrival_generation: int = 1
+        self._option_arrival_seq: dict[str, int] = {}
+        self._option_arrivals: dict[str, deque[tuple[int, Any]]] = {}
         # Four active spot/futures lanes only. References are appended once
         # at the existing accepted-state boundary, never serialized or
         # delivered to a consumer under the feed lock.
@@ -577,6 +582,17 @@ class SharedIndexMarketDataState:
                 if underlying and normalized_kind == "index":
                     self._latest_by_underlying_type.setdefault((underlying, normalized_kind), {})[key] = record
             self._accepted += 1
+            if kind == "option":
+                option_underlying = raw_underlying.strip().upper()
+                if option_underlying:
+                    seq = self._option_arrival_seq.get(option_underlying, 0) + 1
+                    self._option_arrival_seq[option_underlying] = seq
+                    option_tape = self._option_arrivals.get(option_underlying)
+                    if option_tape is None:
+                        option_tape = self._option_arrivals[option_underlying] = deque(
+                            maxlen=self.OPTION_ARRIVAL_CAPACITY
+                        )
+                    option_tape.append((seq, record))
             if kind in {"index", "future"} and raw_underlying.upper() in {"NIFTY", "BANKNIFTY"}:
                 tape = self._vptx_arrivals.get(key)
                 if tape is None:
@@ -668,6 +684,9 @@ class SharedIndexMarketDataState:
             self._tick_history.clear()
             self._observation_history.clear()
             self._option_observation_counts.clear()
+            self._option_arrival_generation += 1
+            self._option_arrival_seq.clear()
+            self._option_arrivals.clear()
             self._vptx_arrivals.clear()
             self._admission_sequences.clear()
             # A full runner stop/start is the recovery boundary for a prior
@@ -890,6 +909,136 @@ class SharedIndexMarketDataState:
             return (result, arrivals) if include_arrivals else result
         finally:
             self._lock.release()
+
+    def incremental_option_arrivals(
+        self,
+        underlying: str,
+        tokens,
+        *,
+        since_seq: int = 0,
+        generation: int | None = None,
+        exchange: str | None = None,
+        segment: str | None = None,
+    ) -> dict[str, Any]:
+        """Return only new accepted option arrivals since (generation, since_seq) plus latest refs.
+
+        Holds _lock only for O(1) cursor check + O(delta) reference slice;
+        no sorting, dict serialization, or full-history copying on steady-state ticks.
+        """
+        symbol = str(underlying or "").strip().upper()
+        requested = tuple(dict.fromkeys(str(token) for token in tokens if str(token)))
+        wanted_exchange = str(exchange or "").strip().upper()
+        wanted_segment = str(segment or "").strip().upper()
+        with self._lock:
+            current_gen = self._option_arrival_generation
+            latest_seq = self._option_arrival_seq.get(symbol, 0)
+            latest_records = tuple(
+                record
+                for token in requested
+                for record in self._latest_by_token.get(token, {}).values()
+                if (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
+                and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
+            )
+            if generation is None:
+                keys = {
+                    key
+                    for token in requested
+                    for key, rec in self._latest_by_token.get(token, {}).items()
+                    if (not wanted_exchange or rec.instrument.exchange.strip().upper() == wanted_exchange)
+                    and (not wanted_segment or rec.instrument.segment.strip().upper() == wanted_segment)
+                }
+                histories = tuple(tuple(self._observation_history.get(key, ())) for key in keys)
+                counts = {
+                    key: self._option_observation_counts[key]
+                    for key in keys
+                    if key in self._option_observation_counts
+                }
+                return {
+                    "mode": "BASELINE",
+                    "generation": current_gen,
+                    "seq": latest_seq,
+                    "records": tuple(rec for hist in histories for rec in hist),
+                    "latest_records": latest_records,
+                    "counts": counts,
+                    "overrun": False,
+                    "gap": 0,
+                    "generation_reset": False,
+                }
+            if generation != current_gen:
+                return {
+                    "mode": "RESET",
+                    "generation": current_gen,
+                    "seq": latest_seq,
+                    "records": (),
+                    "latest_records": latest_records,
+                    "counts": {},
+                    "overrun": False,
+                    "gap": 0,
+                    "generation_reset": True,
+                }
+            tape = self._option_arrivals.get(symbol)
+            if not tape:
+                if since_seq < latest_seq:
+                    return {
+                        "mode": "OVERRUN",
+                        "generation": current_gen,
+                        "seq": latest_seq,
+                        "records": (),
+                        "latest_records": latest_records,
+                        "counts": {},
+                        "overrun": True,
+                        "gap": latest_seq - since_seq,
+                        "generation_reset": False,
+                    }
+                return {
+                    "mode": "INCREMENTAL",
+                    "generation": current_gen,
+                    "seq": latest_seq,
+                    "records": (),
+                    "latest_records": latest_records,
+                    "counts": {},
+                    "overrun": False,
+                    "gap": 0,
+                    "generation_reset": False,
+                }
+            first_seq = tape[0][0]
+            last_seq = tape[-1][0]
+            if since_seq == last_seq:
+                new_records = ()
+                overrun = False
+                gap = 0
+            elif since_seq > last_seq:
+                return {
+                    "mode": "RESET",
+                    "generation": current_gen,
+                    "seq": last_seq,
+                    "records": (),
+                    "latest_records": latest_records,
+                    "counts": {},
+                    "overrun": True,
+                    "gap": 0,
+                    "generation_reset": True,
+                }
+            elif since_seq >= first_seq - 1:
+                idx = bisect_right(tape, since_seq, key=_HISTORY_TIMESTAMP)
+                new_records = tuple(rec for _, rec in islice(tape, idx, None))
+                overrun = False
+                gap = 0
+            else:
+                gap = (first_seq - 1) - since_seq
+                overrun = True
+                new_records = tuple(rec for _, rec in tape)
+            return {
+                "mode": "OVERRUN" if overrun else "INCREMENTAL",
+                "generation": current_gen,
+                "seq": last_seq,
+                "records": new_records,
+                "latest_records": latest_records,
+                "counts": {},
+                "overrun": overrun,
+                "gap": gap,
+                "generation_reset": False,
+            }
 
     def observation_live_window_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None):
         """Atomically capture bounded references and accepted option counts.

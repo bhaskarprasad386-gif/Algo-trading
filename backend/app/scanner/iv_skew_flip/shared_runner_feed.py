@@ -238,6 +238,11 @@ class IVSharedRunnerOptionFeedAdapter:
         self._live_window_counts: dict[str, int] = {}
         self._live_window_unseen = 0
         self._live_window_counter_resets = 0
+        self._arrival_generation: int | None = None
+        self._arrival_seq: int = 0
+        self._latest_record_cache: dict[str, tuple[Any, OptionQuote, int | None, int | None]] = {}
+        self._cursor_overruns = 0
+        self._cursor_resets = 0
         self._durable_registered = False
         self._consumer_name = f"iv-skew-flip-{self.stream_id.lower()}"
         # Fence overlapping attach/rotation/stop calls. A slow older attach
@@ -299,6 +304,9 @@ class IVSharedRunnerOptionFeedAdapter:
             self._event_keys.clear()
             self._live_reference_cache.clear()
             self._live_window_counts.clear()
+            self._arrival_generation = None
+            self._arrival_seq = 0
+            self._latest_record_cache.clear()
             previous_registration = self._durable_registered
         if previous_registration:
             unregister = getattr(self.shared_runner, "unregister_consumer", None)
@@ -386,6 +394,9 @@ class IVSharedRunnerOptionFeedAdapter:
             self._event_keys.clear()
             self._live_reference_cache.clear()
             self._live_window_counts.clear()
+            self._arrival_generation = None
+            self._arrival_seq = 0
+            self._latest_record_cache.clear()
         durable_status = "LIVE_SHARED_RUNNER_MEMORY" if self.journal is None else "STATE_HISTORY_FALLBACK"
         if self.journal is not None:
             register = getattr(self.shared_runner, "register_durable_consumer", None)
@@ -710,6 +721,225 @@ class IVSharedRunnerOptionFeedAdapter:
         by_key.update({(q.token, q.timestamp_ns): q for q in latest})
         return tuple(by_key.values())
 
+    def incremental_sampling_observations(self) -> tuple[tuple[OptionQuote, ...], tuple[OptionQuote, ...], bool]:
+        """Return (new_observations, latest_quotes, is_incremental).
+
+        Uses sequence-based incremental cursors on SharedIndexMarketDataState
+        so steady-state 1s cycles process only new arrivals and changed latest
+        records, while preserving delayed/out-of-order observations and native IV.
+        """
+        with self._lock:
+            durable = self._durable_registered
+            universe = self._universe
+            started = self._started
+            generation = self._attachment_generation
+            arrival_gen = self._arrival_generation
+            arrival_seq = self._arrival_seq
+        if not started or universe is None or not _shared_runner_ready(self.shared_runner, require_options=True):
+            return (), (), True
+        if durable and callable(getattr(self.shared_runner, "register_durable_projection_consumer", None)):
+            return (), self.latest_quotes(), True
+        state = _strategy_state(self.shared_runner)
+        inc_reader = getattr(state, "incremental_option_arrivals", None)
+        if self.journal is not None or not callable(inc_reader):
+            return self.sampling_observations(), (), False
+        expected = {str(item.token): item for item in universe.contracts}
+        delta = inc_reader(
+            universe.underlying,
+            expected,
+            since_seq=arrival_seq,
+            generation=arrival_gen,
+            exchange="NFO",
+            segment="NFO",
+        )
+        if delta.get("generation_reset"):
+            with self._lock:
+                if generation == self._attachment_generation and self._started and self._universe is universe:
+                    self._arrival_generation = None
+                    self._arrival_seq = 0
+                    self._latest_record_cache.clear()
+                    self._cursor_resets += 1
+            delta = inc_reader(
+                universe.underlying,
+                expected,
+                since_seq=0,
+                generation=None,
+                exchange="NFO",
+                segment="NFO",
+            )
+        new_quotes: list[OptionQuote] = []
+        oi_updates: dict[str, tuple[int, int]] = {}
+        underlying_name = universe.underlying
+        expiry_prefix = str(universe.expiry)[:10]
+        for record in delta["records"]:
+            if hasattr(record, "instrument") and hasattr(record, "exchange_timestamp_ns"):
+                token = str(getattr(record.instrument, "token", "") or "")
+                contract = expected.get(token)
+                if contract is None:
+                    continue
+                inst_type = getattr(record.instrument_type, "value", record.instrument_type)
+                opt_type = getattr(record.option_type, "value", record.option_type)
+                strike = record.strike
+                timestamp = record.timestamp_ns
+                exch_ts = record.exchange_timestamp_ns
+                if not (
+                    str(inst_type or "").lower() == "option"
+                    and str(record.underlying or "").upper() == underlying_name
+                    and str(record.expiry or "")[:10] == expiry_prefix
+                    and not isinstance(strike, bool)
+                    and isinstance(strike, (int, float))
+                    and float(strike) == float(contract.strike)
+                    and str(opt_type or "").upper() == str(contract.option_type).upper()
+                    and type(timestamp) is int
+                    and timestamp > 0
+                    and type(exch_ts) is int
+                    and exch_ts == timestamp
+                ):
+                    continue
+                oi = record.oi
+                oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
+                vol = record.volume
+                quote = OptionQuote(
+                    underlying=underlying_name,
+                    expiry=universe.expiry,
+                    strike=float(contract.strike),
+                    option_type=str(contract.option_type).upper(),
+                    timestamp_ns=timestamp,
+                    token=token,
+                    ltp=record.ltp,
+                    bid=record.bid,
+                    ask=record.ask,
+                    bid_qty=record.bid_qty,
+                    ask_qty=record.ask_qty,
+                    oi=oi if oi_valid else None,
+                    oi_timestamp_ns=timestamp if oi_valid else None,
+                    volume=vol if isinstance(vol, int) and not isinstance(vol, bool) else None,
+                )
+            else:
+                row = record.as_dict(include_payload=False)
+                token = str(row.get("token") or "")
+                contract = expected.get(token)
+                timestamp = row.get("timestamp_ns")
+                if not (
+                    self._row_matches_contract(row, universe, contract)
+                    and type(timestamp) is int
+                    and timestamp > 0
+                    and type(row.get("exchange_timestamp_ns")) is int
+                    and row["exchange_timestamp_ns"] == timestamp
+                ):
+                    continue
+                quote = self._quote_from_row(row, universe, contract)
+            new_quotes.append(quote)
+            if quote.oi is not None:
+                prev_oi = oi_updates.get(token)
+                if prev_oi is None or timestamp > prev_oi[1]:
+                    oi_updates[token] = (quote.oi, timestamp)
+
+        now = self.clock_ns()
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                return (), (), True
+            latest_cache = dict(self._latest_record_cache)
+            oi_by_token = dict(self._oi_by_token)
+            oi_ts_by_token = dict(self._oi_timestamp_by_token)
+
+        for token, (oi_val, oi_ts) in oi_updates.items():
+            if oi_ts > oi_ts_by_token.get(token, 0):
+                oi_by_token[token] = oi_val
+                oi_ts_by_token[token] = oi_ts
+
+        latest_quotes: list[OptionQuote] = []
+        new_latest_cache: dict[str, tuple[Any, OptionQuote, int | None, int | None]] = {}
+        for record in delta["latest_records"]:
+            token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
+            contract = expected.get(token)
+            if contract is None:
+                continue
+            cached = latest_cache.get(token)
+            if cached is not None and cached[0] is record:
+                quote = cached[1]
+                timestamp = quote.timestamp_ns
+                if now - timestamp < -1_000_000_000:
+                    continue
+                cur_oi = oi_by_token.get(token)
+                cur_oi_ts = oi_ts_by_token.get(token)
+                if cur_oi != cached[2] or cur_oi_ts != cached[3]:
+                    quote = OptionQuote(
+                        underlying=quote.underlying,
+                        expiry=quote.expiry,
+                        strike=quote.strike,
+                        option_type=quote.option_type,
+                        timestamp_ns=quote.timestamp_ns,
+                        ltp=quote.ltp,
+                        bid=quote.bid,
+                        ask=quote.ask,
+                        oi=cur_oi,
+                        oi_timestamp_ns=cur_oi_ts,
+                        volume=quote.volume,
+                        token=quote.token,
+                        bid_qty=quote.bid_qty,
+                        ask_qty=quote.ask_qty,
+                    )
+                new_latest_cache[token] = (record, quote, cur_oi, cur_oi_ts)
+                latest_quotes.append(quote)
+                continue
+
+            row = record.as_dict(include_payload=False)
+            timestamp = row.get("timestamp_ns")
+            if not (
+                self._row_matches_contract(row, universe, contract)
+                and type(timestamp) is int
+                and timestamp > 0
+                and type(row.get("exchange_timestamp_ns")) is int
+                and row["exchange_timestamp_ns"] == timestamp
+            ):
+                continue
+            if now - timestamp < -1_000_000_000:
+                continue
+            incoming_oi = row.get("oi")
+            if isinstance(incoming_oi, int) and not isinstance(incoming_oi, bool) and incoming_oi >= 0:
+                if timestamp > oi_ts_by_token.get(token, 0):
+                    oi_by_token[token] = incoming_oi
+                    oi_ts_by_token[token] = timestamp
+                    oi_updates[token] = (incoming_oi, timestamp)
+            cur_oi = oi_by_token.get(token)
+            cur_oi_ts = oi_ts_by_token.get(token)
+            quote = OptionQuote(
+                underlying=universe.underlying,
+                expiry=universe.expiry,
+                strike=float(contract.strike),
+                option_type=str(contract.option_type).upper(),
+                timestamp_ns=timestamp,
+                ltp=row.get("ltp"),
+                bid=row.get("bid"),
+                ask=row.get("ask"),
+                oi=cur_oi,
+                oi_timestamp_ns=cur_oi_ts,
+                volume=row.get("volume") if isinstance(row.get("volume"), int) and not isinstance(row.get("volume"), bool) else None,
+                token=token,
+                bid_qty=row.get("bid_qty"),
+                ask_qty=row.get("ask_qty"),
+            )
+            new_latest_cache[token] = (record, quote, cur_oi, cur_oi_ts)
+            latest_quotes.append(quote)
+
+        if not self._attachment_is_current(universe, generation):
+            return (), (), True
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                return (), (), True
+            self._arrival_generation = delta["generation"]
+            self._arrival_seq = delta["seq"]
+            if delta.get("overrun"):
+                self._cursor_overruns += 1
+                self._live_window_unseen += int(delta.get("gap", 0) or 0)
+            for token, (oi_val, oi_ts) in oi_updates.items():
+                if oi_ts > self._oi_timestamp_by_token.get(token, 0):
+                    self._oi_by_token[token] = oi_val
+                    self._oi_timestamp_by_token[token] = oi_ts
+            self._latest_record_cache = new_latest_cache
+        return tuple(new_quotes), tuple(latest_quotes), True
+
     def _live_reference_history(self, reader, expected, universe, generation, *, counted=False):
         # Snapshot immutable references once, then convert only new identities
         # outside the shared state lock. The cache is bounded by the state's
@@ -953,6 +1183,9 @@ class IVSharedRunnerOptionFeedAdapter:
                 "bounded_live_history": self.journal is None,
                 "live_window_unseen_observations": self._live_window_unseen,
                 "live_window_counter_resets": self._live_window_counter_resets,
+                "cursor_overruns": self._cursor_overruns,
+                "cursor_resets": self._cursor_resets,
+                "arrival_sequence": self._arrival_seq,
                 "durable_replay": False,
                 "checkpoint_sequence": None,
                 "recoveries": 0,
@@ -1140,6 +1373,9 @@ class IVSharedRunnerOptionFeedAdapter:
             self._event_keys.clear()
             self._live_reference_cache.clear()
             self._live_window_counts.clear()
+            self._arrival_generation = None
+            self._arrival_seq = 0
+            self._latest_record_cache.clear()
             registered = self._durable_registered
         if registered:
             unregister = getattr(self.shared_runner, "unregister_consumer", None)

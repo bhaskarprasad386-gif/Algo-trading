@@ -1,0 +1,501 @@
+"""Regression tests for IV incremental arrival cursors and live/persistence isolation."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime
+from threading import Event
+from time import monotonic, sleep, time_ns
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+from app.market_data.shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
+from app.models.iv_option_observation import IVOptionObservation
+from app.models.iv_spot_observation import IVSpotObservation
+from app.scanner.iv_skew_flip.durable_spool import DurableIVSpool
+from app.scanner.iv_skew_flip.engine import OptionQuote, ScannerConfig
+from app.scanner.iv_skew_flip.sampler import IVOneSecondSampler, SpotSnapshot
+from app.scanner.iv_skew_flip.shared_runner_feed import IVSharedRunnerOptionFeedAdapter
+from app.scanner.iv_skew_flip.spool_integration import DurableIVHistoryPipeline
+from app.scanner.iv_skew_flip.universe import ResolvedOptionContract, ResolvedOptionUniverse
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+@dataclass(frozen=True)
+class _Descriptor:
+    key: InstrumentKey
+    symbol: str
+    instrument_type: str
+    underlying: str
+    expiry: str
+    strike: float | None
+    option_type: str | None
+    lot_size: int | None
+    exchange: str = "NFO"
+    segment: str = "NFO"
+
+
+class _Runner:
+    def __init__(self, state: SharedIndexMarketDataState, descriptors):
+        self.state = state
+        self._descriptors = list(descriptors)
+        self.run_generation = 1
+        self.lifecycle = self
+
+    def primary_live_ready(self) -> bool:
+        return True
+
+    def readiness_snapshot(self) -> dict:
+        return {
+            "enabled": True,
+            "initial_option_bootstrap_done": True,
+            "run_generation": self.run_generation,
+        }
+
+    def strategy_option_roster_snapshot(self) -> dict:
+        return {
+            "enabled": True,
+            "initial_option_bootstrap_done": True,
+            "run_generation": self.run_generation,
+            "option_descriptors": tuple(self._descriptors),
+        }
+
+    def option_descriptors(self):
+        return tuple(self._descriptors)
+
+    def strategy_live_state(self):
+        return self.state
+
+
+def _make_universe(underlying: str, expiry: str, base_token: int, atm: float, step: float):
+    count = LOCKED_OPTION_STRIKE_COUNTS[underlying]
+    radius = (count - 1) // 2
+    strikes = [atm + (i - radius) * step for i in range(count)]
+    contracts = []
+    descriptors = []
+    idx = 0
+    for strike in strikes:
+        for side in ("CE", "PE"):
+            tok = str(base_token + idx)
+            idx += 1
+            sym = f"{underlying}{int(strike)}{side}"
+            lot = 75 if underlying == "NIFTY" else 30
+            contracts.append(ResolvedOptionContract(
+                symbol=sym, token=tok, exchange="NFO", expiry=expiry,
+                strike=strike, option_type=side, lot_size=lot,
+            ))
+            descriptors.append(_Descriptor(
+                key=InstrumentKey("NFO", "NFO", tok), symbol=sym,
+                instrument_type="option", underlying=underlying, expiry=expiry,
+                strike=strike, option_type=side, lot_size=lot,
+            ))
+    uni = ResolvedOptionUniverse(
+        underlying=underlying,
+        expiry_type="WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+        expiry=expiry, spot_exchange="NSE", option_exchange="NFO",
+        strike_step=step, atm_strike=atm,
+        strikes=tuple(strikes), contracts=tuple(contracts),
+    )
+    return uni, descriptors
+
+
+def _make_opt_record(underlying: str, contract: ResolvedOptionContract, ts_ns: int, *, ltp: float = 100.0, oi: int = 1000, seq: int | None = None):
+    return MarketDataRecord(
+        InstrumentKey("NFO", "NFO", contract.token),
+        contract.symbol,
+        InstrumentType.OPTION,
+        ts_ns,
+        exchange_timestamp_ns=ts_ns,
+        underlying=underlying,
+        expiry=contract.expiry,
+        strike=contract.strike,
+        option_type=OptionType(contract.option_type),
+        ltp=ltp,
+        bid=ltp - 0.5,
+        ask=ltp + 0.5,
+        bid_qty=100,
+        ask_qty=100,
+        oi=oi,
+        volume=5000,
+        provider_sequence_number=seq,
+        provider_session_id="sess-1" if seq is not None else None,
+    )
+
+
+def test_incremental_processing_parity_with_full_history():
+    base_ns = time_ns() - 600_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    uni, desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc])
+    for step in range(5):
+        ts = base_ns + step * 60_000_000_000
+        for c in uni.contracts:
+            assert state.on_record(_make_opt_record("NIFTY", c, ts, ltp=100.0 + step, oi=1000 + step * 10))
+
+    runner = _Runner(state, desc)
+    inc_adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY", clock_ns=lambda: base_ns + 300_000_000_000)
+    full_adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY", clock_ns=lambda: base_ns + 300_000_000_000)
+    inc_adapter.start(uni)
+    full_adapter.start(uni)
+
+    now_ref = [base_ns + 300_000_000_000]
+    inc_sampler = IVOneSecondSampler(
+        quote_source=inc_adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, now_ref[0]),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ref[0],
+        clock_datetime=lambda: fixed_dt,
+    )
+    # Force full-history path on full_adapter by shadowing incremental_sampling_observations
+    full_adapter.incremental_sampling_observations = lambda: (full_adapter.sampling_observations(), (), False)
+    full_sampler = IVOneSecondSampler(
+        quote_source=full_adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, now_ref[0]),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ref[0],
+        clock_datetime=lambda: fixed_dt,
+    )
+
+    inc_snap_1 = inc_sampler.sample_once()
+    full_snap_1 = full_sampler.sample_once()
+    assert inc_snap_1["sample_count"] == full_snap_1["sample_count"] == len(uni.contracts)
+    assert inc_snap_1["oi_values"] == full_snap_1["oi_values"]
+
+    # Push new tick on all contracts and compare second cycle
+    now_ref[0] += 1_000_000_000
+    for c in uni.contracts:
+        assert state.on_record(_make_opt_record("NIFTY", c, now_ref[0], ltp=110.0, oi=1500))
+
+    inc_snap_2 = inc_sampler.sample_once()
+    full_snap_2 = full_sampler.sample_once()
+    assert inc_snap_2["oi_values"] == full_snap_2["oi_values"]
+    assert inc_snap_2["history_samples_by_token"] == full_snap_2["history_samples_by_token"]
+    assert inc_sampler.oi_reference(uni.contracts[0].token, lookback_seconds=300) is not None
+    assert (
+        inc_sampler.oi_reference(uni.contracts[0].token, lookback_seconds=300).oi
+        == full_sampler.oi_reference(uni.contracts[0].token, lookback_seconds=300).oi
+    )
+
+
+def test_incremental_delayed_and_same_timestamp_observations():
+    base_ns = time_ns() - 10_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    uni, desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    c0 = uni.contracts[0]
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc])
+    t2 = base_ns + 2_000_000_000
+    state.on_record(_make_opt_record("NIFTY", c0, t2, ltp=102.0, oi=2000, seq=2))
+
+    runner = _Runner(state, desc)
+    now_ref = [t2]
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY", clock_ns=lambda: now_ref[0])
+    adapter.start(uni)
+
+    notified = [0]
+    sampler = IVOneSecondSampler(
+        quote_source=adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, now_ref[0]),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ref[0],
+        clock_datetime=lambda: fixed_dt,
+        on_signal_change=lambda _s: notified.__setitem__(0, notified[0] + 1),
+    )
+
+    sampler.sample_once()
+    sampler._notify_signal_change()
+    assert sampler.snapshot()["live_samples"][0].ltp == 102.0
+
+    # Delayed observation arrives with older timestamp t1 < t2
+    t1 = base_ns + 1_000_000_000
+    assert state.on_record(_make_opt_record("NIFTY", c0, t1, ltp=101.0, oi=1500, seq=1))
+    now_ref[0] += 1_000_000_000
+    sampler.sample_once()
+    history = sampler.history_snapshot(c0.token)
+    assert [item.source_timestamp_ns for item in history] == [t1, t2]
+    # Live latest remains monotonic at t2
+    assert sampler.snapshot()["live_samples"][0].source_timestamp_ns == t2
+
+    # Same-timestamp distinct event arrives at t2 with updated LTP and seq=3
+    assert state.on_record(_make_opt_record("NIFTY", c0, t2, ltp=105.5, oi=2100, seq=3))
+    now_ref[0] += 1_000_000_000
+    sampler.sample_once()
+    sampler._notify_signal_change()
+    assert sampler.snapshot()["live_samples"][0].ltp == 105.5
+    assert notified[0] >= 2
+
+
+def test_incremental_native_iv_changes_with_unchanged_option_timestamp():
+    base_ns = time_ns() - 10_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    uni, desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    c0 = uni.contracts[0]
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc])
+    state.on_record(_make_opt_record("NIFTY", c0, base_ns, ltp=100.0, oi=1000))
+
+    runner = _Runner(state, desc)
+    now_ref = [base_ns]
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY", clock_ns=lambda: now_ref[0])
+    adapter.start(uni)
+
+    iv_ref = [0.14]
+    def enrich(quotes, sampled_at):
+        return tuple(
+            replace(q, broker_iv=iv_ref[0], iv_source="ANGEL_ONE", iv_timestamp_ns=sampled_at)
+            for q in quotes
+        )
+
+    notifications = [0]
+    sampler = IVOneSecondSampler(
+        quote_source=adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, now_ref[0]),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ref[0],
+        clock_datetime=lambda: fixed_dt,
+        quote_enricher=enrich,
+        on_signal_change=lambda _s: notifications.__setitem__(0, notifications[0] + 1),
+    )
+    snap1 = sampler.sample_once()
+    sampler._notify_signal_change()
+    assert snap1["iv_values"][c0.token] == 14.0
+
+    # No new option WS tick arrives, but native IV changes from 0.14 to 0.18
+    now_ref[0] += 1_000_000_000
+    iv_ref[0] = 0.18
+    snap2 = sampler.sample_once()
+    sampler._notify_signal_change()
+    assert snap2["iv_values"][c0.token] == 18.0
+    assert notifications[0] == 2
+
+
+def test_incremental_expiry_rollover_and_generation_fencing():
+    base_ns = time_ns() - 10_000_000_000
+    uni1, desc1 = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    uni2, desc2 = _make_universe("NIFTY", "2027-01-07", 20000, 24100.0, 50.0)
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc1])
+    state.on_record(_make_opt_record("NIFTY", uni1.contracts[0], base_ns, ltp=100.0))
+
+    runner = _Runner(state, desc1)
+    now_ref = [base_ns]
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY", clock_ns=lambda: now_ref[0])
+    adapter.start(uni1)
+    new_obs, latest_obs, is_inc = adapter.incremental_sampling_observations()
+    assert is_inc and len(latest_obs) == 1
+    old_gen = adapter._arrival_generation
+
+    # Clear state -> bumps generation -> adapter detects generation_reset and resyncs
+    state.clear()
+    state.retain_instruments([d.key for d in desc1])
+    now_ref[0] = base_ns + 1_000_000_000
+    state.on_record(_make_opt_record("NIFTY", uni1.contracts[0], now_ref[0], ltp=105.0))
+    new_obs2, latest_obs2, _ = adapter.incremental_sampling_observations()
+    assert adapter._cursor_resets == 1
+    assert adapter._arrival_generation > old_gen
+    assert latest_obs2[0].ltp == 105.0
+
+    # Expiry rollover -> attach new universe -> old cache cleared
+    runner._descriptors = desc2
+    state.retain_instruments([d.key for d in desc2])
+    now_ref[0] = base_ns + 2_000_000_000
+    state.on_record(_make_opt_record("NIFTY", uni2.contracts[0], now_ref[0], ltp=200.0))
+    adapter.start(uni2)
+    assert adapter._arrival_generation is None
+    assert adapter._arrival_seq == 0
+    _, latest_obs3, _ = adapter.incremental_sampling_observations()
+    assert len(latest_obs3) == 1 and latest_obs3[0].expiry == "2027-01-07"
+
+
+def test_incremental_cursor_overrun_detection_and_gap_reporting():
+    base_ns = time_ns() - 10_000_000_000
+    uni, desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    c0 = uni.contracts[0]
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.OPTION_ARRIVAL_CAPACITY = 5
+    state.retain_instruments([d.key for d in desc])
+    state.on_record(_make_opt_record("NIFTY", c0, base_ns, ltp=100.0))
+
+    runner = _Runner(state, desc)
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY", clock_ns=lambda: base_ns + 100_000_000_000)
+    adapter.start(uni)
+    adapter.incremental_sampling_observations()  # establishes seq=1
+
+    # Push 10 more arrivals into capacity-5 ring -> 5 arrivals overrun
+    for i in range(1, 11):
+        state.on_record(_make_opt_record("NIFTY", c0, base_ns + i * 1_000_000_000, ltp=100.0 + i))
+
+    new_obs, _, _ = adapter.incremental_sampling_observations()
+    assert len(new_obs) == 5
+    diag = adapter.snapshot()["durable_consumer"]
+    assert diag["cursor_overruns"] == 1
+    assert diag["live_window_unseen_observations"] == 5
+
+
+def test_independent_nifty_and_banknifty_cursors_concurrent_samplers():
+    base_ns = time_ns() - 10_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    n_uni, n_desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    b_uni, b_desc = _make_universe("BANKNIFTY", "2026-12-31", 20000, 52000.0, 100.0)
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in n_desc + b_desc])
+    state.on_record(_make_opt_record("NIFTY", n_uni.contracts[0], base_ns, ltp=100.0))
+    state.on_record(_make_opt_record("BANKNIFTY", b_uni.contracts[0], base_ns, ltp=200.0))
+
+    runner = _Runner(state, n_desc + b_desc)
+    n_adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY", clock_ns=lambda: base_ns + 5_000_000_000)
+    b_adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="BANKNIFTY_MONTHLY", clock_ns=lambda: base_ns + 5_000_000_000)
+    n_adapter.start(n_uni)
+    b_adapter.start(b_uni)
+
+    n_adapter.incremental_sampling_observations()
+    b_adapter.incremental_sampling_observations()
+    assert n_adapter._arrival_seq == 1
+    assert b_adapter._arrival_seq == 1
+
+    # Advance only BANKNIFTY by 4 ticks; NIFTY cursor must remain untouched
+    for i in range(1, 5):
+        state.on_record(_make_opt_record("BANKNIFTY", b_uni.contracts[0], base_ns + i * 1_000_000_000, ltp=200.0 + i))
+
+    n_new, _, _ = n_adapter.incremental_sampling_observations()
+    b_new, _, _ = b_adapter.incremental_sampling_observations()
+    assert len(n_new) == 0 and n_adapter._arrival_seq == 1
+    assert len(b_new) == 4 and b_adapter._arrival_seq == 5
+
+    # Run both samplers concurrently
+    n_sampler = IVOneSecondSampler(
+        quote_source=n_adapter, spot_provider=lambda: SpotSnapshot(24000.0, base_ns + 5_000_000_000),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8), clock_datetime=lambda: fixed_dt,
+    )
+    b_sampler = IVOneSecondSampler(
+        quote_source=b_adapter, spot_provider=lambda: SpotSnapshot(52000.0, base_ns + 5_000_000_000),
+        config=ScannerConfig("BANKNIFTY", "MONTHLY", 0.8, -0.8), clock_datetime=lambda: fixed_dt,
+    )
+    n_sampler.start()
+    b_sampler.start()
+    sleep(0.3)
+    n_sampler.stop()
+    b_sampler.stop()
+    assert n_sampler.snapshot()["sample_timing"]["over_500ms_count"] == 0
+    assert b_sampler.snapshot()["sample_timing"]["over_500ms_count"] == 0
+
+
+def test_slow_database_writes_do_not_block_live_evaluation_or_signal_notification(tmp_path):
+    db_path = tmp_path / "slow.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    IVOptionObservation.__table__.create(engine)
+    IVSpotObservation.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+
+    base_ns = time_ns() - 5_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    uni, desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc])
+    state.on_record(_make_opt_record("NIFTY", uni.contracts[0], base_ns, ltp=100.0))
+
+    runner = _Runner(state, desc)
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY")
+    adapter.start(uni)
+
+    notified = Event()
+    sampler = IVOneSecondSampler(
+        quote_source=adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, base_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_datetime=lambda: fixed_dt,
+        history_session_factory=factory,
+        on_signal_change=lambda _s: notified.set(),
+    )
+    sampler._history_loaded = True
+
+    orig_persist = sampler._persist_history
+    def slow_persist(samples):
+        sleep(0.7)  # Simulate >500ms slow DB write
+        return orig_persist(samples)
+    sampler._persist_history = slow_persist
+
+    sampler.start()
+    try:
+        assert notified.wait(timeout=0.4), "Live signal notification was blocked by slow DB write!"
+        snap = sampler.snapshot()
+        assert snap["sample_timing"]["max_duration_ms"] < 500.0
+        # Wait for background persistence to finish draining
+        deadline = monotonic() + 3.0
+        while sampler.snapshot()["history_persistence_pending_count"] > 0 and monotonic() < deadline:
+            sleep(0.05)
+        assert sampler.snapshot()["history_persistence_pending_count"] == 0
+        assert sampler.snapshot()["history_persisted_count"] == 1
+    finally:
+        sampler.stop(timeout_seconds=3.0)
+        engine.dispose()
+
+
+def test_crash_durability_spool_isolation_zero_loss_and_backlog_drain(tmp_path):
+    db_path = tmp_path / "dest.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    IVOptionObservation.__table__.create(engine)
+    IVSpotObservation.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+
+    spool = DurableIVSpool(tmp_path / "spool" / "iv_pending.db")
+    pipeline = DurableIVHistoryPipeline(spool=spool, session_factory=factory, batch_size=64)
+
+    base_ns = time_ns() - 5_000_000_000
+    fixed_dt = datetime(2026, 12, 31, 11, 0, tzinfo=IST)
+    uni, desc = _make_universe("NIFTY", "2026-12-31", 10000, 24000.0, 50.0)
+    c0 = uni.contracts[0]
+
+    state = SharedIndexMarketDataState(publish_shared_cache=False)
+    state.retain_instruments([d.key for d in desc])
+    runner = _Runner(state, desc)
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="NIFTY_WEEKLY")
+    adapter.start(uni)
+
+    sampler = IVOneSecondSampler(
+        quote_source=adapter,
+        spot_provider=lambda: SpotSnapshot(24000.0, base_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_datetime=lambda: fixed_dt,
+        history_session_factory=factory,
+    )
+    sampler._history_loaded = True
+    sampler.configure_durable_history(pipeline)
+
+    # Stage 5 observations into durable spool without starting drain worker (simulating DB outage/crash)
+    for i in range(5):
+        state.on_record(_make_opt_record("NIFTY", c0, base_ns + i * 1_000_000_000, ltp=100.0 + i))
+        status = sampler.sample_once()
+        assert status["sample_count"] == 1
+        assert status["history_persistence_pending_count"] == 0
+
+    assert spool.pending_count() == 5
+    with factory() as db:
+        assert db.query(IVOptionObservation).count() == 0
+
+    # Simulate restart recovery: new pipeline instance on same spool drains FIFO to destination
+    recovered_pipeline = DurableIVHistoryPipeline(spool=spool, session_factory=factory, batch_size=64)
+    recovered_pipeline.start()
+    try:
+        deadline = monotonic() + 5.0
+        while spool.pending_count() > 0 and monotonic() < deadline:
+            sleep(0.05)
+        assert spool.pending_count() == 0
+        with factory() as db:
+            rows = db.query(IVOptionObservation).order_by(IVOptionObservation.source_timestamp_ns).all()
+            assert [r.source_timestamp_ns for r in rows] == [base_ns + i * 1_000_000_000 for i in range(5)]
+    finally:
+        assert recovered_pipeline.stop(timeout=5.0)
+        engine.dispose()
