@@ -50,20 +50,14 @@ def test_iv_alert_disk_full_surfaces_degraded_and_stops_boundedly(tmp_path: Path
     """SQLite disk-full on spool append surfaces degraded=True and stop() does not hang."""
     eng, _sf, store = _make_store(tmp_path / "dest.sqlite3")
     entered_append = threading.Event()
+    recovered = threading.Event()
 
-    class _DiskFullSpool:
-        def __init__(self, *_a, **_kw):
-            pass
-
-        def append(self, _identity, _data):
-            entered_append.set()
-            raise sqlite3.OperationalError("database or disk is full")
-
-        def peek(self, _limit):
-            return []
-
-        def pending_count(self):
-            return 0
+    class _DiskFullSpool(DurableIVSpool):
+        def append(self, identity, data):
+            if not recovered.is_set():
+                entered_append.set()
+                raise sqlite3.OperationalError("database or disk is full")
+            return super().append(identity, data)
 
     lane = AsyncIVAlertPersistence(
         tmp_path / "spool.sqlite3", store, lambda *_a: None, spool_factory=_DiskFullSpool,
@@ -75,17 +69,67 @@ def test_iv_alert_disk_full_surfaces_degraded_and_stops_boundedly(tmp_path: Path
         assert receipt["durable"] is False
         assert receipt["admission"] == "VOLATILE_QUEUE"
         assert entered_append.wait(timeout=3.0)
-        time.sleep(0.05)
+        deadline = time.monotonic() + 3.0
+        while not lane.health()["degraded"] and time.monotonic() < deadline:
+            time.sleep(0.01)
         h = lane.health()
         assert h["degraded"] is True
         assert h["stage_error"] == "OperationalError"
         assert h["consecutive_stage_errors"] >= 1
         t0 = time.monotonic()
-        stopped = lane.stop(timeout=2.0)
+        stopped = lane.stop(timeout=0.2)
         elapsed = time.monotonic() - t0
         assert stopped is False  # undrained volatile item must fail stop() visibly
-        assert elapsed <= 2.5    # bounded by stop(timeout=2.0)
+        assert elapsed <= 2.5
+        errors = lane.health()["stage_errors"]
+        time.sleep(0.25)
+        assert lane.health()["stage_errors"] <= errors + 3
+        assert lane.health()["memory_pending"] == 1
+        recovered.set()
+        assert lane.stop(timeout=5.0) is True
+        assert lane.health()["materialized"] == 1
+        assert lane.health()["memory_pending"] == 0
     finally:
+        # Always release the injected fault, including on assertion failure.
+        recovered.set()
+        lane.stop(timeout=5.0)
+        eng.dispose()
+
+
+def test_iv_alert_spool_open_failure_retains_fifo_after_bounded_stop(tmp_path: Path) -> None:
+    eng, _sf, store = _make_store(tmp_path / "dest.sqlite3")
+    recovered = threading.Event()
+    attempted = threading.Event()
+    committed = []
+
+    def open_spool(path, **kwargs):
+        if not recovered.is_set():
+            attempted.set()
+            raise sqlite3.OperationalError("database or disk is full")
+        return DurableIVSpool(path, **kwargs)
+
+    lane = AsyncIVAlertPersistence(
+        tmp_path / "spool.sqlite3", store, lambda *_a: None,
+        spool_factory=open_spool, on_committed=lambda candidate, *_: committed.append(candidate.strike),
+    )
+    lane.start()
+    try:
+        assert attempted.wait(3.0)
+        assert lane.record(_candidate(strike=24000.0))["durable"] is False
+        assert lane.record(_candidate(strike=24100.0))["durable"] is False
+        assert lane.stop(timeout=0.2) is False
+        assert lane.health()["memory_pending"] == 2
+        assert lane.health()["stage_alive"]
+        assert committed == []
+        recovered.set()
+        assert lane.stop(timeout=5.0) is True
+        assert committed == [24000.0, 24100.0]
+        assert lane.health()["materialized"] == 2
+        assert lane.health()["durable_pending"] == 0
+        assert lane.health()["memory_pending"] == 0
+    finally:
+        recovered.set()
+        lane.stop(timeout=5.0)
         eng.dispose()
 
 

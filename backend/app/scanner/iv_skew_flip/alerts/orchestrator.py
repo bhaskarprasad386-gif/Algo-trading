@@ -35,19 +35,13 @@ def _unambiguous_current_samples(samples, underlying, expiry):
 
 
 
-def _bounded_shadow_pairs(by_strike, token_rows, live_rows, *,
-                          max_pairs=16, max_captures_per_leg=32):
-    """Yield deterministic, bounded shadow-only CE/PE histories."""
+def _bounded_shadow_pairs(by_strike, live_rows):
+    """Select at most 16 complete current pairs, without copying quote history."""
     eligible = sorted(strike for strike, pair in by_strike.items()
                       if "CE" in pair and "PE" in pair)
-    for strike in eligible[:max_pairs]:
+    for strike in eligible[:16]:
         pair = by_strike[strike]
-        ce_token, pe_token = pair["CE"], pair["PE"]
-        ce_history = (*token_rows.get(ce_token, ())[-(max_captures_per_leg-1):],
-                      live_rows[ce_token])
-        pe_history = (*token_rows.get(pe_token, ())[-(max_captures_per_leg-1):],
-                      live_rows[pe_token])
-        yield strike, ce_history, pe_history, len(eligible)
+        yield strike, live_rows[pair["CE"]], live_rows[pair["PE"]], len(eligible)
 
 
 def _native_pair_coverage(by_strike, live_rows, now_ns):
@@ -421,13 +415,19 @@ class IVEarlyEntryAlertEngine:
         # Opt-in shadow diagnostics only: no candidates, gates, persistence,
         # Telegram, or order side effects. Default OFF to protect live latency.
         gradual_shadow = {"status": "DISABLED", "authorization": "OBSERVATION_ONLY"}
-        if self._gradual_iv_shadow:
+        shadow_session_open = window is not None and window[1] <= now_ns < window[2]
+        if self._gradual_iv_shadow and not shadow_session_open:
+            gradual_shadow["status"] = "MARKET_CLOSED"
+        if self._gradual_iv_shadow and shadow_session_open:
             counts = Counter()
             observed = []
             eligible_count = sum("CE" in pair and "PE" in pair for pair in by_strike.values())
-            for strike, ce_history, pe_history, _ in _bounded_shadow_pairs(
-                    by_strike, token_rows, live_rows):
+            for strike, live_ce, live_pe, _ in _bounded_shadow_pairs(by_strike, live_rows):
                 try:
+                    ce_history = aggregator.native_iv_tail(
+                        live_ce, now_ns=now_ns, session_start_ns=window[1])
+                    pe_history = aggregator.native_iv_tail(
+                        live_pe, now_ns=now_ns, session_start_ns=window[1])
                     observation = paired_trend_from_observations(
                         ce_history, pe_history, now_ns=now_ns,
                         session=str(window[0]), expiry=expiry, underlying=underlying)
@@ -472,12 +472,21 @@ class IVEarlyEntryAlertEngine:
         ce_walls, pe_walls = wall_histories("CE"), wall_histories("PE")
         wall_dissolution_shadow = {"status": "DISABLED",
                                    "authorization": "OBSERVATION_ONLY"}
-        if self._wall_dissolution_shadow:
+        if self._wall_dissolution_shadow and not shadow_session_open:
+            wall_dissolution_shadow["status"] = "MARKET_CLOSED"
+        if self._wall_dissolution_shadow and shadow_session_open:
             wall_shadow_counts = Counter()
             wall_shadow_observed = []
             for wall_rows in (*ce_walls, *pe_walls):
                 previous, current_wall = wall_rows[-2:]
                 try:
+                    if any(row.source_timestamp_ns < window[1] or
+                           row.oi_timestamp_ns < window[1] for row in (previous, current_wall)):
+                        wall_shadow_counts["OUTSIDE_CURRENT_SESSION"] += 1
+                        continue
+                    if aggregator.wall_capture_conflict((previous, current_wall), prior_iv=None):
+                        wall_shadow_counts["CONFLICTING_CAPTURE"] += 1
+                        continue
                     def wall_point(row):
                         return WallPoint(
                             token=str(row.token), expiry=row.expiry,
