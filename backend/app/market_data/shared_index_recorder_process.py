@@ -800,9 +800,8 @@ class SharedIndexRecorderProcess:
                             return
                         oldest = self._pending[0]
                         window = self._effective_collection_window_locked()
-                        target = self._effective_ready_target_locked()
                         exit_reason = _ipc_collection_exit(
-                            self._pending_records, target, self._closing, monotonic(), oldest, window)
+                            self._pending_records, MAX_BATCH, self._closing, monotonic(), oldest, window)
                         if exit_reason is None:
                             break
                         self._metrics[f"ipc_collection_exit_{exit_reason}"] += 1
