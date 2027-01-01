@@ -27,7 +27,17 @@ def start_shared_index_recorder_isolated(journal, *, app_logger) -> bool:
             app_logger.error(
                 "Isolated durable recorder startup failed; durable admission fenced: {}", exc
             )
-        background_start(on_failure=_report_startup_failure)
+        try:
+            background_start(on_failure=_report_startup_failure)
+        except Exception:
+            # Thread creation, an already-fenced recorder, or a rejected
+            # startup request must not abort ASGI lifespan. No readiness or
+            # durable ACK is granted by this failure path.
+            app_logger.exception(
+                "Isolated durable recorder could not schedule startup; "
+                "admission remains fenced until explicit recovery"
+            )
+            return False
         return True  # Scheduled, NOT a durable-ready acknowledgement.
 
     try:
