@@ -6,7 +6,8 @@ The hub owns no broker sockets, subscriptions, strategy rules, or order routing.
 """
 from __future__ import annotations
 
-from queue import Empty, Full, Queue
+from collections import deque
+from queue import Empty, Full, Queue, SimpleQueue
 from threading import Event, Lock, RLock, Thread
 from time import monotonic_ns, thread_time_ns
 from typing import Any, Callable
@@ -14,12 +15,62 @@ from typing import Any, Callable
 from app.backtesting.market_data_replay import MarketDataReplay
 
 
+class _PrimaryDeliveryQueue:
+    """Bounded FIFO on the non-waiting SimpleQueue producer path.
+
+    The hub serializes primary publishers. Capacity tokens use the documented
+    thread-safe deque append/popleft operations; a token is returned only
+    after a get (or an unsuccessful put). No qsize/check-then-put race and no
+    Queue condition mutex shared with a diagnostic or a waiting scanner.
+    Shutdown uses the owned worker join, not Queue.join/task tracking.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self.maxsize = capacity
+        self._slots = deque([None] * capacity)
+        self._items = SimpleQueue()
+
+    def put_nowait(self, item) -> None:
+        try:
+            self._slots.popleft()
+        except IndexError:
+            raise Full from None
+        try:
+            self._items.put_nowait(item)
+        except BaseException:
+            self._slots.append(None)
+            raise
+
+    def get(self, block=True, timeout=None):
+        item = self._items.get(block=block, timeout=timeout)
+        self._slots.append(None)
+        return item
+
+    def get_nowait(self):
+        return self.get(block=False)
+
+    def qsize(self):
+        # A reserved-but-not-yet-published slot can appear in diagnostics.
+        return self.maxsize - len(self._slots)
+
+    def empty(self):
+        return self._items.empty()
+
+    def task_done(self):
+        # SimpleQueue does not track unfinished tasks; the hub always joins
+        # its owned worker and separately retains the retry/in-flight slot.
+        pass
+
+
 class _Consumer:
-    def __init__(self, name: str, callback: Callable[[Any], None], capacity: int) -> None:
+    def __init__(self, name: str, callback: Callable[[Any], None], capacity: int,
+                 *, primary_live: bool = False) -> None:
         self.name = name
-        self.primary_live = False
+        self.primary_live = primary_live
+        self.primary_admission_paused = primary_live
+        self.primary_retiring = False
         self.callback = callback
-        self.queue: Queue = Queue(maxsize=capacity)
+        self.queue = _PrimaryDeliveryQueue(capacity) if primary_live else Queue(maxsize=capacity)
         self.thread: Thread | None = None
         self.stopping = False
         self.drain_on_stop = True
@@ -103,11 +154,28 @@ class SharedIndexConsumerHub:
             raise ValueError("default_capacity must be a positive integer")
         self._capacity = default_capacity
         self._lock = RLock()
+        # A short primary-only publication domain. Registry operations may
+        # hold _lock across thread startup or durable wakeups, but never hold
+        # _primary_lock across either. Workers and diagnostics never take it.
+        self._primary_lock = Lock()
+        self._primary_targets: tuple[_Consumer, ...] = ()
         self._consumers: dict[str, _Consumer] = {}
         self._running = False
         # Per-name reservations keep SQLite I/O outside the fan-out lock.
         self._checkpoint_operations: dict[str, dict[str, Any]] = {}
         self._checkpoint_epoch = 0
+
+    def _refresh_primary_targets_locked(self) -> None:
+        # Called with the registry lock held; build the immutable snapshot
+        # before taking the short publication gate. No worker or I/O here.
+        targets = tuple(c for c in self._consumers.values() if c.primary_live) if self._running else ()
+        with self._primary_lock:
+            self._primary_targets = targets
+
+    def _pause_primary_locked(self, consumer: _Consumer, paused: bool) -> None:
+        if consumer.primary_live:
+            with self._primary_lock:
+                consumer.primary_admission_paused = paused or consumer.primary_retiring
 
     def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None, primary_live: bool = False) -> None:
         key = str(name).strip()
@@ -119,11 +187,12 @@ class SharedIndexConsumerHub:
         with self._lock:
             if key in self._consumers or key in self._checkpoint_operations:
                 raise ValueError(f"consumer already registered or reserved: {key}")
-            consumer = _Consumer(key, callback, size)
-            consumer.primary_live = primary_live
+            consumer = _Consumer(key, callback, size, primary_live=primary_live)
             self._consumers[key] = consumer
             if self._running:
                 self._start_worker_for_live_hub_locked(consumer)
+                if primary_live:
+                    self._refresh_primary_targets_locked()
 
     def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None, projection_guard: Callable[[], None] | None = None, projection_scan_pages: int = 1, projection_record_limit: int | None = None, sequenced_projection: bool = False, projection_worker_context=None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
@@ -200,7 +269,15 @@ class SharedIndexConsumerHub:
             consumer = self._consumers.get(key)
             if consumer is None:
                 return operation is None
-            consumer.stopping = True
+            # Serialize the retirement fence with primary admission, not
+            # with a potentially blocked callback or worker join.
+            if consumer.primary_live:
+                with self._primary_lock:
+                    consumer.stopping = True
+                    consumer.primary_retiring = True
+                    consumer.primary_admission_paused = True
+            else:
+                consumer.stopping = True
             consumer.wakeup.set()
             thread = consumer.thread
         if thread is not None:
@@ -210,12 +287,14 @@ class SharedIndexConsumerHub:
         with self._lock:
             if self._consumers.get(consumer.name) is consumer:
                 self._consumers.pop(consumer.name, None)
+                if consumer.primary_live:
+                    self._refresh_primary_targets_locked()
             return consumer.name not in self._checkpoint_operations
 
     def _start_worker_locked(self, consumer: _Consumer) -> None:
         if consumer.thread is not None and consumer.thread.is_alive():
             return
-        if consumer.failed:
+        if consumer.failed or consumer.primary_retiring:
             return
         consumer.stopping = False
         consumer.drain_on_stop = True
@@ -225,6 +304,7 @@ class SharedIndexConsumerHub:
         consumer.thread.start()
 
     def _start_worker_for_live_hub_locked(self, consumer: _Consumer) -> None:
+        self._pause_primary_locked(consumer, True)
         try:
             self._start_worker_locked(consumer)
         except Exception as exc:
@@ -238,27 +318,41 @@ class SharedIndexConsumerHub:
             consumer.failed = True
             consumer.error = f"primary consumer startup failed: {type(exc).__name__}: {exc}"[:240]
             consumer.errors += 1
+        finally:
+            self._pause_primary_locked(consumer, False)
 
     def start(self) -> None:
         with self._lock:
             if self._running:
                 return
-            # A timed-out stop may leave a consumer callback executing. Do not
-            # silently mark the hub running while that generation is still
-            # draining: publish() would reject the fenced consumer and no new
-            # worker could be started until the old callback exits.
+            # A timed-out stop may leave a consumer callback executing.
+            # Retain legacy startup semantics; explicitly primary secondary
+            # workers can remain locally fenced without blocking healthy peers.
             draining = [
-                consumer.name for consumer in self._consumers.values()
+                consumer for consumer in self._consumers.values()
                 if consumer.stopping and consumer.thread is not None and consumer.thread.is_alive()
             ]
-            if draining:
+            legacy_draining = [c.name for c in draining if not c.primary_live]
+            if legacy_draining:
                 raise RuntimeError(
                     "consumer workers are still draining; retry start after they exit: "
-                    + ", ".join(sorted(draining))
+                    + ", ".join(sorted(legacy_draining))
                 )
+            # Explicit primary-live consumers are secondary owners. An old
+            # scanner callback still draining cannot veto healthy peers'
+            # restart. Keep the old handle fenced until explicit recovery,
+            # never start a replacement over a still-running callback.
+            for consumer in draining:
+                self._pause_primary_locked(consumer, True)
+                if not consumer.failed:
+                    consumer.error = "previous primary consumer worker still draining"
+                    consumer.failed = True
+                    consumer.errors += 1
             self._running = True
+            self._refresh_primary_targets_locked()
             for consumer in self._consumers.values():
-                self._start_worker_for_live_hub_locked(consumer)
+                if consumer not in draining:
+                    self._start_worker_for_live_hub_locked(consumer)
 
     def recover(self, name: str) -> bool:
         """Restart a failed worker from its retained queue or durable checkpoint.
@@ -271,7 +365,7 @@ class SharedIndexConsumerHub:
             consumer = self._consumers.get(key)
             if consumer is None:
                 raise KeyError(f"unknown consumer: {key}")
-            if not consumer.failed or key in self._checkpoint_operations:
+            if not consumer.failed or consumer.primary_retiring or key in self._checkpoint_operations:
                 return False
             if consumer.thread is not None and consumer.thread.is_alive():
                 return False
@@ -302,6 +396,9 @@ class SharedIndexConsumerHub:
                     self._checkpoint_operations.pop(key, None)
 
     def _finish_recovery_locked(self, consumer: _Consumer, checkpoint: int | None) -> bool:
+        # Do not accept fresh primary deliveries while Thread.start is in
+        # progress. Peers keep receiving; retained FIFO/retry runs first.
+        self._pause_primary_locked(consumer, True)
         consumer.failed = False
         consumer.stopping = not self._running
         if consumer.durable_journal is not None:
@@ -318,7 +415,43 @@ class SharedIndexConsumerHub:
             consumer.errors += 1
             consumer.error = f"consumer recovery failed: {type(exc).__name__}: {exc}"[:240]
             raise
+        finally:
+            self._pause_primary_locked(consumer, False)
         consumer.recoveries += 1
+        return True
+
+    def _publish_primary(self, record: Any, journal_sequence: int | None) -> dict[str, bool]:
+        results = {}
+        # Only nonblocking bounded enqueue and plain state transitions here.
+        # Never acquire registry, retry, diagnostic or disk locks.
+        with self._primary_lock:
+            for consumer in self._primary_targets:
+                if consumer.failed or consumer.stopping or consumer.primary_admission_paused:
+                    consumer.rejected += 1
+                    results[consumer.name] = False
+                    continue
+                results[consumer.name] = self._offer_volatile(consumer, record, journal_sequence)
+        return results
+
+    @staticmethod
+    def _offer_volatile(consumer: _Consumer, record: Any, journal_sequence: int | None) -> bool:
+        try:
+            consumer.queue.put_nowait((record, monotonic_ns(), journal_sequence))
+        except Full:
+            consumer.failed = True
+            consumer.errors += 1
+            consumer.rejected += 1
+            consumer.error = "consumer queue full; fenced pending explicit recovery"
+            return False
+        except Exception as exc:
+            # A secondary queue/scheduler failure is local, not a primary
+            # projection failure. Never invoke the scanner callback here.
+            consumer.failed = True
+            consumer.errors += 1
+            consumer.rejected += 1
+            consumer.error = f"consumer delivery failed: {type(exc).__name__}: {exc}"[:240]
+            return False
+        consumer.accepted += 1
         return True
 
     def publish(self, record: Any, *, journal_sequence: int | None = None, primary_live: bool = False) -> dict[str, bool]:
@@ -328,6 +461,8 @@ class SharedIndexConsumerHub:
         can complete out of global journal order, so notifications alone must
         never advance a durable replay cursor.
         """
+        if primary_live:
+            return self._publish_primary(record, journal_sequence)
         results: dict[str, bool] = {}
         with self._lock:
             if not self._running:
@@ -349,25 +484,7 @@ class SharedIndexConsumerHub:
                         consumer.wakeup.set()
                     results[consumer.name] = True
                     continue
-                try:
-                    consumer.queue.put_nowait((record, monotonic_ns(), journal_sequence))
-                except Full:
-                    consumer.failed = True
-                    consumer.errors += 1
-                    consumer.rejected += 1
-                    consumer.error = "consumer queue full; fenced pending explicit recovery"
-                    results[consumer.name] = False
-                except Exception as exc:
-                    # A secondary queue/scheduler implementation fault cannot
-                    # propagate through the publisher and fence every peer.
-                    consumer.failed = True
-                    consumer.errors += 1
-                    consumer.rejected += 1
-                    consumer.error = f"consumer delivery failed: {type(exc).__name__}: {exc}"[:240]
-                    results[consumer.name] = False
-                else:
-                    consumer.accepted += 1
-                    results[consumer.name] = True
+                results[consumer.name] = self._offer_volatile(consumer, record, journal_sequence)
         return results
 
     @staticmethod
@@ -735,7 +852,16 @@ class SharedIndexConsumerHub:
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
         with self._lock:
-            self._running = False
+            # Retire every primary target before touching queue/retry locks
+            # or waking historical consumers. No old snapshot can admit
+            # after this gate and no primary publisher waits for drainage.
+            with self._primary_lock:
+                self._running = False
+                self._primary_targets = ()
+                for consumer in self._consumers.values():
+                    if consumer.primary_live:
+                        consumer.stopping = True
+                        consumer.primary_admission_paused = True
             self._checkpoint_epoch += 1
             for operation in self._checkpoint_operations.values():
                 operation["cancelled"] = True
@@ -766,77 +892,81 @@ class SharedIndexConsumerHub:
         with self._lock:
             consumers = tuple(self._consumers.values())
             running = self._running
-            return {
-                "enabled": running,
-                "consumer_count": len(consumers),
-                "checkpoint_operations_pending": sorted(self._checkpoint_operations),
-                "consumers": {
-                    c.name: {
-                        "status": "FAILED" if c.failed else "RUNNING" if running and c.thread is not None and c.thread.is_alive() else "STOPPED",
-                        "worker_alive": c.thread is not None and c.thread.is_alive(),
-                        "stopping": c.stopping,
-                        "queue_depth": c.queue.qsize() + int(c.retry_record is not None),
-                        "retry_pending": c.retry_record is not None,
-                        "queue_capacity": c.queue.maxsize,
-                        "in_flight": c.in_flight,
-                        "accepted": c.accepted,
-                        "processed": c.processed,
-                        "rejected": c.rejected,
-                        "errors": c.errors,
-                        "recoveries": c.recoveries,
-                        "last_queue_lag_ns": c.last_lag_ns,
-                        "live_receive_to_callback_count": c.live_receive_to_callback_count,
-                        "live_receive_to_callback_clock_unavailable": c.live_receive_to_callback_clock_unavailable,
-                        "live_receive_to_callback_over_500ms": c.live_receive_to_callback_over_500ms,
-                        "live_receive_to_callback_max_ns": c.live_receive_to_callback_max_ns,
-                        "live_receive_to_callback_last_ns": c.live_receive_to_callback_last_ns,
-                        "last_journal_sequence": c.last_journal_sequence,
-                        "durable_replay": c.durable_journal is not None,
-                        "primary_live": c.primary_live,
-                        "checkpoint_mode": ("DURABLE_SEQUENCE_PROJECTION" if c.sequenced_projection else
-                                            "DURABLE_PROJECTION" if c.projection_callback is not None else "DELIVERY"),
-                        "projection_stream_id": c.projection_stream_id,
-                        "reserved_sequence_lag": (max(0, c.latest_observed_reservation - c.checkpoint_sequence)
-                                                  if c.latest_observed_reservation is not None else None),
-                        "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
-                        "filtered": c.filtered if c.durable_journal is not None else 0,
-                        "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
-                        "replay_rows": c.replay_rows if c.durable_journal is not None else 0,
-                        "last_empty_replay_watermark": c.last_empty_replay_watermark if c.durable_journal is not None else 0,
-                        "commit_wakeup_registered": c.commit_wakeup_registered,
-                        "commit_notification_errors": c.commit_notification_errors,
-                        "unexpected_worker_exits": c.unexpected_worker_exits,
-                        "latest_commit_generation": c.latest_commit_generation,
-                        "latest_local_committed_sequence": c.latest_local_committed_sequence,
-                        "commit_throttle_bypasses": c.commit_throttle_bypasses,
-                        "empty_replay_pages": c.empty_replay_pages,
-                        "phase": c.phase if c.durable_journal is not None else None,
-                        "phase_age_ns": (max(0, monotonic_ns() - c.phase_started_ns) if c.durable_journal is not None else None),
-                        "projection_pending_records": c.projection_pending_records,
-                        "projection_scan_pages": c.projection_scan_pages if c.projection_callback is not None else None,
-                        "projection_record_limit": c.projection_record_limit if c.projection_callback is not None else None,
-                        "last_projection_global_rows": c.last_projection_global_rows,
-                        "last_projection_record_count": c.last_projection_record_count,
-                        "last_projection_replay_pages": c.last_projection_replay_pages,
-                        "projection_checkpoint_batches": c.projection_checkpoint_batches,
-                        "last_projection_duration_ns": c.last_projection_duration_ns,
-                        "max_projection_duration_ns": c.max_projection_duration_ns,
-                        "replay_page_size": c.replay_page_size if c.durable_journal is not None else None,
-                        "last_replay_page_size": c.last_replay_page_size if c.durable_journal is not None else None,
-                        "last_replay_duration_ns": c.last_replay_duration_ns if c.durable_journal is not None else None,
-                        "total_replay_duration_ns": c.total_replay_duration_ns if c.durable_journal is not None else None,
-                        "replay_elapsed_ns": (max(0, monotonic_ns() - c.replay_started_ns) if c.durable_journal is not None and c.replay_started_ns else None),
-                        "replay_records_per_second": (c.replay_rows * 1_000_000_000 / max(1, monotonic_ns() - c.replay_started_ns) if c.durable_journal is not None and c.replay_started_ns else 0.0),
-                        "last_record_commit_duration_ns": c.last_record_commit_duration_ns if c.durable_journal is not None else None,
-                        "max_record_commit_duration_ns": c.max_record_commit_duration_ns if c.durable_journal is not None else None,
-                        "max_queue_lag_ns": c.max_lag_ns,
-                        "replay_scan_cpu_ns": c.replay_scan_cpu_ns,
-                        "delivery_cpu_ns": c.delivery_cpu_ns,
-                        "delivery_wall_ns": c.delivery_wall_ns,
-                        "delivery_attempts": c.delivery_attempts,
-                        "last_error": c.error,
-                    } for c in consumers
-                },
-            }
+            pending = sorted(self._checkpoint_operations)
+        return {
+            "enabled": running,
+            "consumer_count": len(consumers),
+            "checkpoint_operations_pending": pending,
+            "consumers": {
+                c.name: {
+                    "status": "FAILED" if c.failed else "RUNNING" if running and worker_alive else "STOPPED",
+                    "worker_alive": worker_alive,
+                    "stopping": c.stopping,
+                    "queue_depth": c.queue.qsize() + int(c.retry_record is not None),
+                    "retry_pending": c.retry_record is not None,
+                    "queue_capacity": c.queue.maxsize,
+                    "in_flight": c.in_flight,
+                    "accepted": c.accepted,
+                    "processed": c.processed,
+                    "rejected": c.rejected,
+                    "errors": c.errors,
+                    "recoveries": c.recoveries,
+                    "last_queue_lag_ns": c.last_lag_ns,
+                    "live_receive_to_callback_count": c.live_receive_to_callback_count,
+                    "live_receive_to_callback_clock_unavailable": c.live_receive_to_callback_clock_unavailable,
+                    "live_receive_to_callback_over_500ms": c.live_receive_to_callback_over_500ms,
+                    "live_receive_to_callback_max_ns": c.live_receive_to_callback_max_ns,
+                    "live_receive_to_callback_last_ns": c.live_receive_to_callback_last_ns,
+                    "last_journal_sequence": c.last_journal_sequence,
+                    "durable_replay": c.durable_journal is not None,
+                    "primary_live": c.primary_live,
+                    "primary_admission_paused": c.primary_admission_paused,
+                    "primary_retiring": c.primary_retiring,
+                    "checkpoint_mode": ("DURABLE_SEQUENCE_PROJECTION" if c.sequenced_projection else
+                                        "DURABLE_PROJECTION" if c.projection_callback is not None else "DELIVERY"),
+                    "projection_stream_id": c.projection_stream_id,
+                    "reserved_sequence_lag": (max(0, c.latest_observed_reservation - c.checkpoint_sequence)
+                                              if c.latest_observed_reservation is not None else None),
+                    "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
+                    "filtered": c.filtered if c.durable_journal is not None else 0,
+                    "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
+                    "replay_rows": c.replay_rows if c.durable_journal is not None else 0,
+                    "last_empty_replay_watermark": c.last_empty_replay_watermark if c.durable_journal is not None else 0,
+                    "commit_wakeup_registered": c.commit_wakeup_registered,
+                    "commit_notification_errors": c.commit_notification_errors,
+                    "unexpected_worker_exits": c.unexpected_worker_exits,
+                    "latest_commit_generation": c.latest_commit_generation,
+                    "latest_local_committed_sequence": c.latest_local_committed_sequence,
+                    "commit_throttle_bypasses": c.commit_throttle_bypasses,
+                    "empty_replay_pages": c.empty_replay_pages,
+                    "phase": c.phase if c.durable_journal is not None else None,
+                    "phase_age_ns": (max(0, monotonic_ns() - c.phase_started_ns) if c.durable_journal is not None else None),
+                    "projection_pending_records": c.projection_pending_records,
+                    "projection_scan_pages": c.projection_scan_pages if c.projection_callback is not None else None,
+                    "projection_record_limit": c.projection_record_limit if c.projection_callback is not None else None,
+                    "last_projection_global_rows": c.last_projection_global_rows,
+                    "last_projection_record_count": c.last_projection_record_count,
+                    "last_projection_replay_pages": c.last_projection_replay_pages,
+                    "projection_checkpoint_batches": c.projection_checkpoint_batches,
+                    "last_projection_duration_ns": c.last_projection_duration_ns,
+                    "max_projection_duration_ns": c.max_projection_duration_ns,
+                    "replay_page_size": c.replay_page_size if c.durable_journal is not None else None,
+                    "last_replay_page_size": c.last_replay_page_size if c.durable_journal is not None else None,
+                    "last_replay_duration_ns": c.last_replay_duration_ns if c.durable_journal is not None else None,
+                    "total_replay_duration_ns": c.total_replay_duration_ns if c.durable_journal is not None else None,
+                    "replay_elapsed_ns": (max(0, monotonic_ns() - c.replay_started_ns) if c.durable_journal is not None and c.replay_started_ns else None),
+                    "replay_records_per_second": (c.replay_rows * 1_000_000_000 / max(1, monotonic_ns() - c.replay_started_ns) if c.durable_journal is not None and c.replay_started_ns else 0.0),
+                    "last_record_commit_duration_ns": c.last_record_commit_duration_ns if c.durable_journal is not None else None,
+                    "max_record_commit_duration_ns": c.max_record_commit_duration_ns if c.durable_journal is not None else None,
+                    "max_queue_lag_ns": c.max_lag_ns,
+                    "replay_scan_cpu_ns": c.replay_scan_cpu_ns,
+                    "delivery_cpu_ns": c.delivery_cpu_ns,
+                    "delivery_wall_ns": c.delivery_wall_ns,
+                    "delivery_attempts": c.delivery_attempts,
+                    "last_error": c.error,
+                } for c in consumers for worker in (c.thread,)
+                for worker_alive in (worker is not None and worker.is_alive(),)
+            },
+        }
 
 
