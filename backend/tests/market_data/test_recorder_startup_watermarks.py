@@ -188,3 +188,33 @@ def test_durable_ledger_audit_does_not_confuse_reserved_with_committed(tmp_path)
         audit_durable_sequence_ledger(
             ledger, source="shared", timeframe="tick", exact_shard_maximum=-1,
         )
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "expected_reason"),
+    [
+        (None, "NO_VERIFIED_COMMITTED_CHECKPOINT"),
+        (101, "CHECKPOINT_EXCEEDS_DURABLE_RESERVATION"),
+        (90, "CHECKPOINT_EXCEEDS_EXACT_SHARD_FLOOR"),
+        (79, "CHECKPOINT_BEHIND_EXACT_SHARD_FLOOR"),
+        (80, "CHECKPOINT_MATCHES_FLOOR_BUT_COMMIT_PROOF_REQUIRED"),
+    ],
+)
+def test_restart_checkpoint_preflight_never_skips_without_commit_proof(
+    tmp_path, checkpoint, expected_reason,
+):
+    from app.market_data.recorder_startup_watermarks import inspect_restart_checkpoint
+
+    ledger = tmp_path / "journal_arrival_sequence.sqlite3"
+    with sqlite3.connect(ledger) as db:
+        db.execute(
+            "CREATE TABLE arrival_sequence (source TEXT, timeframe TEXT, last_sequence INTEGER, "
+            "PRIMARY KEY(source,timeframe))"
+        )
+        db.execute("INSERT INTO arrival_sequence VALUES('shared','tick',100)")
+    result = inspect_restart_checkpoint(
+        ledger, source="shared", timeframe="tick",
+        exact_shard_maximum=80, committed_checkpoint=checkpoint,
+    )
+    assert result["reason"] == expected_reason
+    assert result["skip_historical_scan"] is False
