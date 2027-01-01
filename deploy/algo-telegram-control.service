@@ -16,5 +16,16 @@ RestartSec=5
 TimeoutStopSec=20
 KillMode=control-group
 
+# Non-market-data helper: relative scheduling only, and a higher
+# OOM victim preference than the feed owner. Do not throttle live scanners here.
+CPUAccounting=yes
+IOAccounting=yes
+MemoryAccounting=yes
+CPUWeight=30
+IOWeight=30
+Nice=5
+OOMScoreAdjust=200
+
 [Install]
 WantedBy=multi-user.target
+

@@ -21,6 +21,10 @@ RuntimeDirectory=algo-vptx-feed
 RuntimeDirectoryMode=0755
 Environment=ALGO_MARKET_INTELLIGENCE_MODE=enforce
 Environment=ALGO_PRIMARY_LIVE_ISOLATION=1
+# Relative, bounded preferences applied inside the isolated live-only recorder.
+# Zero disables each preference; no hard quota or memory limit is introduced.
+Environment=ALGO_RECORDER_CPU_NICE_DELTA=1
+Environment=ALGO_RECORDER_OOM_SCORE_ADJ=100
 EnvironmentFile=-/opt/Algo-Trading/backend/.env
 ExecStart=/usr/bin/env SHARED_INDEX_OWNER_LOCK=/run/lock/algo-trading-feed.lock SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE=true /opt/Algo-Trading/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --ws-max-size 65536 --ws-max-queue 8
 Restart=always
@@ -29,10 +33,22 @@ TimeoutStopSec=120
 KillSignal=SIGTERM
 # TERM only the owner: it drains recorder IPC; systemd still KILLs remaining cgroup members on exit/timeout.
 KillMode=mixed
+# A child OOM death is handled by recorder fencing, not a systemd stop of
+# the sole WebSocket owner. This cannot protect against owner/host OOM.
+OOMPolicy=continue
+CPUAccounting=yes
+IOAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+# Match the dedicated feed-owner template; relative contention preferences,
+# not fixed CPU reservations or I/O bandwidth limits.
+CPUWeight=300
+IOWeight=300
 FinalKillSignal=SIGKILL
 SendSIGKILL=yes
 
 [Install]
 WantedBy=multi-user.target
+
 
 

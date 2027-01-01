@@ -134,13 +134,20 @@ def _bind_parent_lifetime(parent_pid: int) -> None:
 
 
 def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_delay_ms: float) -> None:
-    from .shared_index_observation_journal import SharedIndexObservationJournal
-
     journal = None
     try:
         _bind_parent_lifetime(parent_pid)
         startup_started = monotonic()
         logger = logging.getLogger(__name__)
+        from .recorder_resource_policy import apply_recorder_resource_policy
+        resource_policy = apply_recorder_resource_policy(
+            live_only=options.get("_spool_live_only") is True, parent_pid=parent_pid,
+        )
+        if resource_policy["status"] not in {"APPLIED", "DISABLED"}:
+            logger.warning("Recorder resource preference unavailable: %s", resource_policy)
+        # Keep broker/parent scheduling unchanged. Storage workers created
+        # below inherit only the child's relative CPU preference.
+        from .shared_index_observation_journal import SharedIndexObservationJournal
         logger.warning("Recorder startup: initializing journal and durable spool")
         def progress(stage):
             _send(pipe, ("startup_stage", stage))
@@ -173,6 +180,7 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
             status_metrics["status_sample_total_ns"] += elapsed
             status_metrics["status_sample_max_ns"] = max(status_metrics["status_sample_max_ns"], elapsed)
             snapshot["recorder"].update(status_metrics)
+            snapshot["recorder"]["resource_policy"] = resource_policy
             return snapshot, manifest
 
         progress("INITIAL_STATUS")
@@ -1336,4 +1344,5 @@ class SharedIndexRecorderProcess:
                 raise SpoolRecorderError(self._failed or "recorder did not close cleanly")
         finally:
             self._lifecycle.release()
+
 
