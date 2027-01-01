@@ -79,8 +79,12 @@ def status() -> dict:
     if isinstance(adapter, EarlyImpulseAutoRuntime):
         states = adapter.page_states()
         prior_ok = getattr(adapter, "_prior_structure_available", None)
+        prior_status = getattr(adapter, "_prior_structure_status", None)
+        prior_reason = getattr(adapter, "_prior_structure_reason", None)
         indices = {name: {**_status_from_snapshot(snap, history, daily_context=False),
-                          "prior_structure_available": prior_ok}
+                          "prior_structure_available": prior_ok,
+                          "prior_structure_status": prior_status,
+                          "prior_structure_reason": prior_reason}
                    for name, (snap, history) in states.items()}
         return _aggregate_status(indices, _aggregate_history(states), adapter.telegram_snapshot(), daily_context=True)
     snapshot = adapter.snapshot()
@@ -259,13 +263,19 @@ def page_snapshot() -> dict:
     if isinstance(adapter, EarlyImpulseAutoRuntime):
         states = adapter.page_states()
         prior_ok = getattr(adapter, "_prior_structure_available", None)
+        prior_status = getattr(adapter, "_prior_structure_status", None)
+        prior_reason = getattr(adapter, "_prior_structure_reason", None)
         indices = {name: {**_status_from_snapshot(snap, history, daily_context=False),
-                          "prior_structure_available": prior_ok}
+                          "prior_structure_available": prior_ok,
+                          "prior_structure_status": prior_status,
+                          "prior_structure_reason": prior_reason}
                    for name, (snap, history) in states.items()}
         history = _aggregate_history(states)
         full = _aggregate_status(indices, history, adapter.telegram_snapshot())
         status_view = _project_status(full)
         status_view["prior_structure_available"] = prior_ok
+        status_view["prior_structure_status"] = prior_status
+        status_view["prior_structure_reason"] = prior_reason
         status_view["indices"] = {name: _project_status(value) for name, value in indices.items()}
         status_view["telegram"] = full["telegram"]
     else:

@@ -43,19 +43,37 @@ class EarlyImpulseHealth:
                 count = row.get("aligned_evaluations")
                 if type(count) is not int or count < 0:
                     count = None
+                inputs = row.get("evaluations")
+                if type(inputs) is not int or inputs < 0:
+                    inputs = None
                 state = self._states.setdefault(index, {
                     "count": count, "last_progress": now, "seen_progress": False,
+                    "input_count": inputs, "input_at_progress": inputs, "last_input": now,
                     "candidate": None, "candidate_since": now, "reported": None,
                     "last_warning_at": None, "warning_started_at": None,
                 })
+                if inputs is not None:
+                    if state["input_count"] is not None and inputs > state["input_count"]:
+                        state["last_input"] = now
+                    elif state["input_count"] is None or inputs < state["input_count"]:
+                        state["last_input"] = now
+                        state["input_at_progress"] = inputs
+                    state["input_count"] = inputs
                 if count is not None:
                     if state["count"] is not None and count > state["count"]:
                         state["last_progress"] = now
                         state["seen_progress"] = True
+                        state["input_at_progress"] = inputs
                     elif state["count"] is None or count < state["count"]:
                         state["last_progress"] = now
                         state["seen_progress"] = False
+                        state["input_at_progress"] = inputs
                     state["count"] = count
+                inputs_advancing = (
+                    inputs is None
+                    or state["input_at_progress"] is None
+                    or inputs > state["input_at_progress"]
+                )
                 if not row:
                     condition = "STATUS_UNAVAILABLE"
                 elif row.get("order_routing_enabled") is not False:
@@ -66,7 +84,7 @@ class EarlyImpulseHealth:
                     condition = "CORE_DATA_MISSING"
                 elif count is None:
                     condition = "EVALUATION_STATUS_UNAVAILABLE"
-                elif now - state["last_progress"] >= self.stall_seconds:
+                elif inputs_advancing and now - state["last_progress"] >= self.stall_seconds:
                     condition = "NO_CALCULATION_PROGRESS"
                 elif not isinstance(row.get("current_evaluation"), dict):
                     condition = "CALCULATION_RESULT_UNAVAILABLE"
