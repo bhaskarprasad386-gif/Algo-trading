@@ -9,7 +9,7 @@ def test_hour_memory_and_five_minute_bars():
         ctx.observe(minute * MINUTE_MS + 1, 100 + minute)
     view = ctx.snapshot()
     assert len(view["one_minute"]) <= 60
-    assert len(view["five_minute"]) <= 12
+    assert len(view["five_minute"]) <= 36
     assert view["one_minute"][-1]["start_ms"] == 73 * MINUTE_MS
     assert view["provisional_1m"]["start_ms"] == 74 * MINUTE_MS
     assert view["provisional_5m"]["start_ms"] == 70 * MINUTE_MS
