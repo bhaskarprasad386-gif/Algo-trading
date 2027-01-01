@@ -5,11 +5,12 @@ Call only from a separately budgeted offline/shadow evaluator; never from
 the Angel One socket callback or recorder's durable-ACK path.
 """
 from app.scanner.vptx_market_classifier import classify_context
+from app.scanner.vptx_shadow_futures import futures_confirmation
 
 PATTERNS = frozenset(("V_REVERSAL", "COMPRESSION_REVERSAL", "SWING_EXHAUSTION"))
 
 
-def shadow_compare(snapshot, candidates):
+def shadow_compare(snapshot, candidates, futures_rows=None):
     context = classify_context(snapshot)
     output = []
     for candidate in candidates:
@@ -38,7 +39,10 @@ def shadow_compare(snapshot, candidates):
             assessment = "CONTINUATION_SUPPORT"
         else:
             assessment = "NEUTRAL_CONTEXT"
+        future = (futures_confirmation(futures_rows, direction)
+                  if futures_rows is not None else {"status": "NOT_PROVIDED", "verdict": "UNKNOWN"})
         output.append({"pattern": pattern, "direction": direction,
+                       "futures_evidence": future,
                        "assessment": assessment, "trend": trend,
                        "market_state": state, "context_reason": context["reason"],
                        "regular_divergence": regular, "hidden_divergence": hidden,
