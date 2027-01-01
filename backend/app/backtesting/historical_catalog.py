@@ -580,6 +580,29 @@ class HistoricalCatalog:
                            WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
                         tuple(value for row in chunk for value in row),
                     )
+            # Opt-in only: offline-provisioned shards can atomically advance
+            # their committed maxima in the SAME transaction as event inserts.
+            # Never create or migrate tables in this live write path.
+            # A maximum is not a gap-free prefix: startup must still reconcile
+            # pending spool frames and cannot skip legacy shards from this alone.
+            if event_rows and self._db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='recorder_committed_checkpoints'"
+            ).fetchone():
+                from app.market_data.recorder_committed_checkpoint import advance_committed_checkpoint
+                maxima: dict[tuple[str, str], tuple[int, int]] = {}
+                for (record, receive_identity_ns, *_rest), accepted in zip(prepared, inserted):
+                    if not accepted:
+                        continue
+                    key = (record.source, record.timeframe)
+                    sequence = int(record.sequence or 0)
+                    old_sequence, old_receive = maxima.get(key, (0, 0))
+                    maxima[key] = (max(old_sequence, sequence), max(old_receive, receive_identity_ns))
+                for (source, timeframe), (sequence, receive_identity) in maxima.items():
+                    advance_committed_checkpoint(
+                        self._db, source=source, timeframe=timeframe,
+                        committed_sequence=sequence, receive_identity_ns=receive_identity,
+                    )
             self._db.commit()
             return tuple(inserted)
         except Exception:
