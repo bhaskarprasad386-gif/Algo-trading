@@ -139,6 +139,20 @@ fi
 if ! "$VENV_DIR/bin/python" "$APP_DIR/deploy/reconcile-model-iv-service.py"; then
   log "MODEL_IV_DEPLOY_DEGRADED: native scanner/feed remain independent"
 fi
+JOURNAL_DB=""
+if [[ -f "$BACKEND_DIR/.env" ]]; then
+  JOURNAL_DB="$(grep -E '^SHARED_INDEX_OBSERVATION_JOURNAL_DB=' "$BACKEND_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+fi
+if [[ -z "$JOURNAL_DB" ]]; then
+  JOURNAL_DB="$BACKEND_DIR/shared_index_observations.sqlite3"
+elif [[ "$JOURNAL_DB" != /* ]]; then
+  JOURNAL_DB="$BACKEND_DIR/$JOURNAL_DB"
+fi
+systemctl stop "$SERVICE_NAME" || true
+if [[ -f "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" ]]; then
+  log "Running offline recorder checkpoint and index migration on $JOURNAL_DB"
+  "$VENV_DIR/bin/python" "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" "$JOURNAL_DB"
+fi
 systemctl restart "$SERVICE_NAME"
 
 # Optional VPT-X is independently supervised; a failed start must not
