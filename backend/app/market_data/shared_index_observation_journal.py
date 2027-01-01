@@ -266,6 +266,9 @@ class SharedIndexObservationJournal:
             # SQLite auto-checkpoint otherwise runs synchronously in the very
             # FULL-sync event commit whose latency scanners are qualifying.
             wal_autocheckpoint=0 if spool_path is not None else 1000,
+            # Opt in only for isolated live-only journal shards. Populated
+            # legacy shards are provisioned explicitly while offline.
+            new_callback_receive_floor_index=_spool_live_only,
         )
         # Committed-prefix external readers and explicitly live-only recorder
         # children never depend on the exact reservation watermark. Internal
@@ -1525,3 +1528,4 @@ class SharedIndexObservationJournal:
                 self._closing = False
         finally:
             self._close_lock.release()
+

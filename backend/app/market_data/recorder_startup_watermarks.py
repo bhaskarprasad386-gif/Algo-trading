@@ -7,9 +7,22 @@ import sqlite3
 from pathlib import Path
 from time import monotonic
 
+# Existing shards are provisioned only by explicit offline maintenance.
+# The isolated parent's absolute startup deadline remains the hard limit.
 _LOG = logging.getLogger(__name__)
 _SEQUENCE_INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
 _RECEIVE_INDEX = "sqlite_autoindex_callback_observation_identity_1"
+RECEIVE_FLOOR_INDEX = "idx_callback_receive_identity_floor"
+RECEIVE_FLOOR_INDEX_SQL = (
+    f"CREATE INDEX {RECEIVE_FLOOR_INDEX} "
+    "ON callback_observation_identity(receive_identity_ns)"
+)
+
+
+def has_receive_floor_index(connection: sqlite3.Connection) -> bool:
+    """Only a complete, single-column non-partial B-tree qualifies."""
+    return _complete_index(connection, "callback_observation_identity",
+                           RECEIVE_FLOOR_INDEX, ("receive_identity_ns",))
 
 
 def _complete_index(connection: sqlite3.Connection, table: str, index: str, columns: tuple[str, ...]) -> bool:
@@ -26,8 +39,9 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
 
     On modern schemas, walk the distinct instrument keys by index seeks and
     seek directly to each instrument's largest sequence. The receive identity
-    floor is global, so it must still scan the complete narrow covering index.
-    Legacy schemas fall back to exact SQL aggregates, never approximate floors.
+    floor uses a single-column full index seek when provisioned. Unindexed
+    legacy/restored shards still use exact aggregates within the parent's
+    absolute startup budget; never create indexes here or return partial floors.
     """
     started = monotonic()
     _LOG.warning("Recorder startup: reading allocator floors from %s", path.name)
@@ -66,16 +80,27 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
                 ).fetchone()
             sequence = int(row[0] or 0)
         if "callback_observation_identity" in tables:
-            hint = (
-                f" INDEXED BY {_RECEIVE_INDEX}"
-                if _complete_index(connection, "callback_observation_identity", _RECEIVE_INDEX,
-                                   ("source", "instrument", "timeframe", "timestamp_ns", "receive_identity_ns"))
-                else ""
-            )
+            receive_started = monotonic()
+            indexed = has_receive_floor_index(connection)
+            if indexed:
+                # MAX on the leading (and only) index column is a B-tree
+                # endpoint lookup, including committed WAL changes.
+                hint = f" INDEXED BY {RECEIVE_FLOOR_INDEX}"
+            elif _complete_index(connection, "callback_observation_identity", _RECEIVE_INDEX,
+                                  ("source", "instrument", "timeframe", "timestamp_ns", "receive_identity_ns")):
+                hint = f" INDEXED BY {_RECEIVE_INDEX}"
+            else:
+                hint = ""
+            if not indexed:
+                _LOG.warning("Recorder startup: %s lacks receive-floor index; exact legacy scan; "
+                             "offline index provisioning recommended", path.name)
             receive = int(connection.execute(
                 "SELECT COALESCE(MAX(receive_identity_ns),0) FROM callback_observation_identity" + hint
             ).fetchone()[0] or 0)
+            _LOG.warning("Recorder startup: receive floor from %s in %.3fs (indexed=%s)",
+                         path.name, monotonic() - receive_started, indexed)
         _LOG.warning("Recorder startup: allocator floors read from %s in %.3fs", path.name, monotonic() - started)
         return sequence, receive
     finally:
         connection.close()
+

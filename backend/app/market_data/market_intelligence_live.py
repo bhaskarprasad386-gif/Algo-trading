@@ -119,6 +119,16 @@ class MarketIntelligenceLiveLane:
         self._queue = Queue(maxsize=capacity)
         self._io = Queue(maxsize=4)
         self._stop = Event()
+        # Ingress/control metadata has its own short producer lock. No
+        # consumer computation, native IV validation, diagnostic sampling,
+        # frame history, or filesystem operation may acquire this lock.
+        # The raw transport calls offer/configure/fence under its own
+        # serialization lock, so waiting on the frame lock would spread a
+        # derived worker stall to every broker socket group.
+        self._ingress_lock = Lock()
+        # The sampler may validate an entire native IV batch. Keep its
+        # lock away from the frame reader as well as raw ingress.
+        self._native_lock = Lock()
         self._lock = Lock()
         self._roster = None
         self._revision = 0
@@ -168,15 +178,15 @@ class MarketIntelligenceLiveLane:
         # Control plane only; never acquire lifecycle/registry locks from the
         # broker callback. A retired descriptor cannot mutate a new roster.
         descriptors = tuple(sorted(descriptors, key=lambda x: x.key.value))
-        with self._lock:
+        with self._ingress_lock:
             prior = self._roster
             if prior is not None and prior.generation == generation and prior.descriptors == descriptors:
                 return
             self._revision += 1
             self._roster = _Roster(generation, self._revision, descriptors)
-            self._native_inbox.clear()
-            self._latest = None
-            self._history.clear()
+            # Do not wait to clear worker/frame state. All consumers check
+            # the immutable roster revision at read/publication time.
+            # Old native captures are roster-tagged and cannot be reused.
 
     def start(self):
         if self._worker is not None and self._worker.is_alive():
@@ -192,15 +202,25 @@ class MarketIntelligenceLiveLane:
         self._worker.start()
 
     def fence(self, reason):
-        with self._lock:
-            self._fenced = True
-            self._latest = None
-            self._history.clear()
-            self._error = reason
+        with self._ingress_lock:
+            # Keep the first causal fault (overflow, roster, worker error).
+            # No frame lock is needed to invalidate all published evidence:
+            # readers check the monotonic fence even during a stalled writer.
+            if not self._fenced:
+                self._error = reason
+                self._fenced = True
+
+    def strategy_available(self) -> bool:
+        # Advisory availability only, never an intelligence frame or an ACK.
+        # No diagnostic snapshot lock on the raw projection worker. Fencing
+        # is monotonic within this lane; read_frames still validates under lock.
+        worker = self._worker
+        return bool(worker is not None and worker.is_alive()
+                    and not self._stop.is_set() and not self._fenced)
 
     def offer(self, record, generation) -> bool:
         # No strategy, broker, SQLite, fsync, JSON, or callback invocation.
-        with self._lock:
+        with self._ingress_lock:
             roster = self._roster
             if self._fenced or self._stop.is_set() or roster is None or roster.generation != generation:
                 self._rejected += 1
@@ -210,10 +230,8 @@ class MarketIntelligenceLiveLane:
                 return True
             except Full:
                 self._overflow += 1
-                self._fenced = True
-                self._latest = None
-                self._history.clear()
                 self._error = "INTELLIGENCE_QUEUE_OVERFLOW"
+                self._fenced = True
                 return False
 
     def offer_native_iv(self, rows, generation, *, sampled_ns):
@@ -229,12 +247,16 @@ class MarketIntelligenceLiveLane:
         rows=tuple(rows)
         if len(rows)>48:
             return False
-        with self._lock:
+        with self._native_lock:
             roster=self._roster
             if roster is None or roster.generation!=generation or self._fenced or self._stop.is_set():
                 return False
             active={(str(d.key.token),d.underlying,str(d.expiry),d.strike,d.option_type)
                     for d in roster.descriptors if d.instrument_type=="option"}
+            # Configure never waits for this lock. Evict stale roster captures
+            # here, including when several rotations occur before a drain.
+            self._native_inbox = {key:value for key,value in self._native_inbox.items()
+                                  if value[0] is roster and key in active}
             for row in rows:
                 try:
                     key=(str(row.token),row.underlying,str(row.expiry),row.strike,row.option_type)
@@ -252,10 +274,10 @@ class MarketIntelligenceLiveLane:
                     self._native_inbox[key]=(roster,captured,value,at,quote)
                 except (AttributeError,TypeError,ValueError):
                     continue
-            return True
+            return not self._fenced and self._roster is roster
 
     def _drain_native_iv(self, now):
-        with self._lock:
+        with self._native_lock:
             incoming,self._native_inbox=self._native_inbox,{}
         active={(c.token,c.underlying,c.expiry,c.strike,c.option_type):c
                 for c,d in self._contracts.values() if c is not None and c.instrument_kind=="OPTION"}
@@ -276,31 +298,45 @@ class MarketIntelligenceLiveLane:
         self.fence("INTELLIGENCE_STOPPED")
         self._stop.set()
         for worker in (self._worker, self._writer, self._mailbox_worker):
-            if worker is not None:
+            if worker is not None and worker.ident is not None:
                 worker.join(timeout)
         return not any(w is not None and w.is_alive() for w in (self._worker,self._writer,self._mailbox_worker))
 
+    def _current_frames_locked(self, roster):
+        # Only the frame state lock is held. The ingress roster is immutable
+        # and assigned atomically; stale frames cannot reappear after A->B->A
+        # because each changed roster receives a new revision.
+        if self._fenced or roster is None or roster is not self._roster:
+            return ()
+        return tuple(frame for frame in self._history
+                     if frame["generation"] == roster.generation
+                     and frame["roster_revision"] == roster.revision)
+
     def snapshot(self):
         with self._lock:
+            roster = self._roster
+            frames = self._current_frames_locked(roster)
             return {"enabled": not self._stop.is_set(), "instance": self._instance,
-                    "roster_revision": self._roster.revision if self._roster is not None and not self._fenced else None,
+                    "roster_revision": roster.revision if roster is not None and not self._fenced else None,
                     "fenced": self._fenced, "error": self._error, "queue_depth": self._queue.qsize(),
                     "queue_capacity": self._capacity, "processed": self._processed,
                     "rejected": self._rejected, "overflow": self._overflow,
                     "last_lag_ns": self._last_lag_ns, "max_lag_ns": self._max_lag_ns,
                     "previous_session_reference": self._reference_status,
                     "mailbox_error": self._ipc_error,
-                    "latest_as_of_ns": self._latest.get("as_of_ns") if self._latest else None,
+                    "latest_as_of_ns": frames[-1]["as_of_ns"] if frames and not self._fenced and self._roster is roster else None,
                     "worker_alive": bool(self._worker and self._worker.is_alive())}
 
     def read_frames(self):
         # Frames are never mutated after publication; always return fresh
         # containers to consumers, and fence an overflow immediately.
         with self._lock:
-            if self._fenced or not self._history:
-                return ()
-            frames = tuple(self._history)
-        return deepcopy(frames)
+            roster = self._roster
+            frames = self._current_frames_locked(roster)
+        copied = deepcopy(frames)
+        # A slow scanner copy must not return a frame from a retired revision
+        # or a lane fenced while the copy was in progress.
+        return copied if not self._fenced and self._roster is roster else ()
 
     def _on_roster(self, roster, day):
         if self._state_roster == roster and self._current_day == day:
@@ -737,7 +773,8 @@ class MarketIntelligenceLiveLane:
         while not self._stop.is_set():
             try:
                 with self._lock:
-                    frames = () if self._fenced else tuple(self._history)
+                    roster = self._roster
+                    frames = self._current_frames_locked(roster)
                 key = (frames[-1]["as_of_ns"],frames[-1]["roster_revision"]) if frames else None
                 if key != previous_revision:
                     payload = json.dumps({"frames":frames},separators=(",",":"),allow_nan=False).encode()
@@ -749,6 +786,13 @@ class MarketIntelligenceLiveLane:
                     try:
                         temp.write_bytes(payload)
                         os.chmod(temp,0o644)
+                        # Serialization and disk writes are outside all lane
+                        # locks. Avoid publishing a known retired snapshot.
+                        # External readers still enforce freshness/epoch;
+                        # a fence racing the syscall is cleared next cycle.
+                        if frames and (self._fenced or self._roster is not roster):
+                            self._stop.wait(.05)
+                            continue
                         os.replace(temp,self.mailbox)
                     finally:
                         temp.unlink(missing_ok=True)
@@ -762,3 +806,4 @@ class MarketIntelligenceLiveLane:
                 self.mailbox.unlink(missing_ok=True)
         except OSError:
             pass
+

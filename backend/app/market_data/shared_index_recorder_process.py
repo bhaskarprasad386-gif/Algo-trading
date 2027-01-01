@@ -134,13 +134,20 @@ def _bind_parent_lifetime(parent_pid: int) -> None:
 
 
 def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_delay_ms: float) -> None:
-    from .shared_index_observation_journal import SharedIndexObservationJournal
-
     journal = None
     try:
         _bind_parent_lifetime(parent_pid)
         startup_started = monotonic()
         logger = logging.getLogger(__name__)
+        from .recorder_resource_policy import apply_recorder_resource_policy
+        resource_policy = apply_recorder_resource_policy(
+            live_only=options.get("_spool_live_only") is True, parent_pid=parent_pid,
+        )
+        if resource_policy["status"] not in {"APPLIED", "DISABLED"}:
+            logger.warning("Recorder resource preference unavailable: %s", resource_policy)
+        # Keep broker/parent scheduling unchanged. Storage workers created
+        # below inherit only the child's relative CPU preference.
+        from .shared_index_observation_journal import SharedIndexObservationJournal
         logger.warning("Recorder startup: initializing journal and durable spool")
         def progress(stage):
             _send(pipe, ("startup_stage", stage))
@@ -173,6 +180,7 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
             status_metrics["status_sample_total_ns"] += elapsed
             status_metrics["status_sample_max_ns"] = max(status_metrics["status_sample_max_ns"], elapsed)
             snapshot["recorder"].update(status_metrics)
+            snapshot["recorder"]["resource_policy"] = resource_policy
             return snapshot, manifest
 
         progress("INITIAL_STATUS")
@@ -306,6 +314,10 @@ class SharedIndexRecorderProcess:
         self._checkpoint_delay_ms = float(checkpoint_delay_ms)
         self._child_target = _child_target
         self._lifecycle = Lock()
+        # Scheduling must never acquire the lifecycle lock held by a slow
+        # child startup. This lock protects only the worker reference.
+        self._background_start_lock = Lock()
+        self._background_start_thread: Thread | None = None
         self._condition = Condition()
         self._pending = deque()
         self._active = []
@@ -1013,11 +1025,71 @@ class SharedIndexRecorderProcess:
         with self._lifecycle:
             with self._receipt_guard():
                 self._check_locked()
+                if self._closing or self._closed:
+                    raise RuntimeError("durable recorder process is closing or closed")
+                if self._failed:
+                    raise SpoolRecorderError(self._failed)
                 if self._process is not None:
-                    if self._failed:
-                        raise SpoolRecorderError(self._failed)
                     return
             self._start_locked(monotonic() + self._startup_timeout)
+
+    @property
+    def supports_independent_live_start(self) -> bool:
+        """Only explicit embedded live-only mode can start the feed unready."""
+        return self._live_only
+
+    def start_in_background(self, *, on_failure=None) -> Thread:
+        """Opt-in nonblocking startup for a separately supervised recorder.
+
+        This does NOT grant durable readiness: callers must continue to use
+        normal readiness/admission checks. No retry, socket lifecycle action,
+        or silent fallback is performed here. A supervisor may report the
+        failure via on_failure without blocking the feed startup thread.
+        """
+        if on_failure is not None and not callable(on_failure):
+            raise TypeError("on_failure must be callable or None")
+        with self._background_start_lock:
+            worker = self._background_start_thread
+            if worker is not None and worker.is_alive():
+                return worker
+            with self._receipt_guard():
+                if self._closing or self._closed:
+                    raise RuntimeError("durable recorder process is closing or closed")
+                if self._failed:
+                    raise SpoolRecorderError(self._failed)
+
+            def _run():
+                try:
+                    self.start()
+                except Exception as exc:
+                    # Errors even before process creation must be visible to
+                    # recovery and admission. Never leave a silent non-ready
+                    # owner that can neither acknowledge nor be retried.
+                    with self._receipt_guard():
+                        if not self._closing and not self._closed:
+                            self._fence_locked(f"background startup failed: {type(exc).__name__}: {exc}")
+                    logging.getLogger(__name__).exception(
+                        "Isolated durable recorder background startup failed"
+                    )
+                    if on_failure is not None:
+                        try:
+                            on_failure(exc)
+                        except Exception:
+                            logging.getLogger(__name__).exception(
+                                "Recorder startup failure notification failed"
+                            )
+
+            try:
+                worker = Thread(target=_run, name="shared-index-recorder-startup", daemon=True)
+                self._background_start_thread = worker
+                worker.start()
+            except Exception as exc:
+                self._background_start_thread = None
+                with self._receipt_guard():
+                    if not self._closing and not self._closed:
+                        self._fence_locked(f"could not schedule recorder startup: {type(exc).__name__}: {exc}")
+                raise
+            return worker
 
     def submit_admission(self, record: MarketDataRecord) -> AdmissionTicket:
         """Submit without waiting for storage; does not authorize publication."""
@@ -1272,3 +1344,5 @@ class SharedIndexRecorderProcess:
                 raise SpoolRecorderError(self._failed or "recorder did not close cleanly")
         finally:
             self._lifecycle.release()
+
+

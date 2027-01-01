@@ -324,3 +324,127 @@ def test_production_service_enables_isolation_modes() -> None:
     assert "Environment=IV_DURABLE_SPOOL_ENABLED=1" in text_content
     assert "Environment=ALGO_MARKET_INTELLIGENCE_MODE=enforce" in text_content
     assert "Environment=ALGO_PRIMARY_LIVE_ISOLATION=1" in text_content
+
+
+def test_persistent_recorder_failure_never_restarts_healthy_broker_owner() -> None:
+    """Repeated recorder failures must remain a local fault across recovery polls."""
+    from app.market_data.shared_index_recovery_controller import run_shared_index_recovery_loop
+
+    polls = []
+    socket_lifecycle = []
+
+    class Runner:
+        def health_snapshot(self):
+            polls.append(len(polls) + 1)
+            if len(polls) > 3:
+                raise asyncio.CancelledError()
+            return {
+                "enabled": True,
+                "readiness": {"snapshot_consistent": True},
+                "lifecycle": {"spot_active": True, "options_active": True, "futures_active": True},
+                "consumer_hub": {"enabled": True, "consumers": {}},
+                "event_transport": {"enabled": True, "lanes": {
+                    name: {"status": "RUNNING"} for name in ("spot", "options", "futures")}},
+                "instrument_recovery": {"enabled": True, "worker_alive": True},
+                "state": {"durable_admission_failed": True},
+            }
+        def stop(self):
+            socket_lifecycle.append("stop")
+        def start(self, **kwargs):
+            socket_lifecycle.append("start")
+            return {"enabled": True}
+
+    class Journal:
+        def recorder_snapshot(self):
+            return {"failed": True, "running": False}
+        def retry_spool_recorder(self):
+            raise RuntimeError("simulated persistent disk fault")
+
+    class Lifecycle:
+        async def run(self, fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+        async def close(self, _fn, timeout=5):
+            return None
+
+    async def owned(fn, *args):
+        return fn(*args)
+
+    async def immediate(_seconds):
+        return None
+
+    async def run():
+        with pytest.raises(asyncio.CancelledError):
+            await run_shared_index_recovery_loop(
+                Runner(), Lifecycle(), Journal(), app_logger=MagicMock(),
+                owned_recovery_step=owned,
+                run_blocking_daemon=lambda fn, **kw: asyncio.sleep(0, result=fn()),
+                sleep=immediate,
+            )
+
+    asyncio.run(run())
+    assert len(polls) == 4
+    assert socket_lifecycle == []
+
+
+def test_scanner_and_telegram_faults_do_not_trigger_feed_owner_lifecycle() -> None:
+    """Independent consumer failures cannot be mistaken for socket faults."""
+    from app.market_data.shared_index_recovery_controller import run_shared_index_recovery_loop
+
+    lifecycle_calls = []
+    samples = []
+
+    class Runner:
+        def health_snapshot(self):
+            samples.append(1)
+            if len(samples) > 4:
+                raise asyncio.CancelledError()
+            return {
+                "enabled": True,
+                "readiness": {"snapshot_consistent": True},
+                "lifecycle": {"spot_active": True, "options_active": True, "futures_active": True},
+                "consumer_hub": {"enabled": True, "consumers": {
+                    "iv_scanner": {"worker_alive": False, "error": "scanner crashed"},
+                    "telegram": {"worker_alive": False, "error": "network timeout"},
+                }},
+                "event_transport": {"enabled": True, "lanes": {
+                    lane: {"status": "RUNNING"} for lane in ("spot", "options", "futures")}},
+                "instrument_recovery": {"enabled": True, "worker_alive": True},
+                "state": {"durable_admission_failed": False},
+            }
+        def stop(self):
+            lifecycle_calls.append("stop")
+        def start(self, **kwargs):
+            lifecycle_calls.append("start")
+            return {"enabled": True}
+        def recover_event_transport_lanes(self, **kwargs):
+            lifecycle_calls.append("recover_lanes")
+            return {"status": "RECOVERED"}
+
+    class Journal:
+        def recorder_snapshot(self):
+            return {"failed": False, "running": True, "enabled": True}
+
+    class Lifecycle:
+        async def run(self, fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+        async def close(self, _fn, timeout=5):
+            return None
+
+    async def owned(fn, *args):
+        return fn(*args)
+
+    async def immediate(_seconds):
+        return None
+
+    async def run():
+        with pytest.raises(asyncio.CancelledError):
+            await run_shared_index_recovery_loop(
+                Runner(), Lifecycle(), Journal(), app_logger=MagicMock(),
+                owned_recovery_step=owned,
+                run_blocking_daemon=lambda fn, **kw: asyncio.sleep(0, result=fn()),
+                sleep=immediate,
+            )
+
+    asyncio.run(run())
+    assert len(samples) == 5
+    assert lifecycle_calls == []

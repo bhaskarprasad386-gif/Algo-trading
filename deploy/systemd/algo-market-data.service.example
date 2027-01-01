@@ -31,7 +31,9 @@ RestartSec=5
 TimeoutStopSec=45
 # TERM only the owner: it drains recorder IPC; systemd still KILLs remaining cgroup members on exit/timeout.
 KillMode=mixed
+OOMPolicy=continue
 CPUAccounting=yes
+IOAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes
 # Relative scheduling preference; not a guarantee of reserved CPU capacity.
@@ -44,3 +46,4 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target
+

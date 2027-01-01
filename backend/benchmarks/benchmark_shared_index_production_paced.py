@@ -1,8 +1,10 @@
 """Paced synthetic 52-instrument load using production queue/spool defaults.
 
-Measures normalized enqueue -> durable live-state publication, not broker
-network latency. A deliberately blocked consumer must not affect fast consumers
-or cause rejected/dropped market-data observations.
+Legacy profiles measure normalized enqueue -> durable state publication.
+Explicit isolated live-only profiles also run the real primary projection and
+measure normalized receipt -> healthy primary consumer callback completion.
+Neither measures broker network, strategy rules or Telegram latency. A
+deliberately blocked consumer must not affect the healthy consumer or history.
 """
 from __future__ import annotations
 
@@ -20,12 +22,16 @@ from threading import Event, Thread
 from time import monotonic, monotonic_ns, sleep, time_ns
 
 from benchmarks.shared_index_queue_delay_evidence import queue_delay_evidence
+from benchmarks.shared_index_primary_live_qualification import (
+    PrimaryLiveLatencyAudit, gate_paced_delivery,
+)
 from benchmarks.shared_index_http_pressure import (
     COUNTER_COUNT, INGRESS_OFFSET, SERVER_CPU_NS, CLIENT_CPU_NS, api_pressure_client, freeze_ingress, serve_pressure_app,
 )
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+from app.market_data.primary_live_projection import PrimaryLiveProjection, offer_primary_and_intelligence
 from app.market_data.shared_index_admission_continuation import MAX_OPTIONS_CATCHUP_MICROBATCH_SIZE, DeferredBatchAdmission
 from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, production_partition_counts, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
@@ -174,20 +180,24 @@ class _BenchmarkProjection:
         }
 
 
+def _benchmark_descriptors():
+    from app.market_data.registry import InstrumentDescriptor
+    roster = [record(lane, i) for lane, count in (("spot", 2), ("futures", 2), ("options", 48))
+              for i in range(count)]
+    return tuple(InstrumentDescriptor(
+        key=r.instrument, symbol=r.symbol, instrument_type=r.instrument_type.value,
+        exchange=r.instrument.exchange, segment=r.instrument.segment,
+        expiry=r.expiry, strike=r.strike, option_type=r.option_type.value if r.option_type else None,
+        underlying=r.underlying,
+        expiry_type=("WEEKLY" if r.underlying == "NIFTY" else "MONTHLY") if r.option_type else None,
+    ) for r in roster)
+
+
 class _LiveBenchmarkProjection:
     """Use the actual latest-state roster; no synthetic history copies."""
     def __init__(self, state, transport):
-        from app.market_data.registry import InstrumentDescriptor
         self.state, self.transport = state, transport
-        roster = [record(lane, i) for lane, count in (("spot", 2), ("futures", 2), ("options", 48))
-                  for i in range(count)]
-        self.descriptors = tuple(InstrumentDescriptor(
-            key=r.instrument, symbol=r.symbol, instrument_type=r.instrument_type.value,
-            exchange=r.instrument.exchange, segment=r.instrument.segment,
-            expiry=r.expiry, strike=r.strike, option_type=r.option_type.value if r.option_type else None,
-            underlying=r.underlying,
-            expiry_type=("WEEKLY" if r.underlying == "NIFTY" else "MONTHLY") if r.option_type else None,
-        ) for r in roster)
+        self.descriptors = _benchmark_descriptors()
         self.keys = tuple(d.key.value for d in self.descriptors)
 
     def capture_process_export(self):
@@ -385,6 +395,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                           submit_admission=journal.submit_admission if continuation_admission else None,
                                           submit_batch_admission=journal.submit_batch_admission if (continuation_admission and (microbatch_admission or backlog_batch_only)) else None,
                                           submit_sync_batch_admission=journal.submit_batch_admission if synchronous_backlog_batching else None)
+        independent_primary = recorder_process and continuation_admission and not external_consumers
+        primary_audit = PrimaryLiveLatencyAudit() if independent_primary else None
+        primary = None
         # One atomic list append retains the phase pairing across lane workers.
         # All attribution and sorting happen after the measured run.
         paired_latencies = defaultdict(list)
@@ -399,10 +412,22 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             if continuation_admission or synchronous_backlog_batching:
                 live_by_key[item.instrument.value].append(identity(item))
             fast.append(item.timestamp_ns)
+            if primary_audit is not None:
+                primary_audit.record_completion(item)
         release_slow = Event()
         hub = SharedIndexConsumerHub()
-        hub.register("fast-reader", fast_consume, capacity=2048)
-        hub.register("blocked-reader", lambda _item: release_slow.wait(30), capacity=16)
+        hub.register("fast-reader", fast_consume, capacity=2048, primary_live=independent_primary)
+        hub.register("blocked-reader", lambda _item: release_slow.wait(30), capacity=16,
+                     primary_live=independent_primary)
+        if independent_primary:
+            # Exactly the production raw state + primary consumer path.
+            # The durable state below remains independent and still receives
+            # every event through the original ACK/materialization pipeline.
+            primary = PrimaryLiveProjection(
+                lambda: SharedIndexMarketDataState(publish_shared_cache=False),
+                lambda item, generation: hub.publish(item, primary_live=True),
+            )
+            primary.configure(1, _benchmark_descriptors())
 
         def handle(event):
             started_ns = monotonic_ns()
@@ -428,7 +453,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         def finish(event, started_ns, accepted):
             if not accepted:
                 raise RuntimeError("live state rejected a unique synthetic event")
-            hub.publish(event.record, journal_sequence=state.take_admission_sequence(event.record))
+            sequence = state.take_admission_sequence(event.record)
+            if not independent_primary:
+                hub.publish(event.record, journal_sequence=sequence)
             ended_ns = monotonic_ns()
             paired_latencies[event.lane].append(((ended_ns - event.enqueued_at_ns) / 1e6,
                                                  (started_ns - event.enqueued_at_ns) / 1e6,
@@ -442,9 +469,13 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             batch_handler=handle_batch if (continuation_admission and (microbatch_admission or backlog_batch_only)) else None,
             synchronous_batch_handler=handle_batch if synchronous_backlog_batching else None,
             microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if (microbatch_admission or synchronous_backlog_batching or backlog_batch_only) else None,
-            backlog_batch_only=backlog_batch_only)
+            backlog_batch_only=backlog_batch_only,
+            on_live_ingress=(lambda event: offer_primary_and_intelligence(primary, None, event))
+            if independent_primary else None)
         journal.start()
         hub.start()
+        if primary is not None:
+            primary.start()
         transport.start()
         start = monotonic() + .1
         producer_errors = []
@@ -461,7 +492,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     if remaining > 0:
                         sleep(remaining)
                     producer_pacing[lane].append((scheduled, monotonic()))
-                    tick = replace(record(lane, i), received_at_wall_ns=time_ns())
+                    tick = replace(record(lane, i), received_at_wall_ns=time_ns(),
+                                   received_at_monotonic_ns=monotonic_ns() if independent_primary else None)
                     if coarse_source_time:
                         stamp = tick.timestamp_ns // 1_000_000_000 * 1_000_000_000
                         # Model coarse exchange timestamps and positive per-key
@@ -474,7 +506,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                        ltp=25000 + i / 10000 if lane == "spot" else tick.ltp)
                     if continuation_admission or synchronous_backlog_batching:
                         expected_by_key[tick.instrument.value].append(identity(tick))
-                    if transport.enqueue(tick):
+                    if transport.enqueue(tick, owner_generation=1 if independent_primary else 0):
                         accepted[lane] += 1
                     else:
                         rejected[lane] += 1
@@ -646,7 +678,17 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                    f"state_ticks={evidence['state_ticks']}, "
                                    f"recorder={recorder_status}, lanes={diagnostics}")
             if not wait_for(lambda: len(fast) == expected):
+                if primary is not None:
+                    print("PRIMARY_DELIVERY_FAILURE_EVIDENCE=" + json.dumps({
+                        "expected": expected, "delivered": len(fast),
+                        "projection": primary.snapshot(),
+                        "consumer": hub.snapshot()["consumers"]["fast-reader"],
+                    }, sort_keys=True), flush=True)
                 raise RuntimeError("healthy consumer did not receive every live event")
+            if primary is not None and not wait_for(lambda: (
+                    primary.snapshot()["processed"] == expected
+                    and hub.snapshot()["consumers"]["fast-reader"]["processed"] == expected)):
+                raise RuntimeError("primary callback completion did not reconcile every event")
             if not wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected):
                 raise RuntimeError("durable journal did not reconcile every event")
             if external_consumers and not wait_for(
@@ -976,15 +1018,26 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             assert report["accepted"] == expected and report["rejected"] == 0
             assert report["blocked_consumer_fenced"]
             report["p99_budget_ms"] = p99_budget_ms
-            violations = [lane for lane, info in report["lanes"].items()
-                          if info["status"] != "RUNNING" or info["p99_ms"] > p99_budget_ms]
-            # Production profile qualification: keep the existing P99 gate,
-            # additionally require every measured live-lane completion to fit
-            # the 500 ms budget in the no-replay isolated recorder workload.
-            if recorder_process and continuation_admission and not external_consumers:
-                for lane, info in report["lanes"].items():
-                    if info["max_ms"] > p99_budget_ms:
-                        violations.append(f"{lane}_max")
+            report["lanes_latency_scope"] = "NORMALIZED_ENQUEUE_TO_DURABLE_STATE_PUBLICATION"
+            report["latency_gate_scope"] = ("PRIMARY_RECEIVE_TO_CONSUMER_COMPLETION_STRICT_MAX"
+                                             if independent_primary else "LEGACY_DURABLE_STATE_P99")
+            primary_result = None
+            if primary is not None:
+                primary_result = primary_audit.qualify(
+                    targets, p99_budget_ms, projection=primary.snapshot(),
+                    consumer=hub.snapshot()["consumers"]["fast-reader"])
+                report["primary_live_latency"] = primary_result
+            violations = gate_paced_delivery(
+                report["lanes"], p99_budget_ms, independent_primary=independent_primary,
+                primary_audit=primary_result)
+            if independent_primary:
+                # Latency is independent, durability is not optional. Every
+                # historical record still needs its original fsync ACK, exact
+                # materialization and per-key FIFO, with no uncertain receipt.
+                for key, value in (("ipc_acked", expected), ("ipc_ack_timeouts", 0),
+                                   ("ipc_uncertain", 0), ("ipc_rejected", 0)):
+                    if recorder.get(key) != value:
+                        violations.append(key)
             history_ok = (
                 type(history["count"]) is int and history["count"] == expected
                 and type(history["ingress_timestamp_count"]) is int
@@ -1017,6 +1070,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 publisher.stop()
             release_slow.set()
             transport.stop()
+            if primary is not None:
+                primary.stop(timeout=2)
             hub.stop(drain=False)
             journal.close()
 

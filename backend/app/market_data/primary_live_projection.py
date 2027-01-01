@@ -146,3 +146,63 @@ class PrimaryLiveProjection:
                 "over_500ms_count":self.over_500ms_count,
                 "invalid_clock_count":self.invalid_clock_count,
                 "latency_scope":"PRIMARY_OFFER_TO_PROJECTION_COMPLETION_NOT_TELEGRAM"}
+
+
+
+def offer_primary_and_intelligence(primary, intelligence, event):
+    """Fence raw and derived data together only for a shared wire fault.
+
+    The caller serializes owner generation and roster changes. A derived
+    intelligence-lane crash/overflow is not evidence of a bad broker tick.
+    """
+    if primary is None:
+        return
+    if event.sequence_status in {"GAP", "STALE_EPOCH", "DUPLICATE", "OUT_OF_ORDER"}:
+        reason = ("PRIMARY_PROVIDER_SEQUENCE_GAP" if event.sequence_status == "GAP"
+                  else "PRIMARY_PROVIDER_" + event.sequence_status)
+        primary.fence(reason)
+        if intelligence is not None:
+            intelligence.fence(reason)
+        return
+    try:
+        accepted = primary.offer(event.record, event.owner_generation)
+    except Exception:
+        primary.fence("PRIMARY_INGRESS_ERROR")
+        accepted = False
+    if not accepted:
+        if intelligence is not None:
+            intelligence.fence("PRIMARY_LIVE_NOT_ADMITTED")
+        return
+    if intelligence is None:
+        return
+    try:
+        if not intelligence.offer(event.record, event.owner_generation):
+            intelligence.fence("SHARED_INTELLIGENCE_NOT_ADMITTED")
+    except Exception:
+        # Its own failure state prevents strategy authorization. Do not
+        # invalidate the independent raw projection or subscription control.
+        intelligence.fence("INTELLIGENCE_INGRESS_ERROR")
+
+
+def configure_primary_and_intelligence(primary, intelligence, generation, descriptors):
+    """A derived roster configuration failure cannot invalidate raw quotes."""
+    if primary is not None:
+        try:
+            primary.configure(generation, descriptors)
+        except Exception:
+            primary.fence("PRIMARY_ROSTER_UNAVAILABLE")
+            if intelligence is not None:
+                intelligence.fence("PRIMARY_ROSTER_UNAVAILABLE")
+            return
+    if intelligence is not None:
+        try:
+            intelligence.configure(generation, descriptors)
+        except Exception:
+            intelligence.fence("INTELLIGENCE_ROSTER_UNAVAILABLE")
+
+
+def publish_primary_control_and_strategy(record, generation, *, control, strategy_ready, publish):
+    """Keep broker control independent of the derived strategy readiness gate."""
+    control(record, generation)
+    if strategy_ready():
+        publish(record, primary_live=True)

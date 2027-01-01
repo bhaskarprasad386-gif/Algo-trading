@@ -493,11 +493,31 @@ else
   echo "HOST_CPU_PRESSURE_SOME_AVG10=UNAVAILABLE"
 fi
 echo "=== PASSIVE SERVICE RESOURCE COUNTERS ==="
-for unit in algo-trading.service algo-market-data.service algo-analytics.service algo-vptx.service algo-positioning.service algo-market-data-api.service; do
+for unit in algo-trading.service algo-market-data.service algo-analytics.service algo-vptx.service algo-positioning.service algo-market-data-api.service algo-diagnostics.service algo-telegram-control.service algo-vptx-telegram.service algo-positioning-telegram.service; do
   echo "RESOURCE_UNIT=$unit"
   systemctl show "$unit" --no-pager -p LoadState -p ActiveState -p NRestarts \
     -p CPUUsageNSec -p CPUQuotaPerSecUSec -p CPUWeight -p TasksCurrent -p TasksMax \
-    -p MemoryCurrent -p MemoryPeak -p MemoryMax || true
+    -p MemoryCurrent -p MemoryPeak -p MemoryMax -p MemoryHigh \
+    -p IOAccounting -p IOWeight -p IOReadBytes -p IOWriteBytes -p OOMPolicy -p OOMScoreAdjust || true
+  group=$(systemctl show "$unit" --no-pager -p ControlGroup --value 2>/dev/null || true)
+  # Fixed cgroup resource files, never paths supplied by user/environment.
+  # Refuse root, path traversal, and service names with unexpected characters.
+  if [[ "$group" =~ ^/[A-Za-z0-9_.@/-]+$ && "$group" != "/" && "$group" != *".."* ]]; then
+    for counter in cpu.stat memory.events io.stat cpu.pressure memory.pressure io.pressure; do
+      if [ -r "/sys/fs/cgroup$group/$counter" ]; then
+        echo "RESOURCE_COUNTER=$unit/$counter"
+        head -c 4096 "/sys/fs/cgroup$group/$counter" || true
+        echo
+      fi
+    done
+  fi
+done
+echo "=== PASSIVE HOST MEMORY / IO PRESSURE ==="
+for resource in memory io; do
+  if [ -r "/proc/pressure/$resource" ]; then
+    echo "HOST_PRESSURE_RESOURCE=$resource"
+    head -c 1024 "/proc/pressure/$resource" || true
+  fi
 done
 echo "=== KERNEL OOM EVENTS ==="
 journalctl -k --no-pager -b 2>/dev/null |
@@ -571,3 +591,4 @@ if [ "$ssh_status" -ne 0 ]; then
   echo "VPS_SSH_ERROR=$(tr '\n' ' ' < /tmp/vps-ssh-stderr.txt 2>/dev/null | cut -c1-500)"
   exit "$ssh_status"
 fi
+

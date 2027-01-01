@@ -49,7 +49,10 @@ class HistoricalCatalog:
     def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL",
                  shared_replay_receipts: bool = False, read_only: bool = False,
                  wal_autocheckpoint: int = 1000,
-                 new_database_page_size: int | None = None) -> None:
+                 new_database_page_size: int | None = None,
+                 new_callback_receive_floor_index: bool = False) -> None:
+        if type(new_callback_receive_floor_index) is not bool:
+            raise ValueError("new_callback_receive_floor_index must be boolean")
         self.path = path
         self.read_only = bool(read_only)
         synchronous = str(synchronous).upper()
@@ -152,6 +155,25 @@ class HistoricalCatalog:
             payload_hash TEXT NOT NULL, committed_at_ns INTEGER NOT NULL,
             PRIMARY KEY(source, instrument, timeframe, timestamp_ns, receive_identity_ns)
         )""")
+        if new_callback_receive_floor_index:
+            # Serialize the empty-table check against another writer. An
+            # existing populated shard must NEVER build this index in a
+            # live writer's constructor, even if restored or newly discovered.
+            from app.market_data.recorder_startup_watermarks import (
+                RECEIVE_FLOOR_INDEX_SQL, has_receive_floor_index,
+            )
+            if (not has_receive_floor_index(self._db)
+                    and self._db.execute("SELECT 1 FROM callback_observation_identity LIMIT 1").fetchone() is None):
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    if (not has_receive_floor_index(self._db)
+                            and self._db.execute("SELECT 1 FROM callback_observation_identity LIMIT 1").fetchone() is None):
+                        self._db.execute(RECEIVE_FLOOR_INDEX_SQL)
+                    self._db.commit()
+                except BaseException:
+                    self._db.rollback()
+                    self._db.close()
+                    raise
         # Upgrade shards created by earlier builds without changing their
         # existing receive-identity primary key or deleting journal history.
         identity_columns = {
@@ -843,4 +865,5 @@ def _gaps_from_timestamps(*, instrument: str, timeframe: str, timestamps: tuple[
             interval_ns=interval_ns,
         )
     )
+
 

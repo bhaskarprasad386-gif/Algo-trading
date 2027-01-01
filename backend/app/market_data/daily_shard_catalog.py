@@ -51,7 +51,8 @@ class DailyMarketDataShardCatalog:
     """Route new records to daily SQLite shards while reading legacy + shards."""
 
     def __init__(self, base_path: str | Path, *, synchronous: str = "NORMAL",
-                 shared_replay_receipts: bool = False, wal_autocheckpoint: int = 1000) -> None:
+                 shared_replay_receipts: bool = False, wal_autocheckpoint: int = 1000,
+                 new_callback_receive_floor_index: bool = False) -> None:
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
             raise ValueError("synchronous must be NORMAL or FULL")
@@ -60,6 +61,7 @@ class DailyMarketDataShardCatalog:
         self._synchronous = synchronous
         self._shared_replay_receipts = shared_replay_receipts
         self._wal_autocheckpoint = wal_autocheckpoint
+        self._new_callback_receive_floor_index = new_callback_receive_floor_index
         self.base_path = Path(base_path)
         self.base_path.parent.mkdir(parents=True, exist_ok=True)
         self._catalogs: dict[Path, HistoricalCatalog] = {}
@@ -191,6 +193,7 @@ class DailyMarketDataShardCatalog:
                 catalog = HistoricalCatalog(str(path), synchronous=self._synchronous,
                                             shared_replay_receipts=self._shared_replay_receipts,
                                             wal_autocheckpoint=self._wal_autocheckpoint,
+                                            new_callback_receive_floor_index=self._new_callback_receive_floor_index,
                                             # The managed shared-index WAL touches
                                             # sparse instrument-index leaves in each
                                             # FULL-sync batch. Smaller new-shard pages
@@ -934,4 +937,5 @@ class DailyMarketDataShardCatalog:
             self._instrument_cache.clear()
             self._instrument_shard_cache.clear()
             self._receipt_floors.clear()
+
 

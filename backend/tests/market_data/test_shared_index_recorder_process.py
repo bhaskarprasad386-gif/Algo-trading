@@ -1650,8 +1650,17 @@ def test_control_plane_startup_isolates_real_child_timeout_and_recovers_same_own
     proxy = _new(tmp_path, _child_target=_stalled_startup_stage_child,
                  startup_timeout_seconds=2, live_only=True)
     try:
-        assert not start_shared_index_recorder_isolated(proxy, app_logger=Mock())
+        # The control plane now returns scheduling acceptance, not READY.
+        # Wait for the actual bounded child failure without extending the
+        # production startup deadline or authorizing a premature ACK.
+        assert start_shared_index_recorder_isolated(proxy, app_logger=Mock())
+        startup = proxy._background_start_thread
+        assert startup is not None
+        assert not proxy.recorder_snapshot()["running"]
+        startup.join(5)
+        assert not startup.is_alive()
         failed = proxy.recorder_snapshot()
+        assert failed["last_fence_evidence"]["startup_stage"] == "SCAN_RECEIVE_IDENTITIES"
         assert failed["failed"] and not failed["running"]
         assert proxy._process is None
         with pytest.raises(SpoolRecorderError):
@@ -1666,7 +1675,11 @@ def test_control_plane_startup_isolates_real_child_timeout_and_recovers_same_own
         assert proxy.admit(_record(1))
         _wait(lambda: _count_events(tmp_path) == 1)
     finally:
-        proxy.close()
+        if proxy.recorder_snapshot()["failed"]:
+            with pytest.raises(SpoolRecorderError):
+                proxy.close()
+        else:
+            proxy.close()
 
 
 @pytest.mark.parametrize("segmented_spool", [False, True])
