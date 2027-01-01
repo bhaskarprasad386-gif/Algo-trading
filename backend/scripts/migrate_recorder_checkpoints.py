@@ -1,6 +1,7 @@
 """Safe offline maintenance CLI for legacy recorder shards.
 
-Provisions optional covering indexes (FAST_SEQUENCE_INDEX, RECEIVE_FLOOR_INDEX)
+Idempotently upgrades unverified shards; already verified v2 shards use metadata only.
+Optionally provisions covering indexes (FAST_SEQUENCE_INDEX, RECEIVE_FLOOR_INDEX)
 and backfills verified recorder_committed_checkpoints bound to the stream
 identity in journal_arrival_sequence.sqlite3.
 

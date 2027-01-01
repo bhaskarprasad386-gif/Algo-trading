@@ -182,8 +182,22 @@ class HistoricalCatalog:
         # migrated during live initialization.
         if (self._db.execute("SELECT 1 FROM data_catalog LIMIT 1").fetchone() is None
                 and self._db.execute("SELECT 1 FROM callback_observation_identity LIMIT 1").fetchone() is None):
-            from app.market_data.recorder_committed_checkpoint import ensure_committed_checkpoint_table
-            ensure_committed_checkpoint_table(self._db)
+            from app.market_data.recorder_committed_checkpoint import (
+                ensure_committed_checkpoint_table, initialize_checkpoint_witness,
+            )
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                # Recheck under the writer lock: a concurrent first writer
+                # cannot race an empty-shard proof initialization.
+                if (self._db.execute("SELECT 1 FROM data_catalog LIMIT 1").fetchone() is None
+                        and self._db.execute("SELECT 1 FROM callback_observation_identity LIMIT 1").fetchone() is None):
+                    ensure_committed_checkpoint_table(self._db)
+                    initialize_checkpoint_witness(self._db, empty=True)
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                self._db.close()
+                raise
         # Upgrade shards created by earlier builds without changing their
         # existing receive-identity primary key or deleting journal history.
         identity_columns = {
@@ -269,11 +283,48 @@ class HistoricalCatalog:
     def _hash(payload_json: str) -> str:
         return hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
+    def _advance_recorder_checkpoints(self, maxima: dict[tuple[str, str], tuple[int, int]]) -> None:
+        """Commit all accepted writer paths with their allocator floors.
+
+        SQLite's independent witness advances via INSERT triggers; this helper
+        advances the checkpoint in the same caller-owned transaction. Legacy
+        populated shards remain unprovisioned until offline migration.
+        """
+        if not maxima or not self._db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recorder_committed_checkpoints'"
+        ).fetchone():
+            return
+        from app.market_data.recorder_committed_checkpoint import (
+            advance_committed_checkpoint, checkpoint_receive_floor_for_write,
+        )
+        receive_floor = max(checkpoint_receive_floor_for_write(self._db),
+                            max(receive for _, receive in maxima.values()))
+        for (source, timeframe), (sequence, _) in maxima.items():
+            advance_committed_checkpoint(
+                self._db, source=source, timeframe=timeframe,
+                committed_sequence=sequence, receive_identity_ns=receive_floor,
+                stream_identity=self._checkpoint_stream_identity,
+                shard_identity=self._shard_identity,
+            )
+        # The receive allocator is shard-global, not source/timeframe-local.
+        # Keep already-bound checkpoints for other streams consistent too.
+        self._db.execute(
+            "UPDATE recorder_committed_checkpoints SET receive_identity_ns=? WHERE receive_identity_ns<?",
+            (receive_floor, receive_floor),
+        )
+
+    @staticmethod
+    def _add_checkpoint_maximum(maxima, source, timeframe, sequence, receive=0):
+        previous = maxima.get((source, timeframe), (0, 0))
+        maxima[(source, timeframe)] = (max(previous[0], int(sequence or 0)),
+                                       max(previous[1], receive))
+
     def ingest(self, records: Iterable[HistoricalRecord] | HistoricalRecord, *, ingested_at_ns: int = 0) -> int:
         """Append records, accepting one record or an iterable batch."""
         if ingested_at_ns < 0:
             raise ValueError("ingested_at_ns cannot be negative")
         inserted = 0
+        maxima: dict[tuple[str, str], tuple[int, int]] = {}
         if isinstance(records, HistoricalRecord):
             records = (records,)
         try:
@@ -294,7 +345,9 @@ class HistoricalCatalog:
                     continue
                 self._db.execute("INSERT INTO data_catalog(source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns) VALUES(?,?,?,?,?,?,?,?)", row)
                 inserted += 1
+                self._add_checkpoint_maximum(maxima, row[0], row[2], row[4])
                 self._db.execute("INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns) VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe) DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)", (row[0], row[1], row[2], row[3]))
+            self._advance_recorder_checkpoints(maxima)
             self._db.commit()
         except Exception:
             self._db.rollback()
@@ -319,12 +372,15 @@ class HistoricalCatalog:
             payload_json = self._payload_json(record.payload)
             rows.append((*record.identity(), payload_json, self._hash(payload_json), ingested_at_ns))
         inserted = 0
+        maxima: dict[tuple[str, str], tuple[int, int]] = {}
         try:
             for row in rows:
                 cursor = self._db.execute("INSERT OR IGNORE INTO data_catalog(source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns) VALUES(?,?,?,?,?,?,?,?)", row)
                 if cursor.rowcount:
                     inserted += int(cursor.rowcount)
+                    self._add_checkpoint_maximum(maxima, row[0], row[2], row[4])
                     self._db.execute("INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns) VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe) DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)", (row[0], row[1], row[2], row[3]))
+            self._advance_recorder_checkpoints(maxima)
             self._db.commit()
         except Exception:
             self._db.rollback()
@@ -367,6 +423,9 @@ class HistoricalCatalog:
                     "INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns) VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe) DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)",
                     (row[0], row[1], row[2], row[3]),
                 )
+                self._advance_recorder_checkpoints({
+                    (record.source, record.timeframe): (int(record.sequence or 0), 0),
+                })
             self._db.commit()
             return int(cursor.rowcount)
         except Exception:
@@ -432,6 +491,9 @@ class HistoricalCatalog:
                    WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
                 (record.source, record.instrument, record.timeframe, record.timestamp_ns),
             )
+            self._advance_recorder_checkpoints({
+                (record.source, record.timeframe): (int(record.sequence or 0), receive_identity_ns),
+            })
             self._db.commit()
             return True
         except Exception:
@@ -590,31 +652,14 @@ class HistoricalCatalog:
                            WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
                         tuple(value for row in chunk for value in row),
                     )
-            # Opt-in only: offline-provisioned shards can atomically advance
-            # their committed maxima in the SAME transaction as event inserts.
-            # Never create or migrate tables in this live write path.
-            # A maximum is not a gap-free prefix: startup must still reconcile
-            # pending spool frames and cannot skip legacy shards from this alone.
-            if event_rows and self._db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='recorder_committed_checkpoints'"
-            ).fetchone():
-                from app.market_data.recorder_committed_checkpoint import advance_committed_checkpoint
-                maxima: dict[tuple[str, str], tuple[int, int]] = {}
-                for (record, receive_identity_ns, *_rest), accepted in zip(prepared, inserted):
-                    if not accepted:
-                        continue
-                    key = (record.source, record.timeframe)
-                    sequence = int(record.sequence or 0)
-                    old_sequence, old_receive = maxima.get(key, (0, 0))
-                    maxima[key] = (max(old_sequence, sequence), max(old_receive, receive_identity_ns))
-                for (source, timeframe), (sequence, receive_identity) in maxima.items():
-                    advance_committed_checkpoint(
-                        self._db, source=source, timeframe=timeframe,
-                        committed_sequence=sequence, receive_identity_ns=receive_identity,
-                        stream_identity=self._checkpoint_stream_identity,
-                        shard_identity=self._shard_identity,
-                    )
+            # A maximum is not a gap-free prefix: pending spool recovery
+            # remains independent of these transaction-scoped allocator floors.
+            maxima: dict[tuple[str, str], tuple[int, int]] = {}
+            for (record, receive_identity_ns, *_rest), accepted in zip(prepared, inserted):
+                if accepted:
+                    self._add_checkpoint_maximum(maxima, record.source, record.timeframe,
+                                                 record.sequence, receive_identity_ns)
+            self._advance_recorder_checkpoints(maxima)
             self._db.commit()
             return tuple(inserted)
         except Exception:

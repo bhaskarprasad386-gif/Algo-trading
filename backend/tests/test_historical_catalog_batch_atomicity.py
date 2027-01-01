@@ -3,6 +3,8 @@ import sqlite3
 import pytest
 
 from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalRecord
+from app.market_data.recorder_committed_checkpoint import read_checkpoint_witness, read_committed_checkpoint
+from algo_test_support.historical_catalog_sql_probe import assert_bounded_inserts, capture_catalog_calls
 
 
 def test_conflicting_record_rolls_back_only_the_active_batch(tmp_path):
@@ -44,15 +46,30 @@ def test_callback_batch_uses_bounded_event_inserts_and_exact_duplicate_results(
                               {"ltp": i}, sequence=i + 1), i + 1, None, None, i + 100)
             for i in range(530)
         ]
-        statements = []
-        catalog._db.set_trace_callback(statements.append)
-        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 530
-        event_inserts = [sql for sql in statements if sql.startswith("INSERT INTO data_catalog")]
-        assert len(event_inserts) == expected_inserts
+        # Measure actual submitted statements, not SQLite's repeated outer
+        # trace text when the independent checkpoint witness triggers run.
+        before = catalog._db.total_changes
+        with capture_catalog_calls(catalog) as probe:
+            assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 530
+        probe.assert_single_immediate_transaction()
+        assert_bounded_inserts(probe.inserts("INSERT INTO data_catalog"),
+                               expected=expected_inserts, row_count=530,
+                               columns=8, variable_limit=variable_limit)
+        # 530 events + identities, at most one write per row for each
+        # witness, and one watermark/checkpoint write. No hidden extra
+        # per-row materialization or checkpoint transactions.
+        assert 1060 <= catalog._db.total_changes - before <= 2122
+        assert read_checkpoint_witness(catalog._db, source="shared-index-runner", timeframe="tick") == (530, 530)
+        assert read_committed_checkpoint(catalog._db, source="shared-index-runner", timeframe="tick") == (530, 530)
         assert catalog.records(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == tuple(
             item[0] for item in observations
         )
-        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 530
+        before = catalog._db.total_changes
+        with capture_catalog_calls(catalog) as duplicates:
+            assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 530
+        duplicates.assert_single_immediate_transaction()
+        assert not duplicates.inserts("INSERT INTO data_catalog")
+        assert catalog._db.total_changes == before
         assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 629
     finally:
         catalog.close()
@@ -211,3 +228,4 @@ def test_identity_receipts_for_repeated_keys_keep_exact_trigger_winner(tmp_path)
         assert catalog.records(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == (item(2)[0],)
     finally:
         catalog.close()
+

@@ -4,6 +4,8 @@ import sqlite3
 import pytest
 
 from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalRecord
+from app.market_data.recorder_committed_checkpoint import read_checkpoint_witness, read_committed_checkpoint
+from algo_test_support.historical_catalog_sql_probe import assert_bounded_inserts, capture_catalog_calls
 
 
 def item(seq, receive, provider=None, timestamp=100):
@@ -38,18 +40,29 @@ def test_identity_insert_uses_bounded_sql_statements(tmp_path, variable_limit, e
         # 9 bind variables per identity; cap stays at 256 even with ample SQLite capacity.
         catalog._db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
         assert catalog._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) == variable_limit
-        statements = []
-        catalog._db.set_trace_callback(statements.append)
         observations = [item(n, n) for n in range(1, 531)]
-        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 530
-        inserts = [s for s in statements if s.lstrip().upper().startswith(
-            "INSERT OR IGNORE INTO CALLBACK_OBSERVATION_IDENTITY")]
-        assert len(inserts) == expected_inserts
-        assert all("RETURNING" in s for s in inserts)
+        before = catalog._db.total_changes
+        with capture_catalog_calls(catalog) as probe:
+            assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 530
+        probe.assert_single_immediate_transaction()
+        inserts = probe.inserts("INSERT OR IGNORE INTO CALLBACK_OBSERVATION_IDENTITY")
+        assert_bounded_inserts(inserts, expected=expected_inserts, row_count=530,
+                               columns=9, variable_limit=variable_limit)
+        assert all("RETURNING" in call.sql for call in inserts)
+        assert 1060 <= catalog._db.total_changes - before <= 2122
+        assert read_checkpoint_witness(catalog._db, source="shared", timeframe="tick") == (530, 530)
+        assert read_committed_checkpoint(catalog._db, source="shared", timeframe="tick") == (530, 530)
         assert catalog.records(source="shared", instrument="NFO:NFO:123", timeframe="tick") == tuple(
             row[0] for row in observations
         )
-        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 530
+        before = catalog._db.total_changes
+        with capture_catalog_calls(catalog) as duplicates:
+            assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 530
+        duplicates.assert_single_immediate_transaction()
+        assert_bounded_inserts(duplicates.inserts("INSERT OR IGNORE INTO CALLBACK_OBSERVATION_IDENTITY"),
+                               expected=expected_inserts, row_count=530,
+                               columns=9, variable_limit=variable_limit)
+        assert catalog._db.total_changes == before
     finally:
         catalog.close()
 
@@ -79,16 +92,18 @@ def test_legacy_sqlite_rowcount_fallback(tmp_path, monkeypatch):
 def test_watermark_upserts_are_bounded_and_monotone_with_duplicate_receipts(tmp_path):
     catalog = HistoricalCatalog(str(tmp_path / "watermarks.db"), synchronous="FULL")
     try:
-        statements = []
-        catalog._db.set_trace_callback(statements.append)
         observations = [
             (HistoricalRecord("shared", f"NFO:{n}", "tick", 200+n, {"n": n}, n),
              n, None, None, 1000+n)
             for n in range(1, 129)
         ]
-        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 128
-        writes = [s for s in statements if s.lstrip().upper().startswith("INSERT INTO SOURCE_WATERMARKS")]
-        assert len(writes) == 2
+        with capture_catalog_calls(catalog) as probe:
+            assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 128
+        probe.assert_single_immediate_transaction()
+        assert_bounded_inserts(probe.inserts("INSERT INTO SOURCE_WATERMARKS"),
+                               expected=2, row_count=128, columns=4,
+                               variable_limit=catalog._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER),
+                               max_rows_per_statement=64)
         earlier = (HistoricalRecord("shared", "NFO:1", "tick", 100, {"n": 129}, 129),
                    129, "session", 129, 1129)
         duplicate = (HistoricalRecord("shared", "NFO:1", "tick", 500, {"n": 130}, 130),
@@ -98,5 +113,33 @@ def test_watermark_upserts_are_bounded_and_monotone_with_duplicate_receipts(tmp_
             "SELECT max_timestamp_ns FROM source_watermarks WHERE source='shared' AND instrument='NFO:1' AND timeframe='tick'"
         ).fetchone() == (201,)
         assert catalog._db.execute("SELECT count(*) FROM source_watermarks").fetchone() == (128,)
+    finally:
+        catalog.close()
+
+
+def test_sql_probe_keeps_identical_calls_and_executemany_visible(tmp_path):
+    catalog = HistoricalCatalog(str(tmp_path / "probe.db"), synchronous="FULL")
+    try:
+        catalog._db.execute("CREATE TABLE probe_rows (value INTEGER)")
+        catalog._db.execute("CREATE TABLE probe_trigger_rows (value INTEGER)")
+        catalog._db.execute(
+            "CREATE TRIGGER probe_insert AFTER INSERT ON probe_rows "
+            "BEGIN INSERT INTO probe_trigger_rows VALUES(NEW.value); END"
+        )
+        catalog._db.commit()
+        before = catalog._db.total_changes
+        with capture_catalog_calls(catalog) as probe:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.execute("INSERT INTO probe_rows VALUES (?)", (1,))
+            probe.execute("INSERT INTO probe_rows VALUES (?)", (1,))
+            probe.executemany("INSERT INTO probe_rows VALUES (?)", [(1,), (1,)])
+            probe.commit()
+        calls = probe.inserts("INSERT INTO probe_rows")
+        assert len(calls) == 4
+        assert [call.method for call in calls] == ["execute", "execute", "executemany", "executemany"]
+        probe.assert_single_immediate_transaction()
+        assert catalog._db.total_changes - before == 8
+        assert catalog._db.execute("SELECT COUNT(*) FROM probe_rows").fetchone() == (4,)
+        assert catalog._db.execute("SELECT COUNT(*) FROM probe_trigger_rows").fetchone() == (4,)
     finally:
         catalog.close()

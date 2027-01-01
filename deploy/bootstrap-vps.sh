@@ -148,11 +148,18 @@ if [[ -z "$JOURNAL_DB" ]]; then
 elif [[ "$JOURNAL_DB" != /* ]]; then
   JOURNAL_DB="$BACKEND_DIR/$JOURNAL_DB"
 fi
-systemctl stop "$SERVICE_NAME" || true
-pkill -f migrate_recorder_checkpoints.py || true
+# Never migrate against an owner that failed to stop, and do not kill an
+# unrelated maintenance process by matching its command line. Normal v2
+# redeploys perform metadata-only validation, not historical MAX queries.
+systemctl stop "$SERVICE_NAME"
 if [[ -f "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" ]]; then
-  log "Running offline recorder checkpoint backfill (--no-indexes) on $JOURNAL_DB"
-  "$VENV_DIR/bin/python" "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" --no-indexes "$JOURNAL_DB"
+  log "Validating/offline-upgrading recorder checkpoints (--no-indexes) on $JOURNAL_DB"
+  if ! timeout --kill-after=5s 60s "$VENV_DIR/bin/python" "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" --no-indexes "$JOURNAL_DB"; then
+    # Do not leave the shared market-data service stopped on a migration fault.
+    # The isolated recorder must still prove readiness using its normal safety
+    # checks; the outer deployment gate will reject an unready recorder.
+    log "RECORDER_CHECKPOINT_MIGRATION_DEFERRED: starting shared feed; offline repair may be required"
+  fi
 fi
 systemctl restart "$SERVICE_NAME"
 
