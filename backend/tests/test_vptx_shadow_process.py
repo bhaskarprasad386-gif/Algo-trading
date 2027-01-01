@@ -65,3 +65,28 @@ def test_shadow_child_crash_is_reported_once_and_never_auto_restarted():
         assert worker._process is not None
     finally:
         worker.stop()
+
+
+def test_submit_serializes_snapshot_before_queueing():
+    worker = IsolatedShadowProcess(capacity=2)
+    worker.start()
+    try:
+        snapshot = {"one_minute": [], "five_minute": []}
+        candidates = [{"pattern": "V_REVERSAL", "direction": "BUY"}]
+        assert worker.submit(snapshot, candidates)
+        snapshot["one_minute"].append({"start_ms": 0, "open": 100,
+                                        "high": 100, "low": 100, "close": 100})
+        candidates[0]["direction"] = "SELL"
+        deadline = time.monotonic() + 5
+        result = None
+        while time.monotonic() < deadline:
+            item = worker.poll()
+            if item and item["status"] == "OK":
+                result = item
+                break
+            time.sleep(0.02)
+        assert result is not None
+        assert result["result"]["comparisons"][0]["direction"] == "BUY"
+        assert result["result"]["context"]["state"] == "UNKNOWN"
+    finally:
+        worker.stop()
