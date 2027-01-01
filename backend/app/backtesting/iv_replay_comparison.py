@@ -59,6 +59,13 @@ def valid_hex(v,pattern=HEX):
     return isinstance(v,str) and pattern.fullmatch(v) is not None
 
 
+def valid_event_id(v):
+    # Production SQLAlchemy event PK is a positive integer. Retain support
+    # for explicit opaque strings in older/synthetic detached export evidence.
+    # bool is not an int identity; never coerce int/string IDs to each other.
+    return (type(v) is int and 0<v<2**63) or (type(v) is str and 0<len(v)<=256)
+
+
 def identity(st):
     return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
 
@@ -186,7 +193,8 @@ def _observed(report,signals_by_id):
     require(isinstance(rows,list) and len(rows)==len(signals_by_id),"accepted outcome count mismatch")
     result={}
     for row in rows:
-        eid=row["event_id"]; signal=signals_by_id.get(eid)
+        eid=row["event_id"]; require(valid_event_id(eid),"invalid accepted outcome event ID")
+        signal=signals_by_id.get(eid)
         require(signal is not None and eid not in result and all(row[k]==signal[k] for k in
                 ("underlying","strategy","direction","decision_ns")),"accepted outcome identity mismatch")
         ref=row["reference_spot"]; source=row["reference_source_ns"]
@@ -235,6 +243,7 @@ def _candidate_projection(report,signals_by_id,symbols):
         # Accepted publications must still correspond to a regular-session alert.
         eid=r["accepted_event_id"]; reason=r["decision_reason"]
         if r["decision"]=="ACCEPTED":
+            require(valid_event_id(eid),"invalid candidate accepted event ID")
             sig=signals_by_id.get(eid)
             require(sig is not None and eid not in accepted and reason is None and
                     _alert_key(sig)==key[:5] and sig["decision_ns"]==r["decision_ns"],
@@ -280,11 +289,12 @@ def compact_completed(report,plan,prefix,manifest,state,*,pins):
     by_id={}; seen=set()
     for row in rows:
         key=_alert_key(row); eid=row["id"]; ts=row["decision_ns"]
-        require(isinstance(eid,str) and 0<len(eid)<=256 and eid not in by_id and (key,ts) not in seen
+        require(valid_event_id(eid) and eid not in by_id and (key,ts) not in seen
                 and row["underlying"] in symbols and type(ts) is int and start<=ts<end
                 and type(row["observed_at_ns"]) is int and 0<row["observed_at_ns"]<=ts,
                 "duplicate or invalid accepted replay event")
         by_id[eid]=row; seen.add((key,ts))
+    require(all(valid_event_id(r["id"]) for r in evaluation["events"]),"invalid accepted evaluator event ID")
     eids={r["id"] for r in evaluation["events"]}
     require(len(eids)==len(evaluation["events"]) and eids==set(by_id),"accepted evaluator event identity mismatch")
     for r in evaluation["events"]:
@@ -505,6 +515,7 @@ def _crossing_match(row,alerts_by_id):
         require(eid is None and decision is None and lead is None and earliest is None and row["strategy"] is None,
                 "unmatched crossing has alert")
     else:
+        require(valid_event_id(eid),"invalid crossing event ID")
         alert=alerts_by_id.get(eid)
         require(alert is not None and alert["underlying"]==row["underlying"] and
                 alert["direction"]==row["direction"] and alert["strategy"]==row["strategy"] and

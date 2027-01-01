@@ -555,3 +555,89 @@ and exit 3 means policy violation or insufficient evidence. Hashes prove
 internal consistency of operator-provided files, not signed provenance.
 No policy result authorizes live deployment, replay, Telegram, orders or
 automatic strategy modifications.
+
+### Batch 9: Date-free historical archive readiness inventory
+
+**Research host only.** This standalone CLI has no startup hook, timer, live
+scanner imports, socket owner, Telegram transport, order path, automatic
+archive/restore, or evaluator entrypoint. Run only against independently copied,
+closed files on a separate research machine (not the VPS's active data
+directory). The explicit host flag acknowledges this operational requirement;
+it is not proof of machine identity or a replacement for the qualified
+worker's OS-level isolation. No archive transfer or actual replay is started.
+
+Create a small JSON manifest with exact file names and independently obtained
+SHA-256 pins. Example skeleton (replace the placeholder hashes and file names
+with the detached copies):
+
+```json
+{
+  "contract": "iv-archive-readiness-manifest-v1",
+  "files": [
+    {"name": "copy-iv.sqlite3", "sha256": "<64 lowercase hex characters>", "kind": "SQLITE"},
+    {"name": "copy-journal.sqlite3", "sha256": "<64 lowercase hex characters>", "kind": "SQLITE"}
+  ],
+  "sets": [
+    {"id": "explicit-copy-set", "iv_db": "copy-iv.sqlite3", "futures_db": "copy-journal.sqlite3", "native_receipts_db": null}
+  ]
+}
+```
+
+Use an absolute, canonical detached research directory. Each optional receipt
+bundle must be pinned separately as `SQLITE`. Tape and seal files may also be
+listed as `SEALED_TAPE` and `TAPE_SEAL`, but they receive **byte integrity
+metadata only**, not a validated tape session or native IV receipt claim.
+Use the existing isolated tape preflight for deep tape validation.
+
+```sh
+cd backend
+PYTHONPATH=. python scripts/catalog_iv_replay_archives.py \
+  --detached-research-host-only \
+  --evidence-root /research/iv-archive-copies \
+  --manifest manifest.json \
+  --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Add `--deep-coverage` to validate all discovered regular-session dates of
+explicit sets, without invoking the strategy evaluator. There is intentionally
+no date selector or execution flag. Without it, schema and raw timestamp
+coverage are discovery only. The dates are derived from recorded option sample,
+spot receive and futures source timestamps (09:15–15:30 IST, end exclusive),
+not filenames or the current instrument master. Raw rows may be incomplete,
+duplicate, invalid, or recorded on a nontrading calendar date; exchange holiday
+and expiry-type/roster provenance are not established by this inventory.
+The existing replay reader validates historical identities, causal timing and
+native source; missing broker-native IV is never estimated from price or raw
+journal ticks. Explicit sets are not auto-associated by matching date.
+
+Deep audit reports per index:
+- Existing 375-minute coverage, raw/sanitized counters, missing ranges, causal
+  spot and futures evidence, and native CE/PE pairs.
+- Option native IV, OI, premium, volume and valid book availability by sample
+  minute; paired IV/OI/premium/volume availability within the same deduplicated
+  CE/PE strike frame. OI fields can reflect recorded 5-minute cadence.
+- Validated futures price, OI, volume, book and depth by source minute, plus
+  separate causal frame coverage (source data may arrive too late to be
+  available to a frame).
+- Exact native receipt verification when a pinned bundle is provided; otherwise
+  unverified. Full regular-minute coverage is not exact runtime parity, true
+  tick completeness, complete decision roster, signal accuracy, or release
+  authorization. This adds no signal freshness or strategy threshold.
+
+Bounds: max 16 files/sets, 32 GiB per file, 64 GiB total, 20 million discovery
+rows, 31 discovered dates per role/set, 12 deep sessions total, one-hour
+cooperative deadline including hashing and SQLite progress checks, and 375
+fixed minute buckets per index/role. Existing reader row and frame limits
+remain in force. Split oversized inventories into explicit smaller manifests.
+SHA mismatch, file replacement, sidecars, malformed schemas/content encountered
+during deep validation, and resource bounds fail closed (no partial successful
+deep report). The CLI writes JSON to stdout only; SQLite uses immutable
+read-only connections and may use temporary sort storage on the research host.
+No live archive is read. No signal or alert is generated. A separate explicit
+date instruction, pinned inputs, qualified worker and normal preflight remain
+required for actual replay.
+
+The Batch 8 comparison also accepts production positive integer event IDs
+without coercing them into strings; opaque historical string identifiers remain
+supported. Booleans, nonpositive integers and out-of-range values are rejected.
+This preserves identity type and the exact one-to-one matching contract.

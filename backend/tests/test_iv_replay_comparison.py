@@ -190,9 +190,9 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(review["automatic_deployment_authorized"])
 
 
-def sealed_fixture(root,*,revision="a",label="baseline",sec=100):
+def sealed_fixture(root,*,revision="a",label="baseline",sec=100,event_id=None):
     p=plan(revision,label)
-    row=alert(sec,"synthetic-alert-"+revision)
+    row=alert(sec,"synthetic-alert-"+revision if event_id is None else event_id)
     saved={**{k:row[k] for k in cmp.MATCH_FIELDS},"id":row["event_id"],
            "observed_at_ns":row["observed_at_ns"],"decision_ns":row["decision_ns"],"spot":100.}
     elapsed={"event_id":saved["id"],"underlying":"NIFTY","strategy":saved["strategy"],
@@ -236,6 +236,25 @@ class SealedTests(unittest.TestCase):
             (b[0]/"signals.csv").write_text("tampered")
             with self.assertRaisesRegex(ValueError,"CSV integrity"):
                 load(b)
+
+    def test_production_integer_event_id_and_type_safety(self):
+        with TemporaryDirectory() as temp:
+            a=sealed_fixture(Path(temp),event_id=1)
+            b=sealed_fixture(Path(temp),revision="b",label="candidate",event_id=11)
+            def load(row):
+                result,state,mp,sp=row
+                return cmp.load_completed(result,state,manifest_pin=mp,state_pin=sp)
+            result=cmp.compare(load(a),load(b),tolerance_seconds=0)
+            self.assertEqual(result["alerts"]["counts"]["unchanged_clock"],1)
+            self.assertEqual(result["alerts"]["matched"][0]["baseline"]["event_id"],1)
+            self.assertEqual(result["alerts"]["matched"][0]["candidate"]["event_id"],11)
+        for invalid in (True,False,0,-1,2**63,1.0,None,""):
+            self.assertFalse(cmp.valid_event_id(invalid))
+        with self.assertRaisesRegex(ValueError,"invalid accepted outcome event ID"):
+            cmp._observed({"elapsed_outcomes":[{"event_id":True}]},{1:{}})
+        with self.assertRaisesRegex(ValueError,"invalid crossing event ID"):
+            cmp._crossing_match({"matching_status":"BEFORE_CROSSING","matched_event_id":True,
+                "decision_ns":START,"lead_seconds_to_crossing":1,"earliest_prior_lead_seconds":1},{1:{}})
 
     def test_state_and_report_tampering_fail_pins(self):
         with TemporaryDirectory() as temp:
