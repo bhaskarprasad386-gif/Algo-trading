@@ -54,3 +54,23 @@ def test_three_hour_warmup_preserves_one_hour_decision_window():
     assert view["five_minute"][0]["start_ms"] == 10 * MINUTE_MS
     assert view["five_minute"][-1]["start_ms"] == 180 * MINUTE_MS
     assert view["provisional_5m"]["start_ms"] == 185 * MINUTE_MS
+
+
+def test_ist_trading_date_boundary_resets_old_pivots():
+    ctx = RollingContext()
+    # 18:29 UTC -> 23:59 IST, then 18:31 UTC -> 00:01 next IST day.
+    before = (18 * 60 + 29) * MINUTE_MS
+    after = (18 * 60 + 31) * MINUTE_MS
+    ctx.observe(before, 100)
+    ctx.observe(after, 200)
+    view = ctx.snapshot()
+    assert view["one_minute"] == []
+    assert view["provisional_1m"]["close"] == 200
+    assert view["status"] == "INSUFFICIENT_HISTORY"
+
+
+def test_gap_same_ist_day_does_not_reset_valid_observation():
+    ctx = RollingContext()
+    ctx.observe(10 * MINUTE_MS, 100)
+    ctx.observe(40 * MINUTE_MS, 101)
+    assert ctx.snapshot()["one_minute"][0]["close"] == 100
