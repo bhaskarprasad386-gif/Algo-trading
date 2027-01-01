@@ -810,17 +810,18 @@ def main(argv=None):
         report["worker_resource_measurement"]=worker_measurement(resource_before,worker_sample(isolation))
         guard_output(out)
         return report
-    if not args.execute:
-        report=prepare(evaluate())
-        report["run_id"]=os.urandom(16).hex()
-        print(publish(report,out))
-        return
-    from app.backtesting.iv_replay_job import ReplayJob, CONTRACT, runtime_signature, semantic_signature
+    from app.backtesting.iv_replay_job import ReplayJob, CONTRACT, runtime_signature, semantic_signature, digest
     plan={"contract":CONTRACT,"code_sha":os.environ["IV_REPLAY_CODE_SHA"],"runtime":runtime_signature(),
           "session_date":args.session.isoformat(),"input_mode":mode,"inputs":pins,
           "ordered_input_names":[p.name for p,_ in inputs],"symbols":list(symbols),
           "allow_partial":args.allow_partial,"move_bps":args.move_bps,"job_label":args.job_label,
           "require_native_receipts":args.require_native_receipts}
+    if not args.execute:
+        report=prepare(evaluate())
+        report.update(run_id=os.urandom(16).hex(),preflight_execution_plan=plan,
+                      preflight_job_id=digest(plan),authorizes_execution=False)
+        print(publish(report,out))
+        return
     with ReplayJob(out,plan,resume=args.resume).acquired() as job:
         final=job.recover_result()
         if final is not None:

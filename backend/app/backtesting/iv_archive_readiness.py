@@ -202,17 +202,19 @@ def open_db(stack, path, budget):
     return db
 
 
-def audit_session(paths, roles, day, budget):
-    audit=full.new_audit(full.SYMBOLS)
+def audit_session(paths, roles, day, budget, *, symbols=full.SYMBOLS):
+    if tuple(symbols) not in (("NIFTY",),("BANKNIFTY",),full.SYMBOLS):
+        raise ValueError("unsupported archive index scope")
+    audit=full.new_audit(symbols)
     start,_=full.bounds(day)
-    for s in full.SYMBOLS:
+    for s in symbols:
         audit["indices"][s]["minute_evidence"]=ReadinessEvidence(start,full.LIMITS[s])
     class Presence:
         def update(self, **kwargs):
             return None
 
     def future_stream(db):
-        for item in full.futures_rows(db,day,full.SYMBOLS,audit):
+        for item in full.futures_rows(db,day,symbols,audit):
             audit["indices"][item[2]]["minute_evidence"].future_row(item[-1])
             yield item
 
@@ -221,14 +223,14 @@ def audit_session(paths, roles, day, budget):
         fdb=open_db(stack,paths[roles["futures_db"]],budget) if roles["futures_db"] else None
         rdb=open_db(stack,paths[roles["native_receipts_db"]],budget) if roles["native_receipts_db"] else None
         verifier=ReceiptVerifier(rdb) if rdb is not None else None
-        for _ in full.frames(db,day,full.SYMBOLS,audit,future_stream(fdb) if fdb is not None else (),
+        for _ in full.frames(db,day,symbols,audit,future_stream(fdb) if fdb is not None else (),
                              Presence() if fdb is not None else None,receipt_verifier=verifier):
             budget.check()
     report=full.coverage(audit)
     errors=full.coverage_errors(audit,require_futures=True)
-    receipts=full.receipt_summary(report,full.SYMBOLS,bundle_supplied=roles["native_receipts_db"] is not None,required=False)
+    receipts=full.receipt_summary(report,symbols,bundle_supplied=roles["native_receipts_db"] is not None,required=False)
     indices={}
-    for s in full.SYMBOLS:
+    for s in symbols:
         stats=report["indices"][s]
         blockers=[e for e in errors if e.startswith(s+":")]
         fields=audit["indices"][s]["minute_evidence"].field_report()

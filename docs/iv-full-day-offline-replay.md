@@ -757,3 +757,54 @@ deadline). No live engine or recording policy is modified.
 Regression note: the Batch 10 shared futures-context compatibility import
 is now lazy in the old feature-whitelist module, preserving the standalone
 compact exporter runpy path's strict no-application-import invariant.
+
+### Batch 12 — explicit-date manual readiness plan (no execution)
+
+On a separate research machine only, after the operator chooses a date and
+input source, generate a deterministic readiness report using the pinned
+archive-readiness manifest. This tool does not initiate the worker, import
+the strategy evaluator, trigger Telegram or write to the archive.
+
+```sh
+cd backend
+PYTHONPATH=. python scripts/prepare_iv_manual_session.py \
+  --detached-research-host-only \
+  --evidence-root /research/iv-session-planning \
+  --manifest archive-manifest.json --manifest-sha256 "$ARCHIVE_MANIFEST_SHA256" \
+  --session "$OPERATOR_CHOSEN_DATE" --index BOTH --set-id "$CHOSEN_ARCHIVE_SET" \
+  --expected-code-sha "$EXACT_REPLAY_REVISION" \
+  --qualification qualification.json --qualification-sha256 "$QUALIFICATION_SHA256"
+```
+
+No date is inferred. Choose NIFTY, BANKNIFTY or BOTH explicitly. Choose a
+single named reconstructed archive set, or replace the set selector with
+`--tape NAME` for a sealed evaluator tape and its matching pinned seal.
+Only selected files are opened, hashed and checked; no search across
+unselected snapshots. The planner rechecks immutable SQLite schemas and
+causal market-session coverage or deep-verifies the sealed tape, including
+causal spot and native CE/PE pairs in offered LIVE frames. No complete
+original market capture or decision parity is inferred from tape coverage.
+
+Missing or incomplete coverage blocks the plan by default.
+`--allow-partial` is a deliberate research-only acknowledgement, never an
+automatic fallback, and cannot waive the absence of usable causal spot/native
+pair evidence for any selected index, inconsistent tape chronology, or
+explicit `--require-native-receipts` requirements. Native receipt verification
+is not established by the sealed-tape contract. Omitting the qualification
+pair produces a coverage report with a missing-qualification blocker. A
+supplied qualification must match the intended revision and the existing
+worker identity, isolation controls and no-date synthetic load contract.
+
+Exit 0 means READY_FOR_MANUAL_WORKER_PREFLIGHT; exit 3 means valid evidence
+was reviewed but readiness is blocked; exit 2 means invalid input or
+evidence. Only a ready result contains `preflight_only_arguments` (an
+argument array with neither execute nor resume), and a conditional job plan
+and digest corresponding to the asserted qualification runtime and code.
+These are not a launcher, not execution approval and not proof of the
+actual target runtime. The operator must still use the existing isolated
+worker's independent preflight and compare its `preflight_execution_plan`
+and `preflight_job_id` with the conditional values, verify target boot,
+runtime, resource controls, exact-head CI and production safety gates.
+Never run the planner against active production databases or during market
+hours on a shared production machine. No real session is replayed by this
+tool; automatic replay/backtesting, backup and order controls are unchanged.

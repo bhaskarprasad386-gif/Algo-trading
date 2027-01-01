@@ -94,6 +94,7 @@ def audit_tape(path, *, budget):
         details={s:MinuteEvidence(start,full.LIMITS[s],scope="OFFERED_EVALUATOR_FRAMES_NOT_RAW_RECEIVE_JOURNAL") for s in full.SYMBOLS}
         diagnostics={s:{"statuses":{},"flow_observed_frames":0,"flow_causal_frames":0,
                         "flow_latest_oi_frames":0,"flow_latest_volume_frames":0,"flow_latest_book_frames":0,
+                        "native_pair_with_causal_spot_frames":0,
                         "expiry_before_session_frames":0,"regressed_spot_frames":0,"conflicting_latest_spot_frames":0}
                      for s in full.SYMBOLS}
         last_spot={}
@@ -140,6 +141,12 @@ def audit_tape(path, *, budget):
                 # Count validated native values only; do not change raw input.
                 d.option_row(row,native=native)
             rows=native_rows_for_coverage(frame)
+            if status=="LIVE" and full.valid_clock(spot_stamp,now) and spot_stamp>=start:
+                paired={}
+                for row in rows:
+                    if row.get("iv_input")=="BROKER_NATIVE" and full.positive(row.get("iv")):
+                        paired.setdefault(row["strike"],set()).add(row["option_type"])
+                diag["native_pair_with_causal_spot_frames"]+=any(v=={"CE","PE"} for v in paired.values())
             d.frame(now,rows,spot_stamp,future,status=status)
         indices={}
         for s,d in details.items():
