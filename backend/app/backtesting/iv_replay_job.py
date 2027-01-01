@@ -101,8 +101,19 @@ def semantic_signature(report):
             s:{w:{**counts,"moves":[{k:v for k,v in row.items() if k!="matched_event_id"}
                                   for row in counts["moves"]]} for w,counts in windows.items()}
             for s,windows in inventory["indices"].items()}}
-    return {"contract":"iv-semantic-projection-v2","sha256":digest(data),
-            "scope":"ACCEPTED_TIMELINE_COVERAGE_DECISION_COUNTS_AND_OBSERVED_OUTCOMES",
+    intelligence=report.get("signal_intelligence")
+    if intelligence is not None:
+        data["signal_intelligence"]={**intelligence,"accepted_signal_context":[
+            {k:v for k,v in row.items() if k!="event_id"} for row in intelligence["accepted_signal_context"]]}
+        # Candidate rows already exist in the evaluation report. Bind their
+        # exact deterministic content without duplicating the entire dataset.
+        candidate_hash=sha256()
+        for row in evaluation["qualified_setup_research"]["rows"]:
+            candidate_hash.update(canonical({k:v for k,v in row.items() if k!="accepted_event_id"}))
+            candidate_hash.update(b"\n")
+        data["qualified_candidate_semantic_sha256"]=candidate_hash.hexdigest()
+    return {"contract":"iv-semantic-projection-v3","sha256":digest(data),
+            "scope":"ACCEPTED_AND_QUALIFIED_TIMELINE_COVERAGE_DECISION_COUNTS_AND_OBSERVED_OUTCOMES",
             "full_runtime_parity":False}
 
 

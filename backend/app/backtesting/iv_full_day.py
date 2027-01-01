@@ -425,7 +425,7 @@ def elapsed_outcomes(events, spots=(), *, max_gap_seconds=5, indexed=None):
     return result
 
 
-def add_session_analysis(report, args, spots, symbols):
+def add_session_analysis(report, args, spots, symbols, *, timeline=None):
     from app.backtesting.iv_session_analysis import move_inventory, performance_summary
     indexed=index_spots(spots)
     events=report["evaluation"]["elapsed_outcome_audit"]["events"]
@@ -438,6 +438,11 @@ def add_session_analysis(report, args, spots, symbols):
         report["independent_session_moves"]["spot_scope"]=(
             "RECORDED_IV_SPOT_OBSERVATIONS" if report["input_mode"]=="RECONSTRUCTED_SAMPLER_ROWS"
             else "SUPPLIED_EVALUATOR_SPOT_OBSERVATIONS_ONLY")
+    if timeline is not None:
+        from app.backtesting.iv_signal_intelligence import build_intelligence
+        start,end=bounds(args.session)
+        report["signal_intelligence"]=build_intelligence(timeline,report["evaluation"],indexed,
+            report.get("independent_session_moves"),start=start,end=end,symbols=symbols,barrier_bps=args.move_bps)
 
 
 def receipt_summary(coverage_report,symbols,*,bundle_supplied,required):
@@ -493,6 +498,8 @@ def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None, 
         raise ValueError("historical coverage incomplete: "+"; ".join(errors))
     from app.scanner.iv_skew_flip.alerts.replay import replay_frames
     from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from app.backtesting.iv_signal_intelligence import DecisionTimeline
+    timeline=DecisionTimeline()
     second=new_audit(symbols)
     frame_receipts={} if receipt_path is not None else None
     with database(path) as db:
@@ -503,8 +510,8 @@ def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None, 
                 futures_rows(fdb,args.session,symbols,second) if fdb else (),
                 FuturesPositioningContext() if fdb else None,receipt_verifier=verifier,frame_receipts=frame_receipts)
             report["evaluation"]=replay_frames(job.track(stream) if job is not None else stream,
-                research_candidates=True,move_audit_bps=args.move_bps)
-        add_session_analysis(report,args,spot_rows(db,args.session,symbols),symbols)
+                research_candidates=True,move_audit_bps=args.move_bps,decision_observer=timeline.observe)
+        add_session_analysis(report,args,spot_rows(db,args.session,symbols),symbols,timeline=timeline)
     if coverage(second)!=report["coverage"]:
         raise ValueError("replay coverage differs from preflight")
     report["status"]="PARTIAL_REPLAY"
@@ -532,6 +539,15 @@ def null_db():
 
 
 def attach_decision_times(report):
+    intelligence=report.get("signal_intelligence")
+    contexts={r["event_id"]:r for r in intelligence["accepted_signal_context"]} if intelligence is not None else {}
+    matches={}
+    for windows in report.get("independent_session_moves",{}).get("indices",{}).values():
+        for window in windows.values():
+            for move in window["moves"]:
+                event_id=move["matched_event_id"]
+                if event_id is not None:
+                    matches.setdefault(event_id,[]).append(move["lead_seconds_to_crossing"])
     evidence={r["event_id"]:r for r in report.get("evaluation",{}).get("elapsed_outcome_audit",{}).get("events",[])}
     for row in report["signals"]:
         ref=evidence.get(row["id"])
@@ -542,6 +558,21 @@ def attach_decision_times(report):
         row["iv_change_points"]=row.get("research_features",{}).get("iv_change_points")
         row["volume_ratio"]=row.get("research_features",{}).get("volume_ratio")
         row["futures_alignment"]=row.get("research_features",{}).get("futures_alignment")
+        if intelligence is not None:
+            context=contexts.get(row["id"])
+            if context is None:
+                raise ValueError("accepted alert missing intelligence context")
+            row["candidate_id"]=context["candidate_id"]
+            row["prior_same_contract_lead_seconds"]=context["prior_same_contract_lead_seconds"]
+            for minutes,h in ((5,"300"),(10,"600")):
+                outcome=context["horizons_seconds"][h]
+                row[f"candidate_{minutes}m_status"]=outcome["status"]
+                row[f"candidate_{minutes}m_directional_bps"]=outcome.get("directional_bps")
+                row[f"candidate_{minutes}m_retrace_proxy"]=outcome.get("favorable_barrier_retraced_to_nonpositive_endpoint")
+            if "independent_session_moves" in report:
+                leads=matches.get(row["id"],[])
+                row["matched_crossing_windows"]=len(leads)
+                row["max_observed_crossing_lead_seconds"]=max(leads,default=None)
 
 
 def write_result_files(report,p):
@@ -550,7 +581,11 @@ def write_result_files(report,p):
         stream.flush(); os.fsync(stream.fileno())
     with (p/"signals.csv").open("x",newline="") as stream:
         keys=("underlying","strategy","direction","expiry","strike","observed_at_ns","decision_ns","spot","decision_time_ist","signal_time_ist","iv_change_points","volume_ratio","futures_alignment",
-            "native_receipt_status","native_present_rows","native_verified_rows")
+            "native_receipt_status","native_present_rows","native_verified_rows",
+              "candidate_id","prior_same_contract_lead_seconds",
+              "candidate_5m_status","candidate_5m_directional_bps","candidate_5m_retrace_proxy",
+              "candidate_10m_status","candidate_10m_directional_bps","candidate_10m_retrace_proxy",
+              "matched_crossing_windows","max_observed_crossing_lead_seconds")
         writer=csv.DictWriter(stream,fieldnames=keys); writer.writeheader()
         for row in report["signals"]:
             out={k:row.get(k) for k in keys}
@@ -636,6 +671,8 @@ def run_tape(args, path, symbols, *, job=None):
         raise ValueError("historical tape coverage incomplete: "+"; ".join(errors))
     # Reopen and reverify the exact sealed offered prefix; consume only after
     # preflight has passed or explicit partial-research authorization.
+    from app.backtesting.iv_signal_intelligence import DecisionTimeline
+    timeline=DecisionTimeline()
     captured_spots=[]
     second=new_details()
     with verified_tape(path,_decode) as (stream,second_evidence):
@@ -643,14 +680,14 @@ def run_tape(args, path, symbols, *, job=None):
             raise ValueError("verified tape evidence changed after preflight")
         selected=selected_with_audit(stream,second,captured_spots)
         report["evaluation"]=replay_frames(job.track(selected) if job is not None else selected,
-            research_candidates=True,move_audit_bps=args.move_bps)
+            research_candidates=True,move_audit_bps=args.move_bps,decision_observer=timeline.observe)
     if {s:d.report() for s,d in second.items()}!=detailed:
         raise ValueError("tape minute evidence differs from preflight")
     report["signals"]=report["evaluation"]["events"]
     for signal in report["signals"]:
         signal["native_receipt_frame_evidence"]={"status":"UNAVAILABLE_IN_TAPE_CONTRACT","authorizes_signals":False}
     report["status"]="PARTIAL_REPLAY" if errors else "VERIFIED_EVALUATOR_INPUT_REPLAY"
-    add_session_analysis(report,args,captured_spots,symbols)
+    add_session_analysis(report,args,captured_spots,symbols,timeline=timeline)
     report["limitations"]=["Seal verifies offered prefix, not exact runtime roster or complete session",
                            "Original pre-evaluator gates and restored history not proven"]
     return report

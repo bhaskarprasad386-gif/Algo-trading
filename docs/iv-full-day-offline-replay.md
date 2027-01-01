@@ -385,3 +385,72 @@ health between samples, or concurrent co-host noninterference. Missing
 evidence fails closed. No target host qualification or real market session
 has been run by this implementation. Do not create or schedule one without
 the operator's instruction.
+
+
+### Advanced signal intelligence (execution reports only)
+
+The offline evaluator now accepts an injected **post-decision** diagnostic
+observer. It runs only beneath the manual full-day replay and never in the
+live alert engine. Preflight does not import or execute it. Both detached
+input modes produce `signal_intelligence` in the existing sealed
+`report.json` and link accepted signal rows in `signals.csv`.
+
+* `frame_timeline`: every offered evaluation clock, index, expiry and
+  available evaluation spot/source clock, referencing a deduplicated exact
+  diagnostic pattern. The pattern preserves state, sampler status, engine
+  reason/labels, per-strategy reason counts, publication block, private
+  store rejections, qualified/selected/accepted counts and pressure warning
+  identity. No raw secret, whole alert snapshot or live runtime history is
+  copied. Up to 50,000 offered frames, 8 MiB of encoded unique diagnostic
+  patterns, and the existing 20,000 qualified-candidate limit; an overflow
+  or reconciliation mismatch aborts rather than truncates the report.
+* The existing `evaluation.qualified_setup_research.rows` contains the
+  individual candidate ID, exact contract, decision time, features, and
+  ACCEPTED / STORE_REJECTED / CONFLICT / PUBLICATION_BLOCKED / RANKED_OUT
+  disposition and actual reason. The intelligence report reconciles those
+  rows with frame counts, selected counts, per-frame private store
+  rejections, accepted events and the independent evaluator totals.
+  Strategy condition failure counts are **occurrences**; they do not
+  enumerate directional rejected candidates or prove an actual missing
+  live alert. Frames blocked before the recorded evaluator are unavailable.
+* `qualified_candidate_outcomes`: independent **5/10-minute** directional
+  spot change in bps, observed MFE/MAE, endpoint and censor reason for every
+  qualified candidate, including rejected ones. A block-extrema index and
+  prefix gap accounting avoid repeatedly scanning dense overlapping paths.
+  Outcomes start strictly after the decision and require an observed
+  endpoint and no observation gap over 5 seconds; missing paths are
+  censored, not losses. The rule is research coverage only, never an
+  additional real-time age gate. `disposition_groups` summarizes counts,
+  observed-only positive fractions, medians and optional barrier outcomes
+  by index, strategy, direction and disposition. Repeated candidates are
+  not independent trades.
+* When the operator explicitly provides `--move-bps`, the independent
+  5/10-minute fixed crossing inventory also gets `crossing_attribution`:
+  prior same-direction accepted / at or late accepted / unmatched with
+  prior qualified candidate(s) / unmatched with offered frames but no
+  same-direction qualified candidate / no offered prior frame. Preserve
+  source-clock crossing time, latest and earliest accepted lead, earliest
+  and latest qualified candidate lead, 5–10 minute lead bands, candidate
+  dispositions and top actual prior reason occurrences. Non-directional
+  condition reasons cannot be claimed as causal explanations for a missed
+  directional signal. Crossings across the two horizons are not independent.
+* With the same explicit barrier, a **retracement proxy** is an observed
+  favorable barrier hit followed by a nonpositive directional endpoint
+  at the horizon. This is not proof of a false breakout or a tradable
+  pattern. Without an explicit barrier the crossing attribution and barrier
+  labels are null, not zero; candidate directional reports remain available.
+* `accepted_signal_context` and the CSV link the actual accepted replay
+  event to its deterministic candidate ID, 5/10-minute outcomes, and latest
+  earlier same-specification qualified candidate within ten minutes (if
+  observed). This is a measured interval between candidates, not proven
+  episode onset or execution/Telegram latency. CSV crossing counts are
+  window counts; the same movement can appear in two horizons.
+
+The semantic signature now includes the deterministic decision timeline,
+candidate identities/features/dispositions and observed intelligence outcomes,
+excluding ephemeral accepted-event IDs and replay latency. Recovery still
+rebuilds all evaluator history after an incomplete attempt and publishes
+the same two checksummed output artifacts; no live-state import or
+automatic replay is added. Nothing in this report calibrates or modifies
+the live strategy, certifies its accuracy, or computes option-trade P&L.
+No actual market date is selected by this implementation.

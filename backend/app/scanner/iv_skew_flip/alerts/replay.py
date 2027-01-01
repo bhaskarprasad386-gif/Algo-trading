@@ -203,7 +203,7 @@ def _elapsed_outcome_report(references, spot_tapes):
 
 
 def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, chart_history=None,
-                  label_policy=None, move_audit_bps=None):
+                  label_policy=None, move_audit_bps=None, decision_observer=None):
     """Run the real alert engine + real persistence in a private transient DB.
 
     One session, complete arrival-order frame input, no sampler/runtime gate
@@ -318,6 +318,11 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
                 accepted.remove(saved["id"])
             if accepted:
                 raise RuntimeError("accepted replay event missing from store snapshot")
+            # Offline-only diagnostics, strictly after evaluator/store decisions.
+            # Never install an observer in the live engine or its queue path.
+            if decision_observer is not None:
+                decision_observer(underlying=symbol,expiry=expiry,now_ns=now_ns,
+                                  sampler_status=status,spot=spot,result=result)
         if not count:
             raise ValueError("empty replay")
         cpu_ms = (process_time_ns()-cpu_start)/1_000_000
@@ -418,3 +423,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -275,6 +275,12 @@ def test_actual_evaluator_rebuild_matches_uninterrupted(tmp_path,monkeypatch):
         full.attach_decision_times(recovered)
         assert resumed.state["prefix"]==first_digest
         assert len(recovered["signals"])==1
+        intelligence=recovered["signal_intelligence"]
+        assert intelligence["frame_timeline"]["frame_count"]==16
+        assert intelligence["qualified_candidate_count"]>=1
+        assert len(intelligence["accepted_signal_context"])==1
+        assert recovered["signals"][0]["candidate_id"]==intelligence["accepted_signal_context"][0]["candidate_id"]
+        assert intelligence["crossing_attribution"] is None  # explicit barrier not configured
         assert j.semantic_signature(reference)==j.semantic_signature(recovered)
         assert recovered["evaluation"]["telegram_sent"]==0
     assert sha256(path.read_bytes()).hexdigest()==pins
