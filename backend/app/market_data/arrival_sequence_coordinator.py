@@ -100,12 +100,17 @@ class SQLiteArrivalSequenceCoordinator:
                             file_ino INTEGER NOT NULL,
                             file_size INTEGER NOT NULL,
                             file_mtime_ns INTEGER NOT NULL,
+                            file_ctime_ns INTEGER NOT NULL DEFAULT 0,
                             committed_sequence INTEGER NOT NULL CHECK(committed_sequence >= 0),
                             receive_identity_ns INTEGER NOT NULL CHECK(receive_identity_ns >= 0),
                             verified_at_ns INTEGER NOT NULL,
                             PRIMARY KEY(shard_name, source, timeframe)
                         )"""
                     )
+                    if "file_ctime_ns" not in {row[1] for row in connection.execute(
+                        "PRAGMA table_info(recorder_shard_verifications)"
+                    )}:
+                        connection.execute("ALTER TABLE recorder_shard_verifications ADD COLUMN file_ctime_ns INTEGER NOT NULL DEFAULT 0")
                     connection.commit()
                 except BaseException:
                     connection.close()
@@ -263,7 +268,7 @@ class SQLiteArrivalSequenceCoordinator:
             connection.execute("PRAGMA query_only=ON")
             row = connection.execute(
                 """SELECT stream_identity, schema_version, shard_identity,
-                          file_dev, file_ino, file_size, file_mtime_ns,
+                          file_dev, file_ino, file_size, file_mtime_ns, file_ctime_ns,
                           committed_sequence, receive_identity_ns, verified_at_ns
                    FROM recorder_shard_verifications
                    WHERE shard_name=? AND source=? AND timeframe=?""",
@@ -279,16 +284,17 @@ class SQLiteArrivalSequenceCoordinator:
             "file_ino": int(row[4]),
             "file_size": int(row[5]),
             "file_mtime_ns": int(row[6]),
-            "committed_sequence": int(row[7]),
-            "receive_identity_ns": int(row[8]),
-            "verified_at_ns": int(row[9]),
+            "file_ctime_ns": int(row[7]),
+            "committed_sequence": int(row[8]),
+            "receive_identity_ns": int(row[9]),
+            "verified_at_ns": int(row[10]),
         }
 
     def record_verified_shard_checkpoint(
         self, *, shard_name: str, source: str, timeframe: str,
         schema_version: int, shard_identity: str,
         file_dev: int, file_ino: int, file_size: int, file_mtime_ns: int,
-        committed_sequence: int, receive_identity_ns: int,
+        committed_sequence: int, receive_identity_ns: int, file_ctime_ns: int = 0,
     ) -> None:
         """Persist a verified historical shard checkpoint bound to stream, schema, and file stat."""
         from time import time_ns
@@ -300,9 +306,9 @@ class SQLiteArrivalSequenceCoordinator:
             connection.execute(
                 """INSERT INTO recorder_shard_verifications
                    (shard_name, source, timeframe, stream_identity, schema_version,
-                    shard_identity, file_dev, file_ino, file_size, file_mtime_ns,
+                    shard_identity, file_dev, file_ino, file_size, file_mtime_ns, file_ctime_ns,
                     committed_sequence, receive_identity_ns, verified_at_ns)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(shard_name, source, timeframe) DO UPDATE SET
                    stream_identity=excluded.stream_identity,
                    schema_version=excluded.schema_version,
@@ -316,7 +322,7 @@ class SQLiteArrivalSequenceCoordinator:
                    verified_at_ns=excluded.verified_at_ns""",
                 (
                     shard_name, source, timeframe, self.stream_identity, int(schema_version),
-                    str(shard_identity), int(file_dev), int(file_ino), int(file_size), int(file_mtime_ns),
+                    str(shard_identity), int(file_dev), int(file_ino), int(file_size), int(file_mtime_ns), int(file_ctime_ns),
                     int(committed_sequence), int(receive_identity_ns), time_ns(),
                 ),
             )

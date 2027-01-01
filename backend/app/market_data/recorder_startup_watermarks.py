@@ -157,6 +157,51 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
         connection.close()
 
 
+def _has_wal(path: Path) -> bool:
+    """Conservatively retire the stat cache for any non-empty WAL."""
+    try:
+        return Path(str(path) + "-wal").stat().st_size > 0
+    except FileNotFoundError:
+        return False
+
+
+def _file_identity(st) -> tuple[int, int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _stable_without_wal(path: Path, before) -> bool:
+    # Both checks are required: a WAL may have been created/checkpointed since
+    # the first stat. Startup owns the recorder; this does not authorize
+    # concurrent external shard mutation.
+    return not _has_wal(path) and _file_identity(path.stat()) == _file_identity(before) and not _has_wal(path)
+
+
+def _checkpoint_validation(connection, *, source, timeframe, stream_id, shard_name, reserved=None):
+    from .recorder_committed_checkpoint import (
+        CHECKPOINT_SCHEMA_VERSION, read_committed_checkpoint_record, read_checkpoint_witness,
+    )
+    try:
+        cp = read_committed_checkpoint_record(connection, source=source, timeframe=timeframe)
+        if cp is None:
+            return None, "NO_CHECKPOINT_ROW"
+        if not cp.stream_identity or cp.stream_identity != stream_id:
+            return cp, "STREAM_IDENTITY_MISMATCH"
+        if cp.schema_version != CHECKPOINT_SCHEMA_VERSION:
+            return cp, "SCHEMA_VERSION_MISMATCH"
+        if cp.shard_identity != shard_name:
+            return cp, "SHARD_IDENTITY_MISMATCH"
+        if reserved is not None and cp.committed_sequence > reserved:
+            return cp, "CHECKPOINT_AHEAD_OF_RESERVATION"
+        witness = read_checkpoint_witness(connection, source=source, timeframe=timeframe)
+        if witness is None:
+            return cp, "CHECKPOINT_WITNESS_UNAVAILABLE"
+        if witness != (cp.committed_sequence, cp.receive_identity_ns):
+            return cp, "CHECKPOINT_WITNESS_MISMATCH"
+        return cp, None
+    except (ValueError, TypeError, sqlite3.Error):
+        return None, "CHECKPOINT_CORRUPT"
+
+
 def read_incremental_shard_watermarks(
     paths: list[Path], *, source: str, timeframe: str, coordinator=None, today_date=None,
 ) -> dict[str, object]:
@@ -173,7 +218,6 @@ def read_incremental_shard_watermarks(
     from zoneinfo import ZoneInfo
     from .recorder_committed_checkpoint import (
         CHECKPOINT_SCHEMA_VERSION,
-        read_committed_checkpoint_record,
     )
 
     if today_date is None:
@@ -196,17 +240,17 @@ def read_incremental_shard_watermarks(
             continue
         shard_date = _parse_shard_date(path)
         is_historical = shard_date is not None and shard_date < today_date
-        wal_path = Path(str(path) + "-wal")
-        has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+        has_wal = _has_wal(path)
         st = path.stat()
 
         # 1. Fast path for unmodified, already-verified historical shards.
-        if coordinator is not None and is_historical and not has_wal and stream_id:
+        if coordinator is not None and is_historical and stream_id:
             verified = coordinator.get_verified_shard_checkpoint(
                 shard_name=path.name, source=source, timeframe=timeframe,
             )
             if (
                 verified is not None
+                and not has_wal
                 and verified["stream_identity"] == stream_id
                 and verified["schema_version"] == CHECKPOINT_SCHEMA_VERSION
                 and verified["shard_identity"] == path.name
@@ -214,7 +258,10 @@ def read_incremental_shard_watermarks(
                 and verified["file_ino"] == st.st_ino
                 and verified["file_size"] == st.st_size
                 and verified["file_mtime_ns"] == st.st_mtime_ns
-                and (verified["committed_sequence"] <= reserved or (reserved == 0 and verified["committed_sequence"] == 0))
+                and verified.get("file_ctime_ns") == st.st_ctime_ns
+                and 0 <= verified["committed_sequence"] <= reserved
+                and 0 <= verified["receive_identity_ns"]
+                and _stable_without_wal(path, st)
             ):
                 seq = int(verified["committed_sequence"])
                 recv = int(verified["receive_identity_ns"])
@@ -222,6 +269,10 @@ def read_incremental_shard_watermarks(
                 receive_maximum = max(receive_maximum, recv)
                 skipped_historical.append(path.name)
                 continue
+            if verified is not None:
+                coordinator.invalidate_verified_shard_checkpoint(
+                    shard_name=path.name, source=source, timeframe=timeframe,
+                )
 
         # 2. Open read-only and check shard-local committed checkpoint.
         connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2.0)
@@ -229,27 +280,15 @@ def read_incremental_shard_watermarks(
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            cp = None
-            cp_error: str | None = None
             if "recorder_committed_checkpoints" not in tables:
-                cp_error = "NO_CHECKPOINT_TABLE"
+                cp, cp_error = None, "NO_CHECKPOINT_TABLE"
+            elif coordinator is None:
+                cp, cp_error = None, "NO_COORDINATOR"
             else:
-                try:
-                    cp = read_committed_checkpoint_record(connection, source=source, timeframe=timeframe)
-                    if cp is None:
-                        cp_error = "NO_CHECKPOINT_ROW"
-                    elif coordinator is not None:
-                        if not cp.stream_identity or cp.stream_identity != stream_id:
-                            cp_error = "STREAM_IDENTITY_MISMATCH"
-                        elif cp.schema_version != CHECKPOINT_SCHEMA_VERSION:
-                            cp_error = "SCHEMA_VERSION_MISMATCH"
-                        elif cp.shard_identity != path.name:
-                            cp_error = "SHARD_IDENTITY_MISMATCH"
-                        elif cp.committed_sequence > reserved and not (reserved == 0 and cp.committed_sequence == 0):
-                            cp_error = "CHECKPOINT_AHEAD_OF_RESERVATION"
-                except Exception:
-                    cp = None
-                    cp_error = "CHECKPOINT_CORRUPT"
+                cp, cp_error = _checkpoint_validation(
+                    connection, source=source, timeframe=timeframe, stream_id=stream_id,
+                    shard_name=path.name, reserved=reserved,
+                )
 
             if cp is None and cp_error == "NO_CHECKPOINT_ROW":
                 has_events = (
@@ -271,12 +310,12 @@ def read_incremental_shard_watermarks(
                 baseline[path] = seq
                 receive_maximum = max(receive_maximum, recv)
                 checkpoint_fast_path.append(path.name)
-                if is_historical and not has_wal:
+                if is_historical and not has_wal and _stable_without_wal(path, st):
                     coordinator.record_verified_shard_checkpoint(
                         shard_name=path.name, source=source, timeframe=timeframe,
                         schema_version=CHECKPOINT_SCHEMA_VERSION, shard_identity=path.name,
                         file_dev=st.st_dev, file_ino=st.st_ino, file_size=st.st_size, file_mtime_ns=st.st_mtime_ns,
-                        committed_sequence=seq, receive_identity_ns=recv,
+                        file_ctime_ns=st.st_ctime_ns, committed_sequence=seq, receive_identity_ns=recv,
                     )
                 continue
 
@@ -296,18 +335,8 @@ def read_incremental_shard_watermarks(
             )
             baseline[path] = exact_seq
             receive_maximum = max(receive_maximum, exact_recv)
-            if (
-                coordinator is not None
-                and is_historical
-                and not has_wal
-                and reason not in ("CHECKPOINT_CORRUPT", "CHECKPOINT_AHEAD_OF_EXACT_FLOOR", "CHECKPOINT_AHEAD_OF_RESERVATION")
-            ):
-                coordinator.record_verified_shard_checkpoint(
-                    shard_name=path.name, source=source, timeframe=timeframe,
-                    schema_version=CHECKPOINT_SCHEMA_VERSION, shard_identity=path.name,
-                    file_dev=st.st_dev, file_ino=st.st_ino, file_size=st.st_size, file_mtime_ns=st.st_mtime_ns,
-                    committed_sequence=exact_seq, receive_identity_ns=exact_recv,
-                )
+            # Never cache a degraded checkpoint as VERIFIED_INCREMENTAL.
+            # Offline repair must explicitly restore witness/checkpoint binding.
         finally:
             connection.close()
 
@@ -334,20 +363,27 @@ def migrate_shard_checkpoint_offline(
     path: Path, *, source: str, timeframe: str, stream_identity: str,
     provision_indexes: bool = True,
 ) -> dict[str, int | str | bool]:
-    """Explicit, safe offline maintenance to provision indexes and backfill verified checkpoints."""
+    """Idempotent, exact, offline checkpoint upgrade; no scan for a valid v2 shard."""
     from .recorder_committed_checkpoint import (
-        CHECKPOINT_SCHEMA_VERSION,
-        advance_committed_checkpoint,
-        ensure_committed_checkpoint_table,
+        CHECKPOINT_SCHEMA_VERSION, advance_committed_checkpoint,
+        ensure_committed_checkpoint_table, initialize_checkpoint_witness,
     )
 
     if not stream_identity or not stream_identity.strip():
         raise ValueError("stream_identity is required for offline checkpoint migration")
     resolved = Path(path).resolve()
-    connection = sqlite3.connect(str(resolved), timeout=10.0)
+    connection = sqlite3.connect(resolved.as_uri() + "?mode=rw", uri=True, timeout=10.0)
     try:
         connection.execute("PRAGMA busy_timeout=10000")
+        connection.execute("PRAGMA synchronous=FULL")
+        # Lock before reading floors, schema changes, or proof initialization.
+        # Index construction remains an explicit offline opt-in.
+        connection.execute("BEGIN IMMEDIATE")
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        cp, reason = _checkpoint_validation(
+            connection, source=source, timeframe=timeframe,
+            stream_id=stream_identity, shard_name=resolved.name,
+        )
         indexes_provisioned: list[str] = []
         if provision_indexes:
             if "data_catalog" in tables and not _complete_index(
@@ -358,24 +394,54 @@ def migrate_shard_checkpoint_offline(
             if "callback_observation_identity" in tables and not has_receive_floor_index(connection):
                 connection.execute(RECEIVE_FLOOR_INDEX_SQL)
                 indexes_provisioned.append(RECEIVE_FLOOR_INDEX)
+        if cp is not None and reason is None:
+            connection.commit()
+            return {
+                "shard": resolved.name, "committed_sequence": cp.committed_sequence,
+                "receive_identity_ns": cp.receive_identity_ns,
+                "indexes_provisioned": ",".join(indexes_provisioned),
+                "migrated": False, "status": "ALREADY_VERIFIED",
+            }
+
         exact_seq, exact_recv = _read_exact_shard_floors(
             connection, path_name=resolved.name, source=source, timeframe=timeframe, tables=tables,
         )
+        if not {"data_catalog", "callback_observation_identity"} <= tables:
+            # A non-recorder legacy catalog cannot establish the v2 witness.
+            # Keep exact floors, but do not label it migrated or mutate it.
+            connection.rollback()
+            return {
+                "shard": resolved.name, "committed_sequence": exact_seq,
+                "receive_identity_ns": exact_recv, "indexes_provisioned": "",
+                "migrated": False, "status": "LEGACY_SCHEMA_UNVERIFIED",
+            }
         ensure_committed_checkpoint_table(connection)
-        connection.execute("BEGIN IMMEDIATE")
+        initialize_checkpoint_witness(connection, source=source, timeframe=timeframe,
+                                      sequence=exact_seq, receive_identity_ns=exact_recv)
+        # Repair an ahead/corrupt checkpoint to exact values, not MAX(old,new).
+        # This never lowers the independent durable reservation ledger.
+        connection.execute(
+            "DELETE FROM recorder_committed_checkpoints WHERE source=? AND timeframe=?", (source, timeframe),
+        )
         advance_committed_checkpoint(
             connection, source=source, timeframe=timeframe,
             committed_sequence=exact_seq, receive_identity_ns=exact_recv,
             stream_identity=stream_identity, schema_version=CHECKPOINT_SCHEMA_VERSION,
             shard_identity=resolved.name,
         )
+        repaired, repair_error = _checkpoint_validation(
+            connection, source=source, timeframe=timeframe,
+            stream_id=stream_identity, shard_name=resolved.name,
+        )
+        if repaired is None or repair_error is not None:
+            raise RuntimeError(f"Unable to verify migrated checkpoint: {repair_error}")
         connection.commit()
         return {
             "shard": resolved.name,
             "committed_sequence": exact_seq,
             "receive_identity_ns": exact_recv,
             "indexes_provisioned": ",".join(indexes_provisioned),
-            "migrated": True,
+            "migrated": True, "status": "MIGRATED_V2",
         }
     except BaseException:
         if connection.in_transaction:
