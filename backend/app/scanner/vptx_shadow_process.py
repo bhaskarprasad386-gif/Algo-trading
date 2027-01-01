@@ -50,6 +50,9 @@ class IsolatedShadowProcess:
         self.capacity = capacity
         self.dropped = 0
         self.rejected = 0
+        self.crashes = 0
+        self._last_exitcode = None
+        self._crash_reported = False
 
     def start(self):
         if self._process is not None:
@@ -61,9 +64,29 @@ class IsolatedShadowProcess:
             target=_evaluate, args=(self._in, self._out, self._stop),
             name="vptx-shadow-isolated", daemon=True)
         self._process.start()
+        self._crash_reported = False
+
+    def health(self):
+        """Observe child failure without restarting or touching live lanes."""
+        if self._process is None:
+            return {"state": "STOPPED", "exitcode": self._last_exitcode,
+                    "crashes": self.crashes, "dropped": self.dropped,
+                    "rejected": self.rejected}
+        if self._process.is_alive():
+            return {"state": "RUNNING", "exitcode": None,
+                    "crashes": self.crashes, "dropped": self.dropped,
+                    "rejected": self.rejected}
+        code = self._process.exitcode
+        if not self._crash_reported:
+            self.crashes += 1
+            self._crash_reported = True
+        self._last_exitcode = code
+        return {"state": "FAILED", "exitcode": code,
+                "crashes": self.crashes, "dropped": self.dropped,
+                "rejected": self.rejected}
 
     def submit(self, snapshot, candidates, futures_rows=None, *, asof_ms=None):
-        if self._process is None or not self._process.is_alive():
+        if self.health()["state"] != "RUNNING":
             self.dropped += 1
             return False
         if validate_shadow_payload(snapshot, candidates, futures_rows, asof_ms) is not None:
@@ -95,6 +118,7 @@ class IsolatedShadowProcess:
         if self._process.is_alive():
             self._process.kill()
             self._process.join(timeout)
+        self._last_exitcode = self._process.exitcode
         self._process.close()
         self._process = None
         for q in (self._in, self._out):
