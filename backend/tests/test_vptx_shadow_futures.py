@@ -36,11 +36,11 @@ def test_shadow_comparison_keeps_candidate_unchanged():
     assert result["comparisons"][0]["futures_evidence"]["verdict"] == "FAVORABLE_PARTICIPATION"
 
 
-def test_stale_futures_cannot_confirm_shadow():
+def test_older_futures_not_rejected_by_wall_clock_freshness():
     data = rows([100, 101, 102], [500, 510, 520], [100, 120, 140])
     evidence = futures_confirmation(data, "BUY", asof_ms=20_000)
-    assert evidence["status"] == "STALE_FUTURES"
-    assert evidence["verdict"] == "UNKNOWN"
+    assert evidence["status"] == "READY"
+    assert evidence["verdict"] == "FAVORABLE_PARTICIPATION"
 
 
 def test_future_timestamp_rejected():
