@@ -250,13 +250,28 @@ def test_actual_evaluator_rebuild_matches_uninterrupted(tmp_path,monkeypatch):
     pins=sha256(path.read_bytes()).hexdigest()
     root=tmp_path/"jobs"; root.mkdir()
     monkeypatch.setattr(j,"CHECKPOINT_FRAMES",4)
-    first_plan={**plan("baseline"),"session_date":DAY.isoformat(),"inputs":{"synthetic.sqlite":pins}}
+    first_plan={**plan("baseline"),"session_date":DAY.isoformat(),"inputs":{"synthetic.sqlite":pins},
+                "input_mode":"RECONSTRUCTED_SAMPLER_ROWS","ordered_input_names":["synthetic.sqlite"],
+                "runtime":j.runtime_signature(),"allow_partial":True,"move_bps":None,"require_native_receipts":False}
+    from app.backtesting import iv_replay_comparison as compare
+    def seal_for_comparison(job,report):
+        report.update(code_sha=job.plan["code_sha"],inputs=job.plan["inputs"],run_id=job.id,
+                      live_accuracy_certified=False,telegram_sent=0,live_orders=0,automatic_execution=False,
+                      replay_job={"job_id":job.id,"attempt":job.state["attempt"],
+                                  "evaluated_input_prefix":job.state["prefix"],"scanner_state_restored":False})
+        report["reproducibility"]=j.semantic_signature(report)
+        result=job.publish(report,full.write_result_files)
+        state=job.directory/"state.json"
+        return compare.load_completed(result,state,
+            manifest_pin=sha256((result/"manifest.json").read_bytes()).hexdigest(),
+            state_pin=sha256(state.read_bytes()).hexdigest())
     second_plan={**first_plan,"job_label":"interrupted"}
     with j.ReplayJob(root,first_plan,resume=False).acquired() as baseline:
         baseline.begin_attempt()
         reference=full.run_saved(args,path,None,("NIFTY",),job=baseline,check_inputs=lambda:None)
         full.attach_decision_times(reference)
         first_digest=baseline.state["prefix"]
+        baseline_result=seal_for_comparison(baseline,reference)
     with j.ReplayJob(root,second_plan,resume=False).acquired() as interrupted:
         interrupted.begin_attempt()
         original=interrupted.track
@@ -283,4 +298,12 @@ def test_actual_evaluator_rebuild_matches_uninterrupted(tmp_path,monkeypatch):
         assert intelligence["crossing_attribution"] is None  # explicit barrier not configured
         assert j.semantic_signature(reference)==j.semantic_signature(recovered)
         assert recovered["evaluation"]["telegram_sent"]==0
+        resumed_result=seal_for_comparison(resumed,recovered)
+        comparison=compare.compare(baseline_result,resumed_result,tolerance_seconds=0)
+        assert comparison["same_revision_repeat"]
+        assert comparison["alerts"]["counts"]["unchanged_clock"]==1
+        assert comparison["alerts"]["counts"]["baseline_only"]==0
+        assert comparison["alerts"]["counts"]["candidate_only"]==0
+        assert comparison["candidate_transitions"]["status"]=="COMPARED_EXACT_OFFERED_FRAME_AND_CONTRACT"
+        assert comparison["candidate_transitions"]["changed_candidates"]==[]
     assert sha256(path.read_bytes()).hexdigest()==pins

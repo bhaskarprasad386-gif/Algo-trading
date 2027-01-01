@@ -454,3 +454,104 @@ the same two checksummed output artifacts; no live-state import or
 automatic replay is added. Nothing in this report calibrates or modifies
 the live strategy, certifies its accuracy, or computes option-trade P&L.
 No actual market date is selected by this implementation.
+
+
+### Detached revision comparison (separate research host only)
+
+The comparison tool does **not** run the evaluator, retrieve historical
+data, open a database, query a live service, or install any service/timer.
+Run it only on a separate development/research host, never on the live
+trading VPS. After two *manually authorized and completed* isolated jobs,
+copy each exact result directory (only `report.json`, `signals.csv`,
+`manifest.json`) and the corresponding completed job's
+`iv-job-JOB_ID/state.json` into a detached directory on that host.
+Independently record the SHA256 of each copied manifest and state record.
+Do not substitute a preflight report, incomplete stage or an active ledger.
+
+```sh
+PYTHONPATH=backend python backend/scripts/compare_iv_replay_results.py \
+  --detached-research-host-only --evidence-root /research/comparison \
+  --baseline-result baseline --baseline-manifest-sha256 BASELINE_MANIFEST_SHA256 \
+  --baseline-state baseline-state.json --baseline-state-sha256 BASELINE_STATE_SHA256 \
+  --candidate-result candidate --candidate-manifest-sha256 CANDIDATE_MANIFEST_SHA256 \
+  --candidate-state candidate-state.json --candidate-state-sha256 CANDIDATE_STATE_SHA256 \
+  --match-tolerance-seconds EXPLICIT_INTEGER_0_TO_600
+```
+
+The command prints JSON; redirect it to an independently chosen research
+output file if desired. It verifies both record checksums, manifest/artifact
+SHA256 and lengths, COMPLETE ledger, plan hash/job ID, exact completed
+frame-prefix hash/count, report identity, semantic digest and no-send/no-order
+flags. A report is bounded by the existing 256 MiB artifact limit; the
+tool reads one full JSON document at a time and retains compact comparison
+projections. A separate research machine must have sufficient memory to
+parse a large report; this is not a live-VPS resource qualification.
+
+The plan must be identical except for code SHA and manual job label:
+session, runtime/package signature, input mode, exact pinned filenames,
+bytes and order, index scope, explicit barrier, partial-data policy and
+receipt requirement. The full offered evaluator frame-prefix digest and
+historical coverage/receipt evidence must also be equal. If an adapter or
+context change alters that sequence, comparison is blocked with
+`EVALUATOR_FRAME_DIVERGENCE`; this is not a valid isolated strategy-change
+comparison. Same-code, distinct manual jobs may be compared to test
+reproducibility. Version 2 semantic digests are supported for accepted
+alerts; qualified candidate transitions require intelligence v3 in both jobs.
+
+* Signals: exact index, strategy, direction, expiry and strike are never
+  relaxed. For each contract the chronological one-to-one matcher maximizes
+  pair count, then exact-clock pair count, then minimizes total absolute
+  decision-time shift within the explicitly selected tolerance (0 matches
+  exact clocks only). Deterministic ties prefer the earliest constructed
+  chain. Sparse matching has a 250,000 eligible-edge budget; it aborts
+  rather than choosing an approximation above the bound. Baseline-only and
+  candidate-only alerts are shown separately; they are not proof of missed
+  or newly captured market moves. Different strikes are deliberately not
+  treated as the same alert.
+* Outcomes: 1/3/5/10/15-minute directional delta, MFE and MAE in bps,
+  compared only on paired, observed endpoints; censoring is separated.
+  Median deltas are shown overall and for each index/strategy/direction,
+  so a poor subgroup is not hidden by a strong one. Identical decision
+  clocks with differing independent spot outcome evidence block comparison.
+  No trade P&L or probability of future returns is inferred.
+* Qualified setups: exact offered frame and exact candidate identity
+  (including CE/PE) transitions, changed reasons, and gained/lost qualified
+  setups, separate from the accepted signal match. No fabricated
+  direction for condition-failed reason occurrences.
+* When both jobs chose the same explicit move barrier: exact independent
+  observed crossing population and coverage must reconcile. Show prior/
+  at/late/unmatched transitions and gained/lost latest and earliest
+  5–10 minute lead windows for each index and window duration. Same moves
+  can occur in both window durations, so counts are not independent.
+* Offline evaluation timing is displayed descriptively, not certified
+  comparable host-resource performance or live 500 ms latency.
+
+An optional operator-authored JSON policy can be pinned with
+`--policy-file FILE --policy-sha256 HEX`. Required keys (all eight
+checks; use explicit JSON null to disable a check):
+
+```json
+{
+  "contract": "iv-comparison-review-policy-v1",
+  "max_baseline_only_alerts": null,
+  "max_later_matched_alerts": null,
+  "max_later_shift_seconds": null,
+  "max_lost_prior_crossing_windows": null,
+  "max_lost_latest_5_to_10m_crossing_windows": null,
+  "max_lost_earliest_5_to_10m_crossing_windows": null,
+  "min_common_observed_pairs_per_5m_10m": null,
+  "max_paired_median_directional_drop_bps": null
+}
+```
+
+The example is a template, **not a valid enabled policy** or recommended
+thresholds: at least one numeric limit must be chosen explicitly.
+Missing evidence for an enabled check is insufficient, never zero.
+Common observed-pair minimum and worst 5/10-minute median directional drop
+are evaluated across each observed index/strategy/direction group, not
+just the aggregate. Exit 0 means comparable for manual review (or within
+explicit research limits), exit 2 means incompatible/unverified inputs,
+and exit 3 means policy violation or insufficient evidence. Hashes prove
+internal consistency of operator-provided files, not signed provenance.
+No policy result authorizes live deployment, replay, Telegram, orders or
+automatic strategy modifications.
