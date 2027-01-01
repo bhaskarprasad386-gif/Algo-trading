@@ -1,0 +1,535 @@
+"""Manual-only, offline IV session reconstruction from detached recorded samples.
+
+Never models missing IV or original evaluator boundaries. The sampled SQLite
+path is explicitly reconstructed research, not original runtime parity.
+Only this module's standard-library preflight is imported at startup.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager, closing
+from datetime import date, datetime, time
+from hashlib import sha256
+from itertools import groupby
+import csv
+import json
+from math import isfinite
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+NS = 10**9
+IST = ZoneInfo("Asia/Kolkata")
+SYMBOLS = ("NIFTY", "BANKNIFTY")
+LIMITS = {"NIFTY": 26, "BANKNIFTY": 22}
+MAX_ROWS = 10_000_000
+MAX_FRAMES = 50_000
+MAX_BYTES = 32 * 1024**3
+MAX_OUTCOME_SPOTS = 500_000
+HORIZONS = (60, 180, 300, 600, 900)
+OPTION_COLUMNS = (
+    "token", "underlying", "expiry", "strike", "option_type",
+    "source_timestamp_ns", "sampled_at_ns", "spot_timestamp_ns", "spot_price",
+    "iv", "iv_source", "iv_timestamp_ns", "bid", "ask", "ltp",
+    "oi", "oi_timestamp_ns", "volume", "observation_kind",
+)
+def bounds(day):
+    return tuple(int(datetime.combine(day, t, IST).timestamp()) * NS
+                 for t in (time(9, 15), time(15, 30)))
+
+
+def positive(v):
+    return type(v) in (float, int) and isfinite(v) and v > 0
+
+
+def valid_clock(v, ceiling):
+    return type(v) is int and 0 < v <= ceiling
+
+
+def identity(path):
+    s = path.stat()
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def safe_path(root, name):
+    if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
+        raise ValueError("input must be a single file name in the detached input root")
+    path = root / name
+    s = path.lstat()
+    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or not 0 < s.st_size <= MAX_BYTES:
+        raise ValueError("input must be a bounded, independently copied regular file")
+    if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("input has SQLite sidecars: restore/checkpoint a detached copy first")
+    return path
+
+
+def detached_root(raw):
+    path = Path(raw)
+    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+        raise ValueError("absolute, non-symlink detached directory required")
+    if any(path.is_relative_to(Path(p)) for p in ("/opt", "/run", "/var/lib/algo-trading", "/home")):
+        raise ValueError("input directory must be outside production paths (use /srv or /research)")
+    return path
+
+
+def fingerprint(path, expected):
+    if not re.fullmatch(r"[0-9a-f]{64}", expected or ""):
+        raise ValueError("explicit expected SHA256 required")
+    before = identity(path)
+    digest = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if identity(path) != before or digest.hexdigest() != expected:
+        raise ValueError("input changed or SHA256 mismatch")
+    return before
+
+
+@contextmanager
+def database(path):
+    before = identity(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA cache_size=-4096")
+        db.execute("PRAGMA temp_store=FILE")
+        yield db
+    if identity(path) != before:
+        raise ValueError("detached input changed during replay")
+
+
+def require_columns(db, table, columns):
+    if not set(columns) <= {r[1] for r in db.execute("PRAGMA table_info(" + table + ")")}:
+        raise ValueError("missing required historical schema: " + table)
+
+
+def source_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
+    """Preserve recorded sample times. No fabricated cycles or carried quotes."""
+    start, end = bounds(day)
+    require_columns(db, "iv_option_observations", OPTION_COLUMNS)
+    require_columns(db, "iv_spot_observations",
+                    ("underlying", "source_timestamp_ns", "received_at_ns", "price"))
+    marks = ",".join("?" for _ in symbols)
+    query = ("SELECT " + ",".join(OPTION_COLUMNS) + " FROM iv_option_observations "
+             "WHERE sampled_at_ns>=? AND sampled_at_ns<? AND underlying IN ("+marks+") "
+             "ORDER BY sampled_at_ns,underlying,token,source_timestamp_ns")
+    cursor = db.execute(query, (start,end,*symbols))
+    for (sampled, symbol), group in groupby(cursor, key=lambda r:(r["sampled_at_ns"],r["underlying"])):
+        rows = {}
+        for row in group:
+            audit["rows"] += 1
+            if audit["rows"] > limit:
+                raise ValueError("option row limit exceeded")
+            if row["observation_kind"] != "WS_QUOTE":
+                audit["excluded_non_ws"] += 1
+                continue
+            if not (valid_clock(row["source_timestamp_ns"], sampled) and
+                    valid_clock(row["spot_timestamp_ns"], sampled) and
+                    row["source_timestamp_ns"] >= start and row["spot_timestamp_ns"] >= start and
+                    positive(row["spot_price"]) and positive(row["strike"]) and
+                    row["option_type"] in ("CE","PE") and isinstance(row["token"],str) and row["token"]):
+                audit["excluded_invalid"] += 1
+                continue
+            expiry = date.fromisoformat(row["expiry"])
+            if expiry.isoformat() != row["expiry"] or expiry < day:
+                raise ValueError("invalid historical expiry")
+            # Persisted history may contain several source ticks in one sampler
+            # cycle. The newest observed quote per token is a reconstruction,
+            # not proof that the actual runtime admitted that exact quote.
+            d = dict(row)
+            d.pop("observation_kind")
+            if (d["iv_source"] == "ANGEL_ONE" and positive(d["iv"]) and d["iv"] <= 500
+                    and valid_clock(d["iv_timestamp_ns"],sampled)):
+                d["iv_input"] = "BROKER_NATIVE"
+            else:
+                d.update(iv=None,iv_input=None,iv_source=None,iv_timestamp_ns=None)
+                audit["rows_without_native_iv"] += 1
+            if not (type(d["oi"]) is int and d["oi"] >= 0 and valid_clock(d["oi_timestamp_ns"], sampled)):
+                d.update(oi=None,oi_timestamp_ns=None)
+            for key in ("bid","ask","ltp"):
+                if not positive(d[key]):
+                    d[key] = None
+            if type(d["volume"]) is not int or d["volume"] < 0:
+                d["volume"] = None
+            prior = rows.get(d["token"])
+            if prior is not None and prior["source_timestamp_ns"] == d["source_timestamp_ns"] and prior != d:
+                raise ValueError("ambiguous persisted source observation")
+            rows[d["token"]] = d
+            if len(rows) > LIMITS[symbol]:
+                raise ValueError("more contracts than the production window; historical roster ambiguous")
+        if not rows:
+            continue
+        expiries = {r["expiry"] for r in rows.values()}
+        if len(expiries) != 1:
+            raise ValueError("ambiguous historical expiry within sample cycle")
+        expiry = expiries.pop()
+        legs = {(r["strike"],r["option_type"]) for r in rows.values()}
+        if len(legs) != len(rows):
+            raise ValueError("ambiguous historical strike/side identities")
+        pairs = {r["strike"] for r in rows.values() if r["iv_input"] == "BROKER_NATIVE"
+                 and any(q["strike"] == r["strike"] and q["option_type"] != r["option_type"]
+                         and q["iv_input"] == "BROKER_NATIVE" for q in rows.values())}
+        yield sampled, symbol, expiry, list(rows.values()), len(pairs)
+
+
+def spot_rows(db, day, symbols, *, limit=MAX_ROWS):
+    start,end=bounds(day)
+    marks=",".join("?" for _ in symbols)
+    for n,r in enumerate(db.execute(
+        "SELECT underlying,source_timestamp_ns,received_at_ns,price FROM iv_spot_observations "
+        "WHERE received_at_ns>=? AND received_at_ns<? AND underlying IN ("+marks+") "
+        "ORDER BY received_at_ns,underlying,source_timestamp_ns",(start,end,*symbols)),1):
+        if n>limit:
+            raise ValueError("spot row limit exceeded")
+        if valid_clock(r["source_timestamp_ns"],r["received_at_ns"]) and r["source_timestamp_ns"]>=start and positive(r["price"]):
+            yield dict(r)
+
+
+def futures_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
+    """Read only recorded futures, source hash and receive clock, never current contracts."""
+    start,end=bounds(day)
+    require_columns(db,"data_catalog",("source","timeframe","sequence","timestamp_ns","instrument","payload_json","payload_hash"))
+    marks=",".join("?" for _ in symbols)
+    sql = """SELECT sequence,instrument,timestamp_ns,payload_json,payload_hash
+        FROM data_catalog WHERE source='shared-index-runner' AND timeframe='tick'
+        AND json_extract(payload_json,'$.instrument_type')='future'
+        AND json_extract(payload_json,'$.underlying') IN ("""+marks+""")
+        AND timestamp_ns>=? AND timestamp_ns<?
+        ORDER BY json_extract(payload_json,'$.received_at_wall_ns'),sequence"""
+    identities={}
+    for seq,key,stamp,raw,digest in db.execute(sql,(*symbols,start,end)):
+        audit["futures_rows"]+=1
+        if audit["futures_rows"]>limit:
+            raise ValueError("futures row limit exceeded")
+        if not isinstance(raw,str) or len(raw.encode())>128*1024 or sha256(raw.encode()).hexdigest()!=digest:
+            raise ValueError("invalid futures journal payload digest")
+        p=json.loads(raw)
+        symbol=p["underlying"]
+        expiry=p.get("expiry")
+        token=p.get("token")
+        received=p.get("received_at_wall_ns")
+        if (type(seq) is not int or seq<=0 or not valid_clock(stamp,received or 0)
+                or not start<=received<end or p.get("timestamp_ns")!=stamp
+                or not isinstance(expiry,str) or date.fromisoformat(expiry)<day
+                or not isinstance(token,str) or not token
+                or ":".join(str(p.get(k)) for k in ("exchange","segment","token"))!=key
+                or not positive(p.get("ltp"))):
+            raise ValueError("invalid futures identity/receive provenance")
+        ident=(key,expiry)
+        if symbol in identities and identities[symbol]!=ident:
+            raise ValueError("multiple recorded futures contracts; explicit historical roster required")
+        identities[symbol]=ident
+        yield received,seq,symbol,token,expiry,dict(underlying=symbol,expiry=expiry,
+              timestamp_ns=stamp,price=p["ltp"],oi=p.get("oi"),volume=p.get("volume"),
+              bid=p.get("bid"),ask=p.get("ask"),bid_qty=p.get("bid_qty"),ask_qty=p.get("ask_qty"))
+
+
+def frames(db, day, symbols, audit, future_stream=(), context=None):
+    """Stream causal observed samples; only inputs available at sample time."""
+    spots=iter(spot_rows(db,day,symbols))
+    futures=iter(future_stream)
+    next_spot,next_future=next(spots,None),next(futures,None)
+    latest_spot,latest_future={},{}
+    for now,symbol,expiry,rows,pairs in source_rows(db,day,symbols,audit):
+        while next_spot is not None and next_spot["received_at_ns"]<=now:
+            r=next_spot
+            old=latest_spot.get(r["underlying"])
+            if old is None or r["source_timestamp_ns"]>old["source_timestamp_ns"]:
+                latest_spot[r["underlying"]]=r
+            elif r["source_timestamp_ns"]==old["source_timestamp_ns"] and r["price"]!=old["price"]:
+                raise ValueError("conflicting same-source spot observations")
+            next_spot=next(spots,None)
+        while next_future is not None and next_future[0]<=now:
+            _,_,s,token,exp,q=next_future
+            old=latest_future.get(s)
+            if old is None or q["timestamp_ns"]>old[2]["timestamp_ns"]:
+                latest_future[s]=(token,exp,q)
+            elif q["timestamp_ns"]==old[2]["timestamp_ns"] and q!=old[2]:
+                raise ValueError("conflicting same-source futures observations")
+            next_future=next(futures,None)
+        stats=audit["indices"][symbol]
+        if stats["expiry"] not in (None,expiry):
+            raise ValueError("multiple historical option expiries without recorded roster transition")
+        stats["expiry"]=expiry
+        stats["frames"]+=1
+        stats["minutes"].add((now-bounds(day)[0])//(60*NS))
+        stats["native_pair_frames"]+=bool(pairs)
+        stats["complete_roster_size_frames"]+=len(rows)==LIMITS[symbol]
+        if sum(x["frames"] for x in audit["indices"].values())>MAX_FRAMES:
+            raise ValueError("full-day frame limit exceeded")
+        spot=latest_spot.get(symbol)
+        spot=None if spot is None else {"timestamp_ns":spot["source_timestamp_ns"],"price":spot["price"]}
+        stats["spot_frames"]+=spot is not None
+        if spot is not None and pairs:
+            stats["joint_minutes"].add((now-bounds(day)[0])//(60*NS))
+        frame=dict(underlying=symbol,expiry=expiry,now_ns=now,status="LIVE",spot=spot,live_samples=rows)
+        if context is not None and symbol in latest_future:
+            token,exp,q=latest_future[symbol]
+            frame["futures_context"]=context.update(underlying=symbol,token=token,expiry=exp,
+                quote=q,spot=SimpleNamespace(**spot) if spot else None,now_ns=now)
+            stats["futures_frames"]+=1
+            stats["futures_minutes"].add((now-bounds(day)[0])//(60*NS))
+        yield frame
+    # Exhaust source to detect invalid tails, bounds and identities before publication.
+    for _ in spots:
+        pass
+    for _ in futures:
+        pass
+
+
+def new_audit(symbols):
+    return {"rows":0,"excluded_non_ws":0,"excluded_invalid":0,"rows_without_native_iv":0,"futures_rows":0,
+            "indices":{s:{"expiry":None,"frames":0,"minutes":set(),"native_pair_frames":0,
+                           "complete_roster_size_frames":0,"spot_frames":0,"futures_frames":0,"joint_minutes":set(),"futures_minutes":set()}
+                       for s in symbols}}
+
+
+def coverage(audit):
+    return {**audit,"indices":{s:{**r,"minutes":len(r["minutes"]),"joint_minutes":len(r["joint_minutes"]),"futures_minutes":len(r["futures_minutes"])} for s,r in audit["indices"].items()}}
+
+
+def coverage_errors(audit, *, require_futures):
+    errors=[]
+    for symbol,r in audit["indices"].items():
+        if len(r["minutes"])!=375:
+            errors.append(symbol+": not all 375 regular-session minutes observed")
+        if len(r["joint_minutes"]) != 375:
+            errors.append(symbol+": incomplete minute coverage of causal spot plus native IV pairs")
+        if not r["spot_frames"]:
+            errors.append(symbol+": no causal spot evidence")
+        if require_futures and len(r["futures_minutes"])!=375:
+            errors.append(symbol+": incomplete minute coverage of causal futures evidence")
+    return errors
+
+
+def elapsed_outcomes(events, spots, *, max_gap_seconds=5):
+    """Independent post-decision observed spot outcomes; never feed them to scanner."""
+    from bisect import bisect_left,bisect_right
+    tape={s:{} for s in SYMBOLS}
+    for r in spots:
+        s,t,p=r["underlying"],r["source_timestamp_ns"],r["price"]
+        if t in tape[s] and tape[s][t]!=p:
+            raise ValueError("conflicting outcome spot source")
+        if len(tape[s])>=MAX_OUTCOME_SPOTS and t not in tape[s]:
+            raise ValueError("outcome spot bound exceeded")
+        tape[s][t]=p
+    indexed={s:sorted(tape[s].items()) for s in SYMBOLS}
+    stamps={s:[t for t,_ in indexed[s]] for s in SYMBOLS}
+    result=[]
+    for event in events:
+        s=event["underlying"]; now=event["decision_ns"]; ref=event["reference_spot"]
+        side=1 if event["direction"]=="BULLISH" else -1
+        ts=stamps[s]; first=bisect_right(ts,now)
+        horizons={}
+        for h in HORIZONS:
+            target=now+h*NS; end=bisect_left(ts,target,lo=first)
+            if not positive(ref) or end>=len(ts) or ts[end]-target>max_gap_seconds*NS:
+                horizons[str(h)]={"status":"CENSORED","reason":"MISSING_REFERENCE_OR_ENDPOINT"}
+                continue
+            segment=indexed[s][first:end+1]
+            if not segment or max(b-a for a,b in zip([now]+ts[first:end],ts[first:end+1]))>max_gap_seconds*NS:
+                horizons[str(h)]={"status":"CENSORED","reason":"OBSERVATION_GAP"}
+                continue
+            moves=[side*(p-ref) for _,p in segment]
+            horizons[str(h)]={"status":"OBSERVED","move_points":moves[-1],"mfe_points":max(0,*moves),
+                              "mae_points":max(0,*(-v for v in moves)), "endpoint_ns":ts[end]}
+        result.append({**event,"horizons_seconds":horizons})
+    return result
+
+
+def run_saved(args, path, future_path, symbols):
+    # Preflight does not import application config or strategy modules.
+    audit=new_audit(symbols)
+    with database(path) as db:
+        with (database(future_path) if future_path else null_db()) as fdb:
+            stream=futures_rows(fdb,args.session,symbols,audit) if fdb else ()
+            # In preflight only validate source availability, using a tiny
+            # inert context (no trading logic); actual engine is imported later.
+            class Presence:
+                def update(self,**kwargs): return None
+            for _ in frames(db,args.session,symbols,audit,stream,Presence() if fdb else None):
+                pass
+    errors=coverage_errors(audit,require_futures=True)
+    report={"session_date":args.session.isoformat(),"input_mode":"RECONSTRUCTED_SAMPLER_ROWS",
+            "coverage":coverage(audit),"coverage_errors":errors,"runtime_parity":False,
+            "original_alert_delivery_reproduced":False,"status":"PREFLIGHT_ONLY","signals":[]}
+    if not args.execute:
+        return report
+    if errors and not args.allow_partial:
+        raise ValueError("historical coverage incomplete: "+"; ".join(errors))
+    from app.scanner.iv_skew_flip.alerts.replay import replay_frames
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    second=new_audit(symbols)
+    with database(path) as db:
+        with (database(future_path) if future_path else null_db()) as fdb:
+            report["evaluation"]=replay_frames(frames(db,args.session,symbols,second,
+                futures_rows(fdb,args.session,symbols,second) if fdb else (),
+                FuturesPositioningContext() if fdb else None),
+                research_candidates=True,move_audit_bps=args.move_bps)
+        report["elapsed_outcomes"]=elapsed_outcomes(
+            report["evaluation"]["elapsed_outcome_audit"]["events"],spot_rows(db,args.session,symbols))
+    if coverage(second)!=coverage(audit):
+        raise ValueError("replay coverage differs from preflight")
+    report["status"]="PARTIAL_REPLAY"
+    report["limitations"]=["Sample cycles reconstructed from durable rows, not original evaluator frames",
+                          "Original roster, restored history, no-signal/blocked cycles and exact scheduling unproven",
+                          "Missing futures/native IV never fabricated; results are research only"]
+    report["signals"]=report["evaluation"]["events"]
+    return report
+
+
+@contextmanager
+def null_db():
+    yield None
+
+
+def attach_decision_times(report):
+    evidence={r["event_id"]:r for r in report.get("evaluation",{}).get("elapsed_outcome_audit",{}).get("events",[])}
+    for row in report["signals"]:
+        ref=evidence.get(row["id"])
+        if ref is None:
+            raise ValueError("accepted signal missing decision-time evidence")
+        row["decision_ns"]=ref["decision_ns"]
+        row["decision_time_ist"]=datetime.fromtimestamp(ref["decision_ns"]/NS,IST).isoformat()
+        row["iv_change_points"]=row.get("research_features",{}).get("iv_change_points")
+        row["volume_ratio"]=row.get("research_features",{}).get("volume_ratio")
+        row["futures_alignment"]=row.get("research_features",{}).get("futures_alignment")
+
+
+def publish(report, output):
+    """Exclusive output, staged in a private directory; no overwrite."""
+    import tempfile
+    root=Path(output)
+    if not root.is_absolute() or root.resolve(strict=True)!=root or not root.is_dir():
+        raise ValueError("preexisting absolute output directory required")
+    with tempfile.TemporaryDirectory(dir=root,prefix=".iv-replay-") as tmp:
+        p=Path(tmp)
+        with (p/"report.json").open("x") as stream:
+            json.dump(report,stream,sort_keys=True,allow_nan=False)
+            stream.flush(); os.fsync(stream.fileno())
+        with (p/"signals.csv").open("x",newline="") as stream:
+            keys=("underlying","strategy","direction","expiry","strike","observed_at_ns","decision_ns","spot","decision_time_ist","signal_time_ist","iv_change_points","volume_ratio","futures_alignment")
+            writer=csv.DictWriter(stream,fieldnames=keys); writer.writeheader()
+            for row in report["signals"]:
+                out={k:row.get(k) for k in keys}
+                out["signal_time_ist"]=datetime.fromtimestamp(row["observed_at_ns"]/NS,IST).isoformat()
+                writer.writerow(out)
+            stream.flush(); os.fsync(stream.fileno())
+        # Unique newly created destination; report is complete before visibility.
+        final=root/("iv-"+report["session_date"]+"-"+os.urandom(8).hex())
+        os.rename(p,final)
+        fd=os.open(root,os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+    return final
+
+
+def run_tape(args, path, symbols):
+    """Reuse the strict original evaluator tape verifier, not raw reconstruction."""
+    from app.scanner.iv_skew_flip.alerts.replay import _decode, replay_frames
+    from app.scanner.iv_skew_flip.alerts.tape_verification import verified_tape
+    with verified_tape(path,_decode) as (stream,evidence):
+        if evidence["session_date"]!=args.session.isoformat():
+            raise ValueError("original tape session does not match requested date")
+        errors=[s+": incomplete regular minute coverage" for s in symbols
+                if evidence["indices"][s]["regular_minute_buckets"]!=375
+                or evidence["indices"][s]["live_minute_buckets"]!=375]
+        report={"session_date":args.session.isoformat(),"input_mode":"VERIFIED_EVALUATOR_TAPE",
+                "coverage":evidence,"coverage_errors":errors,"runtime_parity":False,
+                "status":"PREFLIGHT_ONLY","signals":[]}
+        captured_spots=[]
+        def selected_frames():
+            for f in stream:
+                if f["underlying"] not in symbols:
+                    continue
+                spot=f["spot"]
+                if spot is not None and bounds(args.session)[0]<=spot["timestamp_ns"]<bounds(args.session)[1]:
+                    captured_spots.append({"underlying":f["underlying"],"source_timestamp_ns":spot["timestamp_ns"],"price":spot["price"]})
+                yield f
+        selected=selected_frames()
+        if args.execute:
+            if errors and not args.allow_partial:
+                # verifier requires full consumption even on a refusal.
+                for _ in selected: pass
+                raise ValueError("historical tape coverage incomplete: "+"; ".join(errors))
+            report["evaluation"]=replay_frames(selected,research_candidates=True,move_audit_bps=args.move_bps)
+            report["signals"]=report["evaluation"]["events"]
+            report["status"]="PARTIAL_REPLAY" if errors else "VERIFIED_EVALUATOR_INPUT_REPLAY"
+            report["elapsed_outcomes"]=elapsed_outcomes(
+                report["evaluation"]["elapsed_outcome_audit"]["events"],captured_spots)
+            report["limitations"]=["Seal verifies offered prefix, not exact runtime roster or complete session",
+                                   "Original pre-evaluator gates and restored history not proven"]
+        else:
+            for _ in selected: pass
+    return report
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--session",required=True,type=date.fromisoformat)
+    parser.add_argument("--input-root",required=True)
+    source=parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--iv-db")
+    source.add_argument("--tape")
+    parser.add_argument("--iv-sha256")
+    parser.add_argument("--tape-sha256")
+    parser.add_argument("--seal-sha256")
+    parser.add_argument("--futures-db")
+    parser.add_argument("--futures-sha256")
+    parser.add_argument("--index",choices=(*SYMBOLS,"BOTH"),default="BOTH")
+    parser.add_argument("--output",required=True)
+    parser.add_argument("--move-bps",type=float,default=None,help="explicit research move barrier")
+    parser.add_argument("--allow-partial",action="store_true")
+    parser.add_argument("--execute",action="store_true",help="explicitly execute production evaluator offline")
+    args=parser.parse_args(argv)
+    root=detached_root(args.input_root)
+    out=detached_root(args.output)
+    if out==root or out.is_relative_to(root) or root.is_relative_to(out):
+        raise ValueError("input and output directories must be disjoint")
+    if (args.execute or args.tape) and (
+        os.environ.get("DATABASE_URL")!="sqlite:///:memory:" or
+        os.environ.get("IV_REPLAY_ISOLATED")!="1" or os.getuid()==0 or
+        not re.fullmatch(r"[0-9a-f]{40}",os.environ.get("IV_REPLAY_CODE_SHA",""))
+    ):
+        raise ValueError("use the dedicated unprivileged isolated launcher")
+    if args.move_bps is not None and (not isfinite(args.move_bps) or not 0<args.move_bps<=1000):
+        raise ValueError("invalid research move barrier")
+    if bool(args.futures_db)!=bool(args.futures_sha256):
+        raise ValueError("futures file and pin required together")
+    symbols=SYMBOLS if args.index=="BOTH" else (args.index,)
+    if args.tape:
+        if args.iv_sha256 or args.futures_db or not args.tape_sha256 or not args.seal_sha256:
+            raise ValueError("original tape mode requires tape and seal pins only")
+        path=safe_path(root,args.tape)
+        seal=safe_path(root,args.tape+".seal.json")
+        inputs=[(path,args.tape_sha256),(seal,args.seal_sha256)]
+        before={p:fingerprint(p,pin) for p,pin in inputs}
+        report=run_tape(args,path,symbols)
+    else:
+        if not args.iv_sha256 or args.tape_sha256 or args.seal_sha256:
+            raise ValueError("saved SQLite mode requires IV database pin")
+        path=safe_path(root,args.iv_db)
+        future=safe_path(root,args.futures_db) if args.futures_db else None
+        if future and future==path:
+            raise ValueError("separate detached futures journal required")
+        inputs=[(path,args.iv_sha256)]+([(future,args.futures_sha256)] if future else [])
+        before={p:fingerprint(p,pin) for p,pin in inputs}
+        report=run_saved(args,path,future,symbols)
+    for p,pin in inputs:
+        if fingerprint(p,pin)!=before[p]:
+            raise ValueError("input changed during run")
+    report.update(inputs={p.name:pin for p,pin in inputs},live_accuracy_certified=False,
+                  telegram_sent=0,live_orders=0,automatic_execution=False,
+                  code_sha=os.environ.get("IV_REPLAY_CODE_SHA"))
+    report["run_id"]=os.urandom(16).hex()
+    attach_decision_times(report)
+    print(publish(report,out))
+
+
+if __name__=="__main__":
+    main()
