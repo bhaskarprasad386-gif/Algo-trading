@@ -25,10 +25,17 @@ def test_isolated_process_does_not_change_production_decisions():
             [{"pattern": "V_REVERSAL", "direction": "BUY"}])
         deadline = time.monotonic() + 5
         result = None
+        policy_seen = False
         while result is None and time.monotonic() < deadline:
-            result = worker.poll()
-            if result is None:
+            item = worker.poll()
+            if item is None:
                 time.sleep(0.02)
+            elif item["status"] == "RESOURCE_POLICY":
+                policy_seen = True
+                assert "nice_applied" in item["policy"]
+            else:
+                result = item
+        assert policy_seen
         assert result is not None
         assert result["status"] == "OK"
         assert result["result"]["production_decision_changed"] is False
