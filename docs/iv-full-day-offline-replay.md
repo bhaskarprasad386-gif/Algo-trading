@@ -299,14 +299,23 @@ be manually qualified through the same off-market isolated launcher:
 
 ```sh
 sudo IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE bash /srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh \
-  --qualify-isolation
+  --qualify-isolation --synthetic-load
 ```
 
-This command accepts no trading date or market-file arguments. It tests
+This command accepts no trading date or market-file arguments. The current
+qualification contract v2 requires the explicit synthetic load for real archive
+preflight or execution; the earlier tiny probe alone is insufficient. It tests
 actual kernel limits, non-root readonly paths, inaccessible predefined live
 paths, and actual denial of IPv4 and IPv6 socket *creation* (no connect,
 packet, DNS or broker call); it verifies a small private output round trip
-and records its own cgroup resource measurements. The operator must review
+and records its own cgroup resource measurements. The fixed five-second
+synthetic sampling workload exercises both full 375-minute streams (216,000
+option rows, 9,000 spot rows, 9,000 futures rows and 9,000 frames) through
+the same reconstructed reader. This uses a new private staging directory and
+removes only the generated fixture; no actual archive is opened. Counts and
+minute evidence, measured CPU/I/O, memory and zero OOM events must reconcile
+under the actual worker limits. This is not an evaluator benchmark or live
+latency test. The operator must review
 and explicitly copy the resulting `qualification.json` into the detached input
 root and use `--qualification-report FILE --qualification-sha256 HEX` with
 every archive command. The record is checked against current code SHA, Python
@@ -325,3 +334,54 @@ run on the VPS**. Live-feed continuity and recorder durable FIFO/ACK/zero-loss
 under controlled co-host load are separately unverified; the qualification
 does not claim these or a production latency result. A separate research
 host remains the strongest isolation option.
+
+
+### Detached same-host release evidence review (no concurrent live replay)
+
+For an optional same-VPS release review, keep the existing market-hours
+collector unchanged. Collect one **baseline** observation while the deployed
+live system is open, run the no-date qualification only in a permitted
+off-market window, and collect one **recovery** observation in a later open
+session. Never use the replay as a market-hours pressure generator. Use the
+existing collector's scanner observation feature for all three separate scanner
+views; no extra collector, timer, polling endpoint, subscription or service
+is added. A separate research machine is preferred; the following
+same-host review is not applicable across different hosts.
+
+Copy the four closed JSON files to a detached research directory. Supply the
+actual SHA256 of each file and candidate/deployed revisions. The benchmark
+JSON must be the existing isolated primary-live production-paced benchmark
+output (strict per-event maximum, not the legacy durable-state p99); verify
+its originating CI run and head SHA independently. The CLI checks the
+provided benchmark head label, not GitHub provenance.
+
+```sh
+PYTHONPATH=backend python backend/scripts/audit_iv_replay_release_evidence.py \
+  --detached-research-host-only --evidence-root /research/replay-evidence \
+  --qualification qualification.json --qualification-sha256 QUALIFICATION_SHA256 \
+  --before baseline.json --before-sha256 BASELINE_SHA256 \
+  --after recovery.json --after-sha256 RECOVERY_SHA256 \
+  --benchmark benchmark.json --benchmark-sha256 BENCHMARK_SHA256 \
+  --replay-sha CANDIDATE_SHA --deployed-sha LIVE_SHA --benchmark-head-sha CANDIDATE_SHA
+```
+
+The command has no connection to a live API or database. It recomputes the
+existing collector summaries from pinned samples, verifies their age/window
+consistency and stable deployed service identity, binds the host/boot/kernel
+to qualification, and requires nonoverlapping before/after windows. Each
+independent scanner must show per-index evaluation progress, active status,
+orders off and no owned broker websocket; IV progress and recorder ingress/
+ACK/materialization counters are checked by the existing probe. Missing
+independent scanner evidence blocks the review. The supplied benchmark must
+reconcile every accepted, live delivered, fsync-ACKed and materialized
+observation, including exact per-key live and durable FIFO, zero uncertainty
+and strict primary live callback maximum at most 500ms. Historical
+materialization delay is informational and not subject to that latency gate.
+
+Even an internally consistent result is **not** automatic permission to
+execute a historical session or deploy; it does not establish signed
+provenance, real strategy-computation or broker latency, continuous live-feed
+health between samples, or concurrent co-host noninterference. Missing
+evidence fails closed. No target host qualification or real market session
+has been run by this implementation. Do not create or schedule one without
+the operator's instruction.

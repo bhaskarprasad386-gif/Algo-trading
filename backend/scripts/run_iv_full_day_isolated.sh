@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Explicit operator tool. Never installed, timer-triggered or called by backend.
 set -euo pipefail
-[[ $# -gt 0 ]] || { echo 'Use --qualify-isolation first; then specify --session, pinned worker qualification and detached input SHA256 pins.' >&2; exit 2; }
+[[ $# -gt 0 ]] || { echo 'Use --qualify-isolation --synthetic-load first; then specify --session, pinned worker qualification and detached input SHA256 pins.' >&2; exit 2; }
 [[ $(id -u) == 0 ]] || { echo 'Run via authorized systemd operator (requires root).' >&2; exit 2; }
 # Conservative off-market guard; no guessed holidays. Do not run during
 # weekday cash-market hours, even if exchange holiday. Operator must additionally

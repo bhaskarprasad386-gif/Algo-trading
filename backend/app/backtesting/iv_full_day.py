@@ -664,6 +664,7 @@ def main(argv=None):
         # historical DB, execution, resume, or other trading options.
         p=argparse.ArgumentParser(description="Manual isolated worker qualification; no market data")
         p.add_argument("--qualify-isolation",action="store_true",required=True)
+        p.add_argument("--synthetic-load",action="store_true",help="run bounded full-session synthetic reader qualification")
         p.add_argument("--input-root",required=True)
         p.add_argument("--output",required=True)
         q=p.parse_args(actual)
@@ -671,7 +672,7 @@ def main(argv=None):
         from app.backtesting.iv_replay_isolation import verify_worker
         from app.backtesting.iv_replay_qualification import run_qualification
         isolation=verify_worker(input_root=root,output_root=out)
-        path,pin=run_qualification(root,out,isolation)
+        path,pin=run_qualification(root,out,isolation,synthetic_load=q.synthetic_load)
         print(json.dumps({"qualification_record":str(path),"sha256":pin}))
         return
     parser=argparse.ArgumentParser(description=__doc__)
@@ -712,12 +713,12 @@ def main(argv=None):
     isolation=verify_worker(input_root=root,output_root=out)
     resource_before=worker_sample(isolation)
     if not args.qualification_report or not args.qualification_sha256:
-        raise ValueError("run manual --qualify-isolation and supply detached report and SHA256 first")
+        raise ValueError("run manual --qualify-isolation --synthetic-load and supply detached report and SHA256 first")
     from app.backtesting.iv_replay_qualification import verify_qualification,MAX_RECORD
     qualification=safe_path(root,args.qualification_report)
     if qualification.stat().st_size>MAX_RECORD: raise ValueError("worker qualification record too large")
     qual_identity=fingerprint(qualification,args.qualification_sha256)
-    isolation.update(verify_qualification(qualification,args.qualification_sha256,isolation))
+    isolation.update(verify_qualification(qualification,args.qualification_sha256,isolation,require_load=True))
     if args.move_bps is not None and (not isfinite(args.move_bps) or not 0<args.move_bps<=1000):
         raise ValueError("invalid research move barrier")
     if bool(args.futures_db)!=bool(args.futures_sha256):

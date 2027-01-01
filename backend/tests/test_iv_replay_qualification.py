@@ -37,6 +37,8 @@ class QualificationTests(unittest.TestCase):
             pin=sha256(path.read_bytes()).hexdigest()
             with patch.object(q,"qualification_context",return_value=ctx):
                 self.assertTrue(q.verify_qualification(path,pin,{})["qualified_offline_worker"])
+                with self.assertRaisesRegex(ValueError,"synthetic reader load"):
+                    q.verify_qualification(path,pin,{},require_load=True)
                 with self.assertRaisesRegex(ValueError,"checksum"): q.verify_qualification(path,"0"*64,{})
                 bad=record(ctx); bad["checks"]["internet_socket_families_denied"]["AF_INET"]=False
                 path.write_text(json.dumps(bad))
