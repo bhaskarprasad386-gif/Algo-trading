@@ -55,6 +55,9 @@ class HistoricalCatalog:
             raise ValueError("new_callback_receive_floor_index must be boolean")
         self.path = path
         self.read_only = bool(read_only)
+        from pathlib import Path
+        self._shard_identity = Path(path).name if path != ":memory:" else ":memory:"
+        self._checkpoint_stream_identity = ""
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
             raise ValueError("synchronous must be NORMAL or FULL")
@@ -174,6 +177,13 @@ class HistoricalCatalog:
                     self._db.rollback()
                     self._db.close()
                     raise
+        # Brand-new empty shards get recorder_committed_checkpoints from birth
+        # with zero migration overhead. Populated legacy shards are never
+        # migrated during live initialization.
+        if (self._db.execute("SELECT 1 FROM data_catalog LIMIT 1").fetchone() is None
+                and self._db.execute("SELECT 1 FROM callback_observation_identity LIMIT 1").fetchone() is None):
+            from app.market_data.recorder_committed_checkpoint import ensure_committed_checkpoint_table
+            ensure_committed_checkpoint_table(self._db)
         # Upgrade shards created by earlier builds without changing their
         # existing receive-identity primary key or deleting journal history.
         identity_columns = {
@@ -580,11 +590,39 @@ class HistoricalCatalog:
                            WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
                         tuple(value for row in chunk for value in row),
                     )
+            # Opt-in only: offline-provisioned shards can atomically advance
+            # their committed maxima in the SAME transaction as event inserts.
+            # Never create or migrate tables in this live write path.
+            # A maximum is not a gap-free prefix: startup must still reconcile
+            # pending spool frames and cannot skip legacy shards from this alone.
+            if event_rows and self._db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='recorder_committed_checkpoints'"
+            ).fetchone():
+                from app.market_data.recorder_committed_checkpoint import advance_committed_checkpoint
+                maxima: dict[tuple[str, str], tuple[int, int]] = {}
+                for (record, receive_identity_ns, *_rest), accepted in zip(prepared, inserted):
+                    if not accepted:
+                        continue
+                    key = (record.source, record.timeframe)
+                    sequence = int(record.sequence or 0)
+                    old_sequence, old_receive = maxima.get(key, (0, 0))
+                    maxima[key] = (max(old_sequence, sequence), max(old_receive, receive_identity_ns))
+                for (source, timeframe), (sequence, receive_identity) in maxima.items():
+                    advance_committed_checkpoint(
+                        self._db, source=source, timeframe=timeframe,
+                        committed_sequence=sequence, receive_identity_ns=receive_identity,
+                        stream_identity=self._checkpoint_stream_identity,
+                        shard_identity=self._shard_identity,
+                    )
             self._db.commit()
             return tuple(inserted)
         except Exception:
             self._db.rollback()
             raise
+
+    def set_checkpoint_stream_identity(self, stream_identity: str) -> None:
+        self._checkpoint_stream_identity = str(stream_identity or "")
 
     def ingest_events(self, records: Iterable[HistoricalRecord], *, ingested_at_ns: int = 0) -> int:
         """Ingest non-cadenced tick/event/order-book records without cadence assumptions."""

@@ -79,6 +79,8 @@ class DailyMarketDataShardCatalog:
         self._instrument_shard_cache: dict[
             tuple[str, str], dict[str, tuple[HistoricalCatalog, ...]]
         ] = {}
+        self._checkpoint_stream_identity = ""
+        self._last_startup_watermark_report: dict[str, object] | None = None
         self._legacy = HistoricalCatalog(str(self.base_path), shared_replay_receipts=shared_replay_receipts) if self.base_path.exists() else None
         if self._legacy is not None and shared_replay_receipts:
             self._receipt_floors[self.base_path.name] = self._legacy.shared_replay_proof_floor
@@ -206,10 +208,20 @@ class DailyMarketDataShardCatalog:
                                             new_database_page_size=(
                                                 1024 if self._wal_autocheckpoint == 0 else None
                                             ))
+                if self._checkpoint_stream_identity:
+                    catalog.set_checkpoint_stream_identity(self._checkpoint_stream_identity)
                 self._catalogs[path] = catalog
                 if self._shared_replay_receipts:
                     self._receipt_floors[path.name] = catalog.shared_replay_proof_floor
             return catalog
+
+    def set_checkpoint_stream_identity(self, stream_identity: str) -> None:
+        with self._catalog_lock:
+            self._checkpoint_stream_identity = str(stream_identity or "")
+            if self._legacy is not None:
+                self._legacy.set_checkpoint_stream_identity(self._checkpoint_stream_identity)
+            for catalog in self._catalogs.values():
+                catalog.set_checkpoint_stream_identity(self._checkpoint_stream_identity)
 
     def prepare_shared_replay_shard(self, trading_date):
         """Open the canonical writer shard before committing its roster intent."""
@@ -551,30 +563,44 @@ class DailyMarketDataShardCatalog:
             "latest_timestamp_ns": latest_timestamp_ns,
         }
 
-    def shard_sequence_watermarks(self, *, source: str, timeframe: str) -> dict[Path, int]:
+    def shard_sequence_watermarks(self, *, source: str, timeframe: str, coordinator=None) -> dict[Path, int]:
         """Owner startup baseline; one bounded metadata value per relevant shard."""
+        if coordinator is not None and not self._shared_replay_receipts:
+            baseline, _ = self.read_live_startup_watermarks(
+                source=source, timeframe=timeframe, coordinator=coordinator,
+            )
+            return baseline
         return {
             Path(catalog.path): catalog.max_sequence_for_stream(source=source, timeframe=timeframe)
             for catalog in self._catalogs_for_read()
         }
 
-    def read_live_startup_watermarks(self, *, source: str, timeframe: str) -> tuple[dict[Path, int], int]:
-        """Exact restart floors without opening historical shards for writes.
-
-        The exclusive live recorder calls this before accepting observations.
-        Query both floors from one read transaction per shard, including any
-        committed WAL frames. Never trust a possibly partial watermark table.
-        The normal legacy/replay catalog paths remain unchanged.
-        """
-        from .recorder_startup_watermarks import read_shard_watermarks
+    def read_live_startup_watermarks(
+        self, *, source: str, timeframe: str, coordinator=None,
+    ) -> tuple[dict[Path, int], int]:
+        """Exact restart floors without opening historical shards for writes."""
+        from .recorder_startup_watermarks import (
+            read_incremental_shard_watermarks,
+            read_shard_watermarks,
+        )
 
         paths = ([self.base_path] if self.base_path.is_file() else []) + list(self.shard_paths())
+        unique_paths = list(dict.fromkeys(path.resolve() for path in paths))
+        if coordinator is not None:
+            report = read_incremental_shard_watermarks(
+                unique_paths, source=source, timeframe=timeframe, coordinator=coordinator,
+            )
+            self._last_startup_watermark_report = {
+                k: v for k, v in report.items() if k != "baseline"
+            }
+            return report["baseline"], int(report["receive_maximum"])
         baseline: dict[Path, int] = {}
         receive_maximum = 0
-        for path in dict.fromkeys(path.resolve() for path in paths):
+        for path in unique_paths:
             sequence, receive = read_shard_watermarks(path, source=source, timeframe=timeframe)
             baseline[path] = sequence
             receive_maximum = max(receive_maximum, receive)
+        self._last_startup_watermark_report = None
         return baseline, receive_maximum
 
     def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
