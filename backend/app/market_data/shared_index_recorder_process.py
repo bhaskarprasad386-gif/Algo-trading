@@ -1019,6 +1019,44 @@ class SharedIndexRecorderProcess:
                     return
             self._start_locked(monotonic() + self._startup_timeout)
 
+    def start_in_background(self, *, on_failure=None) -> Thread:
+        """Opt-in nonblocking startup for a separately supervised recorder.
+
+        This does NOT grant durable readiness: callers must continue to use
+        normal readiness/admission checks. No retry, socket lifecycle action,
+        or silent fallback is performed here. A supervisor may report the
+        failure via on_failure without blocking the feed startup thread.
+        """
+        if on_failure is not None and not callable(on_failure):
+            raise TypeError("on_failure must be callable or None")
+        with self._lifecycle:
+            if getattr(self, "_background_start_thread", None) is not None:
+                worker = self._background_start_thread
+                if worker.is_alive():
+                    return worker
+            # A failed start must be explicitly recovered by the supervisor;
+            # repeated calls cannot spawn another child after a failure.
+            if self._failed is not None:
+                raise SpoolRecorderError(self._failed)
+            def _run():
+                try:
+                    self.start()
+                except Exception as exc:
+                    logging.getLogger(__name__).exception(
+                        "Isolated durable recorder background startup failed"
+                    )
+                    if on_failure is not None:
+                        try:
+                            on_failure(exc)
+                        except Exception:
+                            logging.getLogger(__name__).exception(
+                                "Recorder startup failure notification failed"
+                            )
+            worker = Thread(target=_run, name="shared-index-recorder-startup", daemon=True)
+            self._background_start_thread = worker
+            worker.start()
+            return worker
+
     def submit_admission(self, record: MarketDataRecord) -> AdmissionTicket:
         """Submit without waiting for storage; does not authorize publication."""
         return self.submit_batch_admission((record,))
