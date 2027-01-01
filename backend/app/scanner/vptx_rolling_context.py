@@ -1,4 +1,4 @@
-"""Read-only, bounded 60-minute VPT-X context. No sockets, I/O or alert decisions.
+"""Read-only VPT-X context: 60m decision and 180m 5m-RSI warmup.
 
 Only forward exchange timestamps are accepted. A gap never creates synthetic bars.
 The forming 1m/5m bars are provisional and excluded from confirmed pivots.
@@ -7,7 +7,8 @@ from collections import deque
 from math import isfinite
 
 MINUTE_MS = 60_000
-WINDOW_MS = 60 * MINUTE_MS
+WINDOW_MS = 180 * MINUTE_MS
+DECISION_WINDOW_MS = 60 * MINUTE_MS
 SYMBOLS = frozenset(("NIFTY", "BANKNIFTY"))
 
 
@@ -66,13 +67,13 @@ class RollingContext:
                        if k < current_5m and b["minute_count"] == 5]
         return {"status": "READY" if len(complete_1m) >= 29 else "INSUFFICIENT_HISTORY",
                 "one_minute": complete_1m[-60:],
-                "five_minute": complete_5m[-12:],
+                "five_minute": complete_5m[-36:],
                 "provisional_1m": dict(self._minute[current_1m]),
                 "provisional_5m": dict(groups[current_5m])}
 
     def structure(self):
         """Conservative observed swing context, not a trade trigger."""
-        bars = self.snapshot()["five_minute"]
+        bars = self.snapshot()["five_minute"][-12:]
         if len(bars) < 4:
             return {"trend": "UNKNOWN", "reason": "INSUFFICIENT_5M_HISTORY"}
         recent, prior = bars[-2:], bars[-4:-2]
