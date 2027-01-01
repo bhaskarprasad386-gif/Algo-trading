@@ -1,0 +1,86 @@
+import sqlite3
+
+import pytest
+
+from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
+from app.market_data.recorder_startup_watermarks import read_shard_watermarks
+
+
+def _schema(db, *, indexed=True):
+    db.executescript("""
+        CREATE TABLE data_catalog(source TEXT NOT NULL, instrument TEXT NOT NULL,
+            timeframe TEXT NOT NULL, sequence INTEGER);
+        CREATE TABLE callback_observation_identity(source TEXT, instrument TEXT, timeframe TEXT,
+            timestamp_ns INTEGER, receive_identity_ns INTEGER,
+            PRIMARY KEY(source,instrument,timeframe,timestamp_ns,receive_identity_ns));
+        CREATE TABLE source_watermarks(source TEXT, instrument TEXT, timeframe TEXT);
+    """)
+    if indexed:
+        db.execute("""CREATE INDEX idx_data_catalog_source_instrument_timeframe_sequence
+                   ON data_catalog(source,instrument,timeframe,sequence)""")
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_exact_startup_floors_include_wal_and_ignore_partial_watermarks(tmp_path, indexed):
+    path = tmp_path / "journal_2026_12_30.sqlite3"
+    db = sqlite3.connect(path)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        _schema(db, indexed=indexed)
+        db.executemany("INSERT INTO data_catalog VALUES(?,?,?,?)", [
+            ("shared", "A", "tick", 5), ("shared", "A", "tick", 8),
+            ("shared", "B", "tick", 97), ("shared", "C", "tick", None),
+            ("shared", "B", "1m", 999), ("other", "A", "tick", 1111),
+        ])
+        db.execute("INSERT INTO source_watermarks VALUES('shared','A','tick')")
+        db.executemany("INSERT INTO callback_observation_identity VALUES(?,?,?,?,?)", [
+            ("shared", "A", "tick", 100, 51),
+            ("shared", "B", "tick", 50, 103),
+            ("other", "C", "1m", 1, 9999),
+        ])
+        db.commit()
+        assert (tmp_path / (path.name + "-wal")).stat().st_size > 0
+        assert read_shard_watermarks(path, source="shared", timeframe="tick") == (97, 9999)
+        assert read_shard_watermarks(path, source="absent", timeframe="tick") == (0, 9999)
+        db.execute("INSERT INTO data_catalog VALUES('shared','Z','tick',12345)")
+        db.execute("INSERT INTO callback_observation_identity VALUES('shared','Z','tick',0,10000)")
+        db.commit()
+        assert read_shard_watermarks(path, source="shared", timeframe="tick") == (12345, 10000)
+    finally:
+        db.close()
+
+
+def test_historical_shards_never_open_writable_catalogs(tmp_path, monkeypatch):
+    base = tmp_path / "journal.sqlite3"
+    paths = [tmp_path / f"journal_2026_12_{day}.sqlite3" for day in (29, 30, 31)]
+    for n, path in enumerate(paths, start=1):
+        with sqlite3.connect(path) as db:
+            _schema(db)
+            db.execute("INSERT INTO data_catalog VALUES('shared','A','tick',?)", (n * 100,))
+            db.execute("INSERT INTO callback_observation_identity VALUES('shared','A','tick',1,?)", (n * 1000,))
+    catalog = DailyMarketDataShardCatalog(base)
+    before = [path.read_bytes() for path in paths]
+    def fail_open(*args, **kwargs):
+        pytest.fail("startup must not open a writable historical catalog")
+    monkeypatch.setattr(catalog, "_open", fail_open)
+    try:
+        baseline, receive = catalog.read_live_startup_watermarks(source="shared", timeframe="tick")
+        assert baseline == {path: n * 100 for n, path in enumerate(paths, start=1)}
+        assert receive == 3000
+        assert not catalog._catalogs
+        assert [path.read_bytes() for path in paths] == before
+    finally:
+        catalog.close()
+
+
+def test_legacy_missing_identity_and_corruption(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE data_catalog(source TEXT, instrument TEXT, timeframe TEXT, sequence INTEGER)")
+        db.execute("INSERT INTO data_catalog VALUES('shared','A','tick',123)")
+    assert read_shard_watermarks(path, source="shared", timeframe="tick") == (123, 0)
+    bad = tmp_path / "corrupt.sqlite3"
+    bad.write_bytes(b"not a SQLite database")
+    with pytest.raises(sqlite3.DatabaseError):
+        read_shard_watermarks(bad, source="shared", timeframe="tick")

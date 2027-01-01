@@ -676,7 +676,8 @@ def test_durable_receive_identity_survives_recorder_recreation_and_uncommitted_s
 
 
 
-def test_receive_identity_allocator_migrates_from_persisted_daily_shard(tmp_path):
+@pytest.mark.parametrize("live_only", [False, True])
+def test_receive_identity_allocator_migrates_from_persisted_daily_shard(tmp_path, live_only):
     journal_path = str(tmp_path / "identity-migration.sqlite3")
     first_spool_path = str(tmp_path / "identity-migration-first.spool")
 
@@ -709,6 +710,8 @@ def test_receive_identity_allocator_migrates_from_persisted_daily_shard(tmp_path
     second = SharedIndexObservationJournal(
         journal_path,
         spool_path=str(tmp_path / "identity-migration-second.spool"),
+        _spool_live_only=live_only,
+        _spool_exclusive_append=live_only,
     )
     second_recorder = second._spool_recorder
     assert second_recorder is not None

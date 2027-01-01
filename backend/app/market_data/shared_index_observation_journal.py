@@ -359,9 +359,15 @@ class SharedIndexObservationJournal:
         # Reuse the existing startup watermark scan, retaining per-shard maxima
         # for the opt-in external committed-prefix export. No replay SQL is run
         # by the publisher or the hot callback lane.
-        baseline = self.repository.catalog.shard_sequence_watermarks(
-            source=self.SOURCE, timeframe=self.TIMEFRAME,
-        )
+        persisted_receive_floor = None
+        if _spool_live_only:
+            baseline, persisted_receive_floor = self.repository.catalog.read_live_startup_watermarks(
+                source=self.SOURCE, timeframe=self.TIMEFRAME,
+            )
+        else:
+            baseline = self.repository.catalog.shard_sequence_watermarks(
+                source=self.SOURCE, timeframe=self.TIMEFRAME,
+            )
         self._sequence_coordinator.ensure_at_least(
             source=self.SOURCE, timeframe=self.TIMEFRAME, minimum=max(baseline.values(), default=0),
         )
@@ -396,14 +402,13 @@ class SharedIndexObservationJournal:
             )
             self._external_manifest_failed = not self._external_roster_valid
         if spool_path is not None:
-            # One-time migration baseline for receive identities created by
-            # older process-local allocators. Do this scan only in spool mode:
-            # synchronous journals must not pay a full shard-history scan.
-            # The recorder also scans all surviving spool frames before use.
-            minimum_receive_identity_ns = max(
-                time_ns(),
-                self.repository.catalog.max_callback_receive_identity(),
-            )
+            # Verify the migration floor on every restart, including legacy
+            # or restored shards. Live-only mode read it in the same snapshot
+            # as the sequence floor; other spool modes keep their original path.
+            # Surviving spool frames are independently scanned before admission.
+            if persisted_receive_floor is None:
+                persisted_receive_floor = self.repository.catalog.max_callback_receive_identity()
+            minimum_receive_identity_ns = max(time_ns(), persisted_receive_floor)
             self._spool_recorder = SharedIndexSpoolRecorder(
                 str(spool_path),
                 lambda requests: self._commit_admission_batch(requests),
