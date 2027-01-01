@@ -78,10 +78,9 @@ writes a unique staged JSON report and CSV signal timeline with signal source
 and actual replay decision clocks, strategy, direction, IV change and volume
 ratio, futures alignment, coverage, outcomes, code SHA and run ID. Existing
 research replay reports include qualified candidate decisions and first-failure
-counts. Incomplete inputs remain explicit. A killed run publishes no new
-completed result; rerun manually from immutable input. Mid-run scanner-state
-checkpoint/resume is not supported, as replay state serialization parity is
-not established.
+counts. Incomplete inputs remain explicit. An interrupted job can be manually recovered as described in Batch 3 below.
+The evaluator's internal mid-run scanner state is not serialized; an incomplete
+evaluation is rebuilt chronologically from pinned immutable input.
 
 ## Acceptance remaining
 
@@ -130,3 +129,54 @@ index roster sizes (18,000 option rows, 750 futures rows) with bounded Python
 reader allocations; that is not a measurement of production archive size,
 actual evaluator peak memory or live latency. Production holdout data and
 target cgroup/continuity tests remain separate gates.
+
+## Batch 3 — durable job identity, manual crash recovery and reproducibility
+
+Executed runs now have an exclusive job directory, a checksummed atomic
+job ledger, a deterministic plan ID, and one final report directory. The plan
+pins the exact code revision, session, ordered source names and SHA256 values,
+selected indices, partial-data policy, explicit research barrier, optional
+run label, Python version, and digest of installed package names/versions.
+Version metadata is not a cryptographic verification of every dependency file;
+the independent venv must remain immutable to the worker.
+
+- Saved-row preflight may be reused after an explicit resume **only** with the
+  identical plan and freshly verified detached input hashes. Original tape
+  verification is repeated. Actual replay coverage must still equal preflight.
+- Every 500 successfully consumed evaluator frames, the job writes a durable
+  prefix count and SHA256 of canonical ordered frame inputs. If interrupted
+  during evaluation, resume rebuilds the production evaluator from frame one
+  and checks the prior prefix, preserving chronological warmup and cooldown.
+  It does not deserialize private strategy-engine internals, skip prefix
+  evaluation, or promise faster mid-evaluation continuation.
+- After the evaluator and independent analysis finish, full input hashes are
+  rechecked. Report and CSV are written to an attempt-specific stage, fsynced,
+  and sealed with file hashes/lengths, plan identity, frame prefix, and a
+  semantic result digest. Publication is one same-filesystem directory rename,
+  followed by a durable job state update. A completed sealed stage or final
+  result is reverified and recovered without repeating evaluation. An
+  incomplete stage is retained for operator review; a new attempt uses a new
+  directory. Nothing is automatically deleted.
+- A semantic signature covers the accepted timeline, decision aggregates,
+  coverage and observed outcome research, not random IDs or host performance
+  timings. It is not proof of live runtime parity or byte-identical reports.
+
+Use the same explicit operator command and the same arguments including
+`--execute` and pins, adding `--resume` to recover an existing job. A
+different input, selected index, code revision, environment signature, barrier,
+partial policy, or job label is a different job; resume refuses it. To run an
+independent repeat for reproducibility (only on explicit request), use a
+distinct `--job-label` value of lowercase letters, digits and hyphens.
+No service restart, timer, automatic recovery, live notification or replay
+is enabled. Checkpoints are limited to the dedicated replay output directory;
+the resource and off-market controls are unchanged.
+
+Synthetic tests cover abrupt subprocess exit, durable prefix reconstruction,
+prefix mismatch, shorter input, exclusive lock, corrupted ledger/artifacts,
+sealed stage recovery, crash between publication and final ledger update,
+incomplete stage retention, CLI resume semantics and semantic digest stability.
+A production-evaluator synthetic integration test compares uninterrupted versus
+interrupted-and-rebuilt accepted signal semantics. Target VPS filesystem,
+power-loss behavior under real I/O, production archive resource usage and
+live continuity still require separate acceptance. This is phase/prefix
+recovery, not arbitrary scanner-state snapshot restoration.

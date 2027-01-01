@@ -362,22 +362,27 @@ def add_session_analysis(report, args, spots, symbols):
             else "SUPPLIED_EVALUATOR_SPOT_OBSERVATIONS_ONLY")
 
 
-def run_saved(args, path, future_path, symbols):
+def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None):
     # Preflight does not import application config or strategy modules.
-    audit=new_audit(symbols)
-    with database(path) as db:
-        with (database(future_path) if future_path else null_db()) as fdb:
-            stream=futures_rows(fdb,args.session,symbols,audit) if fdb else ()
-            # In preflight only validate source availability, using a tiny
-            # inert context (no trading logic); actual engine is imported later.
-            class Presence:
-                def update(self,**kwargs): return None
-            for _ in frames(db,args.session,symbols,audit,stream,Presence() if fdb else None):
-                pass
-    errors=coverage_errors(audit,require_futures=True)
-    report={"session_date":args.session.isoformat(),"input_mode":"RECONSTRUCTED_SAMPLER_ROWS",
-            "coverage":coverage(audit),"coverage_errors":errors,"runtime_parity":False,
-            "original_alert_delivery_reproduced":False,"status":"PREFLIGHT_ONLY","signals":[]}
+    report=job.cached_preflight() if job is not None else None
+    if report is None:
+        audit=new_audit(symbols)
+        with database(path) as db:
+            with (database(future_path) if future_path else null_db()) as fdb:
+                stream=futures_rows(fdb,args.session,symbols,audit) if fdb else ()
+                # Preflight validates source presence, not trading logic.
+                class Presence:
+                    def update(self,**kwargs): return None
+                for _ in frames(db,args.session,symbols,audit,stream,Presence() if fdb else None):
+                    pass
+        errors=coverage_errors(audit,require_futures=True)
+        report={"session_date":args.session.isoformat(),"input_mode":"RECONSTRUCTED_SAMPLER_ROWS",
+                "coverage":coverage(audit),"coverage_errors":errors,"runtime_parity":False,
+                "original_alert_delivery_reproduced":False,"status":"PREFLIGHT_ONLY","signals":[]}
+        if job is not None:
+            check_inputs()
+            job.checkpoint_preflight(report)
+    errors=report["coverage_errors"]
     if not args.execute:
         return report
     if errors and not args.allow_partial:
@@ -387,12 +392,13 @@ def run_saved(args, path, future_path, symbols):
     second=new_audit(symbols)
     with database(path) as db:
         with (database(future_path) if future_path else null_db()) as fdb:
-            report["evaluation"]=replay_frames(frames(db,args.session,symbols,second,
+            stream=frames(db,args.session,symbols,second,
                 futures_rows(fdb,args.session,symbols,second) if fdb else (),
-                FuturesPositioningContext() if fdb else None),
+                FuturesPositioningContext() if fdb else None)
+            report["evaluation"]=replay_frames(job.track(stream) if job is not None else stream,
                 research_candidates=True,move_audit_bps=args.move_bps)
         add_session_analysis(report,args,spot_rows(db,args.session,symbols),symbols)
-    if coverage(second)!=coverage(audit):
+    if coverage(second)!=report["coverage"]:
         raise ValueError("replay coverage differs from preflight")
     report["status"]="PARTIAL_REPLAY"
     report["limitations"]=["Sample cycles reconstructed from durable rows, not original evaluator frames",
@@ -420,26 +426,32 @@ def attach_decision_times(report):
         row["futures_alignment"]=row.get("research_features",{}).get("futures_alignment")
 
 
+def write_result_files(report,p):
+    with (p/"report.json").open("x") as stream:
+        json.dump(report,stream,sort_keys=True,allow_nan=False)
+        stream.flush(); os.fsync(stream.fileno())
+    with (p/"signals.csv").open("x",newline="") as stream:
+        keys=("underlying","strategy","direction","expiry","strike","observed_at_ns","decision_ns","spot","decision_time_ist","signal_time_ist","iv_change_points","volume_ratio","futures_alignment")
+        writer=csv.DictWriter(stream,fieldnames=keys); writer.writeheader()
+        for row in report["signals"]:
+            out={k:row.get(k) for k in keys}
+            out["signal_time_ist"]=datetime.fromtimestamp(row["observed_at_ns"]/NS,IST).isoformat()
+            writer.writerow(out)
+        stream.flush(); os.fsync(stream.fileno())
+    fd=os.open(p,os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
 def publish(report, output):
-    """Exclusive output, staged in a private directory; no overwrite."""
+    """Preflight-only publication, staged privately; execution uses job journal."""
     import tempfile
     root=Path(output)
     if not root.is_absolute() or root.resolve(strict=True)!=root or not root.is_dir():
         raise ValueError("preexisting absolute output directory required")
     with tempfile.TemporaryDirectory(dir=root,prefix=".iv-replay-") as tmp:
         p=Path(tmp)
-        with (p/"report.json").open("x") as stream:
-            json.dump(report,stream,sort_keys=True,allow_nan=False)
-            stream.flush(); os.fsync(stream.fileno())
-        with (p/"signals.csv").open("x",newline="") as stream:
-            keys=("underlying","strategy","direction","expiry","strike","observed_at_ns","decision_ns","spot","decision_time_ist","signal_time_ist","iv_change_points","volume_ratio","futures_alignment")
-            writer=csv.DictWriter(stream,fieldnames=keys); writer.writeheader()
-            for row in report["signals"]:
-                out={k:row.get(k) for k in keys}
-                out["signal_time_ist"]=datetime.fromtimestamp(row["observed_at_ns"]/NS,IST).isoformat()
-                writer.writerow(out)
-            stream.flush(); os.fsync(stream.fileno())
-        # Unique newly created destination; report is complete before visibility.
+        write_result_files(report,p)
         final=root/("iv-"+report["session_date"]+"-"+os.urandom(8).hex())
         os.rename(p,final)
         fd=os.open(root,os.O_DIRECTORY)
@@ -448,7 +460,7 @@ def publish(report, output):
     return final
 
 
-def run_tape(args, path, symbols):
+def run_tape(args, path, symbols, *, job=None):
     """Reuse the strict original evaluator tape verifier, not raw reconstruction."""
     from app.scanner.iv_skew_flip.alerts.replay import _decode, replay_frames
     from app.scanner.iv_skew_flip.alerts.tape_verification import verified_tape
@@ -476,7 +488,8 @@ def run_tape(args, path, symbols):
                 # verifier requires full consumption even on a refusal.
                 for _ in selected: pass
                 raise ValueError("historical tape coverage incomplete: "+"; ".join(errors))
-            report["evaluation"]=replay_frames(selected,research_candidates=True,move_audit_bps=args.move_bps)
+            report["evaluation"]=replay_frames(job.track(selected) if job is not None else selected,
+                research_candidates=True,move_audit_bps=args.move_bps)
             report["signals"]=report["evaluation"]["events"]
             report["status"]="PARTIAL_REPLAY" if errors else "VERIFIED_EVALUATOR_INPUT_REPLAY"
             add_session_analysis(report,args,captured_spots,symbols)
@@ -504,7 +517,13 @@ def main(argv=None):
     parser.add_argument("--move-bps",type=float,default=None,help="explicit research move barrier")
     parser.add_argument("--allow-partial",action="store_true")
     parser.add_argument("--execute",action="store_true",help="explicitly execute production evaluator offline")
+    parser.add_argument("--resume",action="store_true",help="explicitly recover the exact same execution job")
+    parser.add_argument("--job-label",default="",help="optional distinct run label for reproducibility research")
     args=parser.parse_args(argv)
+    if (args.resume or args.job_label) and not args.execute:
+        parser.error("--resume and --job-label require --execute")
+    if args.job_label and not re.fullmatch(r"[a-z0-9-]{1,32}",args.job_label):
+        parser.error("invalid job label")
     root=detached_root(args.input_root)
     out=detached_root(args.output)
     if out==root or out.is_relative_to(root) or root.is_relative_to(out):
@@ -524,8 +543,9 @@ def main(argv=None):
         path=safe_path(root,args.tape)
         seal=safe_path(root,args.tape+".seal.json")
         inputs=[(path,args.tape_sha256),(seal,args.seal_sha256)]
-        before={p:fingerprint(p,pin) for p,pin in inputs}
-        report=run_tape(args,path,symbols)
+        mode="VERIFIED_EVALUATOR_TAPE"
+        def evaluate(job=None):
+            return run_tape(args,path,symbols,job=job)
     else:
         if not args.iv_sha256 or args.tape_sha256 or args.seal_sha256:
             raise ValueError("saved SQLite mode requires IV database pin")
@@ -534,18 +554,51 @@ def main(argv=None):
         if future and future==path:
             raise ValueError("separate detached futures journal required")
         inputs=[(path,args.iv_sha256)]+([(future,args.futures_sha256)] if future else [])
-        before={p:fingerprint(p,pin) for p,pin in inputs}
-        report=run_saved(args,path,future,symbols)
-    for p,pin in inputs:
-        if fingerprint(p,pin)!=before[p]:
-            raise ValueError("input changed during run")
-    report.update(isolation=isolation,inputs={p.name:pin for p,pin in inputs},live_accuracy_certified=False,
-                  telegram_sent=0,live_orders=0,automatic_execution=False,
-                  code_sha=os.environ.get("IV_REPLAY_CODE_SHA"))
-    report["run_id"]=os.urandom(16).hex()
-    attach_decision_times(report)
-    guard_output(out)
-    print(publish(report,out))
+        mode="RECONSTRUCTED_SAMPLER_ROWS"
+        def evaluate(job=None):
+            return run_saved(args,path,future,symbols,job=job,check_inputs=check_identity)
+    before={p:fingerprint(p,pin) for p,pin in inputs}
+    def check_identity():
+        if any(identity(p)!=before[p] for p,_ in inputs):
+            raise ValueError("input changed after fingerprint verification")
+    def check_pins():
+        for p,pin in inputs:
+            if fingerprint(p,pin)!=before[p]:
+                raise ValueError("input changed during run")
+    pins={p.name:pin for p,pin in inputs}
+    def prepare(report):
+        check_pins()
+        report.update(isolation=isolation,inputs=pins,live_accuracy_certified=False,
+                      telegram_sent=0,live_orders=0,automatic_execution=False,
+                      code_sha=os.environ.get("IV_REPLAY_CODE_SHA"))
+        attach_decision_times(report)
+        guard_output(out)
+        return report
+    if not args.execute:
+        report=prepare(evaluate())
+        report["run_id"]=os.urandom(16).hex()
+        print(publish(report,out))
+        return
+    from app.backtesting.iv_replay_job import ReplayJob, CONTRACT, runtime_signature, semantic_signature
+    plan={"contract":CONTRACT,"code_sha":os.environ["IV_REPLAY_CODE_SHA"],"runtime":runtime_signature(),
+          "session_date":args.session.isoformat(),"input_mode":mode,"inputs":pins,
+          "ordered_input_names":[p.name for p,_ in inputs],"symbols":list(symbols),
+          "allow_partial":args.allow_partial,"move_bps":args.move_bps,"job_label":args.job_label}
+    with ReplayJob(out,plan,resume=args.resume).acquired() as job:
+        final=job.recover_result()
+        if final is not None:
+            check_identity()
+            print(final)
+            return
+        job.begin_attempt()
+        report=prepare(evaluate(job))
+        report["run_id"]=job.id
+        report["replay_job"]={"job_id":job.id,"attempt":job.state["attempt"],
+                              "evaluated_input_prefix":job.state["prefix"],
+                              "resume_mode":"FULL_CAUSAL_REBUILD_OR_VERIFIED_RESULT_RECOVERY",
+                              "scanner_state_restored":False}
+        report["reproducibility"]=semantic_signature(report)
+        print(job.publish(report,write_result_files))
 
 
 if __name__=="__main__":
