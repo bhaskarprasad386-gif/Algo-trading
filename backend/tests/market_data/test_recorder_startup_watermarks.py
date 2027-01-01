@@ -218,3 +218,33 @@ def test_restart_checkpoint_preflight_never_skips_without_commit_proof(
     )
     assert result["reason"] == expected_reason
     assert result["skip_historical_scan"] is False
+
+
+def test_startup_rejects_checkpoint_ahead_of_exact_durable_shard_floor(tmp_path):
+    from app.market_data.recorder_committed_checkpoint import CHECKPOINT_TABLE_SQL
+    path = tmp_path / "journal_2027_01_01.sqlite3"
+    with sqlite3.connect(path) as db:
+        _schema(db)
+        db.execute(CHECKPOINT_TABLE_SQL)
+        db.execute("INSERT INTO data_catalog VALUES('shared','NIFTY','tick',10)")
+        db.execute(
+            "INSERT INTO recorder_committed_checkpoints VALUES('shared','tick',11,0)"
+        )
+    with pytest.raises(ValueError, match="checkpoint exceeds exact durable floors"):
+        read_shard_watermarks(path, source="shared", timeframe="tick")
+
+
+def test_startup_accepts_matching_checkpoint_without_skipping_exact_scan(tmp_path, caplog):
+    from app.market_data.recorder_committed_checkpoint import CHECKPOINT_TABLE_SQL
+    path = tmp_path / "journal_2027_01_01.sqlite3"
+    with sqlite3.connect(path) as db:
+        _schema(db)
+        db.execute(CHECKPOINT_TABLE_SQL)
+        db.execute("INSERT INTO data_catalog VALUES('shared','NIFTY','tick',10)")
+        db.execute(
+            "INSERT INTO recorder_committed_checkpoints VALUES('shared','tick',10,0)"
+        )
+    with caplog.at_level("WARNING", logger="app.market_data.recorder_startup_watermarks"):
+        assert read_shard_watermarks(path, source="shared", timeframe="tick") == (10, 0)
+    assert "verified_against_exact_floors=True" in caplog.text
+    assert "skip_historical_scan=False" in caplog.text
