@@ -12,6 +12,10 @@ from time import monotonic
 _LOG = logging.getLogger(__name__)
 _SEQUENCE_INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
 _FAST_SEQUENCE_INDEX = "idx_data_catalog_source_timeframe_sequence"
+FAST_SEQUENCE_INDEX_SQL = (
+    f"CREATE INDEX {_FAST_SEQUENCE_INDEX} "
+    "ON data_catalog(source,timeframe,sequence)"
+)
 _RECEIVE_INDEX = "sqlite_autoindex_callback_observation_identity_1"
 RECEIVE_FLOOR_INDEX = "idx_callback_receive_identity_floor"
 RECEIVE_FLOOR_INDEX_SQL = (
