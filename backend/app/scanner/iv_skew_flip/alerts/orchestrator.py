@@ -9,6 +9,8 @@ from .aggregation import SourceMinuteAggregator
 from .data_adapter import contract_identity, option_observation
 from .oi_memory import OISessionMemory
 from .quant_observation import atm_premium_scale
+from .native_iv_trend_adapter import paired_trend_from_observations
+from .wall_dissolution import WallPoint, observe_wall_dissolution
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
@@ -30,6 +32,16 @@ def _unambiguous_current_samples(samples, underlying, expiry):
     ambiguous = {row.strike for row in rows
                  if token_counts[str(row.token)] > 1 or leg_counts[(row.strike,row.option_type)] > 1}
     return {str(row.token):row for row in rows if row.strike not in ambiguous}, sorted(ambiguous)
+
+
+
+def _bounded_shadow_pairs(by_strike, live_rows):
+    """Select at most 16 complete current pairs, without copying quote history."""
+    eligible = sorted(strike for strike, pair in by_strike.items()
+                      if "CE" in pair and "PE" in pair)
+    for strike in eligible[:16]:
+        pair = by_strike[strike]
+        yield strike, live_rows[pair["CE"]], live_rows[pair["PE"]], len(eligible)
 
 
 def _native_pair_coverage(by_strike, live_rows, now_ns):
@@ -88,11 +100,14 @@ class IVEarlyEntryAlertEngine:
                  max_iv_comparison_interval_ns: int | None = None,
                  require_combined_futures: bool = False,
                  oi_memory_lane=None, market_intelligence_reader=None,
-                 market_intelligence_mode="off") -> None:
+                 market_intelligence_mode="off", gradual_iv_shadow=False,
+                 wall_dissolution_shadow=False) -> None:
         self.store = store
         self._mi_reader = market_intelligence_reader
         self._mi_mode = market_intelligence_mode
         self._require_combined_futures = require_combined_futures
+        self._gradual_iv_shadow = bool(gradual_iv_shadow)
+        self._wall_dissolution_shadow = bool(wall_dissolution_shadow)
         self._max_iv_age_ns = max_iv_age_ns
         self._max_iv_comparison_interval_ns = max_iv_comparison_interval_ns
         # Injection only, disabled in normal production construction.
@@ -397,6 +412,39 @@ class IVEarlyEntryAlertEngine:
                     reasons.extend(result.reasons)
                     reason_counts["IV_VOLUME_MOMENTUM"].update(result.reasons)
 
+        # Opt-in shadow diagnostics only: no candidates, gates, persistence,
+        # Telegram, or order side effects. Default OFF to protect live latency.
+        gradual_shadow = {"status": "DISABLED", "authorization": "OBSERVATION_ONLY"}
+        shadow_session_open = window is not None and window[1] <= now_ns < window[2]
+        if self._gradual_iv_shadow and not shadow_session_open:
+            gradual_shadow["status"] = "MARKET_CLOSED"
+        if self._gradual_iv_shadow and shadow_session_open:
+            counts = Counter()
+            observed = []
+            eligible_count = sum("CE" in pair and "PE" in pair for pair in by_strike.values())
+            for strike, live_ce, live_pe, _ in _bounded_shadow_pairs(by_strike, live_rows):
+                try:
+                    ce_history = aggregator.native_iv_tail(
+                        live_ce, now_ns=now_ns, session_start_ns=window[1])
+                    pe_history = aggregator.native_iv_tail(
+                        live_pe, now_ns=now_ns, session_start_ns=window[1])
+                    observation = paired_trend_from_observations(
+                        ce_history, pe_history, now_ns=now_ns,
+                        session=str(window[0]), expiry=expiry, underlying=underlying)
+                except Exception:
+                    # Shadow research must never block live signal evaluation.
+                    counts["SHADOW_ERROR"] += 1
+                    continue
+                counts[observation["status"]] += 1
+                if observation["status"] == "OBSERVED":
+                    observed.append({"strike": strike,
+                        "divergence_pp": observation["directional_divergence_pp"]})
+            gradual_shadow = {"status": "OBSERVATION_ONLY",
+                "authorization": "OBSERVATION_ONLY",
+                "counts": dict(counts), "observed_pairs": observed,
+                "eligible_pairs": eligible_count,
+                "evaluated_pairs": min(eligible_count, 16),
+                "truncated_pairs": max(0, eligible_count-16)}
         # Rank current-roster walls by OI, but qualify each independently.
         # A distant or invalid high-OI wall must not hide a smaller valid
         # support/resistance rejection. At most one qualified wall per side
@@ -422,6 +470,48 @@ class IVEarlyEntryAlertEngine:
                 eligible, key=lambda item: (-item[0], float(item[1][-1].strike)))]
 
         ce_walls, pe_walls = wall_histories("CE"), wall_histories("PE")
+        wall_dissolution_shadow = {"status": "DISABLED",
+                                   "authorization": "OBSERVATION_ONLY"}
+        if self._wall_dissolution_shadow and not shadow_session_open:
+            wall_dissolution_shadow["status"] = "MARKET_CLOSED"
+        if self._wall_dissolution_shadow and shadow_session_open:
+            wall_shadow_counts = Counter()
+            wall_shadow_observed = []
+            for wall_rows in (*ce_walls, *pe_walls):
+                previous, current_wall = wall_rows[-2:]
+                try:
+                    if any(row.source_timestamp_ns < window[1] or
+                           row.oi_timestamp_ns < window[1] for row in (previous, current_wall)):
+                        wall_shadow_counts["OUTSIDE_CURRENT_SESSION"] += 1
+                        continue
+                    if aggregator.wall_capture_conflict((previous, current_wall), prior_iv=None):
+                        wall_shadow_counts["CONFLICTING_CAPTURE"] += 1
+                        continue
+                    def wall_point(row):
+                        return WallPoint(
+                            token=str(row.token), expiry=row.expiry,
+                            session=str(window[0]), option_type=row.option_type,
+                            strike=float(row.strike), oi=row.oi,
+                            oi_observed_ns=row.oi_timestamp_ns,
+                            quote_ns=row.source_timestamp_ns,
+                            premium=row.ask, spot=row.spot_price)
+                    observation = observe_wall_dissolution(
+                        wall_point(previous), wall_point(current_wall),
+                        now_ns=now_ns)
+                except Exception:
+                    wall_shadow_counts["SHADOW_ERROR"] += 1
+                    continue
+                wall_shadow_counts[observation["status"]] += 1
+                if observation["status"] == "OBSERVED":
+                    wall_shadow_observed.append({
+                        "strike": current_wall.strike,
+                        "option_type": current_wall.option_type,
+                        "weakening_hypothesis": observation["weakening_hypothesis"],
+                        "oi_change": observation["wall_oi_change"]})
+            wall_dissolution_shadow = {
+                "status": "OBSERVATION_ONLY", "authorization": "OBSERVATION_ONLY",
+                "counts": dict(wall_shadow_counts),
+                "observed_walls": wall_shadow_observed[:16]}
         wall_evaluations = {"BULLISH": 0, "BEARISH": 0}
         for direction in ("BULLISH", "BEARISH"):
             histories = pe_walls if direction == "BULLISH" else ce_walls
@@ -665,6 +755,8 @@ class IVEarlyEntryAlertEngine:
                 "active_option_samples": len(current), "matched_pairs": pair_count,
                 "native_pair_coverage": {**pair_coverage, "ambiguous_strikes": ambiguous_strikes,
                                          "authorization": "DIAGNOSTIC_ONLY"},
+                "gradual_iv_shadow": gradual_shadow,
+                "wall_dissolution_shadow": wall_dissolution_shadow,
                 "oi_intelligence": oi_intelligence,
                 "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
                 "wall_evaluations": wall_evaluations,

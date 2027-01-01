@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterable
 from .data_adapter import contract_identity, option_observation
 from .models import OptionObservation, SpotBar
 from ..nse_fno_session import same_ist_session
+from ..iv_provenance import valid_native_iv
 
 NS_PER_MINUTE = 60_000_000_000
 
@@ -163,6 +164,39 @@ class SourceMinuteAggregator:
             if contract_identity(row) == contract_identity(live):
                 return row
         return None
+
+    def native_iv_tail(self, live: OptionObservation, *, now_ns: int,
+                       session_start_ns: int, limit: int = 32) -> tuple[OptionObservation, ...]:
+        """Bounded causal current-session captures for observation-only research."""
+        stamp = live.iv_timestamp_ns
+        start_ns = max(session_start_ns, now_ns - 5 * NS_PER_MINUTE)
+        if (limit <= 0 or live.iv_input != "BROKER_NATIVE"
+                or not valid_native_iv(live.iv, live.iv_source, stamp,
+                                       min(now_ns, live.sampled_at_ns))
+                or stamp < start_ns):
+            return ()
+        keys = self._iv_keys.get(live.token, ())
+        end = bisect_right(keys, stamp)
+        if end == 0 or keys[end - 1] != stamp:
+            return ()
+        start = max(bisect_left(keys, start_ns), end - min(limit, 32))
+        captures = self._iv_rows[live.token]
+        identity = contract_identity(live)
+        result = []
+        for capture in keys[start:end]:
+            row = captures[capture]
+            if (contract_identity(row) != identity
+                    or (live.token, capture) in self._iv_conflicts
+                    or row.iv_input != "BROKER_NATIVE"
+                    or row.source_timestamp_ns < session_start_ns
+                    or row.sampled_at_ns > now_ns
+                    or not valid_native_iv(row.iv, row.iv_source, capture,
+                                           row.sampled_at_ns)):
+                return ()
+            result.append(row)
+        if not result or result[-1].iv != live.iv:
+            return ()
+        return tuple(result)
 
     def wall_capture_conflict(self, rows: tuple[OptionObservation, ...], *,
                               prior_iv: OptionObservation | None) -> bool:
