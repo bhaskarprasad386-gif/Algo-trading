@@ -189,10 +189,12 @@ with ReplayJob(root,json.loads(sys.argv[2]),resume=False).acquired() as job:
         root=self.root/"input"; root.mkdir()
         out=self.root/"output"; out.mkdir()
         source=root/"synthetic.sqlite"; source.write_bytes(b"synthetic fixture")
+        qual=root/"qualification.json"; qual.write_bytes(b"synthetic worker qualification")
         cli=["--session","2000-01-03","--input-root",str(root),"--output",str(out),
+             "--qualification-report",qual.name,"--qualification-sha256",sha256(qual.read_bytes()).hexdigest(),
              "--iv-db",source.name,"--iv-sha256",sha256(source.read_bytes()).hexdigest(),
              "--index","NIFTY","--execute"]
-        def evaluate(args,path,future,symbols,*,job,check_inputs):
+        def evaluate(args,path,future,symbols,*,job,check_inputs,receipt_path=None):
             list(job.track(frames(12)))
             return report()
         with patch.dict(os.environ,{"IV_REPLAY_CODE_SHA":"a"*40}), \
@@ -200,6 +202,7 @@ with ReplayJob(root,json.loads(sys.argv[2]),resume=False).acquired() as job:
              patch("app.backtesting.iv_replay_isolation.guard_output"), \
              patch("app.backtesting.iv_replay_isolation.worker_sample"), \
              patch("app.backtesting.iv_replay_isolation.worker_measurement",return_value={"synthetic":True}), \
+             patch("app.backtesting.iv_replay_qualification.verify_qualification",return_value={"qualified_offline_worker":True}), \
              patch.object(j,"runtime_signature",return_value={"python":"synthetic"}), \
              patch.object(full,"run_saved",side_effect=evaluate) as run, \
              patch("builtins.print"):

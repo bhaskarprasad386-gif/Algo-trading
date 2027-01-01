@@ -110,7 +110,7 @@ def require_columns(db, table, columns):
         raise ValueError("missing required historical schema: " + table)
 
 
-def source_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
+def source_rows(db, day, symbols, audit, *, limit=MAX_ROWS, receipt_verifier=None, frame_receipts=None):
     """Preserve recorded sample times. No fabricated cycles or carried quotes."""
     start, end = bounds(day)
     initialize_evidence(audit,day)
@@ -122,6 +122,7 @@ def source_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
     receipt_column="native_iv_capture_digest" in columns
     for stats in audit["indices"].values():
         stats["minute_evidence"].receipt_column=receipt_column
+        stats["minute_evidence"].receipt_bundle_supplied=receipt_verifier is not None
     receipt_select=",native_iv_capture_digest" if receipt_column else ""
     query = ("SELECT " + ",".join(OPTION_COLUMNS) + receipt_select + " FROM iv_option_observations "
              "WHERE sampled_at_ns>=? AND sampled_at_ns<? AND underlying IN ("+marks+") "
@@ -129,6 +130,7 @@ def source_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
     cursor = db.execute(query, (start,end,*symbols))
     for (sampled, symbol), group in groupby(cursor, key=lambda r:(r["sampled_at_ns"],r["underlying"])):
         rows = {}
+        receipts={}
         evidence=audit["indices"][symbol]["minute_evidence"]
         for row in group:
             audit["rows"] += 1
@@ -168,11 +170,18 @@ def source_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
                     d[key] = None
             if type(d["volume"]) is not int or d["volume"] < 0:
                 d["volume"] = None
-            evidence.option_row(d,receipt,native=d["iv_input"]=="BROKER_NATIVE")
+            native=d["iv_input"]=="BROKER_NATIVE"
+            evidence.option_row(d,receipt,native=native)
+            status="NOT_NATIVE"
+            if native:
+                status=receipt_verifier.verify(d,receipt) if receipt_verifier is not None else "NOT_REQUESTED"
+                evidence.receipt_result(d,status)
             prior = rows.get(d["token"])
-            if prior is not None and prior["source_timestamp_ns"] == d["source_timestamp_ns"] and prior != d:
-                raise ValueError("ambiguous persisted source observation")
+            if prior is not None and prior["source_timestamp_ns"] == d["source_timestamp_ns"] and (
+                    prior != d or receipts[d["token"]]!=(receipt,status)):
+                raise ValueError("ambiguous persisted source observation or native receipt reference")
             rows[d["token"]] = d
+            receipts[d["token"]]=(receipt,status)
             if len(rows) > LIMITS[symbol]:
                 raise ValueError("more contracts than the production window; historical roster ambiguous")
         if not rows:
@@ -189,6 +198,14 @@ def source_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
             if r["iv_input"]=="BROKER_NATIVE":
                 native_legs.setdefault(r["strike"],set()).add(r["option_type"])
         pairs=sum(sides=={"CE","PE"} for sides in native_legs.values())
+        native_count=sum(r["iv_input"]=="BROKER_NATIVE" for r in rows.values())
+        verified_count=sum(status=="VERIFIED_EXACT_RECEIPT" for _,status in receipts.values())
+        evidence.receipt_frame(sampled,native_count,verified_count)
+        if frame_receipts is not None:
+            frame_receipts[(symbol,sampled)]={"present_native_rows":native_count,"verified_native_rows":verified_count,
+                "missing_reference_rows":sum(status=="MISSING_REFERENCE" for _,status in receipts.values()),
+                "missing_bundle_entry_rows":sum(status=="MISSING_BUNDLE_ENTRY" for _,status in receipts.values()),
+                "scope":"PRESENT_CURRENT_FRAME_NATIVE_ROWS_NOT_DECISION_HISTORY"}
         yield sampled, symbol, expiry, list(rows.values()), pairs
 
 
@@ -256,7 +273,7 @@ def futures_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
               bid=p.get("bid"),ask=p.get("ask"),bid_qty=p.get("bid_qty"),ask_qty=p.get("ask_qty"))
 
 
-def frames(db, day, symbols, audit, future_stream=(), context=None):
+def frames(db, day, symbols, audit, future_stream=(), context=None, *, receipt_verifier=None, frame_receipts=None):
     """Stream causal observed samples; only inputs available at sample time."""
     initialize_evidence(audit,day)
     start,_=bounds(day)
@@ -264,7 +281,7 @@ def frames(db, day, symbols, audit, future_stream=(), context=None):
     futures=iter(future_stream)
     next_spot,next_future=next(spots,None),next(futures,None)
     latest_spot,latest_future={},{}
-    for now,symbol,expiry,rows,pairs in source_rows(db,day,symbols,audit):
+    for now,symbol,expiry,rows,pairs in source_rows(db,day,symbols,audit,receipt_verifier=receipt_verifier,frame_receipts=frame_receipts):
         while next_spot is not None and next_spot["received_at_ns"]<=now:
             r=next_spot
             old=latest_spot.get(r["underlying"])
@@ -362,6 +379,9 @@ def coverage_errors(audit, *, require_futures):
             if require_futures:
                 for flag,label in (("future_source","recorded futures source"),("joint_same_minute","joint same-minute option/spot/futures evidence")):
                     if detail[flag]!=375: errors.append(symbol+": incomplete "+label+" minute coverage")
+            q=r["minute_evidence"].report()
+            if q["receipt_bundle_supplied"] and not q["native_receipt_contents_verified"]:
+                errors.append(symbol+": incomplete exact native receipt verification")
     return errors
 
 
@@ -420,22 +440,46 @@ def add_session_analysis(report, args, spots, symbols):
             else "SUPPLIED_EVALUATOR_SPOT_OBSERVATIONS_ONLY")
 
 
-def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None):
-    # Preflight does not import application config or strategy modules.
+def receipt_summary(coverage_report,symbols,*,bundle_supplied,required):
+    details={s:coverage_report["indices"][s]["data_quality"] for s in symbols}
+    verified=all(d["native_receipt_contents_verified"] for d in details.values())
+    return {"contract":"iv-native-receipt-research-v1",
+            "status":("ALL_PRESENT_NATIVE_ROWS_VERIFIED" if verified else
+                      "PARTIAL_RECEIPT_EVIDENCE" if bundle_supplied else "UNVERIFIED_NO_BUNDLE"),
+            "bundle_supplied":bundle_supplied,"required":required,"requirements_met":verified,
+            "scope":"PERSISTED_NATIVE_OPTION_ROWS_NOT_RUNTIME_DECISION_HISTORY",
+            "broker_authenticity_proven":False,"ws_arrival_sequence_proven":False,
+            "runtime_parity":False,"authorizes_signals":False,
+            "indices":{s:{"native_rows":d["counts"].get("native_rows",0),
+                         "verified_rows":d["counts"].get("native_receipt_verified_exact_receipt",0),
+                         "missing_reference_rows":d["counts"].get("native_without_receipt_reference",0),
+                         "invalid_reference_rows":d["counts"].get("native_invalid_receipt_reference",0),
+                         "missing_bundle_entry_rows":d["counts"].get("native_receipt_missing_bundle_entry",0),
+                         "verification_not_requested_rows":d["counts"].get("native_receipt_not_requested",0)}
+                       for s,d in details.items()}}
+
+
+def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None, receipt_path=None):
+    from app.backtesting.iv_replay_receipts import ReceiptVerifier
+    required=getattr(args,"require_native_receipts",False)
+    if required and receipt_path is None: raise ValueError("required native receipt verification needs a pinned bundle")
+    # Preflight never imports the production strategy modules.
     report=job.cached_preflight() if job is not None else None
     if report is None:
         audit=new_audit(symbols)
-        with database(path) as db:
-            with (database(future_path) if future_path else null_db()) as fdb:
-                stream=futures_rows(fdb,args.session,symbols,audit) if fdb else ()
-                # Preflight validates source presence, not trading logic.
-                class Presence:
-                    def update(self,**kwargs): return None
-                for _ in frames(db,args.session,symbols,audit,stream,Presence() if fdb else None):
-                    pass
+        with database(path) as db, (database(future_path) if future_path else null_db()) as fdb, \
+                (database(receipt_path) if receipt_path else null_db()) as rdb:
+            stream=futures_rows(fdb,args.session,symbols,audit) if fdb else ()
+            verifier=ReceiptVerifier(rdb) if rdb is not None else None
+            class Presence:
+                def update(self,**kwargs): return None
+            for _ in frames(db,args.session,symbols,audit,stream,Presence() if fdb else None,receipt_verifier=verifier):
+                pass
         errors=coverage_errors(audit,require_futures=True)
+        observed=coverage(audit)
         report={"session_date":args.session.isoformat(),"input_mode":"RECONSTRUCTED_SAMPLER_ROWS",
-                "coverage":coverage(audit),"coverage_errors":errors,"runtime_parity":False,
+                "coverage":observed,"coverage_errors":errors,"runtime_parity":False,
+                "native_receipt_verification":receipt_summary(observed,symbols,bundle_supplied=receipt_path is not None,required=required),
                 "original_alert_delivery_reproduced":False,"status":"PREFLIGHT_ONLY","signals":[]}
         if job is not None:
             check_inputs()
@@ -443,16 +487,21 @@ def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None):
     errors=report["coverage_errors"]
     if not args.execute:
         return report
+    if required and not report["native_receipt_verification"]["requirements_met"]:
+        raise ValueError("strict native receipt verification incomplete")
     if errors and not args.allow_partial:
         raise ValueError("historical coverage incomplete: "+"; ".join(errors))
     from app.scanner.iv_skew_flip.alerts.replay import replay_frames
     from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
     second=new_audit(symbols)
+    frame_receipts={} if receipt_path is not None else None
     with database(path) as db:
-        with (database(future_path) if future_path else null_db()) as fdb:
+        with (database(future_path) if future_path else null_db()) as fdb, \
+                (database(receipt_path) if receipt_path else null_db()) as rdb:
+            verifier=ReceiptVerifier(rdb) if rdb is not None else None
             stream=frames(db,args.session,symbols,second,
                 futures_rows(fdb,args.session,symbols,second) if fdb else (),
-                FuturesPositioningContext() if fdb else None)
+                FuturesPositioningContext() if fdb else None,receipt_verifier=verifier,frame_receipts=frame_receipts)
             report["evaluation"]=replay_frames(job.track(stream) if job is not None else stream,
                 research_candidates=True,move_audit_bps=args.move_bps)
         add_session_analysis(report,args,spot_rows(db,args.session,symbols),symbols)
@@ -463,6 +512,17 @@ def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None):
                           "Original roster, restored history, no-signal/blocked cycles and exact scheduling unproven",
                           "Missing futures/native IV never fabricated; results are research only"]
     report["signals"]=report["evaluation"]["events"]
+    decision_times={r["event_id"]:r["decision_ns"] for r in report["evaluation"]["elapsed_outcome_audit"]["events"]}
+    for signal in report["signals"]:
+        if frame_receipts is None:
+            signal["native_receipt_frame_evidence"]={"status":"UNVERIFIED_NO_BUNDLE","scope":"CURRENT_FRAME_NOT_DECISION_HISTORY",
+                                                       "authorizes_signals":False,"whole_decision_history_verified":False}
+        else:
+            evidence=frame_receipts.get((signal["underlying"],decision_times[signal["id"]]))
+            if evidence is None: raise ValueError("accepted signal missing receipt frame evidence")
+            complete=bool(evidence["present_native_rows"] and evidence["present_native_rows"]==evidence["verified_native_rows"])
+            signal["native_receipt_frame_evidence"]={**evidence,"status":"ALL_PRESENT_NATIVE_ROWS_VERIFIED" if complete else "PARTIAL_RECEIPT_EVIDENCE",
+                                                    "authorizes_signals":False,"whole_decision_history_verified":False}
     return report
 
 
@@ -489,11 +549,15 @@ def write_result_files(report,p):
         json.dump(report,stream,sort_keys=True,allow_nan=False)
         stream.flush(); os.fsync(stream.fileno())
     with (p/"signals.csv").open("x",newline="") as stream:
-        keys=("underlying","strategy","direction","expiry","strike","observed_at_ns","decision_ns","spot","decision_time_ist","signal_time_ist","iv_change_points","volume_ratio","futures_alignment")
+        keys=("underlying","strategy","direction","expiry","strike","observed_at_ns","decision_ns","spot","decision_time_ist","signal_time_ist","iv_change_points","volume_ratio","futures_alignment",
+            "native_receipt_status","native_present_rows","native_verified_rows")
         writer=csv.DictWriter(stream,fieldnames=keys); writer.writeheader()
         for row in report["signals"]:
             out={k:row.get(k) for k in keys}
             out["signal_time_ist"]=datetime.fromtimestamp(row["observed_at_ns"]/NS,IST).isoformat()
+            receipt=row.get("native_receipt_frame_evidence",{})
+            out.update(native_receipt_status=receipt.get("status"),native_present_rows=receipt.get("present_native_rows"),
+                       native_verified_rows=receipt.get("verified_native_rows"))
             writer.writerow(out)
         stream.flush(); os.fsync(stream.fileno())
     fd=os.open(p,os.O_DIRECTORY)
@@ -565,6 +629,7 @@ def run_tape(args, path, symbols, *, job=None):
                 errors.append(symbol+": incomplete offered tape "+flag+" coverage")
     report={"session_date":args.session.isoformat(),"input_mode":"VERIFIED_EVALUATOR_TAPE",
             "coverage":{**evidence,"data_quality":detailed},"coverage_errors":errors,"runtime_parity":False,
+            "native_receipt_verification":{"status":"UNAVAILABLE_IN_TAPE_CONTRACT","authorizes_signals":False,"requirements_met":False},
             "status":"PREFLIGHT_ONLY","signals":[]}
     if not args.execute: return report
     if errors and not args.allow_partial:
@@ -582,6 +647,8 @@ def run_tape(args, path, symbols, *, job=None):
     if {s:d.report() for s,d in second.items()}!=detailed:
         raise ValueError("tape minute evidence differs from preflight")
     report["signals"]=report["evaluation"]["events"]
+    for signal in report["signals"]:
+        signal["native_receipt_frame_evidence"]={"status":"UNAVAILABLE_IN_TAPE_CONTRACT","authorizes_signals":False}
     report["status"]="PARTIAL_REPLAY" if errors else "VERIFIED_EVALUATOR_INPUT_REPLAY"
     add_session_analysis(report,args,captured_spots,symbols)
     report["limitations"]=["Seal verifies offered prefix, not exact runtime roster or complete session",
@@ -590,6 +657,23 @@ def run_tape(args, path, symbols, *, job=None):
 
 
 def main(argv=None):
+    import sys
+    actual=list(sys.argv[1:] if argv is None else argv)
+    if "--qualify-isolation" in actual:
+        # Deliberately separate command contract: cannot include a date,
+        # historical DB, execution, resume, or other trading options.
+        p=argparse.ArgumentParser(description="Manual isolated worker qualification; no market data")
+        p.add_argument("--qualify-isolation",action="store_true",required=True)
+        p.add_argument("--input-root",required=True)
+        p.add_argument("--output",required=True)
+        q=p.parse_args(actual)
+        root=detached_root(q.input_root); out=detached_root(q.output)
+        from app.backtesting.iv_replay_isolation import verify_worker
+        from app.backtesting.iv_replay_qualification import run_qualification
+        isolation=verify_worker(input_root=root,output_root=out)
+        path,pin=run_qualification(root,out,isolation)
+        print(json.dumps({"qualification_record":str(path),"sha256":pin}))
+        return
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session",required=True,type=date.fromisoformat)
     parser.add_argument("--input-root",required=True)
@@ -601,6 +685,11 @@ def main(argv=None):
     parser.add_argument("--seal-sha256")
     parser.add_argument("--futures-db")
     parser.add_argument("--futures-sha256")
+    parser.add_argument("--qualification-report",help="detached pinned same-boot worker qualification JSON")
+    parser.add_argument("--qualification-sha256")
+    parser.add_argument("--native-receipts-db",help="detached SQLite bundle of exact receipt bytes")
+    parser.add_argument("--native-receipts-sha256")
+    parser.add_argument("--require-native-receipts",action="store_true",help="refuse execution unless all present native rows verify")
     parser.add_argument("--index",choices=(*SYMBOLS,"BOTH"),default="BOTH")
     parser.add_argument("--output",required=True)
     parser.add_argument("--move-bps",type=float,default=None,help="explicit research move barrier")
@@ -622,13 +711,24 @@ def main(argv=None):
     from app.backtesting.iv_replay_isolation import verify_worker, guard_output, worker_sample, worker_measurement
     isolation=verify_worker(input_root=root,output_root=out)
     resource_before=worker_sample(isolation)
+    if not args.qualification_report or not args.qualification_sha256:
+        raise ValueError("run manual --qualify-isolation and supply detached report and SHA256 first")
+    from app.backtesting.iv_replay_qualification import verify_qualification,MAX_RECORD
+    qualification=safe_path(root,args.qualification_report)
+    if qualification.stat().st_size>MAX_RECORD: raise ValueError("worker qualification record too large")
+    qual_identity=fingerprint(qualification,args.qualification_sha256)
+    isolation.update(verify_qualification(qualification,args.qualification_sha256,isolation))
     if args.move_bps is not None and (not isfinite(args.move_bps) or not 0<args.move_bps<=1000):
         raise ValueError("invalid research move barrier")
     if bool(args.futures_db)!=bool(args.futures_sha256):
         raise ValueError("futures file and pin required together")
+    if bool(args.native_receipts_db)!=bool(args.native_receipts_sha256):
+        raise ValueError("native receipt bundle and pin required together")
+    if args.require_native_receipts and not args.native_receipts_db:
+        raise ValueError("strict native receipt mode requires bundle")
     symbols=SYMBOLS if args.index=="BOTH" else (args.index,)
     if args.tape:
-        if args.iv_sha256 or args.futures_db or not args.tape_sha256 or not args.seal_sha256:
+        if args.iv_sha256 or args.futures_db or args.native_receipts_db or args.require_native_receipts or not args.tape_sha256 or not args.seal_sha256:
             raise ValueError("original tape mode requires tape and seal pins only")
         path=safe_path(root,args.tape)
         seal=safe_path(root,args.tape+".seal.json")
@@ -643,15 +743,24 @@ def main(argv=None):
         future=safe_path(root,args.futures_db) if args.futures_db else None
         if future and future==path:
             raise ValueError("separate detached futures journal required")
-        inputs=[(path,args.iv_sha256)]+([(future,args.futures_sha256)] if future else [])
+        receipts=safe_path(root,args.native_receipts_db) if args.native_receipts_db else None
+        if receipts is not None:
+            from app.backtesting.iv_replay_receipts import MAX_BUNDLE_BYTES
+            if receipts in (path,future) or receipts.stat().st_size>MAX_BUNDLE_BYTES:
+                raise ValueError("receipt bundle must be a distinct bounded detached SQLite file")
+        inputs=[(path,args.iv_sha256)]+([(future,args.futures_sha256)] if future else [])+([(receipts,args.native_receipts_sha256)] if receipts else [])
         mode="RECONSTRUCTED_SAMPLER_ROWS"
         def evaluate(job=None):
-            return run_saved(args,path,future,symbols,job=job,check_inputs=check_identity)
+            return run_saved(args,path,future,symbols,job=job,check_inputs=check_identity,receipt_path=receipts)
+    if qualification in {p for p,_ in inputs}:
+        raise ValueError("worker qualification report cannot be a market-data input")
     before={p:fingerprint(p,pin) for p,pin in inputs}
     def check_identity():
-        if any(identity(p)!=before[p] for p,_ in inputs):
+        if identity(qualification)!=qual_identity or any(identity(p)!=before[p] for p,_ in inputs):
             raise ValueError("input changed after fingerprint verification")
     def check_pins():
+        if fingerprint(qualification,args.qualification_sha256)!=qual_identity:
+            raise ValueError("worker qualification report changed during run")
         for p,pin in inputs:
             if fingerprint(p,pin)!=before[p]:
                 raise ValueError("input changed during run")
@@ -674,7 +783,8 @@ def main(argv=None):
     plan={"contract":CONTRACT,"code_sha":os.environ["IV_REPLAY_CODE_SHA"],"runtime":runtime_signature(),
           "session_date":args.session.isoformat(),"input_mode":mode,"inputs":pins,
           "ordered_input_names":[p.name for p,_ in inputs],"symbols":list(symbols),
-          "allow_partial":args.allow_partial,"move_bps":args.move_bps,"job_label":args.job_label}
+          "allow_partial":args.allow_partial,"move_bps":args.move_bps,"job_label":args.job_label,
+          "require_native_receipts":args.require_native_receipts}
     with ReplayJob(out,plan,resume=args.resume).acquired() as job:
         final=job.recover_result()
         if final is not None:

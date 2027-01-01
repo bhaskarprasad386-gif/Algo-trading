@@ -65,6 +65,7 @@ Preflight only (replace placeholders after explicit date request):
 
 ```sh
 sudo IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE bash /srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh \
+  --qualification-report QUALIFICATION_JSON --qualification-sha256 QUALIFICATION_SHA256 \
   --session YYYY-MM-DD --iv-db IV_COPY.sqlite --iv-sha256 IV_SHA256 \
   --futures-db FUTURES_COPY.sqlite3 --futures-sha256 FUTURES_SHA256 --index BOTH
 ```
@@ -244,3 +245,83 @@ cgroup and storage limits remain explicit and fail closed. Historical
 archive indexing and on-disk sort capacity must be validated on the target
 research environment; this synthetic benchmark did not enforce the VPS
 cgroup or temporary filesystem bounds.
+
+## Batch 5 — actual native receipt contents and no-date worker qualification
+
+### Optional detached receipt bundle
+
+For a saved-row archive, the persisted `native_iv_capture_digest` references
+actual content-addressed v1 receipt files emitted by the existing Angel One
+Option Greeks capture history. If these files were retained, provide detached
+copies, not the production capture directory. A manual independent
+research/development-host tool packages exact bytes into a keyed read-only
+SQLite bundle with no reconstruction, network call, source mutation, or
+automatic archive/backup:
+
+```sh
+PYTHONPATH=backend python backend/scripts/build_iv_replay_receipt_bundle.py \
+  --detached-research-host-only --source /research/copied-receipts \
+  --output /research/bundles/native-receipts.sqlite
+```
+
+The output directory must already exist and be disjoint from source. The
+operator explicitly provides the resulting closed bundle to the dedicated
+replay input directory with its SHA256. No real receipt files or archive have
+been accessed by implementation tests. Add `--native-receipts-db FILE`
+and `--native-receipts-sha256 HEX` to the existing saved-row command.
+`--require-native-receipts` additionally refuses execution if any eligible
+native row lacks exact verified receipt evidence, irrespective of
+`--allow-partial`. Older archives or intentionally incomplete receipt bundles
+are explicitly labeled unverified or partial. For a provided bundle, missing
+references/entries require explicit partial research; hash, canonical JSON,
+scope, roster identity, duplicate sequence, exact contract/value/clock
+conflicts fail closed even in partial mode.
+
+Verification checks raw content-addressed SHA256, canonical production v1
+encoding, capture clock and units, response/roster identity, NIFTY Weekly or
+BANKNIFTY Monthly stream, exact token/expiry/strike/CE-PE and broker-native IV
+decimal-to-percentage-point equality at the recorded response capture time.
+There is **no new IV age cutoff**. The keyed receipt reader uses a 32-entry
+bounded cache and maximum 10,000 referenced digests/512 MiB bundle. Report
+counts are for eligible persisted native rows (before frame deduplication);
+accepted-signal JSON/CSV separately labels the present native rows of its
+decision frame, not all prior history used in the decision. This establishes
+matching recorded receipt contents, not independently authenticated broker
+responses, WS arrival lineage, full live roster or live runtime parity.
+Existing original evaluator tape format does not carry these digest references
+and cannot claim receipt verification. The offline code does not inject any
+receipt fields into the production evaluator or modify live capture.
+
+### Required no-date target worker qualification
+
+Before **any** real archive preflight/execution, the exact dedicated worker must
+be manually qualified through the same off-market isolated launcher:
+
+```sh
+sudo IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE bash /srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh \
+  --qualify-isolation
+```
+
+This command accepts no trading date or market-file arguments. It tests
+actual kernel limits, non-root readonly paths, inaccessible predefined live
+paths, and actual denial of IPv4 and IPv6 socket *creation* (no connect,
+packet, DNS or broker call); it verifies a small private output round trip
+and records its own cgroup resource measurements. The operator must review
+and explicitly copy the resulting `qualification.json` into the detached input
+root and use `--qualification-report FILE --qualification-sha256 HEX` with
+every archive command. The record is checked against current code SHA, Python
+and installed package signature, hashed host and boot identity, kernel version,
+dedicated UID, device and kernel resource limits. Qualification is an
+operator-provided checksummed evidence record, not a signed remote
+attestation. A reboot or changed code/runtime/device/limits requires new
+qualification; the qualification SHA is host admission metadata, not part of
+market input identity, so a manually resumed job can be newly qualified
+without losing its input-prefix identity.
+
+The standalone qualification never reads actual spot/options/futures archives,
+loads the trading evaluator, alters a production service, tests production
+writes or sends traffic. It is mandatory in the CLI, but **has not yet been
+run on the VPS**. Live-feed continuity and recorder durable FIFO/ACK/zero-loss
+under controlled co-host load are separately unverified; the qualification
+does not claim these or a production latency result. A separate research
+host remains the strongest isolation option.

@@ -85,14 +85,14 @@ def file_digest(path):
 def semantic_signature(report):
     """Stable projection, excluding event IDs, latency, run IDs and host metadata."""
     keys=("underlying","strategy","direction","expiry","strike","observed_at_ns","decision_ns",
-          "spot","research_features","outcomes")
+          "spot","research_features","outcomes","native_receipt_frame_evidence")
     signals=[{k:r.get(k) for k in keys} for r in report["signals"]]
     outcomes=[{k:v for k,v in r.items() if k!="event_id"} for r in report.get("elapsed_outcomes",[])]
     evaluation=report.get("evaluation",{})
     data={"session_date":report["session_date"],"input_mode":report["input_mode"],
           "status":report["status"],"coverage":report["coverage"],"coverage_errors":report["coverage_errors"],
           "signals":signals,"elapsed_outcomes":outcomes,"indices":evaluation.get("indices"),
-          "strategy_performance":report.get("strategy_performance")}
+          "strategy_performance":report.get("strategy_performance"),"native_receipt_verification":report.get("native_receipt_verification")}
     # Independent crossing matching stores randomly generated event IDs. Strip
     # only that ID, not matching clocks, counts or strategy identity.
     inventory=report.get("independent_session_moves")
@@ -101,7 +101,7 @@ def semantic_signature(report):
             s:{w:{**counts,"moves":[{k:v for k,v in row.items() if k!="matched_event_id"}
                                   for row in counts["moves"]]} for w,counts in windows.items()}
             for s,windows in inventory["indices"].items()}}
-    return {"contract":"iv-semantic-projection-v1","sha256":digest(data),
+    return {"contract":"iv-semantic-projection-v2","sha256":digest(data),
             "scope":"ACCEPTED_TIMELINE_COVERAGE_DECISION_COUNTS_AND_OBSERVED_OUTCOMES",
             "full_runtime_parity":False}
 

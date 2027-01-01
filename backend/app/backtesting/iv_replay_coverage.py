@@ -9,7 +9,7 @@ BUCKETS=375
 FLAGS=("sample","native_pair","roster_size","same_minute_native_pair",
        "causal_spot","causal_future","same_minute_spot","same_minute_future",
        "joint_same_minute","spot_source","spot_receive","future_source","future_receive",
-       "native_receipt_reference")
+       "native_receipt_reference","native_receipt_verified","native_receipt_complete_frame")
 HEX=re.compile(r"[0-9a-f]{64}")
 
 
@@ -46,6 +46,7 @@ class MinuteEvidence:
         self.last_frame=None
         self.largest_frame_gap=0
         self.receipt_column=False
+        self.receipt_bundle_supplied=False
 
     def bucket(self,stamp):
         if type(stamp) is not int: return None
@@ -93,6 +94,16 @@ class MinuteEvidence:
         if _positive(row.get("ltp")): self.counts["option_rows_with_premium"]+=1
         if (_positive(row.get("bid")) and _positive(row.get("ask")) and row["ask"]>=row["bid"]):
             self.counts["option_rows_with_valid_book"]+=1
+
+    def receipt_result(self,row,status):
+        self.counts["native_receipt_"+status.lower()]+=1
+        if status=="VERIFIED_EXACT_RECEIPT":
+            self.mark("native_receipt_verified",self.bucket(row["sampled_at_ns"]))
+
+    def receipt_frame(self,now,native_count,verified_count):
+        if native_count and native_count==verified_count:
+            self.mark("native_receipt_complete_frame",self.bucket(now))
+            self.counts["frames_all_present_native_rows_receipt_verified"]+=1
 
     def excluded(self,reason):
         self.counts["excluded_"+reason]+=1
@@ -151,7 +162,9 @@ class MinuteEvidence:
                 "native_pair_frames_per_minute":self.matrix["native_pair"][:],
                 "joint_same_minute_frames_per_minute":self.matrix["joint_same_minute"][:],
                 "counts":dict(self.counts),"receipt_reference_column_present":self.receipt_column,
-                "native_receipt_contents_verified":False,
+                "receipt_bundle_supplied":self.receipt_bundle_supplied,
+                "native_receipt_contents_verified":bool(self.receipt_bundle_supplied and self.counts["native_rows"]
+                    and self.counts["native_rows"]==self.counts["native_receipt_verified_exact_receipt"]),
                 "source_extrema_ns":{k:list(v) for k,v in self.source_extrema.items()},
                 "largest_forward_source_gap_ns":dict(self.largest_forward_gap),
                 "first_frame_ns":self.first_frame,"last_frame_ns":self.last_frame,
