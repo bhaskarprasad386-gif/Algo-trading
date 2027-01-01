@@ -7,6 +7,11 @@ import sqlite3
 from pathlib import Path
 from time import monotonic
 
+# This bound applies only to the isolated recorder child. A slow historical
+# read must not monopolize startup indefinitely or silently return a partial
+# identity floor. The parent continues to own live-feed readiness separately.
+MAX_RECEIVE_QUERY_SECONDS = 8.0
+
 _LOG = logging.getLogger(__name__)
 _SEQUENCE_INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
 _RECEIVE_INDEX = "sqlite_autoindex_callback_observation_identity_1"
@@ -72,9 +77,35 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
                                    ("source", "instrument", "timeframe", "timestamp_ns", "receive_identity_ns"))
                 else ""
             )
-            receive = int(connection.execute(
-                "SELECT COALESCE(MAX(receive_identity_ns),0) FROM callback_observation_identity" + hint
-            ).fetchone()[0] or 0)
+            # A composite identity index can still require a full index walk
+            # for global MAX(receive_identity_ns). Abort rather than use an
+            # incomplete floor; never substitute time_ns() for persisted IDs.
+            receive_started = monotonic()
+            timed_out = False
+
+            def _receive_query_progress() -> int:
+                nonlocal timed_out
+                if monotonic() - receive_started >= MAX_RECEIVE_QUERY_SECONDS:
+                    timed_out = True
+                    return 1
+                return 0
+
+            connection.set_progress_handler(_receive_query_progress, 1000)
+            try:
+                receive = int(connection.execute(
+                    "SELECT COALESCE(MAX(receive_identity_ns),0) FROM callback_observation_identity" + hint
+                ).fetchone()[0] or 0)
+            except sqlite3.OperationalError as exc:
+                if timed_out:
+                    raise TimeoutError(
+                        f"recorder receive-identity floor exceeded {MAX_RECEIVE_QUERY_SECONDS}s "
+                        f"for {path.name}; refusing unsafe partial startup"
+                    ) from exc
+                raise
+            finally:
+                connection.set_progress_handler(None, 0)
+            _LOG.warning("Recorder startup: receive floor from %s in %.3fs",
+                         path.name, monotonic() - receive_started)
         _LOG.warning("Recorder startup: allocator floors read from %s in %.3fs", path.name, monotonic() - started)
         return sequence, receive
     finally:
