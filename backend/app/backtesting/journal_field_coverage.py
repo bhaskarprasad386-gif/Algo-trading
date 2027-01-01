@@ -115,11 +115,13 @@ class FieldCoverage:
         indices = {}
         for symbol, grouped in groups.items():
             spots = grouped["index"]
-            # Multiple current-month future tokens are ambiguous without roster evidence.
-            futures = [k for k in grouped["future"] if isinstance(instruments[k]["expiry"], str)
-                       and instruments[k]["expiry"][:7] == session[:7]
+            # Calendar month is not contract identity: after monthly expiry,
+            # the active future may already expire next month. Do not infer
+            # the active roster when multiple unexpired contracts are observed.
+            futures = [k for k in grouped["future"]
+                       if _valid("expiry", instruments[k]["expiry"])
                        and instruments[k]["expiry"] >= session]
-            futures = [k for k in futures if _valid("expiry", instruments[k]["expiry"])]
+            current_month = [k for k in futures if instruments[k]["expiry"][:7] == session[:7]]
             common = 0
             if len(spots) == len(futures) == 1:
                 common = self.rows[spots[0]]["complete_minutes"] & self.rows[futures[0]]["complete_minutes"] & expected
@@ -165,7 +167,7 @@ class FieldCoverage:
                                      historical_capture_certified=False)
             indices[symbol] = dict(raw_core_status=raw_status, core_common_valid_minutes=_minutes(common),
                                    expected_window_minutes=end-start, spot_tokens=spots,
-                                   current_month_future_tokens=futures, option_ce_tokens=ce,
+                                   current_month_future_tokens=current_month, observed_unexpired_future_tokens=futures, option_ce_tokens=ce,
                                    option_pe_tokens=pe, observed_ce_pe_by_expiry=pair_summary,
                                    option_roster_verified=False, scanners=scanner)
         return dict(contract="scanner-raw-field-coverage-v1", instruments=instruments,

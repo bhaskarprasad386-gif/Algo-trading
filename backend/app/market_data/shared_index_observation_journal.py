@@ -244,7 +244,11 @@ class SharedIndexObservationJournal:
         _spool_live_only: bool = False,
         spool_segment_bytes: int = 16 * 1024 * 1024,
         external_replay_enabled: bool = False,
+        _startup_progress: Any | None = None,
     ) -> None:
+        # Private spawned-recorder handshake: announce a stage before entering
+        # potentially expensive storage work. No progress message is a ready ACK.
+        progress = _startup_progress if _startup_progress is not None else lambda _stage: None
         if (type(_spool_live_only) is not bool
                 or (_spool_live_only and (not spool_path or not _spool_exclusive_append
                                          or external_replay_enabled))):
@@ -253,6 +257,7 @@ class SharedIndexObservationJournal:
             raise ValueError("segmented spool requires durable spool and external replay")
         if not str(path).strip():
             raise ValueError("journal path is required")
+        progress("OPEN_REPOSITORY")
         self.repository = DailySQLiteMarketDataRepository(
             str(path),
             synchronous="FULL",
@@ -338,6 +343,7 @@ class SharedIndexObservationJournal:
             "lock_wait_total_ns": 0, "lock_wait_max_ns": 0,
             "operation_total_ns": 0, "operation_max_ns": 0,
         }
+        progress("OPEN_CONSUMER_CHECKPOINTS")
         self._consumer_checkpoint_db = sqlite3.connect(
             self._consumer_checkpoint_path, timeout=5.0, check_same_thread=False
         )
@@ -353,12 +359,14 @@ class SharedIndexObservationJournal:
             """
         )
         self._consumer_checkpoint_db.commit()
+        progress("OPEN_SEQUENCE_COORDINATOR")
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
             path, profile_callback=self._record_admission_phase, synchronous="FULL"
         )
         # Reuse the existing startup watermark scan, retaining per-shard maxima
         # for the opt-in external committed-prefix export. No replay SQL is run
         # by the publisher or the hot callback lane.
+        progress("SCAN_SEQUENCE_WATERMARKS")
         persisted_receive_floor = None
         if _spool_live_only:
             baseline, persisted_receive_floor = self.repository.catalog.read_live_startup_watermarks(
@@ -380,6 +388,7 @@ class SharedIndexObservationJournal:
         self._external_roster_storage_fault = False
         self._external_roster = {}
         if external_replay_enabled:
+            progress("INITIALIZE_REPLAY_ROSTER")
             inventory = {}
             try:
                 for shard, maximum in baseline.items():
@@ -406,9 +415,11 @@ class SharedIndexObservationJournal:
             # or restored shards. Live-only mode read it in the same snapshot
             # as the sequence floor; other spool modes keep their original path.
             # Surviving spool frames are independently scanned before admission.
+            progress("SCAN_RECEIVE_IDENTITIES")
             if persisted_receive_floor is None:
                 persisted_receive_floor = self.repository.catalog.max_callback_receive_identity()
             minimum_receive_identity_ns = max(time_ns(), persisted_receive_floor)
+            progress("OPEN_VALIDATE_SPOOL")
             self._spool_recorder = SharedIndexSpoolRecorder(
                 str(spool_path),
                 lambda requests: self._commit_admission_batch(requests),
@@ -425,6 +436,7 @@ class SharedIndexObservationJournal:
                 exclusive_append=_spool_exclusive_append,
                 segment_bytes=spool_segment_bytes,
                 hydrate_record=False,
+                _startup_progress=progress,
                 wal_checkpoint=self.repository.catalog.checkpoint_live_wal_passive,
                 independent_checkpoint=(
                     spool_checkpoint_interval_seconds == SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
@@ -894,6 +906,30 @@ class SharedIndexObservationJournal:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closing or closed")
         self._spool_recorder.append_records(records)
+
+    def _admit_coalesced_spool_batches(self, records: tuple[Any, ...]) -> None:
+        """Internal child-only coalesced append across already-validated IPC batches."""
+        if self._spool_recorder is None:
+            raise RuntimeError("spooled admission is required")
+        if not 1 <= len(records) <= 256:
+            raise ValueError("coalesced admission group must contain 1..256 records")
+        for record in records:
+            self._validate_admission_record(record)
+        self._claim_write_mode("spooled")
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        self._spool_recorder._append_exclusive(records)
+
+    def _admit_spool_dicts(self, serialized: tuple[dict[str, Any], ...]) -> None:
+        """Internal child-only append for parent-validated pre-serialized dicts."""
+        if self._spool_recorder is None:
+            raise RuntimeError("spooled admission is required")
+        if not 1 <= len(serialized) <= 256:
+            raise ValueError("serialized admission group must contain 1..256 records")
+        self._claim_write_mode("spooled")
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        self._spool_recorder._append_exclusive((), pre_serialized=serialized)
 
     def submit_admission(self, record: Any) -> AdmissionTicket:
         """Embedded receipt path; same spool and durability as synchronous admission."""

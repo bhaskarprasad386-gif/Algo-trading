@@ -135,7 +135,7 @@ class IndependentCheckpointTests(unittest.TestCase):
                 release.set()
                 journal.close()
 
-    def test_completed_wal_checkpoint_reserves_real_latency_headroom(self):
+    def test_completed_wal_checkpoint_coalesces_first_durable_prefix(self):
         from app.market_data import shared_index_spool_recorder as module
         with TemporaryDirectory() as root:
             journal = self.make_journal(root)
@@ -148,41 +148,67 @@ class IndependentCheckpointTests(unittest.TestCase):
                 with patch.object(module, "monotonic_ns", side_effect=[10, 350_000_010]):
                     recorder._run_wal_checkpoint(4000)
                 self.assertEqual(recorder.snapshot()["storage_pressure_slow_wal_checkpoint_count"], 1)
-                now = time_ns()
-                frame = (0, 1, {"record": {"received_at_wall_ns": now - 140_000_000}, "received_at_ns": now})
-                with patch.object(module, "time_ns", return_value=now):
-                    self.assertAlmostEqual(recorder._limit_collection_by_ingress_age([frame], .048), .010)
+                with recorder._lock, patch.object(module, "monotonic", return_value=20.):
+                    recorder._last_storage_pressure_at = 20.
+                    recorder._last_durable_append_at = 20.
+                    self.assertIsNone(recorder._checkpoint_dirty_since)
+                    self.assertEqual(recorder._effective_commit_wait_locked(), .048)
+                    self.assertEqual(recorder._collection_target_locked(512), 256)
+                    # An existing dirty watermark still caps the collection.
+                    recorder._checkpoint_dirty_since = 19.755
+                    recorder._checkpoint_dirty_frames = 1
+                    self.assertAlmostEqual(recorder._effective_commit_wait_locked(), .005)
+                    recorder._checkpoint_dirty_since = None
+                    recorder._checkpoint_dirty_frames = 0
             finally:
                 recorder._wal_checkpoint = original
                 journal.close()
 
-    def test_durable_collection_ends_on_ready_target_or_new_io_pressure(self):
+    def test_durable_collection_ends_on_ready_target_or_checkpoint_deadline(self):
         from app.market_data import shared_index_spool_recorder as module
         with TemporaryDirectory() as root:
             journal = self.make_journal(root)
             recorder = journal._spool_recorder
             try:
                 now = time_ns()
-                frame = (0, 1, {"record": {"received_at_wall_ns": now - 180_000_000}, "received_at_ns": now})
+                frame = (0, 1, {"record": {"received_at_wall_ns": now - 800_000_000}, "received_at_ns": now})
+                clock = [20.]
                 def publish_target(_timeout):
                     with recorder._lock:
                         recorder._metrics["spool_appended"] = 7
-                with patch.object(module, "time_ns", return_value=now), patch.object(
+                with patch.object(module, "monotonic", side_effect=lambda: clock[0]), patch.object(
                         recorder._wake, "wait", side_effect=publish_target) as waiter:
                     recorder._wait_for_durable_collection([frame], .048, 8, 0)
                     waiter.assert_called_once()
                 self.assertEqual(recorder.snapshot()["commit_collection_target_ready_count"], 1)
-                def slow_append(_timeout):
+                # A new storage stall must NOT force an early small commit.
+                # The monotonic cap is absolute; a checkpoint may shorten it.
+                with recorder._lock:
+                    recorder._metrics["historical_materialization_count"] = 7
+                    recorder._checkpoint_dirty_since = 19.74
+                    recorder._checkpoint_dirty_frames = 7
+                def slow_append(timeout):
                     with recorder._lock:
                         recorder._observe_storage_pressure_locked(350_000_000, phase="append")
-                with patch.object(module, "time_ns", return_value=now), patch.object(
+                    clock[0] += timeout
+                # Make checkpoint due in 25ms (including the allowed append
+                # yield), independently of the historical wall-clock age.
+                with patch.object(module, "monotonic", side_effect=lambda: clock[0]), patch.object(
+                        recorder, "_checkpoint_due_at_locked", return_value=20.025), patch.object(
                         recorder._wake, "wait", side_effect=slow_append) as waiter:
                     recorder._wait_for_durable_collection([frame], .048, 8, 7)
                     waiter.assert_called_once()
-                self.assertEqual(recorder.snapshot()["commit_collection_new_pressure_exit_count"], 1)
-                self.assertEqual(recorder._recent_historical_stall[1], 350_000_000)
-                self.assertEqual(recorder._limit_collection_by_ingress_age([frame], .048), 0.)
+                    self.assertAlmostEqual(waiter.call_args.args[0], .025)
+                self.assertEqual(recorder.snapshot()["commit_collection_new_pressure_exit_count"], 0)
+                self.assertEqual(recorder.snapshot()["storage_pressure_slow_append_count"], 1)
             finally:
+                # Synthetic scheduler counters must not create recovery debt
+                # or a fictitious checkpoint during close.
+                with recorder._lock:
+                    recorder._metrics["spool_appended"] = 0
+                    recorder._metrics["historical_materialization_count"] = 0
+                    recorder._checkpoint_dirty_since = None
+                    recorder._checkpoint_dirty_frames = 0
                 journal.close()
 
     def test_receive_ledger_fsync_does_not_lock_cached_ordered_sequence(self):
@@ -319,27 +345,29 @@ class IndependentCheckpointTests(unittest.TestCase):
             finally:
                 journal.close()
 
-    def test_late_ingress_recovery_cannot_reset_live_or_history_age(self):
+    def test_history_collection_ignores_wall_age_but_retains_absolute_bound(self):
         from app.market_data import shared_index_spool_recorder as module
-        from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
-
-        # Use controlled wall time only for the pure scheduling function.
-        recorder = object.__new__(SharedIndexSpoolRecorder)
-        recorder._recent_historical_stall = None
-        now = 10_000_000_000
-        def frame(ingress_age, receipt_age):
-            return (0, 1, {"record": {"received_at_wall_ns": now - ingress_age},
-                           "received_at_ns": now - receipt_age})
-
-        late = frame(800_000_000, 2_000_000)
-        with patch.object(module, "time_ns", return_value=now):
-            self.assertAlmostEqual(recorder._late_ingress_recovery_wait([late], .048), .010)
-            self.assertEqual(recorder._late_ingress_recovery_wait([frame(800_000_000, 13_000_000)], .048), 0.)
-            self.assertEqual(recorder._late_ingress_recovery_wait([frame(100_000_000, 2_000_000)], .048), 0.)
-            self.assertEqual(recorder._late_ingress_recovery_wait(
-                [late, frame(490_000_000, 1_000_000)], .048), 0.)
-            self.assertEqual(recorder._late_ingress_recovery_wait([frame(-1, 0)], .048), 0.)
-            self.assertEqual(recorder._late_ingress_recovery_wait([frame(1, 2)], .048), 0.)
+        with TemporaryDirectory() as root:
+            journal = self.make_journal(root)
+            recorder = journal._spool_recorder
+            try:
+                now = 10_000_000_000
+                for ingress_age, receipt_age in ((800_000_000, 2_000_000),
+                    (800_000_000, 13_000_000), (100_000_000, 2_000_000),
+                    (490_000_000, 1_000_000), (-1, 0), (1, 2)):
+                    with self.subTest(ingress_age=ingress_age, receipt_age=receipt_age):
+                        frame = (0, 1, {"record": {"received_at_wall_ns": now - ingress_age},
+                                       "received_at_ns": now - receipt_age})
+                        clock = [20.]
+                        def advance(timeout):
+                            clock[0] += timeout
+                        with patch.object(module, "monotonic", side_effect=lambda: clock[0]), patch.object(
+                                recorder._wake, "wait", side_effect=advance) as waiter:
+                            recorder._wait_for_durable_collection([frame], .048, 8, 0)
+                            waiter.assert_called_once()
+                            self.assertAlmostEqual(waiter.call_args.args[0], .048)
+            finally:
+                journal.close()
 
     def test_late_ingress_coalesces_new_durable_prefix_without_hiding_violations(self):
         with TemporaryDirectory() as root:
@@ -348,8 +376,7 @@ class IndependentCheckpointTests(unittest.TestCase):
             entered, release = Event(), Event()
             waits = []
 
-            def collect(_frames, seconds, _target, _appended, *, late_recovery=False):
-                self.assertTrue(late_recovery)
+            def collect(_frames, seconds, _target, _appended):
                 if not waits:
                     waits.append(seconds)
                     entered.set()
@@ -363,7 +390,7 @@ class IndependentCheckpointTests(unittest.TestCase):
             recorder._wait_for_durable_collection = collect
             try:
                 # Prime and start the materializer before the small late
-                # append; no slow start is included in the 12ms receipt cap.
+                # append; the existing pressured window applies to first prefix.
                 journal.start()
                 wait_for(lambda: recorder.snapshot()["running"])
                 with recorder._lock:
@@ -380,19 +407,74 @@ class IndependentCheckpointTests(unittest.TestCase):
                 journal.admit_spool_batch((late_record(1),))
                 self.assertTrue(entered.wait(2))
                 self.assertGreater(waits[0], 0.)
-                self.assertLessEqual(waits[0], .012)
+                self.assertEqual(waits[0], .048)
                 journal.admit_spool_batch((late_record(2),))
                 release.set()
                 wait_for(lambda: recorder.snapshot()["sqlite_committed"] == 2)
                 snap = recorder.snapshot()
-                self.assertEqual(snap["commit_late_ingress_recovery_batches"], 1)
-                self.assertEqual(snap["commit_late_ingress_recovery_frames"], 1)
+                self.assertEqual(snap["commit_late_ingress_recovery_batches"], 0)
+                self.assertEqual(snap["commit_late_ingress_recovery_frames"], 0)
                 self.assertEqual(snap["batches"], 1)
                 # Both original ingress timestamps genuinely breached 500 ms.
                 self.assertEqual(snap["historical_materialization_over_budget_count"], 2)
                 self.assertEqual(snap["historical_materialization_ingress_timestamp_count"], 2)
                 events = journal.replay_all_arrivals_page(limit=10)["events"]
                 self.assertEqual([e.payload["provider_sequence_number"] for e in events], [1, 2])
+            finally:
+                release.set()
+                journal.close()
+
+    def test_first_pressured_embedded_prefix_amortizes_full_sync_without_waiting_for_sql_ack(self):
+        # Exercise the legacy (non-exclusive) durable writer: all appended
+        # records receive real fsync-backed receipts while the historical
+        # worker is deliberately paused in its first collection.
+        with TemporaryDirectory() as root:
+            path = str(Path(root) / "journal.sqlite3")
+            journal = SharedIndexObservationJournal(
+                path, spool_path=path + ".spool",
+                spool_checkpoint_interval_seconds=.25,
+                external_replay_enabled=True,
+            )
+            recorder = journal._spool_recorder
+            entered, release = Event(), Event()
+            selected, committed_sizes = [], []
+            original_wait, original_commit = recorder._wait_for_durable_collection, recorder._commit_batch
+
+            def collect(frames, seconds, target, appended):
+                if not selected:
+                    selected.append((seconds, target))
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("collection test gate timed out")
+                return original_wait(frames, seconds, target, appended)
+
+            def commit(rows):
+                committed_sizes.append(len(rows))
+                return original_commit(rows)
+
+            recorder._wait_for_durable_collection = collect
+            recorder._commit_batch = commit
+            try:
+                self.append(journal, 1, 65)
+                with recorder._lock:
+                    recorder._observe_storage_pressure_locked(100_000_000, phase="append")
+                # Keep the observed pressure and active ingress evidence
+                # stable through startup; never stub fsync, receipts,
+                # durable reads or the journal transaction.
+                with patch.object(recorder, "_append_recently_active_locked", return_value=True), patch.object(
+                        recorder, "_storage_pressure_recent_locked", return_value=True):
+                    journal.start()
+                    self.assertTrue(entered.wait(3))
+                    self.assertEqual(selected, [(.048, 256)])
+                    self.append(journal, 65, 257)
+                    self.assertEqual(recorder.snapshot()["spool_appended"], 256)
+                    self.assertEqual(recorder.snapshot()["sqlite_committed"], 0)
+                    release.set()
+                    wait_for(lambda: recorder.snapshot()["sqlite_committed"] == 256)
+                self.assertEqual(committed_sizes, [256])
+                events = journal.replay_all_arrivals_page(limit=512)["events"]
+                self.assertEqual([e.payload["provider_sequence_number"] for e in events],
+                                 list(range(1, 257)))
             finally:
                 release.set()
                 journal.close()

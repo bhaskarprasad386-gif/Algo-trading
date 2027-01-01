@@ -1,6 +1,7 @@
 from typing import Optional, Dict, Any, Callable
 from threading import Condition, RLock
 import random
+import re
 import time
 import pyotp
 from SmartApi import SmartConnect
@@ -19,11 +20,27 @@ def classify_angel_error(exc: Any) -> str:
             return "CONFIG_MISSING"
     exc_type = type(exc).__name__.lower()
     text = str(exc or "").strip().lower()
-    if "429" in text or "too many" in text or "rate limit" in text or "connection limit" in text or "maximum connection" in text:
+    # Prefer actual HTTP/WebSocket response status, then typed network
+    # failures. SDK exception strings may echo request credentials (including
+    # a random six-digit TOTP containing "429"); those are not HTTP evidence.
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status_code", None)
+    if status == 429:
         return "BROKER_RATE_LIMIT_429"
-    if "connecttimeout" in exc_type or "connect timeout" in text or ("timed out" in text and "connect" in text):
+    if "connecttimeout" in exc_type:
         return "NETWORK_CONNECT_TIMEOUT"
-    if "timeout" in exc_type or "timed out" in text:
+    if "timeout" in exc_type:
+        return "NETWORK_TIMEOUT"
+    if ("broker_rate_limit_429" in text
+            or re.search(r"(?:^|\b(?:http(?:/\d(?:\.\d)?)?|status(?:[ _-]code)?)\s*[:=]?\s*)429\b", text)
+            or any(term in text for term in ("too many requests", "too many connections", "rate limit",
+                                               "connection limit", "maximum connection"))):
+        return "BROKER_RATE_LIMIT_429"
+    if "connect timeout" in text or ("timed out" in text and "connect" in text):
+        return "NETWORK_CONNECT_TIMEOUT"
+    if "timed out" in text:
         return "NETWORK_TIMEOUT"
     if "ssl" in exc_type or "tls" in text or "certificate" in text:
         return "TLS_ERROR"

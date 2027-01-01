@@ -51,6 +51,22 @@ class FieldCoverageTests(unittest.TestCase):
         self.assertEqual(len(idx["scanners"]),6)
         self.assertTrue(all(not x["historical_capture_certified"] for x in idx["scanners"].values()))
 
+    def test_next_month_future_after_expiry_and_ambiguous_roster(self):
+        lane=FieldCoverage()
+        lane.observe("spot",555,payload("index"))
+        january=payload()
+        january["expiry"]="2027-01-25"
+        lane.observe("jan",555,january)
+        r=lane.finish(555,556,"2026-12-30")["indices"]["NIFTY"]
+        self.assertEqual(r["raw_core_status"],"CORE_FIELDS_OBSERVED_EACH_MINUTE")
+        self.assertEqual(r["observed_unexpired_future_tokens"],["jan"])
+        self.assertEqual(r["current_month_future_tokens"],[])
+        february=payload()
+        february["expiry"]="2027-02-23"
+        lane.observe("feb",555,february)
+        r=lane.finish(555,556,"2026-12-30")["indices"]["NIFTY"]
+        self.assertEqual(r["raw_core_status"],"MISSING_OR_AMBIGUOUS_CORE_ROSTER")
+
     def test_crossed_quote_is_not_complete(self):
         lane=FieldCoverage()
         row=payload()

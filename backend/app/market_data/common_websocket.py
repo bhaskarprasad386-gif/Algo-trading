@@ -101,7 +101,7 @@ def apply_shared_broker_cooldown(reason: Any, seconds: float = 60.0) -> bool:
     if (classify_angel_error(reason) == "AUTH_CIRCUIT_OPEN"
             or "auth_circuit_open" in text or "authentication circuit open" in text):
         return False
-    if not any(term in text for term in ("429", "connection limit exceeded", "too many connections", "maximum connection")):
+    if classify_angel_error(reason) != "BROKER_RATE_LIMIT_429":
         return False
     with _SHARED_BROKER_COOLDOWN_STATE_LOCK:
         _SHARED_BROKER_COOLDOWN_UNTIL = max(_SHARED_BROKER_COOLDOWN_UNTIL, time.monotonic() + max(0.0, seconds))
@@ -1247,13 +1247,8 @@ class CommonWebSocketManager:
 
     @staticmethod
     def _is_broker_connection_limit_error(reason: Any) -> bool:
-        text = str(reason).strip().lower()
-        return (
-            "429" in text
-            or "connection limit exceeded" in text
-            or "too many connections" in text
-            or "maximum connection" in text
-        )
+        from app.algo.auth import classify_angel_error
+        return classify_angel_error(reason) == "BROKER_RATE_LIMIT_429"
 
     def _apply_broker_cooldown(self, reason: Any) -> bool:
         """Atomically pause new Angel socket connects after a connection-limit error."""

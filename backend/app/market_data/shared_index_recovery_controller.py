@@ -10,6 +10,26 @@ from app.core.daemon_worker import run_blocking_daemon
 from .shared_index_recovery_health import degraded_event_transport_lanes, lane_local_recovery_eligible
 
 
+
+def start_shared_index_recorder_isolated(journal, *, app_logger) -> bool:
+    """Start the durable owner without making ASGI availability depend on disk readiness.
+
+    Only a known recorder fault is isolated. The existing serialized recovery
+    loop retains the journal and retries it. Never authorize a volatile ACK.
+    """
+    from .shared_index_spool_recorder import SpoolRecorderError
+
+    try:
+        journal.start()
+    except SpoolRecorderError:
+        app_logger.exception(
+            "Durable recorder startup failed; admission remains fenced "
+            "until shared-index recovery confirms readiness"
+        )
+        return False
+    return True
+
+
 def recover_shared_index_recorder(journal) -> tuple[bool, bool]:
     # Do not block the serialized recovery owner on full journal diagnostics.
     reader = getattr(journal, "recorder_snapshot", None)

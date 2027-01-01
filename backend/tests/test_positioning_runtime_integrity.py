@@ -262,19 +262,69 @@ def test_overload_defers_only_background_work_and_preserves_all_arrivals(tmp_pat
 
 
 def test_background_exception_does_not_cancel_publication_watchdog_or_next_cycle(tmp_path,monkeypatch):
-    r,_=runtime_fixture(tmp_path);notifications=[]
-    monkeypatch.setattr(worker,"CYCLE_CPU_BUDGET_MS",10_000.0)
+    r,_=runtime_fixture(tmp_path);notifications=[];attempts=[]
     monkeypatch.setattr(worker,"notify",notifications.append)
-    def fail(frame):raise RuntimeError("synthetic optional background fault")
-    monkeypatch.setattr(r.scanner,"recover_one",fail)
-    # The optional recovery stage is CPU-budget gated; make this test
-    # deterministic rather than depending on CI host load. Keep the\n    # budget finite because performance telemetry is strict JSON.
-    monkeypatch.setattr(worker,"CYCLE_CPU_BUDGET_MS",1_000_000.0)
-    assert r.cycle() and r.cycle()
-    out=read_snapshot(r.result)
-    assert len(notifications)==2 and out["performance"]["background_faults"]>=1
-    assert r.background_faults>=out["performance"]["background_faults"]
+    # Deterministically grant optional work its CPU headroom in this fault
+    # test. The overload case below exercises the real deferral predicate.
+    monkeypatch.setattr(worker.time,"process_time",lambda:0.)
+    def fail_once(frame):
+        # Publication AND watchdog must already have succeeded before recovery.
+        assert len(notifications)==len(attempts)+1
+        assert read_snapshot(r.result)["performance"]["cycles"]==len(notifications)
+        attempts.append(frame["generation"])
+        if len(attempts)==1:
+            raise RuntimeError("synthetic optional background fault")
+    monkeypatch.setattr(r.scanner,"recover_one",fail_once)
+    assert r.cycle()
+    first=read_snapshot(r.result)["performance"]
+    assert first["background_faults"]==0 and first["background_attempts"]==0
+    assert first["previous_background_outcome"]=="NOT_RUN"
+    assert r.background_faults==1 and r.background_attempts==1
+    assert r.cycle()
+    out=read_snapshot(r.result);p=out["performance"]
+    assert len(notifications)==2 and len(attempts)==2
+    assert p["background_faults"]==1 and p["background_attempts"]==1
+    assert p["previous_background_outcome"]=="FAULT"
     assert index(out)["status"]=="CALCULATED"
+    assert r.cycle()
+    p=read_snapshot(r.result)["performance"]
+    assert p["background_faults"]==1 and p["background_attempts"]==2
+    assert p["previous_background_outcome"]=="COMPLETED"
+
+
+def test_background_fault_after_cpu_deferrals_is_reported_on_next_publication(tmp_path,monkeypatch):
+    r,_=runtime_fixture(tmp_path);notifications=[];attempts=[]
+    writes=[]
+    original=worker.write_snapshot
+    def tracked_write(path,output,**kwargs):
+        writes.append(output["performance"]["cycles"])
+        return original(path,output,**kwargs)
+    monkeypatch.setattr(worker,"write_snapshot",tracked_write)
+    monkeypatch.setattr(worker,"notify",notifications.append)
+    # Force CPU pressure without changing the production threshold or waiting
+    # for real scheduling. Each cycle has four process_time measurements.
+    ticks=iter(i*.1 for i in range(100))
+    monkeypatch.setattr(worker.time,"process_time",lambda:next(ticks))
+    def fail(frame):
+        attempts.append(frame["generation"])
+        raise RuntimeError("synthetic fault after bounded deferral")
+    monkeypatch.setattr(r.scanner,"recover_one",fail)
+    for _ in range(worker.MAX_BACKGROUND_DEFERRALS):
+        assert r.cycle()
+    assert not attempts
+    assert r.cycle()  # bounded progress despite CPU pressure, after publication
+    p=read_snapshot(r.result)["performance"]
+    assert p["previous_background_outcome"]=="DEFERRED"
+    assert p["background_attempts"]==0 and p["background_faults"]==0
+    assert p["background_deferrals"]==worker.MAX_BACKGROUND_DEFERRALS
+    assert len(attempts)==1 and r.background_faults==1
+    assert r.cycle()
+    p=read_snapshot(r.result)["performance"]
+    assert p["previous_background_outcome"]=="FAULT"
+    assert p["background_attempts"]==1 and p["background_faults"]==1
+    assert len(writes)==len(notifications)==worker.MAX_BACKGROUND_DEFERRALS+2
+    assert writes==list(range(1,len(writes)+1))
+    assert index(read_snapshot(r.result))["status"]=="CALCULATED"
 
 
 def test_bad_publication_cannot_leave_actionable_old_result(tmp_path,monkeypatch):
