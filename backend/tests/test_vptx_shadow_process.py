@@ -1,0 +1,42 @@
+"""Isolated VPT-X shadow process: opt-in and non-actionable IPC."""
+import time
+import pytest
+from app.scanner.vptx_shadow_process import IsolatedShadowProcess
+
+
+def test_process_is_off_until_explicit_start():
+    worker = IsolatedShadowProcess(capacity=1)
+    assert worker._process is None
+    assert not worker.submit({"one_minute": [], "five_minute": []}, [])
+    assert worker.dropped == 1
+
+
+def test_spawn_is_required_to_prevent_inherited_socket_handles():
+    with pytest.raises(ValueError):
+        IsolatedShadowProcess(start_method="fork")
+
+
+def test_isolated_process_does_not_change_production_decisions():
+    worker = IsolatedShadowProcess(capacity=2)
+    worker.start()
+    try:
+        assert worker.submit(
+            {"one_minute": [], "five_minute": []},
+            [{"pattern": "V_REVERSAL", "direction": "BUY"}])
+        deadline = time.monotonic() + 5
+        result = None
+        while result is None and time.monotonic() < deadline:
+            result = worker.poll()
+            if result is None:
+                time.sleep(0.02)
+        assert result is not None
+        assert result["status"] == "OK"
+        assert result["result"]["production_decision_changed"] is False
+        assert result["result"]["comparisons"][0]["shadow_only"] is True
+    finally:
+        worker.stop()
+
+
+def test_capacity_is_bounded():
+    with pytest.raises(ValueError):
+        IsolatedShadowProcess(capacity=65)
