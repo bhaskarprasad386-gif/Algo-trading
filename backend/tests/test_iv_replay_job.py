@@ -198,6 +198,8 @@ with ReplayJob(root,json.loads(sys.argv[2]),resume=False).acquired() as job:
         with patch.dict(os.environ,{"IV_REPLAY_CODE_SHA":"a"*40}), \
              patch("app.backtesting.iv_replay_isolation.verify_worker",return_value={"host_continuity_certified":False}), \
              patch("app.backtesting.iv_replay_isolation.guard_output"), \
+             patch("app.backtesting.iv_replay_isolation.worker_sample"), \
+             patch("app.backtesting.iv_replay_isolation.worker_measurement",return_value={"synthetic":True}), \
              patch.object(j,"runtime_signature",return_value={"python":"synthetic"}), \
              patch.object(full,"run_saved",side_effect=evaluate) as run, \
              patch("builtins.print"):

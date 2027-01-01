@@ -180,3 +180,67 @@ interrupted-and-rebuilt accepted signal semantics. Target VPS filesystem,
 power-loss behavior under real I/O, production archive resource usage and
 live continuity still require separate acceptance. This is phase/prefix
 recovery, not arbitrary scanner-state snapshot restoration.
+
+## Batch 4 — source-aware minute evidence and measured worker resources
+
+The original coverage counters could count the same causal but carried spot
+or futures quote in successive sample minutes. They remain diagnostic
+availability counters; new independent 375-bucket evidence distinguishes
+the actual recorded source minute/receive minute from carried observations,
+one-sided/native paired IV, same-minute native IV capture **and** option source
+quote, roster size, and joint same-minute option/spot/futures evidence.
+Reports include missing ranges as half-open minute offsets from 09:15 IST,
+compact frame counts, observed source extrema, forward-source and frame gap
+diagnostics, invalid/source-regression counts, OI/volume/premium/book
+availability and native receipt reference coverage. Receipt reference format
+or presence is **not** proof of native receipt content verification; the
+actual content-addressed receipt files are not supplied by the SQLite row
+itself. OI is not required to update every minute.
+
+The full-session coverage gate now detects missing actual source minutes or
+missing joint same-minute evidence instead of certifying a session from repeated
+old quotes. Explicit `--allow-partial` continues to permit research with
+incomplete coverage. The original evaluator frames are not rewritten or
+filtered on the basis of these minute-level diagnostics. There is no new
+live or offline per-alert freshness threshold. For original tapes the
+independent detailed preflight is completed before evaluation, and verified
+again during execution; the tape cannot establish raw receipt/arrival times.
+The report clearly labels this as offered evaluator frame evidence only.
+
+The isolated CLI now records its actual cgroup resource counters before
+input checks and at the end of the attempt (before publication): elapsed
+wall time, CPU and device I/O deltas, memory current/peak and process peak RSS,
+memory events and throttle counters. Resource caps are rechecked; changed
+limits, regressed counters or an OOM event refuse publication. These are
+measurements of the offline worker, not production scanner latency or
+live-feed continuity certification. A recovered already-published report
+retains its original attempt measurement.
+
+### Explicit synthetic reader stress benchmark (development host only)
+
+`backend/scripts/benchmark_iv_replay_reader.py` creates a temporary fixed
+synthetic date fixture, never reads a real archive or evaluates trading
+signals, and accepts no trading date. It is not a production service or
+timer; do not run the standalone benchmark on the VPS hosting the live feed.
+Example on a development/research host with an existing scratch directory:
+
+```sh
+PYTHONPATH=backend python backend/scripts/benchmark_iv_replay_reader.py \
+  --synthetic-research-host-only --cadence-seconds 1 --scratch /tmp/iv-test
+```
+
+Measured in the implementation development environment:
+
+| Cadence | Frames | Option rows | Spot rows | Futures rows | SQLite bytes | Reader wall seconds | Process peak RSS including fixture |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 5s | 9,000 | 216,000 | 9,000 | 9,000 | 51,425,280 | 3.573 | 37,515,264 bytes |
+| 1s | 45,000 | 1,080,000 | 45,000 | 45,000 | 257,380,352 | 22.744 | 40,140,800 bytes |
+
+Both cases covered all 375 buckets for each underlying and produced no
+trade alerts. These stress results cover the reader, not the production
+evaluator, real 3–10 GiB archives, target systemd throttling or live feed.
+No historical latency threshold was introduced. The 50,000 frame, row,
+cgroup and storage limits remain explicit and fail closed. Historical
+archive indexing and on-disk sort capacity must be validated on the target
+research environment; this synthetic benchmark did not enforce the VPS
+cgroup or temporary filesystem bounds.

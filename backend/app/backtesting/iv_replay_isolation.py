@@ -106,3 +106,52 @@ def guard_output(root):
     return {"existing_output_bytes":total,"existing_output_entries":count}
 
 
+
+
+def _kernel_counters(raw):
+    return {key:_number(value,key) for key,value in (line.split() for line in raw.splitlines() if line.strip())}
+
+
+def worker_sample(isolation):
+    """Read only the replay's own cgroup; never poll production or broker endpoints."""
+    import resource
+    import time
+    cg=Path("/sys/fs/cgroup"+isolation["cgroup"])
+    limits=validate_limits(lambda name:(cg/name).read_text(),device=isolation["device"])
+    for key,value in limits.items():
+        if isolation[key]!=value:
+            raise ValueError("replay worker resource controls changed during run")
+    io={}
+    for line in (cg/"io.stat").read_text().splitlines():
+        fields=line.split()
+        if fields and fields[0]==isolation["device"]:
+            io={k:_number(v,k) for k,v in (f.split("=",1) for f in fields[1:])}
+    cpu=_kernel_counters((cg/"cpu.stat").read_text())
+    mem=_kernel_counters((cg/"memory.events").read_text())
+    memory_peak=(cg/"memory.peak")
+    return {"monotonic_ns":time.monotonic_ns(),"cpu":cpu,"memory_events":mem,
+            "memory_current_bytes":_number((cg/"memory.current").read_text(),"memory.current"),
+            "memory_peak_bytes":_number(memory_peak.read_text(),"memory.peak") if memory_peak.exists() else None,
+            "device_io":io,"process_peak_rss_bytes":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024}
+
+
+def worker_measurement(before,after):
+    """Measured replay worker resource footprint, not a live continuity certificate."""
+    if after["monotonic_ns"]<before["monotonic_ns"]:
+        raise ValueError("replay worker monotonic clock regressed")
+    def delta(key):
+        result={}
+        for name,end in after[key].items():
+            start=before[key].get(name,0)
+            if end<start: raise ValueError("replay cgroup counter regressed: "+name)
+            result[name]=end-start
+        return result
+    memory_events=delta("memory_events")
+    if any(memory_events.get(k,0)>0 for k in ("oom","oom_kill","oom_group_kill")):
+        raise ValueError("replay worker encountered an OOM event")
+    return {"contract":"iv-replay-worker-resource-v1","scope":"CURRENT_ISOLATED_ATTEMPT_BEFORE_PUBLICATION",
+            "wall_seconds":(after["monotonic_ns"]-before["monotonic_ns"])/1e9,
+            "cpu_delta":delta("cpu"),"io_delta":delta("device_io"),"memory_event_delta":memory_events,
+            "memory_peak_bytes":after["memory_peak_bytes"],"memory_current_bytes":after["memory_current_bytes"],
+            "process_peak_rss_bytes":after["process_peak_rss_bytes"],
+            "live_feed_continuity_certified":False,"production_latency_measured":False}
