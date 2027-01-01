@@ -13,6 +13,7 @@ from uuid import uuid4
 from typing import Any, Callable
 
 from app.market_data.client import MarketDataClient
+from app.market_data.option_greeks_route import ROUTE_ERROR, ROUTE_COOLDOWN, route_rejected
 from .angelone_option_snapshot import _number, _rows, _validated_greeks_by_key
 from .nse_fno_session import NSEFnoSessionPolicy, same_ist_session
 
@@ -84,6 +85,8 @@ class AngelOneBrokerIVCache:
             "cross_session_comparisons_rejected": 0,
             "excessive_interval_comparisons_rejected": 0,
             "broker_no_data": 0,
+            "broker_route_unavailable": 0,
+            "broker_route_cooldown": 0,
             "auth_failures": 0,
             "network_errors": 0,
             "partial_chain": 0,
@@ -109,7 +112,13 @@ class AngelOneBrokerIVCache:
             parts.extend((type(cause).__name__, str(cause)[:512]))
             cause = cause.__cause__
         combined = " ".join(parts).lower()
-        if "ab9019" in combined or "no data available" in combined:
+        if name == ROUTE_COOLDOWN:
+            category = "BROKER_IV_ROUTE_COOLDOWN"
+            message = "Angel One Option Greeks route recovery cooldown"
+        elif name == ROUTE_ERROR or route_rejected(exc) or "no route matched with those values" in combined:
+            category = "BROKER_IV_ROUTE_UNAVAILABLE"
+            message = "Angel One Option Greeks gateway route unavailable"
+        elif "ab9019" in combined or "no data available" in combined:
             category = "BROKER_NO_DATA"
         elif any(term in combined for term in ("timeout", "timed out", "connection", "dns", "name resolution", "nameresolution", "gaierror", "network")):
             category = "NETWORK_ERROR"
@@ -359,6 +368,10 @@ class AngelOneBrokerIVCache:
             with self._lock:
                 if details["error_category"] == "BROKER_NO_DATA":
                     self._diagnostics_counters["broker_no_data"] += 1
+                elif details["error_category"] == "BROKER_IV_ROUTE_UNAVAILABLE":
+                    self._diagnostics_counters["broker_route_unavailable"] += 1
+                elif details["error_category"] == "BROKER_IV_ROUTE_COOLDOWN":
+                    self._diagnostics_counters["broker_route_cooldown"] += 1
                 elif details["error_category"] == "AUTH_ERROR":
                     self._diagnostics_counters["auth_failures"] += 1
                 elif details["error_category"] == "NETWORK_ERROR":
@@ -678,6 +691,8 @@ class AngelOneBrokerIVCache:
                               "saved": self._capture_saved, "failed": self._capture_failed,
                               "last_digest": self._last_capture_digest}
             counters = dict(self._diagnostics_counters)
+        route_gate = getattr(self.client, "option_greeks_route_gate", None)
+        route_status = route_gate.snapshot() if route_gate is not None else None
         session_decision = self._session_policy.evaluate(now) if self._session_policy is not None else None
         fresh = sum(0 <= now - item.captured_at_ns <= self.max_age_ns for item in cache)
         for stream_id, status in statuses.items():
@@ -714,6 +729,16 @@ class AngelOneBrokerIVCache:
                 if status.get("request_in_flight") and type(attempt) is int and 0 < attempt <= now else None)
             status["capture_timestamp_provenance"] = "LOCAL_REST_RESPONSE_CAPTURE_NOT_EXCHANGE_TIME"
             status["broker_source_time_verified"] = False
+            # Explicitly separate current broker response availability from
+            # retained accepted captures (whose existing age policy is unchanged).
+            if status.get("error_category") in ("BROKER_IV_ROUTE_UNAVAILABLE", "BROKER_IV_ROUTE_COOLDOWN"):
+                status["broker_iv_availability"] = "BROKER_IV_UNAVAILABLE"
+            elif previous_status == "ERROR":
+                status["broker_iv_availability"] = "BROKER_IV_UNAVAILABLE"
+            elif previous_status in ("LIVE", "PARTIAL"):
+                status["broker_iv_availability"] = "CAPTURE_AVAILABLE" if available_items else "WAITING"
+            else:
+                status["broker_iv_availability"] = "WAITING"
             if previous_status == "ERROR":
                 status["status"] = "DEGRADED" if fresh_items else "ERROR"
             elif not available_items:
@@ -737,6 +762,7 @@ class AngelOneBrokerIVCache:
             "rest_calls_from_websocket_callback": 0,
             "historical_capture": capture_status,
             "diagnostics": counters,
+            "option_greeks_route": route_status,
         }
 
     def stop(self, timeout_seconds: float = 3.0) -> None:

@@ -411,6 +411,15 @@ class AngelOneAuth:
         with self._state_lock:
             return self.smart_api
 
+    def get_existing_client(self) -> SmartConnect:
+        """Read-only session access: enrichment must never initiate login/refresh."""
+        with self._state_lock:
+            if (not self.is_logged_in or self.smart_api is None
+                    or not self.session_data or self._force_fresh_session):
+                raise TradingAppException("OptionGreeksSessionUnavailable",
+                    "Existing Angel One session unavailable", 503)
+            return self.smart_api
+
     def get_session_data(self) -> Dict[str, Any]:
         """Return a copy of current server-side session data."""
         with self._state_lock:

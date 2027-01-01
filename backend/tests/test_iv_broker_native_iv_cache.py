@@ -858,3 +858,31 @@ def test_preflight_expiry_rotation_does_not_resurrect_old_cadence(monkeypatch):
     assert not client.calls and ("NIFTY",old.expiry) not in cache._last_fetch
     new_request,_=cache._reserve_next_request()
     assert new_request[1]==new
+
+
+def test_broker_iv_route_errors_have_distinct_diagnostics():
+    from app.core.exceptions import TradingAppException
+    from app.market_data.option_greeks_route import ROUTE_ERROR, ROUTE_COOLDOWN
+
+    class RejectingClient:
+        error = ROUTE_ERROR
+        def option_greeks(self, *_):
+            raise TradingAppException(self.error, "gateway route unavailable", 502)
+
+    client = RejectingClient()
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(client=client)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    snapshot = cache.snapshot()
+    chain = snapshot["chains"]["NIFTY_WEEKLY"]
+    assert chain["status"] == "ERROR"
+    assert chain["available_contracts"] == 0
+    assert chain["error_category"] == "BROKER_IV_ROUTE_UNAVAILABLE"
+    assert chain["broker_iv_availability"] == "BROKER_IV_UNAVAILABLE"
+    assert snapshot["diagnostics"]["broker_route_unavailable"] == 1
+    client.error = ROUTE_COOLDOWN
+    cache._fetch("NIFTY_WEEKLY", universe)
+    snapshot = cache.snapshot()
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["error_category"] == "BROKER_IV_ROUTE_COOLDOWN"
+    assert snapshot["diagnostics"]["broker_route_cooldown"] == 1
