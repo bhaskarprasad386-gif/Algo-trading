@@ -7,7 +7,6 @@ from math import isfinite
 
 MAX_OBSERVATIONS = 256
 MAX_WINDOW_MS = 5 * 60_000
-MAX_LATEST_AGE_MS = 15_000
 
 
 def _number(value):
@@ -29,8 +28,6 @@ def futures_confirmation(observations, direction, *, asof_ms=None):
     if asof_ms is not None:
         if type(asof_ms) is not int or asof_ms < rows[-1]["timestamp_ms"]:
             return {"status": "INVALID_ASOF", "verdict": "UNKNOWN"}
-        if asof_ms - rows[-1]["timestamp_ms"] > MAX_LATEST_AGE_MS:
-            return {"status": "STALE_FUTURES", "verdict": "UNKNOWN"}
     latest_ms = rows[-1]["timestamp_ms"]
     rows = [row for row in rows if latest_ms - row["timestamp_ms"] <= MAX_WINDOW_MS]
     if len(rows) < 3:
