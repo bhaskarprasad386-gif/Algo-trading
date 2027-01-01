@@ -1,4 +1,5 @@
 """Date-free archive discovery tests; synthetic rows only."""
+from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -8,8 +9,31 @@ import unittest
 from unittest.mock import patch
 
 from app.backtesting import iv_archive_readiness as m
-from test_iv_full_day import DAY, START, create_db
 from app.backtesting.iv_full_day import NS
+
+
+# Keep this fixture local: pytest may import test modules as package modules
+# or via importlib without adding backend/tests to sys.path. This catalog
+# needs only ordinary recorded rows, not the evaluator-specific fixture in
+# test_iv_full_day. No sibling test imports or production path adjustments.
+DAY=date(2000,1,3)
+START=m.full.bounds(DAY)[0]
+WEEKLY_EXPIRY="2000-01-06"
+MONTHLY_EXPIRY="2000-01-27"
+
+
+def create_catalog_db(path, count):
+    with sqlite3.connect(path) as db:
+        columns=m.full.OPTION_COLUMNS
+        db.execute("CREATE TABLE iv_option_observations ("+",".join(columns)+")")
+        db.execute("CREATE TABLE iv_spot_observations (underlying,source_timestamp_ns,received_at_ns,price)")
+        for i in range(count):
+            stamp=START+i*60*NS
+            db.execute("INSERT INTO iv_spot_observations VALUES (?,?,?,?)",("NIFTY",stamp,stamp,25900.0))
+            for side in ("CE","PE"):
+                row=(f"NIFTY-{side}","NIFTY",WEEKLY_EXPIRY,25900.,side,stamp,stamp,stamp,
+                     25900.,10.0,"ANGEL_ONE",stamp,99,100,100,1000,stamp,100+i*10,"WS_QUOTE")
+                db.execute("INSERT INTO iv_option_observations VALUES ("+",".join("?" for _ in row)+")",row)
 
 
 class CatalogTests(unittest.TestCase):
@@ -18,14 +42,14 @@ class CatalogTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)
         self.iv=self.root/"misleading_2001_01_01.sqlite3"
-        create_db(self.iv, count=3)
+        create_catalog_db(self.iv, count=3)
         self.future=self.root/"unknown.sqlite3"
         with sqlite3.connect(self.future) as db:
             db.execute("CREATE TABLE data_catalog ("+",".join(m.JOURNAL_COLUMNS)+")")
             for i in range(3):
                 stamp=START+i*60*NS
                 raw=json.dumps(dict(underlying="NIFTY",instrument_type="future",token="99",
-                   exchange="NFO",segment="NFO",expiry="2026-12-29",timestamp_ns=stamp,
+                   exchange="NFO",segment="NFO",expiry=MONTHLY_EXPIRY,timestamp_ns=stamp,
                    received_at_wall_ns=stamp+NS,ltp=25910+i,oi=0,volume=100+i,
                    bid=25909,ask=25911,bid_qty=10,ask_qty=0))
                 db.execute("INSERT INTO data_catalog VALUES (?,?,?,?,?,?,?)",
@@ -118,12 +142,12 @@ class CatalogTests(unittest.TestCase):
 
     def test_full_minute_coverage_still_not_runtime_parity(self):
         self.iv.unlink()
-        create_db(self.iv,count=375)
+        create_catalog_db(self.iv,count=375)
         with sqlite3.connect(self.iv) as db:
             db.execute("INSERT INTO iv_spot_observations SELECT 'BANKNIFTY',source_timestamp_ns,received_at_ns,63000 FROM iv_spot_observations WHERE underlying='NIFTY'")
             cols=list(m.full.OPTION_COLUMNS)
             select=[("token || '-BANK'" if c=="token" else "'BANKNIFTY'" if c=="underlying" else
-                    "'2026-12-29'" if c=="expiry" else "63000" if c in ("strike","spot_price") else c) for c in cols]
+                    repr(MONTHLY_EXPIRY) if c=="expiry" else "63000" if c in ("strike","spot_price") else c) for c in cols]
             db.execute("INSERT INTO iv_option_observations SELECT "+",".join(select)+" FROM iv_option_observations WHERE underlying='NIFTY'")
         # Full coverage requires source and receive in the same minute, including first minute.
         with sqlite3.connect(self.future) as db:
@@ -133,7 +157,7 @@ class CatalogTests(unittest.TestCase):
                 for i in range(375):
                     t=START+i*60*NS
                     raw=json.dumps(dict(underlying=s,instrument_type="future",token=token,exchange="NFO",
-                       segment="NFO",expiry="2026-12-29",timestamp_ns=t,received_at_wall_ns=t,ltp=25900,oi=2))
+                       segment="NFO",expiry=MONTHLY_EXPIRY,timestamp_ns=t,received_at_wall_ns=t,ltp=25900,oi=2))
                     db.execute("INSERT INTO data_catalog VALUES (?,?,?,?,?,?,?)",("shared-index-runner","tick",
                         i+1+(375 if s=="BANKNIFTY" else 0),t,"NFO:NFO:"+token,raw,sha256(raw.encode()).hexdigest()))
         result=self.run_catalog(deep=True)
