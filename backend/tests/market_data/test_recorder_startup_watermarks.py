@@ -84,3 +84,23 @@ def test_legacy_missing_identity_and_corruption(tmp_path):
     bad.write_bytes(b"not a SQLite database")
     with pytest.raises(sqlite3.DatabaseError):
         read_shard_watermarks(bad, source="shared", timeframe="tick")
+
+
+def test_sequence_floor_timing_is_reported_without_changing_exact_result(tmp_path, caplog):
+    """Production diagnosis must distinguish the sequence query from receive-ID lookup."""
+    path = tmp_path / "journal_2027_01_01.sqlite3"
+    with sqlite3.connect(path) as db:
+        _schema(db)
+        db.execute(
+            "INSERT INTO data_catalog VALUES(?,?,?,?)",
+            ("shared", "NIFTY", "tick", 42),
+        )
+        db.execute(
+            "INSERT INTO callback_observation_identity VALUES(?,?,?,?,?)",
+            ("shared", "NIFTY", "tick", 100, 99),
+        )
+    with caplog.at_level("WARNING", logger="app.market_data.recorder_startup_watermarks"):
+        assert read_shard_watermarks(path, source="shared", timeframe="tick") == (42, 99)
+    assert "sequence floor from journal_2027_01_01.sqlite3" in caplog.text
+    assert "sequence=42" in caplog.text
+    assert "receive floor from journal_2027_01_01.sqlite3" in caplog.text
