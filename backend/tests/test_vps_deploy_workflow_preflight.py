@@ -83,6 +83,23 @@ def test_intelligence_readiness_waits_for_worker_not_primary_ready():
         wait(lambda unit, _: "observe" if unit == "algo-trading.service" else "off",
              lambda _: pytest.fail("mode mismatch must not pass"),
              timeout=5, now=lambda: clock[0], sleep=sleep)
+    # Closed market with healthy recorder + alive unfenced intelligence worker is READY.
+    closed = {
+        "market_open": False,
+        "runner_status": "WAITING_FOR_OPTION_BOOTSTRAP",
+        "runner_health": {"degraded": False},
+        "shared_runner": {
+            "admission_contract": {"dedicated_recorder_configured": True},
+            "observation_journal": health["shared_runner"]["observation_journal"],
+            "market_intelligence": {
+                "mode": "observe", "enabled": True, "worker_alive": True,
+                "fenced": False, "error": None, "mailbox_error": None,
+                "primary_ready": False, "instance": "test", "roster_revision": 1,
+            },
+        },
+    }
+    closed["shared_runner"]["observation_journal"]["recorder"]["failed"] = False
+    assert wait(mode, lambda _: closed, timeout=5, now=lambda: clock[0], sleep=sleep) == "READY"
 
 
 def test_shipped_backend_and_vptx_intelligence_modes_match():

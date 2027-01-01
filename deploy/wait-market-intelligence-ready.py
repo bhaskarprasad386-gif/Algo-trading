@@ -65,11 +65,15 @@ def readiness(status, mode):
         return "LANE_FENCED_OR_FAILED"
     if mi.get("mailbox_error"):
         return "MAILBOX_ERROR"
-    if (status.get("runner_status") != "RUNNING"
+    closed_idle_ok = (
+        status.get("market_open") is False
+        and status.get("runner_status") in ("WAITING_FOR_OPTION_BOOTSTRAP", "STARTING_IV_RUNTIME", "RUNNING")
+    )
+    if ((status.get("runner_status") != "RUNNING" and not closed_idle_ok)
             or (status.get("runner_health") or {}).get("degraded") is not False
             or mi.get("enabled") is not True or mi.get("worker_alive") is not True
             or mi.get("fenced") is not False
-            or mi.get("primary_ready") is not True
+            or (mi.get("primary_ready") is not True and not closed_idle_ok)
             or not mi.get("instance")
             or type(mi.get("roster_revision")) is not int):
         return "WAITING_FOR_INTELLIGENCE_WORKER"
