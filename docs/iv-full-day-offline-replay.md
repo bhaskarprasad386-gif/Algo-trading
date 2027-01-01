@@ -93,3 +93,40 @@ trading-date replay is included in implementation acceptance. Existing live
 500ms scanner gate and durable recorder FIFO/ACK/zero loss are unchanged; no
 500ms historical materialization gate. No merge/deployment until review and
 required checks pass.
+
+## Batch 2 — enforced offline worker and independent session research
+
+All CLI modes, **including preflight**, now require the actual dedicated
+cgroup-v2 service and unprivileged user, rather than trusting environment
+markers alone. The worker verifies kernel CPU/memory/swap/task/I/O caps,
+no-new-privileges, active seccomp filter, loopback-only network visibility,
+fixed independent roots and worker read-only access to inputs/code. It refuses
+application dotenv files and checks output retention (2 GiB, with 512 MiB
+per-run headroom), entry bounds, and free disk reserve (3 GiB plus report
+headroom). No old reports are automatically deleted. These measured controls
+are recorded in report metadata, but do not certify real VPS continuity or
+rule out all co-host interference. Do not bypass a failed check.
+
+For accepted signals, the report now includes per-index, per-strategy,
+per-direction observed outcome summaries at 1/3/5/10/15 minutes, with observed
+and censored denominators, directional spot points, MFE and MAE. Positive
+fractions exclude censored outcomes; they are not option P&L or win rates.
+
+With explicit research `--move-bps`, a separate post-evaluation audit forms
+fixed 5-minute and 10-minute regular-session windows from independent recorded
+spot observations (or the offered tape's spot observations). It inventories
+first observed positive/negative displacement crossings independently of
+notification generation, matches the latest same-direction accepted decision
+up to 600 seconds before a crossing (also records the earliest matching
+decision), or a decision at/after within the window. Missing anchor, endpoint,
+internal gaps over five seconds, and partial session windows are censored.
+Crossings in the two grids may overlap. This is observed crossing lead time,
+not true market move onset or certified recall; no future information is fed
+to the evaluator. No default threshold is inferred for research. These offline
+coverage policies never change live freshness/eligibility.
+
+Synthetic tests include complete regular-session minute coverage for both
+index roster sizes (18,000 option rows, 750 futures rows) with bounded Python
+reader allocations; that is not a measurement of production archive size,
+actual evaluator peak memory or live latency. Production holdout data and
+target cgroup/continuity tests remain separate gates.

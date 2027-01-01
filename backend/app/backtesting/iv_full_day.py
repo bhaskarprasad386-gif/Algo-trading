@@ -213,7 +213,7 @@ def futures_rows(db, day, symbols, audit, *, limit=MAX_ROWS):
         expiry=p.get("expiry")
         token=p.get("token")
         received=p.get("received_at_wall_ns")
-        if (type(seq) is not int or seq<=0 or not valid_clock(stamp,received or 0)
+        if (type(seq) is not int or seq<=0 or type(received) is not int or not valid_clock(stamp,received)
                 or not start<=received<end or p.get("timestamp_ns")!=stamp
                 or not isinstance(expiry,str) or date.fromisoformat(expiry)<day
                 or not isinstance(token,str) or not token
@@ -307,9 +307,8 @@ def coverage_errors(audit, *, require_futures):
     return errors
 
 
-def elapsed_outcomes(events, spots, *, max_gap_seconds=5):
-    """Independent post-decision observed spot outcomes; never feed them to scanner."""
-    from bisect import bisect_left,bisect_right
+def index_spots(spots):
+    """Canonical source-time index shared by independent outcome audits."""
     tape={s:{} for s in SYMBOLS}
     for r in spots:
         s,t,p=r["underlying"],r["source_timestamp_ns"],r["price"]
@@ -318,7 +317,13 @@ def elapsed_outcomes(events, spots, *, max_gap_seconds=5):
         if len(tape[s])>=MAX_OUTCOME_SPOTS and t not in tape[s]:
             raise ValueError("outcome spot bound exceeded")
         tape[s][t]=p
-    indexed={s:sorted(tape[s].items()) for s in SYMBOLS}
+    return {s:sorted(tape[s].items()) for s in SYMBOLS}
+
+
+def elapsed_outcomes(events, spots=(), *, max_gap_seconds=5, indexed=None):
+    """Independent post-decision observed spot outcomes; never feed them to scanner."""
+    from bisect import bisect_left,bisect_right
+    indexed=index_spots(spots) if indexed is None else indexed
     stamps={s:[t for t,_ in indexed[s]] for s in SYMBOLS}
     result=[]
     for event in events:
@@ -340,6 +345,21 @@ def elapsed_outcomes(events, spots, *, max_gap_seconds=5):
                               "mae_points":max(0,*(-v for v in moves)), "endpoint_ns":ts[end]}
         result.append({**event,"horizons_seconds":horizons})
     return result
+
+
+def add_session_analysis(report, args, spots, symbols):
+    from app.backtesting.iv_session_analysis import move_inventory, performance_summary
+    indexed=index_spots(spots)
+    events=report["evaluation"]["elapsed_outcome_audit"]["events"]
+    report["elapsed_outcomes"]=elapsed_outcomes(events,indexed=indexed)
+    report["strategy_performance"]=performance_summary(report["elapsed_outcomes"])
+    if args.move_bps is not None:
+        start,end=bounds(args.session)
+        report["independent_session_moves"]=move_inventory(indexed,events,start=start,end=end,
+            symbols=symbols,barrier_bps=args.move_bps)
+        report["independent_session_moves"]["spot_scope"]=(
+            "RECORDED_IV_SPOT_OBSERVATIONS" if report["input_mode"]=="RECONSTRUCTED_SAMPLER_ROWS"
+            else "SUPPLIED_EVALUATOR_SPOT_OBSERVATIONS_ONLY")
 
 
 def run_saved(args, path, future_path, symbols):
@@ -371,8 +391,7 @@ def run_saved(args, path, future_path, symbols):
                 futures_rows(fdb,args.session,symbols,second) if fdb else (),
                 FuturesPositioningContext() if fdb else None),
                 research_candidates=True,move_audit_bps=args.move_bps)
-        report["elapsed_outcomes"]=elapsed_outcomes(
-            report["evaluation"]["elapsed_outcome_audit"]["events"],spot_rows(db,args.session,symbols))
+        add_session_analysis(report,args,spot_rows(db,args.session,symbols),symbols)
     if coverage(second)!=coverage(audit):
         raise ValueError("replay coverage differs from preflight")
     report["status"]="PARTIAL_REPLAY"
@@ -448,7 +467,7 @@ def run_tape(args, path, symbols):
                 if f["underlying"] not in symbols:
                     continue
                 spot=f["spot"]
-                if spot is not None and bounds(args.session)[0]<=spot["timestamp_ns"]<bounds(args.session)[1]:
+                if args.execute and spot is not None and bounds(args.session)[0]<=spot["timestamp_ns"]<bounds(args.session)[1]:
                     captured_spots.append({"underlying":f["underlying"],"source_timestamp_ns":spot["timestamp_ns"],"price":spot["price"]})
                 yield f
         selected=selected_frames()
@@ -460,8 +479,7 @@ def run_tape(args, path, symbols):
             report["evaluation"]=replay_frames(selected,research_candidates=True,move_audit_bps=args.move_bps)
             report["signals"]=report["evaluation"]["events"]
             report["status"]="PARTIAL_REPLAY" if errors else "VERIFIED_EVALUATOR_INPUT_REPLAY"
-            report["elapsed_outcomes"]=elapsed_outcomes(
-                report["evaluation"]["elapsed_outcome_audit"]["events"],captured_spots)
+            add_session_analysis(report,args,captured_spots,symbols)
             report["limitations"]=["Seal verifies offered prefix, not exact runtime roster or complete session",
                                    "Original pre-evaluator gates and restored history not proven"]
         else:
@@ -491,12 +509,10 @@ def main(argv=None):
     out=detached_root(args.output)
     if out==root or out.is_relative_to(root) or root.is_relative_to(out):
         raise ValueError("input and output directories must be disjoint")
-    if (args.execute or args.tape) and (
-        os.environ.get("DATABASE_URL")!="sqlite:///:memory:" or
-        os.environ.get("IV_REPLAY_ISOLATED")!="1" or os.getuid()==0 or
-        not re.fullmatch(r"[0-9a-f]{40}",os.environ.get("IV_REPLAY_CODE_SHA",""))
-    ):
-        raise ValueError("use the dedicated unprivileged isolated launcher")
+    # Even preflight scans and SHA checks may be expensive. All CLI modes need
+    # actual kernel-enforced bounds, not just a caller-supplied environment flag.
+    from app.backtesting.iv_replay_isolation import verify_worker, guard_output
+    isolation=verify_worker(input_root=root,output_root=out)
     if args.move_bps is not None and (not isfinite(args.move_bps) or not 0<args.move_bps<=1000):
         raise ValueError("invalid research move barrier")
     if bool(args.futures_db)!=bool(args.futures_sha256):
@@ -523,11 +539,12 @@ def main(argv=None):
     for p,pin in inputs:
         if fingerprint(p,pin)!=before[p]:
             raise ValueError("input changed during run")
-    report.update(inputs={p.name:pin for p,pin in inputs},live_accuracy_certified=False,
+    report.update(isolation=isolation,inputs={p.name:pin for p,pin in inputs},live_accuracy_certified=False,
                   telegram_sent=0,live_orders=0,automatic_execution=False,
                   code_sha=os.environ.get("IV_REPLAY_CODE_SHA"))
     report["run_id"]=os.urandom(16).hex()
     attach_decision_times(report)
+    guard_output(out)
     print(publish(report,out))
 
 

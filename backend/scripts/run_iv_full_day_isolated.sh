@@ -31,7 +31,7 @@ uid=$(id -u algo-iv-replay)
 : "${IV_REPLAY_BLOCK_DEVICE:?Set the verified block device holding research inputs/outputs}"
 [[ -b "$IV_REPLAY_BLOCK_DEVICE" && -d "$output" ]] || { echo 'Expected actual research block device and preprovisioned output.' >&2; exit 2; }
 device=$(lsblk -dn -o MAJ:MIN "$IV_REPLAY_BLOCK_DEVICE" | tr -d ' ')
-for dir in "$input" "$output" "$code"; do
+for dir in "$input" "$output" "$code" /srv/iv-replay/venv; do
   [[ $(findmnt -n -o MAJ:MIN -T "$dir") == "$device" ]] || {
     echo "Research path not on throttled device: $dir" >&2; exit 2;
   }
@@ -56,5 +56,5 @@ systemd-run --unit=algo-iv-offline-replay --wait --collect --pipe --service-type
   -p "ReadOnlyPaths=$code $input /srv/iv-replay/venv" \
   /usr/bin/env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
   "PYTHONPATH=$code/backend" DATABASE_URL=sqlite:///:memory: IV_REPLAY_ISOLATED=1 \
-  "IV_REPLAY_CODE_SHA=$revision" "$python" -m app.backtesting.iv_full_day \
+  "IV_REPLAY_CODE_SHA=$revision" "IV_REPLAY_DEVICE=$device" "$python" -m app.backtesting.iv_full_day \
   "$@" --input-root "$input" --output "$output"

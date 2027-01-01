@@ -1,0 +1,108 @@
+"""Fail-closed checks for the dedicated Linux replay worker, not a live dependency."""
+from pathlib import Path
+import os
+import re
+
+UNIT = "algo-iv-offline-replay.service"
+MAX_MEMORY = 768 * 1024 * 1024
+MAX_READ = 4 * 1024 * 1024
+MAX_WRITE = 1024 * 1024
+MAX_OUTPUT_BYTES = 2 * 1024**3
+MIN_FREE_BYTES = 3 * 1024**3
+MAX_OUTPUT_ENTRIES = 1024
+
+
+def _number(raw, label):
+    if not re.fullmatch(r"[0-9]+", raw.strip()):
+        raise ValueError("missing finite replay limit: " + label)
+    return int(raw)
+
+
+def validate_limits(read, *, device):
+    """Validate observed kernel controls; read is relative to the unit cgroup."""
+    if not re.fullmatch(r"[0-9]+:[0-9]+", device or ""):
+        raise ValueError("verified block-device major:minor required")
+    quota, period = read("cpu.max").split()
+    quota, period = _number(quota,"cpu.max"), _number(period,"cpu.max period")
+    if not 0 < quota * 4 <= period:
+        raise ValueError("replay CPU quota exceeds 25% of one core")
+    memory = _number(read("memory.max"),"memory.max")
+    swap = _number(read("memory.swap.max"),"memory.swap.max")
+    tasks = _number(read("pids.max"),"pids.max")
+    if not 0 < memory <= MAX_MEMORY or swap != 0 or not 0 < tasks <= 16:
+        raise ValueError("replay memory/swap/task limit not enforced")
+    records = [line.split()[1:] for line in read("io.max").splitlines()
+               if line.split() and line.split()[0] == device]
+    if len(records)!=1:
+        raise ValueError("missing unique replay device I/O cap")
+    caps = dict(field.split("=",1) for field in records[0])
+    rbps, wbps = (_number(caps.get(k,""),k) for k in ("rbps","wbps"))
+    if not 0 < rbps <= MAX_READ or not 0 < wbps <= MAX_WRITE:
+        raise ValueError("replay I/O bandwidth cap not enforced")
+    return {"cpu_quota_us":quota,"cpu_period_us":period,"memory_max_bytes":memory,
+            "swap_max_bytes":swap,"tasks_max":tasks,"device":device,
+            "read_bytes_per_second":rbps,"write_bytes_per_second":wbps}
+
+
+def verify_worker(*, input_root, output_root):
+    """No env-only bypass: production CLI requires the real dedicated cgroup."""
+    import pwd
+    if os.getuid()==0 or os.getuid()!=pwd.getpwnam("algo-iv-replay").pw_uid:
+        raise ValueError("dedicated non-root replay user required")
+    if os.environ.get("DATABASE_URL")!="sqlite:///:memory:" or os.environ.get("IV_REPLAY_ISOLATED")!="1":
+        raise ValueError("private replay environment required")
+    if not re.fullmatch(r"[0-9a-f]{40}",os.environ.get("IV_REPLAY_CODE_SHA","")):
+        raise ValueError("verified code revision required")
+    rows=[line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")]
+    if len(rows)!=1 or Path(rows[0]).name!=UNIT:
+        raise ValueError("actual dedicated cgroup-v2 systemd unit required")
+    cg=Path("/sys/fs/cgroup"+rows[0])
+    limits=validate_limits(lambda name:(cg/name).read_text(),
+                           device=os.environ.get("IV_REPLAY_DEVICE"))
+    status=dict(line.split(":",1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+    if status.get("NoNewPrivs","").strip()!="1" or status.get("Seccomp","").strip()!="2":
+        raise ValueError("replay privilege and seccomp fences missing")
+    interfaces={line.split(":",1)[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:] if ":" in line}
+    if interfaces!={"lo"}:
+        raise ValueError("replay requires a private loopback-only network namespace")
+    if os.access(input_root,os.W_OK) or os.access("/srv/iv-replay/code",os.W_OK):
+        raise ValueError("research checkout and inputs must be read-only to replay user")
+    if input_root!=Path("/srv/iv-replay/input") or output_root!=Path("/var/lib/algo-iv-offline-replay"):
+        raise ValueError("fixed dedicated replay input and output roots required")
+    if Path.cwd()!=output_root or any(p.exists() for p in (
+        output_root/".env",Path("/srv/iv-replay/code/.env"),Path("/srv/iv-replay/code/backend/.env"))):
+        raise ValueError("unexpected working directory or application dotenv file")
+    guard_output(output_root)
+    return {**limits,"cgroup":rows[0],"dedicated_uid":os.getuid(),"loopback_only":True,
+            "no_new_privileges":True,"seccomp_filter":True,"host_continuity_certified":False}
+
+
+def guard_output(root):
+    """Never delete prior research or create unbounded accumulated reports."""
+    import stat
+    count=total=0
+    # Report directories have a flat layout. Never follow symlinks or scan
+    # arbitrary trees. Unexpected content requires manual operator review.
+    for entry in root.iterdir():
+        count+=1
+        if count>MAX_OUTPUT_ENTRIES or not stat.S_ISDIR(entry.lstat().st_mode):
+            raise ValueError("unexpected or excessive replay output entries")
+        if not (entry.name.startswith("iv-") or entry.name.startswith(".iv-replay-")):
+            raise ValueError("unexpected replay output directory")
+        for file in entry.iterdir():
+            count+=1
+            s=file.lstat()
+            if count>MAX_OUTPUT_ENTRIES or not stat.S_ISREG(s.st_mode) or s.st_nlink!=1:
+                raise ValueError("unsafe or excessive replay output entries")
+            total+=s.st_size
+            if total>MAX_OUTPUT_BYTES:
+                raise ValueError("replay output retention limit reached; review manually")
+    # Reserve space for bounded two-file report in addition to live-host reserve.
+    fs=os.statvfs(root)
+    if fs.f_bavail*fs.f_frsize<MIN_FREE_BYTES+512*1024**2:
+        raise ValueError("insufficient free disk reserve for replay")
+    if total>MAX_OUTPUT_BYTES-512*1024**2:
+        raise ValueError("insufficient replay output retention headroom")
+    return {"existing_output_bytes":total,"existing_output_entries":count}
+
+
