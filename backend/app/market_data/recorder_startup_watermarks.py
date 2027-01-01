@@ -160,3 +160,41 @@ def audit_durable_sequence_ledger(
         }
     finally:
         connection.close()
+
+
+def inspect_restart_checkpoint(
+    ledger_path: Path, *, source: str, timeframe: str,
+    exact_shard_maximum: int, committed_checkpoint: int | None = None,
+) -> dict[str, int | bool | str]:
+    """Fail-closed restart decision for a future verified checkpoint migration.
+
+    A durable reservation floor is not a committed-prefix certificate. Until
+    the checkpoint is proven by the same durable write protocol as journal
+    commits, the caller must continue the exact startup reconciliation.
+    This function never authorizes skipping historical shards.
+    """
+    ledger = audit_durable_sequence_ledger(
+        ledger_path, source=source, timeframe=timeframe,
+        exact_shard_maximum=exact_shard_maximum,
+    )
+    if committed_checkpoint is not None and (
+        type(committed_checkpoint) is not int or committed_checkpoint < 0
+    ):
+        raise ValueError("committed checkpoint must be a nonnegative integer")
+    reserved = int(ledger["reserved_sequence"])
+    if committed_checkpoint is None:
+        reason = "NO_VERIFIED_COMMITTED_CHECKPOINT"
+    elif committed_checkpoint > reserved:
+        reason = "CHECKPOINT_EXCEEDS_DURABLE_RESERVATION"
+    elif committed_checkpoint > exact_shard_maximum:
+        reason = "CHECKPOINT_EXCEEDS_EXACT_SHARD_FLOOR"
+    elif committed_checkpoint < exact_shard_maximum:
+        reason = "CHECKPOINT_BEHIND_EXACT_SHARD_FLOOR"
+    else:
+        reason = "CHECKPOINT_MATCHES_FLOOR_BUT_COMMIT_PROOF_REQUIRED"
+    return {
+        **ledger,
+        "checkpoint": committed_checkpoint if committed_checkpoint is not None else 0,
+        "skip_historical_scan": False,
+        "reason": reason,
+    }
