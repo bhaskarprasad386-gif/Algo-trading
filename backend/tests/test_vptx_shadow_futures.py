@@ -34,3 +34,23 @@ def test_shadow_comparison_keeps_candidate_unchanged():
     assert candidate["status"] == "TRIGGERED"
     assert result["production_decision_changed"] is False
     assert result["comparisons"][0]["futures_evidence"]["verdict"] == "FAVORABLE_PARTICIPATION"
+
+
+def test_stale_futures_cannot_confirm_shadow():
+    data = rows([100, 101, 102], [500, 510, 520], [100, 120, 140])
+    evidence = futures_confirmation(data, "BUY", asof_ms=20_000)
+    assert evidence["status"] == "STALE_FUTURES"
+    assert evidence["verdict"] == "UNKNOWN"
+
+
+def test_future_timestamp_rejected():
+    data = rows([100, 101, 102], [500, 510, 520], [100, 120, 140])
+    assert futures_confirmation(data, "BUY", asof_ms=1_000)["status"] == "INVALID_ASOF"
+
+
+def test_old_history_outside_five_minute_window_is_excluded():
+    data = rows([100, 101, 102], [500, 510, 520], [100, 120, 140])
+    data[0]["timestamp_ms"] = 0
+    data[1]["timestamp_ms"] = 300_001
+    data[2]["timestamp_ms"] = 300_002
+    assert futures_confirmation(data, "BUY")["status"] == "INSUFFICIENT_WINDOW"
