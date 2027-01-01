@@ -104,3 +104,34 @@ def test_sequence_floor_timing_is_reported_without_changing_exact_result(tmp_pat
     assert "sequence floor from journal_2027_01_01.sqlite3" in caplog.text
     assert "sequence=42" in caplog.text
     assert "receive floor from journal_2027_01_01.sqlite3" in caplog.text
+
+
+@pytest.mark.parametrize("fast_index", [False, True])
+def test_optional_fast_sequence_index_keeps_exact_wal_floor(tmp_path, caplog, fast_index):
+    """A preprovisioned (source,timeframe,sequence) index is safe and exact."""
+    path = tmp_path / "journal_2027_01_01.sqlite3"
+    db = sqlite3.connect(path)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        _schema(db)
+        if fast_index:
+            db.execute(
+                "CREATE INDEX idx_data_catalog_source_timeframe_sequence "
+                "ON data_catalog(source,timeframe,sequence)"
+            )
+        db.executemany("INSERT INTO data_catalog VALUES(?,?,?,?)", [
+            ("shared", "NIFTY", "tick", 12),
+            ("shared", "BANKNIFTY", "tick", 87),
+            ("shared", "NIFTY", "1m", 999),
+            ("other", "NIFTY", "tick", 1001),
+        ])
+        db.commit()
+        with caplog.at_level("WARNING", logger="app.market_data.recorder_startup_watermarks"):
+            assert read_shard_watermarks(path, source="shared", timeframe="tick") == (87, 0)
+        expected_strategy = "source_timeframe_sequence_index" if fast_index else "per_instrument_index"
+        assert "strategy=" + expected_strategy in caplog.text
+        db.execute("INSERT INTO data_catalog VALUES('shared','NIFTY','tick',123)")
+        db.commit()
+        assert read_shard_watermarks(path, source="shared", timeframe="tick") == (123, 0)
+    finally:
+        db.close()
