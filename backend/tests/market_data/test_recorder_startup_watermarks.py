@@ -135,3 +135,28 @@ def test_optional_fast_sequence_index_keeps_exact_wal_floor(tmp_path, caplog, fa
         assert read_shard_watermarks(path, source="shared", timeframe="tick") == (123, 0)
     finally:
         db.close()
+
+
+def test_fast_sequence_index_is_explicit_offline_schema_only(tmp_path):
+    """Startup must not mutate a live shard to provision the fast index."""
+    from app.market_data.recorder_startup_watermarks import FAST_SEQUENCE_INDEX_SQL
+
+    path = tmp_path / "journal_2027_01_01.sqlite3"
+    with sqlite3.connect(path) as db:
+        _schema(db)
+        db.execute("INSERT INTO data_catalog VALUES('shared','NIFTY','tick',18)")
+    with sqlite3.connect(path) as db:
+        before = {row[1] for row in db.execute("PRAGMA index_list(data_catalog)")}
+    assert read_shard_watermarks(path, source="shared", timeframe="tick") == (18, 0)
+    with sqlite3.connect(path) as db:
+        after = {row[1] for row in db.execute("PRAGMA index_list(data_catalog)")}
+        assert after == before
+        # Explicit offline maintenance may provision the optional covering index.
+        db.execute(FAST_SEQUENCE_INDEX_SQL)
+        plan = list(db.execute(
+            "EXPLAIN QUERY PLAN SELECT MAX(sequence) FROM data_catalog "
+            "INDEXED BY idx_data_catalog_source_timeframe_sequence "
+            "WHERE source=? AND timeframe=?", ("shared", "tick"),
+        ))
+        assert any("idx_data_catalog_source_timeframe_sequence" in str(row) for row in plan)
+    assert read_shard_watermarks(path, source="shared", timeframe="tick") == (18, 0)
