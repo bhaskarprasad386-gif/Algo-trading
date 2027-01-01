@@ -55,6 +55,9 @@ class HistoricalCatalog:
             raise ValueError("new_callback_receive_floor_index must be boolean")
         self.path = path
         self.read_only = bool(read_only)
+        from pathlib import Path
+        self._shard_identity = Path(path).name if path != ":memory:" else ":memory:"
+        self._checkpoint_stream_identity = ""
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
             raise ValueError("synchronous must be NORMAL or FULL")
@@ -174,6 +177,13 @@ class HistoricalCatalog:
                     self._db.rollback()
                     self._db.close()
                     raise
+        # Brand-new empty shards get recorder_committed_checkpoints from birth
+        # with zero migration overhead. Populated legacy shards are never
+        # migrated during live initialization.
+        if (self._db.execute("SELECT 1 FROM data_catalog LIMIT 1").fetchone() is None
+                and self._db.execute("SELECT 1 FROM callback_observation_identity LIMIT 1").fetchone() is None):
+            from app.market_data.recorder_committed_checkpoint import ensure_committed_checkpoint_table
+            ensure_committed_checkpoint_table(self._db)
         # Upgrade shards created by earlier builds without changing their
         # existing receive-identity primary key or deleting journal history.
         identity_columns = {
@@ -602,12 +612,17 @@ class HistoricalCatalog:
                     advance_committed_checkpoint(
                         self._db, source=source, timeframe=timeframe,
                         committed_sequence=sequence, receive_identity_ns=receive_identity,
+                        stream_identity=self._checkpoint_stream_identity,
+                        shard_identity=self._shard_identity,
                     )
             self._db.commit()
             return tuple(inserted)
         except Exception:
             self._db.rollback()
             raise
+
+    def set_checkpoint_stream_identity(self, stream_identity: str) -> None:
+        self._checkpoint_stream_identity = str(stream_identity or "")
 
     def ingest_events(self, records: Iterable[HistoricalRecord], *, ingested_at_ns: int = 0) -> int:
         """Ingest non-cadenced tick/event/order-book records without cadence assumptions."""

@@ -228,7 +228,8 @@ def test_startup_rejects_checkpoint_ahead_of_exact_durable_shard_floor(tmp_path)
         db.execute(CHECKPOINT_TABLE_SQL)
         db.execute("INSERT INTO data_catalog VALUES('shared','NIFTY','tick',10)")
         db.execute(
-            "INSERT INTO recorder_committed_checkpoints VALUES('shared','tick',11,0)"
+            "INSERT INTO recorder_committed_checkpoints(source,timeframe,committed_sequence,receive_identity_ns) "
+            "VALUES('shared','tick',11,0)"
         )
     with pytest.raises(ValueError, match="checkpoint exceeds exact durable floors"):
         read_shard_watermarks(path, source="shared", timeframe="tick")
@@ -242,7 +243,8 @@ def test_startup_accepts_matching_checkpoint_without_skipping_exact_scan(tmp_pat
         db.execute(CHECKPOINT_TABLE_SQL)
         db.execute("INSERT INTO data_catalog VALUES('shared','NIFTY','tick',10)")
         db.execute(
-            "INSERT INTO recorder_committed_checkpoints VALUES('shared','tick',10,0)"
+            "INSERT INTO recorder_committed_checkpoints(source,timeframe,committed_sequence,receive_identity_ns) "
+            "VALUES('shared','tick',10,0)"
         )
     with caplog.at_level("WARNING", logger="app.market_data.recorder_startup_watermarks"):
         assert read_shard_watermarks(path, source="shared", timeframe="tick") == (10, 0)

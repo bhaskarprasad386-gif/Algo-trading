@@ -39,15 +39,92 @@ def _complete_index(connection: sqlite3.Connection, table: str, index: str, colu
     )
 
 
-def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[int, int]:
-    """Return exact maxima, fail closed on corrupt/unreadable historical data.
+def _parse_shard_date(path: Path):
+    import re
+    from datetime import date
+    match = re.search(r"_(\d{4})_(\d{2})_(\d{2})$", path.stem)
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
 
-    On modern schemas, walk the distinct instrument keys by index seeks and
-    seek directly to each instrument's largest sequence. The receive identity
-    floor uses a single-column full index seek when provisioned. Unindexed
-    legacy/restored shards still use exact aggregates within the parent's
-    absolute startup budget; never create indexes here or return partial floors.
-    """
+
+def _read_exact_shard_floors(
+    connection: sqlite3.Connection, *, path_name: str, source: str, timeframe: str, tables: set[str] | None = None,
+) -> tuple[int, int]:
+    if tables is None:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    sequence = receive = 0
+    if "data_catalog" in tables:
+        sequence_started = monotonic()
+        instrument_not_null = any(
+            row[1] == "instrument" and row[3] for row in connection.execute("PRAGMA table_info(data_catalog)")
+        )
+        if _complete_index(
+            connection, "data_catalog", _FAST_SEQUENCE_INDEX,
+            ("source", "timeframe", "sequence"),
+        ):
+            row = connection.execute(
+                f"SELECT COALESCE(MAX(sequence),0) FROM data_catalog INDEXED BY {_FAST_SEQUENCE_INDEX} "
+                "WHERE source=? AND timeframe=?",
+                (source, timeframe),
+            ).fetchone()
+            strategy = "source_timeframe_sequence_index"
+        elif instrument_not_null and _complete_index(
+            connection, "data_catalog", _SEQUENCE_INDEX,
+            ("source", "instrument", "timeframe", "sequence"),
+        ):
+            row = connection.execute(f"""
+                WITH RECURSIVE instruments(instrument) AS (
+                    SELECT MIN(instrument) FROM data_catalog INDEXED BY {_SEQUENCE_INDEX}
+                    WHERE source=?
+                    UNION ALL
+                    SELECT (SELECT MIN(instrument) FROM data_catalog INDEXED BY {_SEQUENCE_INDEX}
+                            WHERE source=? AND instrument > instruments.instrument)
+                    FROM instruments WHERE instrument IS NOT NULL
+                )
+                SELECT COALESCE(MAX((SELECT MAX(sequence)
+                    FROM data_catalog INDEXED BY {_SEQUENCE_INDEX}
+                    WHERE source=? AND instrument=instruments.instrument AND timeframe=?)), 0)
+                FROM instruments WHERE instrument IS NOT NULL
+                """, (source, source, source, timeframe)).fetchone()
+            strategy = "per_instrument_index"
+        else:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(sequence),0) FROM data_catalog WHERE source=? AND timeframe=?",
+                (source, timeframe),
+            ).fetchone()
+            strategy = "exact_aggregate_fallback"
+        sequence = int(row[0] or 0)
+        _LOG.warning(
+            "Recorder startup: sequence floor from %s in %.3fs (sequence=%s, strategy=%s)",
+            path_name, monotonic() - sequence_started, sequence, strategy,
+        )
+    if "callback_observation_identity" in tables:
+        receive_started = monotonic()
+        indexed = has_receive_floor_index(connection)
+        if indexed:
+            hint = f" INDEXED BY {RECEIVE_FLOOR_INDEX}"
+        elif _complete_index(connection, "callback_observation_identity", _RECEIVE_INDEX,
+                              ("source", "instrument", "timeframe", "timestamp_ns", "receive_identity_ns")):
+            hint = f" INDEXED BY {_RECEIVE_INDEX}"
+        else:
+            hint = ""
+        if not indexed:
+            _LOG.warning("Recorder startup: %s lacks receive-floor index; exact legacy scan; "
+                         "offline index provisioning recommended", path_name)
+        receive = int(connection.execute(
+            "SELECT COALESCE(MAX(receive_identity_ns),0) FROM callback_observation_identity" + hint
+        ).fetchone()[0] or 0)
+        _LOG.warning("Recorder startup: receive floor from %s in %.3fs (indexed=%s)",
+                     path_name, monotonic() - receive_started, indexed)
+    return sequence, receive
+
+
+def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[int, int]:
+    """Return exact maxima, fail closed on corrupt/unreadable historical data."""
     started = monotonic()
     _LOG.warning("Recorder startup: reading allocator floors from %s", path.name)
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
@@ -55,77 +132,9 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
         connection.execute("PRAGMA query_only=ON")
         connection.execute("BEGIN")
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        sequence = receive = 0
-        if "data_catalog" in tables:
-            sequence_started = monotonic()
-            instrument_not_null = any(
-                row[1] == "instrument" and row[3] for row in connection.execute("PRAGMA table_info(data_catalog)")
-            )
-            if _complete_index(
-                connection, "data_catalog", _FAST_SEQUENCE_INDEX,
-                ("source", "timeframe", "sequence"),
-            ):
-                # The rightmost sequence column makes MAX an indexed endpoint
-                # lookup. Never assume this optional offline-provisioned index exists.
-                row = connection.execute(
-                    f"SELECT COALESCE(MAX(sequence),0) FROM data_catalog INDEXED BY {_FAST_SEQUENCE_INDEX} "
-                    "WHERE source=? AND timeframe=?",
-                    (source, timeframe),
-                ).fetchone()
-                strategy = "source_timeframe_sequence_index"
-            elif instrument_not_null and _complete_index(
-                connection, "data_catalog", _SEQUENCE_INDEX,
-                ("source", "instrument", "timeframe", "sequence"),
-            ):
-                row = connection.execute(f"""
-                    WITH RECURSIVE instruments(instrument) AS (
-                        SELECT MIN(instrument) FROM data_catalog INDEXED BY {_SEQUENCE_INDEX}
-                        WHERE source=?
-                        UNION ALL
-                        SELECT (SELECT MIN(instrument) FROM data_catalog INDEXED BY {_SEQUENCE_INDEX}
-                                WHERE source=? AND instrument > instruments.instrument)
-                        FROM instruments WHERE instrument IS NOT NULL
-                    )
-                    SELECT COALESCE(MAX((SELECT MAX(sequence)
-                        FROM data_catalog INDEXED BY {_SEQUENCE_INDEX}
-                        WHERE source=? AND instrument=instruments.instrument AND timeframe=?)), 0)
-                    FROM instruments WHERE instrument IS NOT NULL
-                    """, (source, source, source, timeframe)).fetchone()
-                strategy = "per_instrument_index"
-            else:
-                row = connection.execute(
-                    "SELECT COALESCE(MAX(sequence),0) FROM data_catalog WHERE source=? AND timeframe=?",
-                    (source, timeframe),
-                ).fetchone()
-                strategy = "exact_aggregate_fallback"
-            sequence = int(row[0] or 0)
-            _LOG.warning(
-                "Recorder startup: sequence floor from %s in %.3fs (sequence=%s, strategy=%s)",
-                path.name, monotonic() - sequence_started, sequence, strategy,
-            )
-        if "callback_observation_identity" in tables:
-            receive_started = monotonic()
-            indexed = has_receive_floor_index(connection)
-            if indexed:
-                # MAX on the leading (and only) index column is a B-tree
-                # endpoint lookup, including committed WAL changes.
-                hint = f" INDEXED BY {RECEIVE_FLOOR_INDEX}"
-            elif _complete_index(connection, "callback_observation_identity", _RECEIVE_INDEX,
-                                  ("source", "instrument", "timeframe", "timestamp_ns", "receive_identity_ns")):
-                hint = f" INDEXED BY {_RECEIVE_INDEX}"
-            else:
-                hint = ""
-            if not indexed:
-                _LOG.warning("Recorder startup: %s lacks receive-floor index; exact legacy scan; "
-                             "offline index provisioning recommended", path.name)
-            receive = int(connection.execute(
-                "SELECT COALESCE(MAX(receive_identity_ns),0) FROM callback_observation_identity" + hint
-            ).fetchone()[0] or 0)
-            _LOG.warning("Recorder startup: receive floor from %s in %.3fs (indexed=%s)",
-                         path.name, monotonic() - receive_started, indexed)
-        # Read the opt-in committed maxima from the SAME snapshot as the
-        # exact shard floors. Never use them to skip old shards or spool
-        # validation: maxima are not proof of a gap-free committed prefix.
+        sequence, receive = _read_exact_shard_floors(
+            connection, path_name=path.name, source=source, timeframe=timeframe, tables=tables,
+        )
         if "recorder_committed_checkpoints" in tables:
             from .recorder_committed_checkpoint import read_committed_checkpoint
             checkpoint = read_committed_checkpoint(
@@ -144,6 +153,234 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
                 )
         _LOG.warning("Recorder startup: allocator floors read from %s in %.3fs", path.name, monotonic() - started)
         return sequence, receive
+    finally:
+        connection.close()
+
+
+def read_incremental_shard_watermarks(
+    paths: list[Path], *, source: str, timeframe: str, coordinator=None, today_date=None,
+) -> dict[str, object]:
+    """Incremental restart watermark reader using verified durable checkpoints.
+
+    - Already-verified unmodified historical shards (date < today_date, no WAL)
+      are skipped via stat + stream/schema/shard identity verification.
+    - Active or modified shards with valid stream-bound committed checkpoints
+      are read in O(1) without scanning data_catalog or callback_observation_identity.
+    - Any missing, stale, or corrupt checkpoint fails closed to exact scan and
+      records an explicit DEGRADED_FALLBACK status.
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from .recorder_committed_checkpoint import (
+        CHECKPOINT_SCHEMA_VERSION,
+        read_committed_checkpoint_record,
+    )
+
+    if today_date is None:
+        today_date = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    started = monotonic()
+    baseline: dict[Path, int] = {}
+    receive_maximum = 0
+    skipped_historical: list[str] = []
+    checkpoint_fast_path: list[str] = []
+    fallback_shards: dict[str, str] = {}
+    reserved = (
+        coordinator.latest_reserved_sequence(source=source, timeframe=timeframe)
+        if coordinator is not None else 0
+    )
+    stream_id = str(getattr(coordinator, "stream_identity", "") or "")
+
+    for raw_path in paths:
+        path = raw_path.resolve()
+        if path in baseline:
+            continue
+        shard_date = _parse_shard_date(path)
+        is_historical = shard_date is not None and shard_date < today_date
+        wal_path = Path(str(path) + "-wal")
+        has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+        st = path.stat()
+
+        # 1. Fast path for unmodified, already-verified historical shards.
+        if coordinator is not None and is_historical and not has_wal and stream_id:
+            verified = coordinator.get_verified_shard_checkpoint(
+                shard_name=path.name, source=source, timeframe=timeframe,
+            )
+            if (
+                verified is not None
+                and verified["stream_identity"] == stream_id
+                and verified["schema_version"] == CHECKPOINT_SCHEMA_VERSION
+                and verified["shard_identity"] == path.name
+                and verified["file_dev"] == st.st_dev
+                and verified["file_ino"] == st.st_ino
+                and verified["file_size"] == st.st_size
+                and verified["file_mtime_ns"] == st.st_mtime_ns
+                and (verified["committed_sequence"] <= reserved or (reserved == 0 and verified["committed_sequence"] == 0))
+            ):
+                seq = int(verified["committed_sequence"])
+                recv = int(verified["receive_identity_ns"])
+                baseline[path] = seq
+                receive_maximum = max(receive_maximum, recv)
+                skipped_historical.append(path.name)
+                continue
+
+        # 2. Open read-only and check shard-local committed checkpoint.
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2.0)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            cp = None
+            cp_error: str | None = None
+            if "recorder_committed_checkpoints" not in tables:
+                cp_error = "NO_CHECKPOINT_TABLE"
+            else:
+                try:
+                    cp = read_committed_checkpoint_record(connection, source=source, timeframe=timeframe)
+                    if cp is None:
+                        cp_error = "NO_CHECKPOINT_ROW"
+                    elif coordinator is not None:
+                        if not cp.stream_identity or cp.stream_identity != stream_id:
+                            cp_error = "STREAM_IDENTITY_MISMATCH"
+                        elif cp.schema_version != CHECKPOINT_SCHEMA_VERSION:
+                            cp_error = "SCHEMA_VERSION_MISMATCH"
+                        elif cp.shard_identity != path.name:
+                            cp_error = "SHARD_IDENTITY_MISMATCH"
+                        elif cp.committed_sequence > reserved and not (reserved == 0 and cp.committed_sequence == 0):
+                            cp_error = "CHECKPOINT_AHEAD_OF_RESERVATION"
+                except Exception:
+                    cp = None
+                    cp_error = "CHECKPOINT_CORRUPT"
+
+            if cp is None and cp_error == "NO_CHECKPOINT_ROW":
+                has_events = (
+                    "data_catalog" in tables
+                    and connection.execute("SELECT 1 FROM data_catalog LIMIT 1").fetchone() is not None
+                )
+                has_identities = (
+                    "callback_observation_identity" in tables
+                    and connection.execute("SELECT 1 FROM callback_observation_identity LIMIT 1").fetchone() is not None
+                )
+                if not has_events and not has_identities:
+                    baseline[path] = 0
+                    checkpoint_fast_path.append(path.name)
+                    continue
+
+            if cp is not None and cp_error is None and coordinator is not None:
+                seq = cp.committed_sequence
+                recv = cp.receive_identity_ns
+                baseline[path] = seq
+                receive_maximum = max(receive_maximum, recv)
+                checkpoint_fast_path.append(path.name)
+                if is_historical and not has_wal:
+                    coordinator.record_verified_shard_checkpoint(
+                        shard_name=path.name, source=source, timeframe=timeframe,
+                        schema_version=CHECKPOINT_SCHEMA_VERSION, shard_identity=path.name,
+                        file_dev=st.st_dev, file_ino=st.st_ino, file_size=st.st_size, file_mtime_ns=st.st_mtime_ns,
+                        committed_sequence=seq, receive_identity_ns=recv,
+                    )
+                continue
+
+            # 3. Fail-closed fallback to exact scan.
+            exact_seq, exact_recv = _read_exact_shard_floors(
+                connection, path_name=path.name, source=source, timeframe=timeframe, tables=tables,
+            )
+            if cp is not None and (cp.committed_sequence > exact_seq or cp.receive_identity_ns > exact_recv):
+                cp_error = "CHECKPOINT_AHEAD_OF_EXACT_FLOOR"
+            elif cp is not None and (cp.committed_sequence < exact_seq or cp.receive_identity_ns < exact_recv):
+                cp_error = cp_error or "CHECKPOINT_BEHIND_EXACT_FLOOR"
+            reason = cp_error or "NO_COORDINATOR"
+            fallback_shards[path.name] = reason
+            _LOG.warning(
+                "Recorder startup: shard %s fell back to exact scan (reason=%s, seq=%s, recv=%s)",
+                path.name, reason, exact_seq, exact_recv,
+            )
+            baseline[path] = exact_seq
+            receive_maximum = max(receive_maximum, exact_recv)
+            if (
+                coordinator is not None
+                and is_historical
+                and not has_wal
+                and reason not in ("CHECKPOINT_CORRUPT", "CHECKPOINT_AHEAD_OF_EXACT_FLOOR", "CHECKPOINT_AHEAD_OF_RESERVATION")
+            ):
+                coordinator.record_verified_shard_checkpoint(
+                    shard_name=path.name, source=source, timeframe=timeframe,
+                    schema_version=CHECKPOINT_SCHEMA_VERSION, shard_identity=path.name,
+                    file_dev=st.st_dev, file_ino=st.st_ino, file_size=st.st_size, file_mtime_ns=st.st_mtime_ns,
+                    committed_sequence=exact_seq, receive_identity_ns=exact_recv,
+                )
+        finally:
+            connection.close()
+
+    status = "DEGRADED_FALLBACK" if fallback_shards else "VERIFIED_INCREMENTAL"
+    elapsed = monotonic() - started
+    _LOG.warning(
+        "Recorder startup: incremental watermarks status=%s total_shards=%s skipped_historical=%s "
+        "checkpoint_fast_path=%s fallback=%s elapsed=%.3fs",
+        status, len(baseline), len(skipped_historical), len(checkpoint_fast_path),
+        len(fallback_shards), elapsed,
+    )
+    return {
+        "baseline": baseline,
+        "receive_maximum": receive_maximum,
+        "checkpoint_status": status,
+        "skipped_historical_shards": tuple(skipped_historical),
+        "checkpoint_fast_path_shards": tuple(checkpoint_fast_path),
+        "fallback_shards": fallback_shards,
+        "elapsed_seconds": round(elapsed, 6),
+    }
+
+
+def migrate_shard_checkpoint_offline(
+    path: Path, *, source: str, timeframe: str, stream_identity: str,
+    provision_indexes: bool = True,
+) -> dict[str, int | str | bool]:
+    """Explicit, safe offline maintenance to provision indexes and backfill verified checkpoints."""
+    from .recorder_committed_checkpoint import (
+        CHECKPOINT_SCHEMA_VERSION,
+        advance_committed_checkpoint,
+        ensure_committed_checkpoint_table,
+    )
+
+    if not stream_identity or not stream_identity.strip():
+        raise ValueError("stream_identity is required for offline checkpoint migration")
+    resolved = Path(path).resolve()
+    connection = sqlite3.connect(str(resolved), timeout=10.0)
+    try:
+        connection.execute("PRAGMA busy_timeout=10000")
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        indexes_provisioned: list[str] = []
+        if provision_indexes:
+            if "data_catalog" in tables and not _complete_index(
+                connection, "data_catalog", _FAST_SEQUENCE_INDEX, ("source", "timeframe", "sequence"),
+            ):
+                connection.execute(FAST_SEQUENCE_INDEX_SQL)
+                indexes_provisioned.append(_FAST_SEQUENCE_INDEX)
+            if "callback_observation_identity" in tables and not has_receive_floor_index(connection):
+                connection.execute(RECEIVE_FLOOR_INDEX_SQL)
+                indexes_provisioned.append(RECEIVE_FLOOR_INDEX)
+        exact_seq, exact_recv = _read_exact_shard_floors(
+            connection, path_name=resolved.name, source=source, timeframe=timeframe, tables=tables,
+        )
+        ensure_committed_checkpoint_table(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        advance_committed_checkpoint(
+            connection, source=source, timeframe=timeframe,
+            committed_sequence=exact_seq, receive_identity_ns=exact_recv,
+            stream_identity=stream_identity, schema_version=CHECKPOINT_SCHEMA_VERSION,
+            shard_identity=resolved.name,
+        )
+        connection.commit()
+        return {
+            "shard": resolved.name,
+            "committed_sequence": exact_seq,
+            "receive_identity_ns": exact_recv,
+            "indexes_provisioned": ",".join(indexes_provisioned),
+            "migrated": True,
+        }
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
     finally:
         connection.close()
 

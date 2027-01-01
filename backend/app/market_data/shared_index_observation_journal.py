@@ -366,6 +366,10 @@ class SharedIndexObservationJournal:
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
             path, profile_callback=self._record_admission_phase, synchronous="FULL"
         )
+        if hasattr(self.repository.catalog, "set_checkpoint_stream_identity"):
+            self.repository.catalog.set_checkpoint_stream_identity(
+                self._sequence_coordinator.stream_identity
+            )
         # Reuse the existing startup watermark scan, retaining per-shard maxima
         # for the opt-in external committed-prefix export. No replay SQL is run
         # by the publisher or the hot callback lane.
@@ -374,11 +378,18 @@ class SharedIndexObservationJournal:
         if _spool_live_only:
             baseline, persisted_receive_floor = self.repository.catalog.read_live_startup_watermarks(
                 source=self.SOURCE, timeframe=self.TIMEFRAME,
+                coordinator=self._sequence_coordinator,
             )
         else:
             baseline = self.repository.catalog.shard_sequence_watermarks(
                 source=self.SOURCE, timeframe=self.TIMEFRAME,
+                coordinator=self._sequence_coordinator,
             )
+        self._startup_watermark_report = getattr(
+            self.repository.catalog, "_last_startup_watermark_report", None
+        )
+        if persisted_receive_floor is None and isinstance(self._startup_watermark_report, dict):
+            persisted_receive_floor = self._startup_watermark_report.get("receive_maximum")
         self._sequence_coordinator.ensure_at_least(
             source=self.SOURCE, timeframe=self.TIMEFRAME, minimum=max(baseline.values(), default=0),
         )
@@ -1393,7 +1404,12 @@ class SharedIndexObservationJournal:
     def recorder_snapshot(self) -> dict[str, Any]:
         """Read only recorder state; recovery does not need journal replay or checkpoints."""
         recorder = self._spool_recorder
-        return recorder.snapshot() if recorder is not None else {"enabled": False}
+        if recorder is None:
+            return {"enabled": False}
+        snap = recorder.snapshot()
+        if self._startup_watermark_report is not None:
+            snap["startup_checkpoints"] = dict(self._startup_watermark_report)
+        return snap
 
     def snapshot(self, *, include_consumer_checkpoints: bool = True) -> dict[str, Any]:
         # Dedicated recorder IPC samples must not enter a consumer SQLite

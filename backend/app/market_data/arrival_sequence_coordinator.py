@@ -88,6 +88,24 @@ class SQLiteArrivalSequenceCoordinator:
                     self.stream_identity = str(connection.execute(
                         "SELECT stream_id FROM arrival_stream_identity WHERE singleton=1"
                     ).fetchone()[0])
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS recorder_shard_verifications (
+                            shard_name TEXT NOT NULL,
+                            source TEXT NOT NULL,
+                            timeframe TEXT NOT NULL,
+                            stream_identity TEXT NOT NULL,
+                            schema_version INTEGER NOT NULL,
+                            shard_identity TEXT NOT NULL,
+                            file_dev INTEGER NOT NULL,
+                            file_ino INTEGER NOT NULL,
+                            file_size INTEGER NOT NULL,
+                            file_mtime_ns INTEGER NOT NULL,
+                            committed_sequence INTEGER NOT NULL CHECK(committed_sequence >= 0),
+                            receive_identity_ns INTEGER NOT NULL CHECK(receive_identity_ns >= 0),
+                            verified_at_ns INTEGER NOT NULL,
+                            PRIMARY KEY(shard_name, source, timeframe)
+                        )"""
+                    )
                     connection.commit()
                 except BaseException:
                     connection.close()
@@ -229,6 +247,93 @@ class SQLiteArrivalSequenceCoordinator:
                 (source, timeframe),
             ).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def get_verified_shard_checkpoint(
+        self, *, shard_name: str, source: str, timeframe: str,
+    ) -> dict[str, int | str] | None:
+        """Read a previously verified historical shard record without taking the writer lock."""
+        if not shard_name.strip() or not source.strip() or not timeframe.strip():
+            raise ValueError("shard_name, source and timeframe are required")
+        self._assert_owner()
+        with closing(sqlite3.connect(
+            f"file:{self.database_path.resolve()}?mode=ro",
+            uri=True,
+            timeout=0.5,
+        )) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            row = connection.execute(
+                """SELECT stream_identity, schema_version, shard_identity,
+                          file_dev, file_ino, file_size, file_mtime_ns,
+                          committed_sequence, receive_identity_ns, verified_at_ns
+                   FROM recorder_shard_verifications
+                   WHERE shard_name=? AND source=? AND timeframe=?""",
+                (shard_name, source, timeframe),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "stream_identity": str(row[0]),
+            "schema_version": int(row[1]),
+            "shard_identity": str(row[2]),
+            "file_dev": int(row[3]),
+            "file_ino": int(row[4]),
+            "file_size": int(row[5]),
+            "file_mtime_ns": int(row[6]),
+            "committed_sequence": int(row[7]),
+            "receive_identity_ns": int(row[8]),
+            "verified_at_ns": int(row[9]),
+        }
+
+    def record_verified_shard_checkpoint(
+        self, *, shard_name: str, source: str, timeframe: str,
+        schema_version: int, shard_identity: str,
+        file_dev: int, file_ino: int, file_size: int, file_mtime_ns: int,
+        committed_sequence: int, receive_identity_ns: int,
+    ) -> None:
+        """Persist a verified historical shard checkpoint bound to stream, schema, and file stat."""
+        from time import time_ns
+        if not shard_name.strip() or not source.strip() or not timeframe.strip():
+            raise ValueError("shard_name, source and timeframe are required")
+        self._assert_owner()
+        with self._ledger_transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """INSERT INTO recorder_shard_verifications
+                   (shard_name, source, timeframe, stream_identity, schema_version,
+                    shard_identity, file_dev, file_ino, file_size, file_mtime_ns,
+                    committed_sequence, receive_identity_ns, verified_at_ns)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(shard_name, source, timeframe) DO UPDATE SET
+                   stream_identity=excluded.stream_identity,
+                   schema_version=excluded.schema_version,
+                   shard_identity=excluded.shard_identity,
+                   file_dev=excluded.file_dev,
+                   file_ino=excluded.file_ino,
+                   file_size=excluded.file_size,
+                   file_mtime_ns=excluded.file_mtime_ns,
+                   committed_sequence=excluded.committed_sequence,
+                   receive_identity_ns=excluded.receive_identity_ns,
+                   verified_at_ns=excluded.verified_at_ns""",
+                (
+                    shard_name, source, timeframe, self.stream_identity, int(schema_version),
+                    str(shard_identity), int(file_dev), int(file_ino), int(file_size), int(file_mtime_ns),
+                    int(committed_sequence), int(receive_identity_ns), time_ns(),
+                ),
+            )
+            connection.commit()
+
+    def invalidate_verified_shard_checkpoint(
+        self, *, shard_name: str, source: str, timeframe: str,
+    ) -> None:
+        """Remove a cached historical shard verification when its state is invalidated."""
+        self._assert_owner()
+        with self._ledger_transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "DELETE FROM recorder_shard_verifications WHERE shard_name=? AND source=? AND timeframe=?",
+                (shard_name, source, timeframe),
+            )
+            connection.commit()
 
     def _reserve_durable_end(self, source: str, timeframe: str, count: int,
                              *, phases: dict[str, float] | None = None) -> int:
