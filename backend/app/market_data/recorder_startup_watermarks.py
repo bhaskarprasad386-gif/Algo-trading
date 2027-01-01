@@ -11,6 +11,7 @@ from time import monotonic
 # The isolated parent's absolute startup deadline remains the hard limit.
 _LOG = logging.getLogger(__name__)
 _SEQUENCE_INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
+_FAST_SEQUENCE_INDEX = "idx_data_catalog_source_timeframe_sequence"
 _RECEIVE_INDEX = "sqlite_autoindex_callback_observation_identity_1"
 RECEIVE_FLOOR_INDEX = "idx_callback_receive_identity_floor"
 RECEIVE_FLOOR_INDEX_SQL = (
@@ -56,7 +57,19 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
             instrument_not_null = any(
                 row[1] == "instrument" and row[3] for row in connection.execute("PRAGMA table_info(data_catalog)")
             )
-            if instrument_not_null and _complete_index(
+            if _complete_index(
+                connection, "data_catalog", _FAST_SEQUENCE_INDEX,
+                ("source", "timeframe", "sequence"),
+            ):
+                # The rightmost sequence column makes MAX an indexed endpoint
+                # lookup. Never assume this optional offline-provisioned index exists.
+                row = connection.execute(
+                    f"SELECT COALESCE(MAX(sequence),0) FROM data_catalog INDEXED BY {_FAST_SEQUENCE_INDEX} "
+                    "WHERE source=? AND timeframe=?",
+                    (source, timeframe),
+                ).fetchone()
+                strategy = "source_timeframe_sequence_index"
+            elif instrument_not_null and _complete_index(
                 connection, "data_catalog", _SEQUENCE_INDEX,
                 ("source", "instrument", "timeframe", "sequence"),
             ):
@@ -74,15 +87,17 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
                         WHERE source=? AND instrument=instruments.instrument AND timeframe=?)), 0)
                     FROM instruments WHERE instrument IS NOT NULL
                     """, (source, source, source, timeframe)).fetchone()
+                strategy = "per_instrument_index"
             else:
                 row = connection.execute(
                     "SELECT COALESCE(MAX(sequence),0) FROM data_catalog WHERE source=? AND timeframe=?",
                     (source, timeframe),
                 ).fetchone()
+                strategy = "exact_aggregate_fallback"
             sequence = int(row[0] or 0)
             _LOG.warning(
-                "Recorder startup: sequence floor from %s in %.3fs (sequence=%s)",
-                path.name, monotonic() - sequence_started, sequence,
+                "Recorder startup: sequence floor from %s in %.3fs (sequence=%s, strategy=%s)",
+                path.name, monotonic() - sequence_started, sequence, strategy,
             )
         if "callback_observation_identity" in tables:
             receive_started = monotonic()
