@@ -163,6 +163,19 @@ if [[ -f "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" ]]; then
 fi
 systemctl restart "$SERVICE_NAME"
 
+# Optional VMI uses only its own cgroup, local state and existing read-only
+# atomic tape. Service failure never blocks/restarts the live feed.
+log "Installing independent AI Visual Market Intelligence"
+if "$VENV_DIR/bin/python" "$APP_DIR/deploy/configure-vmi-service.py" "$BACKEND_DIR/.env" /etc/algo-vmi/config.json &&
+   install -m 0644 "$APP_DIR/deploy/algo-vmi.service" /etc/systemd/system/algo-vmi.service &&
+   systemctl daemon-reload && systemctl enable algo-vmi.service &&
+   systemctl restart --no-block algo-vmi.service; then
+  log "VMI worker scheduled independently; verify /api/v1/vmi/status"
+else
+  systemctl stop algo-vmi.service 2>/dev/null || true
+  log "VMI unavailable; live feed, scanners and recorder remain independent"
+fi
+
 # Optional VPT-X is independently supervised; a failed start must not
 # roll back or restart the healthy market-data backend.
 log "Installing isolated VPT-X scanner"
@@ -269,6 +282,12 @@ if [[ "$healthy" -ne 1 ]]; then
   journalctl -u "$SERVICE_NAME" -n 60 --no-pager || true
   rm -f /tmp/algo-health.json
   exit 1
+fi
+
+# Distinguish optional VMI readiness from the mandatory feed release gates.
+# No retry/restart/rollback of the feed for a VMI-only fault.
+if ! "$VENV_DIR/bin/python" "$APP_DIR/deploy/verify-vmi-isolation.py"; then
+  log "VMI_ISOLATION_NOT_VERIFIED: leave feed running; VMI release qualification pending"
 fi
 
 log "Deployment verification"

@@ -48,6 +48,9 @@ fi
 if [[ -f "$SYSTEMD_DIR/algo-positioning.service" ]]; then
   systemctl stop algo-positioning.service || true
 fi
+if [[ -f "$SYSTEMD_DIR/algo-vmi.service" ]]; then
+  systemctl stop algo-vmi.service || true
+fi
 git -C "$APP_DIR" reset --hard "$ROLLBACK_SHA"
 "$VENV_DIR/bin/pip" install --no-cache-dir -r "$APP_DIR/backend/requirements.txt"
 install -D -m 0644 "$APP_DIR/deploy/algo-trading.service" "$SYSTEMD_DIR/$SERVICE_NAME"
@@ -76,8 +79,17 @@ elif [[ -f "$SYSTEMD_DIR/algo-positioning-telegram.service" ]]; then
   systemctl disable --now algo-positioning-telegram.service || true
   rm -f "$SYSTEMD_DIR/algo-positioning-telegram.service"
 fi
+if [[ -f "$APP_DIR/deploy/algo-vmi.service" ]]; then
+  install -m 0644 "$APP_DIR/deploy/algo-vmi.service" "$SYSTEMD_DIR/algo-vmi.service"
+elif [[ -f "$SYSTEMD_DIR/algo-vmi.service" ]]; then
+  systemctl disable --now algo-vmi.service || true
+  rm -f "$SYSTEMD_DIR/algo-vmi.service"
+fi
 systemctl daemon-reload
 systemctl restart "$SERVICE_NAME"
+if [[ -f "$APP_DIR/deploy/algo-vmi.service" ]]; then
+  systemctl restart --no-block algo-vmi.service || true
+fi
 if [[ -f "$APP_DIR/deploy/algo-positioning.service" ]]; then
   systemctl restart --no-block algo-positioning.service || true
 fi

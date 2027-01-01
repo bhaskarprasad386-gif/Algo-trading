@@ -1,6 +1,7 @@
 """FastAPI routes for Visual Market Intelligence (VMI)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Any
 
@@ -9,7 +10,6 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query
 from app.brokers.real_owner_auth import require_real_owner_access
 from app.core.config import settings
 from app.core.security import decode_access_token
-from app.market_data.shared_cache import get_shared_market_data_cache
 from app.vmi.contracts import (
     AnalysisSource,
     AnalysisType,
@@ -28,12 +28,13 @@ from app.vmi.vision_provider import (
     ProviderUnavailableError,
     VisionProviderError,
 )
-from app.vmi.worker import VMIWorker, build_default_vision_router
+from app.vmi.worker import VMIWorker, build_default_vision_router, read_system_pressure
 
 router = APIRouter(prefix="/api/v1/vmi", tags=["Visual Market Intelligence"])
 
 _vmi_store: VMIStore | None = None
 _vmi_worker: VMIWorker | None = None
+_vmi_scheduler = None
 
 
 def get_vmi_store() -> VMIStore:
@@ -48,13 +49,13 @@ def get_vmi_store() -> VMIStore:
     return _vmi_store
 
 
-def get_vmi_worker() -> VMIWorker:
+def get_vmi_worker(*, tick_loader=None) -> VMIWorker:
     global _vmi_worker
     if _vmi_worker is None:
         _vmi_worker = VMIWorker(
             store=get_vmi_store(),
             vision_router=build_default_vision_router(),
-            shared_cache_getter=get_shared_market_data_cache,
+            tick_loader=tick_loader,
             auto_queue_max=settings.VMI_AUTO_QUEUE_MAX,
             max_concurrent_renders=settings.VMI_MAX_CONCURRENT_RENDERS,
             max_concurrent_ai=settings.VMI_MAX_CONCURRENT_AI,
@@ -64,16 +65,18 @@ def get_vmi_worker() -> VMIWorker:
     return _vmi_worker
 
 
-def configure_vmi_runtime(store: VMIStore | None, worker: VMIWorker | None) -> None:
+def configure_vmi_runtime(store: VMIStore | None, worker: VMIWorker | None, scheduler=None) -> None:
     """Allow lifespan or tests to inject/reset the VMI store & worker."""
-    global _vmi_store, _vmi_worker
+    global _vmi_store, _vmi_worker, _vmi_scheduler
     _vmi_store = store
     _vmi_worker = worker
+    _vmi_scheduler = scheduler
 
 
 async def shutdown_vmi_runtime(timeout_seconds: float = 3.0) -> None:
     """Stop VMI worker and close store only if initialized."""
-    global _vmi_store, _vmi_worker
+    global _vmi_store, _vmi_worker, _vmi_scheduler
+    _vmi_scheduler = None
     worker = _vmi_worker
     store = _vmi_store
     _vmi_worker = None
@@ -104,7 +107,9 @@ def require_vmi_access(authorization: str | None = Header(default=None)) -> str:
 @router.get("/status")
 def vmi_status() -> dict[str, Any]:
     worker = get_vmi_worker()
-    return worker.status()
+    return {**worker.status(), **(_vmi_scheduler.status() if _vmi_scheduler else {
+        "scheduler_running": False, "scheduler_skip_reason": "NOT_STARTED"
+    }), "isolated_service": True}
 
 
 @router.get("/analyses", response_model=list[VMIAnalysisResult])
@@ -140,6 +145,15 @@ def get_vmi_chart_image(analysis_id: str) -> Response:
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
+def _require_resource_headroom() -> None:
+    pressure, _ = read_system_pressure(
+        cpu_load_limit_ratio=settings.VMI_CPU_LOAD_LIMIT_RATIO,
+        min_free_memory_mb=settings.VMI_MIN_FREE_MEMORY_MB,
+    )
+    if pressure:
+        raise HTTPException(status_code=503, detail="VMI deferred under system pressure")
+
+
 @router.post("/charts/generate", response_model=VMIAnalysisResult)
 async def generate_auto_vmi_chart(
     instrument: SupportedInstrument = Query(...),
@@ -152,6 +166,7 @@ async def generate_auto_vmi_chart(
         raise HTTPException(status_code=503, detail="Automatic VMI is disabled")
     if timeframe.value not in CHART_TIMEFRAMES:
         raise HTTPException(status_code=400, detail="1m timeframe is numerical-only; use 5m, 15m, 1h, or 1d for charts")
+    _require_resource_headroom()
     worker = get_vmi_worker()
     try:
         return await worker.run_auto_analysis(
@@ -200,13 +215,14 @@ async def upload_manual_vmi_chart(
         import time
         chart_ts_ns = time.time_ns()
 
+    _require_resource_headroom()
     validated_images = []
     try:
         for upload in files:
             raw = await upload.read(settings.VMI_MAX_UPLOAD_BYTES + 1)
             try:
                 validated_images.append(
-                    validate_and_sanitize_image_upload(
+                    await asyncio.to_thread(validate_and_sanitize_image_upload,
                         raw,
                         max_bytes=settings.VMI_MAX_UPLOAD_BYTES,
                         max_pixels=settings.VMI_MAX_UPLOAD_PIXELS,

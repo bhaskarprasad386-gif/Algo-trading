@@ -1,29 +1,70 @@
 # Visual Market Intelligence (VMI)
 
-Additive, resource-isolated visual chart & Gemini Vision analysis module for `NIFTY` and `BANKNIFTY`.
+Research-only chart and Gemini Vision analysis for NIFTY and BANKNIFTY.
 
-## Architecture & Isolation Invariants
-- **Existing Live Scanners Preserved**: `VPT-X Reversal`, `Early Impulse Pro`, and `Volatility Pulse Pro (IV Skew/Flip)` remain untouched.
-- **Sole Broker WebSocket Owner**: Angel One remains the exclusive WebSocket owner (`SharedIndexOnlyWebSocketManager`). VMI never opens broker WebSockets or REST pollers.
-- **Read-Only Market Data Access**: VMI reads `data_catalog` SQLite shards via `mode=ro` + `PRAGMA query_only=ON` (`ReadOnlyShardReader`) and approved latest snapshots from `BoundedMarketDataCache`.
-- **Dedicated Persistence**: VMI writes only to `VMI_DB_PATH` (`./vmi_intelligence.sqlite3`, WAL mode) and stores opaque upload/chart files under `VMI_UPLOAD_DIR` and `VMI_CHART_CACHE_DIR`.
-- **Resource & Latency Guards**: Bounded auto/manual queues, concurrency semaphores (`VMI_MAX_CONCURRENT_RENDERS=1`, `VMI_MAX_CONCURRENT_AI=1`), and automatic pause under CPU/RAM pressure (`VMI_CPU_LOAD_LIMIT_RATIO`, `VMI_MIN_FREE_MEMORY_MB`).
+## Production isolation
 
-## Initial Production Configuration
-- `VMI_ENABLED=true`
-- `VMI_AUTO_ENABLED=true`
-- `VMI_AUTO_SHADOW_MODE=true` (shadow mode initially)
-- `VMI_MANUAL_ENABLED=true` (requires `Authorization: Bearer <token>`)
-- `VMI_AI_SCANNER_INFLUENCE_ENABLED=false`
-- `VMI_AUTO_TRADING_ENABLED=false`
-- `GEMINI_API_KEY=<server-side secret>`
-- `GEMINI_VISION_MODEL=gemini-2.5-flash`
+- `algo-vmi.service` owns the scheduler, image parsing/rendering, provider API,
+  cache and result store. It runs with a distinct dynamic UID and cgroup, 25% of
+  one CPU, 512 MiB memory cap, lower CPU/I/O scheduling priority, restricted
+  writable paths and independent restart/stop.
+- The main FastAPI service exposes only a bounded, async Unix-socket facade for
+  existing API compatibility. One POST and four GETs may be in-flight; there
+  is no waiting admission queue, synchronous AI work, local fallback or shared
+  database connection. Failure returns a VMI-only 503/504.
+- The existing Shared Runner publisher atomically publishes
+  `/run/algo-vptx-feed/tape.json`. VMI independently reads that <=2 MiB mailbox
+  once every five seconds when resources permit. It never modifies the publisher,
+  subscribes to brokers, reads the live recorder SQLite database, waits for
+  durable ACKs, participates in recorder FIFO, or imports the live scanners.
+- The VMI-only cached spot observations are deduplicated and expire/cap within
+  VMI state. No fabricated volume, options PCR, IV or option OI is returned
+  from the spot tape. Gaps are not backfilled from recorder shards; warm-up
+  and missing/stale history are visible. 1h/1d requested charts may have
+  insufficient history; long historical/option-chart inputs can use manual
+  uploads. No extra recording or archive of the live journal is performed.
+- Only allowlisted VMI/Gemini/auth settings are copied into a private service
+  credential, not broker keys. VMI shadow mode is forced ON, scanner influence
+  OFF and trading OFF. No VMI dependency in the feed systemd unit.
+- VMI writes to `/var/lib/algo-vmi/` only, with its own bounded state. Legacy
+  VMI records in the previous backend paths are left intact, not migrated
+  automatically or deleted. If needed, request a controlled VMI-only migration.
 
-## API Endpoints (`/api/v1/vmi`)
-- `GET /api/v1/vmi/status` — Worker health, system pressure, circuit breaker, and quota telemetry.
-- `GET /api/v1/vmi/analyses` — List persisted `AUTO_GENERATED` and `MANUAL_VISUAL` analyses.
-- `GET /api/v1/vmi/analyses/{analysis_id}` — Fetch single validated analysis record.
-- `GET /api/v1/vmi/charts/image/{analysis_id}` — Serve rendered PNG chart.
-- `POST /api/v1/vmi/charts/generate` — (Auth) Generate auto chart and optional Vision AI analysis.
-- `POST /api/v1/vmi/manual/upload` — (Auth) Upload 1–3 PNG/JPEG/WEBP screenshots (`MANUAL_VISUAL`, `research_only=true`).
-- `GET /api/v1/vmi/compare` — Compare latest `AUTO_GENERATED` vs `MANUAL_VISUAL` for matching instrument/timeframe.
+## Scheduling and provider behavior
+
+The automatic producer checks exchange-session hours, fresh tape timestamps and
+system pressure; schedules each closed 5m/15m candle at most once per running
+scheduler for each index, with no automatic historical replay. Stale/missing/
+insufficient history does not call vision. Without a Gemini key, only
+deterministic chart results are produced. The existing provider quota/circuit
+breaker remains active; the configured quota is process-local and logical
+analysis requests (provider retries can make additional HTTP requests).
+Manual upload and explicit chart-generation remain authenticated and
+pressure-gated. VMI caches are research-only, not used by the three scanners.
+
+## API (unchanged paths)
+
+- GET `/api/v1/vmi/status`: actual worker/scheduler state, latest fresh tape,
+  pressure deferrals, enqueues, data-quality outcomes, key configured (boolean),
+  completed deterministic/AI counts, provider quota and circuit breaker.
+- GET `/api/v1/vmi/analyses`, `/analyses/{analysis_id}`,
+  `/charts/image/{analysis_id}`, `/compare`.
+- POST `/api/v1/vmi/charts/generate` and `/api/v1/vmi/manual/upload`
+  require authorization. Existing dashboard path `/visual-intelligence`.
+
+## Release qualification
+
+Local focused gate: `PYTHONPATH=backend python backend/tests/test_vmi_process_isolation.py -v`.
+Full Backend/Integration/Three Scanner/Shared Index Admission CI must still pass.
+On the VPS, independently verify:
+```sh
+systemctl status algo-vmi.service --no-pager
+/opt/Algo-Trading/.venv/bin/python /opt/Algo-Trading/deploy/verify-vmi-isolation.py
+curl -fsS http://127.0.0.1:8000/api/v1/vmi/status
+```
+
+No production disturbance is implied by a VMI-only fault: do not restart the
+feed or relax the live <=500 ms or recorder durable ACK/FIFO/zero-loss gates.
+A real Gemini request with valid credentials, a successful result for both
+symbols, separate cgroups and market-live latency/recorder continuity under VMI
+pressure/restart must be observed before claiming full production readiness.
