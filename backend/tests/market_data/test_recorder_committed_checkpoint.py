@@ -65,3 +65,34 @@ def test_checkpoint_requires_event_transaction(tmp_path):
                 db, source="shared", timeframe="tick",
                 committed_sequence=1, receive_identity_ns=1,
             )
+
+
+def test_historical_catalog_event_commit_advances_opt_in_checkpoint(tmp_path):
+    from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalRecord
+
+    path = tmp_path / "journal.sqlite3"
+    catalog = HistoricalCatalog(str(path))
+    try:
+        catalog._db.execute(CHECKPOINT_TABLE_SQL)
+        catalog._db.commit()
+        record = HistoricalRecord(
+            source="shared-index-runner", instrument="NFO:NFO:123",
+            timeframe="tick", timestamp_ns=1000000000, sequence=17,
+            payload={"ltp": 123.0},
+        )
+        result = catalog.ingest_observations_if_identity_absent_batch(
+            ((record, 1234567890, None, None, 1234567890),)
+        )
+        assert result == (True,)
+        assert read_committed_checkpoint(
+            catalog._db, source="shared-index-runner", timeframe="tick"
+        ) == (17, 1234567890)
+        # Duplicate callbacks must not move the checkpoint.
+        assert catalog.ingest_observations_if_identity_absent_batch(
+            ((record, 1234567890, None, None, 1234567890),)
+        ) == (False,)
+        assert read_committed_checkpoint(
+            catalog._db, source="shared-index-runner", timeframe="tick"
+        ) == (17, 1234567890)
+    finally:
+        catalog.close()
