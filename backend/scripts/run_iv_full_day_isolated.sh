@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Explicit operator tool. Never installed, timer-triggered or called by backend.
 set -euo pipefail
-[[ $# -gt 0 ]] || { echo 'Use --qualify-isolation --synthetic-load first; then specify --session, pinned worker qualification and detached input SHA256 pins.' >&2; exit 2; }
+[[ $# -gt 0 ]] || { echo 'Use --check-host-only, then --qualify-isolation --synthetic-load; later specify an explicit session and pinned evidence.' >&2; exit 2; }
+check_only=false
+if [[ $1 == --check-host-only ]]; then
+  [[ $# == 1 ]] || { echo 'Host readiness check accepts no session or workload arguments.' >&2; exit 2; }
+  check_only=true
+elif [[ " $* " == *" --check-host-only "* ]]; then
+  echo 'Host readiness check must be the sole argument.' >&2; exit 2
+fi
+: "${IV_REPLAY_EXPECTED_SHA:?Set the reviewed exact candidate code SHA}"
+[[ "$IV_REPLAY_EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo 'Expected full 40-hex candidate SHA.' >&2; exit 2; }
 [[ $(id -u) == 0 ]] || { echo 'Run via authorized systemd operator (requires root).' >&2; exit 2; }
 # Conservative off-market guard; no guessed holidays. Do not run during
 # weekday cash-market hours, even if exchange holiday. Operator must additionally
@@ -22,20 +31,63 @@ code=/srv/iv-replay/code
 input=/srv/iv-replay/input
 output=/var/lib/algo-iv-offline-replay
 python=/srv/iv-replay/venv/bin/python
-[[ -d "$code/.git" && -d "$input" && -x "$python" ]] || { echo 'Provision separate immutable research checkout, input directory and venv first.' >&2; exit 2; }
-[[ -z $(git -C "$code" status --porcelain --untracked-files=normal) ]] || { echo 'Research checkout must be clean.' >&2; exit 2; }
-revision=$(git -C "$code" rev-parse HEAD)
+# Date-free checks use only system metadata and the dedicated research tree.
+# They do not start a transient unit, read market files, install packages or
+# create/chown directories. Never silently provision or repair on the live host.
+[[ $(cat /proc/1/comm) == systemd && -d /run/systemd/system ]] || { echo 'Actual systemd host required.' >&2; exit 2; }
+[[ -r /sys/fs/cgroup/cgroup.controllers ]] || { echo 'Unified cgroup-v2 required.' >&2; exit 2; }
+controllers=" $(cat /sys/fs/cgroup/cgroup.controllers) "
+for controller in cpu memory io pids; do
+  [[ "$controllers" == *" $controller "* ]] || { echo "Missing cgroup controller: $controller" >&2; exit 2; }
+done
+for dir in "$input" "$output" "$code" /srv/iv-replay/venv; do
+  [[ -d "$dir" && $(realpath -e -- "$dir") == "$dir" ]] || {
+    echo "Research path missing or symlinked: $dir" >&2; exit 2;
+  }
+done
+[[ -d "$code/.git" && ! -L "$code/.git" && -x "$python" ]] || { echo 'Provision separate immutable research checkout and venv first.' >&2; exit 2; }
+# Optional locks disabled: a status check must not refresh the index on disk.
+# Ignored files can also affect Python imports; require a pristine research tree.
+revision=$(git --no-optional-locks -C "$code" rev-parse HEAD)
+[[ "$revision" == "$IV_REPLAY_EXPECTED_SHA" ]] || { echo 'Research checkout differs from reviewed candidate SHA.' >&2; exit 2; }
+dirty=$(git --no-optional-locks -C "$code" -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain=v1 --untracked-files=all --ignored=matching)
+[[ -z "$dirty" ]] || { echo 'Research checkout must be pristine, including ignored files.' >&2; exit 2; }
 uid=$(id -u algo-iv-replay)
-[[ "$uid" != 0 ]] || exit 2
+gid=$(getent group algo-iv-replay | cut -d: -f3)
+[[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]] || { echo 'Dedicated non-root replay user and group required.' >&2; exit 2; }
 # Hard throttle against the actual block device, not a guessed device name.
 : "${IV_REPLAY_BLOCK_DEVICE:?Set the verified block device holding research inputs/outputs}"
 [[ -b "$IV_REPLAY_BLOCK_DEVICE" && -d "$output" ]] || { echo 'Expected actual research block device and preprovisioned output.' >&2; exit 2; }
 device=$(lsblk -dn -o MAJ:MIN "$IV_REPLAY_BLOCK_DEVICE" | tr -d ' ')
+[[ "$device" =~ ^[0-9]+:[0-9]+$ ]] || { echo 'Unambiguous block-device identity required.' >&2; exit 2; }
 for dir in "$input" "$output" "$code" /srv/iv-replay/venv; do
   [[ $(findmnt -n -o MAJ:MIN -T "$dir") == "$device" ]] || {
     echo "Research path not on throttled device: $dir" >&2; exit 2;
   }
 done
+# Test discretionary access under the actual dedicated UID/GID without PAM
+# or service startup; actual systemd namespace/cgroup qualification is separate.
+as_worker=(setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs --)
+for dir in "$input" "$code" /srv/iv-replay/venv; do
+  "${as_worker[@]}" test -r "$dir" && "${as_worker[@]}" test -x "$dir" && ! "${as_worker[@]}" test -w "$dir" || {
+    echo "Research root must be readable/traversable and read-only to worker: $dir" >&2; exit 2;
+  }
+done
+"${as_worker[@]}" test -r "$code/backend/app/backtesting/iv_full_day.py"
+"${as_worker[@]}" test -x "$python"
+# Require pre-provisioned private state, preventing systemd from recursively
+# fixing a mismatched state-directory owner on the shared trading host.
+[[ $(stat -c '%u:%g:%a' -- "$output") == "$uid:$gid:700" ]] || { echo 'Dedicated output must already have worker UID:GID and mode 0700.' >&2; exit 2; }
+"${as_worker[@]}" test -w "$output" && "${as_worker[@]}" test -x "$output" || { echo 'Dedicated output not writable by worker.' >&2; exit 2; }
+read -r free_blocks block_size < <(stat -f -c '%a %S' -- "$output")
+(( free_blocks * block_size >= 3758096384 )) || { echo 'Insufficient replay filesystem free-space reserve.' >&2; exit 2; }
+for envfile in "$output/.env" "$code/.env" "$code/backend/.env"; do
+  [[ ! -e "$envfile" && ! -L "$envfile" ]] || { echo 'Unexpected dotenv file in research tree.' >&2; exit 2; }
+done
+if $check_only; then
+  printf '{"status":"HOST_PREREQUISITES_OBSERVED","candidate_sha":"%s","device":"%s","dedicated_uid":%s,"dedicated_gid":%s,"actual_worker_qualified":false,"service_started":false,"replay_executed":false,"production_certified":false}\n' "$revision" "$device" "$uid" "$gid"
+  exit 0
+fi
 # Same fixed unit name prevents concurrent jobs. No Restart=, no timer, no
 # backend IPC, no credentials inherited, private database, read-only code/input.
 systemd-run --unit=algo-iv-offline-replay --wait --collect --pipe --service-type=exec \

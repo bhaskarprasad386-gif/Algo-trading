@@ -1,0 +1,84 @@
+name: IV Offline Engine Acceptance
+
+on:
+  pull_request:
+    paths:
+      - "backend/app/backtesting/iv_*.py"
+      - "backend/scripts/*iv*replay*.py"
+      - "backend/scripts/prepare_iv_manual_session.py"
+      - "backend/scripts/run_iv_full_day_isolated.sh"
+      - "backend/scripts/review_iv_original_publications.py"
+      - "backend/scripts/export_iv_compact_evidence.py"
+      - "backend/scripts/audit_iv_saved_session.py"
+      - "backend/tests/test_iv_replay_*.py"
+      - "backend/tests/test_iv_full_day.py"
+      - "backend/tests/test_iv_manual_session_plan.py"
+      - "backend/tests/test_iv_archive_readiness.py"
+      - "backend/tests/test_iv_tape_readiness.py"
+      - "backend/tests/test_iv_original_publication_review.py"
+      - "backend/tests/test_iv_signal_intelligence.py"
+      - ".github/workflows/iv-offline-engine-acceptance.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iv-offline-acceptance-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic-reader-acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify launcher syntax and offline stdlib regression suite
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          bash -n backend/scripts/run_iv_full_day_isolated.sh
+          for test in test_iv_archive_readiness test_iv_full_day test_iv_manual_session_plan test_iv_original_publication_review test_iv_replay_acceptance test_iv_replay_admission test_iv_replay_comparison test_iv_replay_coverage test_iv_replay_job test_iv_replay_qualification test_iv_replay_receipts test_iv_replay_release test_iv_replay_session_analysis test_iv_signal_intelligence test_iv_tape_readiness; do
+            python -B -m unittest discover -s backend/tests -p "$test.py"
+          done
+      - name: Prepare pristine exact-head research checkout
+        run: |
+          set -eu
+          git worktree add --detach "$RUNNER_TEMP/iv-offline-candidate" "$CANDIDATE_SHA"
+          mkdir -p "$RUNNER_TEMP/iv-offline-evidence"
+      - name: Date-free full 5-second synthetic reader workload
+        env:
+          PYTHONPATH: ${{ runner.temp }}/iv-offline-candidate/backend
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/iv-offline-candidate"
+          set -o pipefail
+          # Runner temp can be below /home, which the detached reader rejects.
+          # Use freshly created non-service scratch; the benchmark removes only
+          # its own fixture, and rmdir refuses to delete any unexpected files.
+          scratch=$(mktemp -d /tmp/iv-offline-ci.XXXXXXXX)
+          trap 'rmdir -- "$scratch" || true' EXIT
+          # No date, market files, live endpoints, broker credentials or evaluator.
+          python -B backend/scripts/accept_iv_replay_synthetic.py \
+            --synthetic-research-host-only --scratch "$scratch" \
+            --expected-code-sha "$CANDIDATE_SHA" | tee "$RUNNER_TEMP/iv-offline-evidence/acceptance.json"
+        shell: bash
+      - name: Publish exact-head synthetic evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: iv-offline-synthetic-acceptance-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/iv-offline-evidence/acceptance.json
+          if-no-files-found: error
+          retention-days: 7

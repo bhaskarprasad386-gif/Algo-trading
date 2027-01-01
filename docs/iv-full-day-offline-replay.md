@@ -64,7 +64,7 @@ archives. Research host is preferred for large datasets.
 Preflight only (replace placeholders after explicit date request):
 
 ```sh
-sudo IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE bash /srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh \
+sudo IV_REPLAY_EXPECTED_SHA=EXACT_REVIEWED_SHA IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE bash /srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh \
   --qualification-report QUALIFICATION_JSON --qualification-sha256 QUALIFICATION_SHA256 \
   --session YYYY-MM-DD --iv-db IV_COPY.sqlite --iv-sha256 IV_SHA256 \
   --futures-db FUTURES_COPY.sqlite3 --futures-sha256 FUTURES_SHA256 --index BOTH
@@ -304,7 +304,7 @@ Before **any** real archive preflight/execution, the exact dedicated worker must
 be manually qualified through the same off-market isolated launcher:
 
 ```sh
-sudo IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE bash /srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh \
+sudo IV_REPLAY_EXPECTED_SHA=EXACT_REVIEWED_SHA IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE bash /srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh \
   --qualify-isolation --synthetic-load
 ```
 
@@ -856,3 +856,58 @@ a blocked preflight is not reusable as approval. The operator must provision
 and qualify the actual target worker and verify exact-head CI before any
 historical-date execution. No production runtime, recorder, sockets,
 resource limits, automatic scheduling or live publication policy is changed.
+
+### Batch 14 — date-free acceptance and host prerequisite check
+
+The PR-scoped **IV Offline Engine Acceptance** workflow checks out the exact
+candidate SHA, runs the isolated standard-library regression suite and
+then runs the fixed five-second synthetic reader fixture in a separate
+pristine candidate worktree. It verifies precisely 216,000 option rows,
+9,000 spot rows, 9,000 futures rows, 9,000 frames and 375 joint minutes per
+index, zero signals and an eligible (not authorizing) full-coverage preflight.
+It rejects live app imports, network socket operations and external process
+creation during the synthetic workload with process-local test guards.
+The measured peak RSS must not exceed the existing worker memory cap; this
+is an observed development/CI measurement, not kernel cap enforcement or
+a live-performance SLA. The workflow uploads the exact-SHA JSON evidence
+artifact. No actual market date, archive, evaluator, broker or production
+credentials are used.
+
+Both PR and main-push path filters of the existing **Shared Index Admission
+Benchmark** now include the offline IV engine, launcher and tests. Its
+existing jobs, strict 500ms live gate, FIFO/durable ACK/zero-loss checks,
+rates and thresholds are untouched. This is an additional CI trigger, not
+an automatically scheduled market backtest or change to production services.
+
+On the chosen research host, provision a separate immutable checkout, venv,
+input and private output directory using the existing operator instructions.
+Before starting any worker, manually run this date-free, metadata-only
+host check in the allowed off-market window:
+
+```sh
+sudo IV_REPLAY_EXPECTED_SHA=EXACT_REVIEWED_SHA \
+  IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE \
+  bash /srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh --check-host-only
+```
+
+The explicit full candidate SHA is now required for every launcher mode.
+The host check verifies systemd and cgroup-v2 controllers, canonical
+non-symlink dedicated roots, pristine checkout (including ignored files),
+worker UID/GID and effective read-only research/writeable private output
+permissions, actual common block device, preprovisioned output ownership
+and mode 0700, free-space reserve and absence of dotenv files. It reads only
+system/research metadata; no service start, data scan, market-file open,
+archive write, chown, package installation or automatic repair. It accepts
+no extra workload arguments. All normal launcher modes repeat the same
+prerequisite checks and the actual worker still rechecks kernel-enforced
+limits, isolation and qualification. Passing these preliminary checks does
+not prove the real worker's cgroup, namespace, socket-denial or I/O behavior.
+
+**Only after the exact-head CI gates pass and the operator has independently
+confirmed the intended host and off-market window**, the existing explicit
+`--qualify-isolation --synthetic-load` command (same SHA/device) can qualify
+the actual dedicated worker, without a historical date. It must run on
+the chosen systemd host; the CI/development fixture never substitutes for
+it. A real archive preflight/evaluation still needs the operator's later
+date and pinned evidence. No live services, automatic replay/backtest,
+production feed ownership, recording or order settings are changed.

@@ -113,9 +113,8 @@ def positive(value):
     return type(value) in (int,float) and isfinite(value) and value>0
 
 
-def validate_load(record,context):
-    """Confirm exact workload accounting, not a throughput/production SLA."""
-    load=record.get("synthetic_reader_load")
+def validate_reader_load(load):
+    """Common exact no-date workload/accounting contract for CI and worker."""
     if (not isinstance(load,dict) or load.get("contract")!="iv-replay-synthetic-reader-benchmark-v1"
             or load.get("synthetic_only") is not True or load.get("cadence_seconds")!=LOAD_CADENCE
             or load.get("indices")!=["NIFTY","BANKNIFTY"]
@@ -129,6 +128,12 @@ def validate_load(record,context):
             raise ValueError("invalid synthetic load measurement: "+key)
     if load["source_bytes"]>128*1024**2:
         raise ValueError("synthetic load exceeded bounded fixture size")
+
+
+def validate_load(record,context):
+    """Confirm exact workload accounting, not a throughput/production SLA."""
+    load=record.get("synthetic_reader_load")
+    validate_reader_load(load)
     controls=context.get("controls",{})
     measurement=record.get("worker_resource_measurement")
     if (not isinstance(measurement,dict) or measurement.get("contract")!="iv-replay-worker-resource-v1"

@@ -76,8 +76,11 @@ def benchmark(cadence,work):
                    r["data_quality"]["covered_minutes"]["joint_same_minute"]!=375
                    for r in by_index.values())):
         raise RuntimeError("synthetic full-session frame accounting mismatch")
-    if report["signals"] or report["runtime_parity"]:
-        raise RuntimeError("synthetic reader incorrectly executed evaluator or claimed parity")
+    gate=report["execution_readiness"]
+    if (report["signals"] or report["runtime_parity"] or gate["blockers"]
+            or gate["status"]!="ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION"
+            or gate["authorizes_execution"] is not False):
+        raise RuntimeError("synthetic reader incorrectly executed evaluator, claimed parity or failed admission")
     return {"contract":"iv-replay-synthetic-reader-benchmark-v1","synthetic_only":True,
             "cadence_seconds":cadence,"indices":list(full.SYMBOLS),
             "option_rows":option_count,"futures_rows":seq,"spot_rows":spot_count,
