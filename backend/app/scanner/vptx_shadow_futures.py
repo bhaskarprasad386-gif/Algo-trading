@@ -6,13 +6,15 @@ recorder files, waits for I/O, or authorizes a trade/Telegram alert.
 from math import isfinite
 
 MAX_OBSERVATIONS = 256
+MAX_WINDOW_MS = 5 * 60_000
+MAX_LATEST_AGE_MS = 15_000
 
 
 def _number(value):
     return type(value) in (int, float) and isfinite(value)
 
 
-def futures_confirmation(observations, direction):
+def futures_confirmation(observations, direction, *, asof_ms=None):
     if direction not in ("BUY", "SELL"):
         raise ValueError("invalid direction")
     rows = observations[-MAX_OBSERVATIONS:]
@@ -24,6 +26,15 @@ def futures_confirmation(observations, direction):
             return {"status": "INVALID_DATA", "verdict": "UNKNOWN"}
     if any(a["timestamp_ms"] >= b["timestamp_ms"] for a, b in zip(rows, rows[1:])):
         return {"status": "NON_MONOTONIC", "verdict": "UNKNOWN"}
+    if asof_ms is not None:
+        if type(asof_ms) is not int or asof_ms < rows[-1]["timestamp_ms"]:
+            return {"status": "INVALID_ASOF", "verdict": "UNKNOWN"}
+        if asof_ms - rows[-1]["timestamp_ms"] > MAX_LATEST_AGE_MS:
+            return {"status": "STALE_FUTURES", "verdict": "UNKNOWN"}
+    latest_ms = rows[-1]["timestamp_ms"]
+    rows = [row for row in rows if latest_ms - row["timestamp_ms"] <= MAX_WINDOW_MS]
+    if len(rows) < 3:
+        return {"status": "INSUFFICIENT_WINDOW", "verdict": "UNKNOWN"}
     # Compare first/last only when both carry actual OI and cumulative volume.
     first, last = rows[0], rows[-1]
     oi_known = all(_number(row.get("oi")) and row["oi"] >= 0 for row in (first, last))
