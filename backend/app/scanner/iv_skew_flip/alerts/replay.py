@@ -24,6 +24,7 @@ from app.core.database import Base
 from app.models.iv_early_entry_alert import IVEarlyEntryAlertEvent, IVEarlyEntryCooldown
 from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbox
 
+from app.backtesting.iv_tape_codec import POLICY, decode_frame, _stamp, _positive
 from .models import OptionObservation
 from .orchestrator import IVEarlyEntryAlertEngine
 from .session_notice import session_window
@@ -36,8 +37,6 @@ from .move_audit import observed_move_audit, validate_move_bps
 
 IST = ZoneInfo("Asia/Kolkata")
 NS = 1_000_000_000
-POLICY = {"NIFTY": (50.0, 55.0, 15.0, 5.0),
-          "BANKNIFTY": (100.0, 110.0, 30.0, 10.0)}
 MAX_FRAME_BYTES = 256 * 1024
 MAX_FRAMES = 50_000
 HORIZONS = (5, 15, 30)
@@ -46,72 +45,12 @@ ELAPSED_HORIZONS_SECONDS = (10, 30, 60)
 ELAPSED_ENDPOINT_MAX_DELAY_NS = 2 * NS
 
 
-def _stamp(value, ceiling):
-    return type(value) is int and 0 < value <= ceiling
-
-
-def _positive(value):
-    return type(value) in (int, float) and isfinite(value) and value > 0
-
-
 def _datetime(ns):
     return datetime.fromtimestamp(ns // NS, IST).replace(microsecond=(ns % NS)//1000)
 
 
 def _decode(frame):
-    if not isinstance(frame, dict):
-        raise ValueError("frame must be an object")
-    symbol, expiry, now_ns = frame["underlying"], frame["expiry"], frame["now_ns"]
-    if symbol not in POLICY or not _stamp(now_ns, 2**63-1):
-        raise ValueError("invalid underlying or evaluation timestamp")
-    if date.fromisoformat(expiry).isoformat() != expiry:
-        raise ValueError("invalid expiry")
-    if "evaluation_policy" in frame:
-        keys = ("strike_step", "max_consolidation_points", "wall_tolerance_points",
-                "spot_sync_tolerance_points")
-        expected = dict(zip(keys, POLICY[symbol]))
-        captured = frame["evaluation_policy"]
-        if (not isinstance(captured, dict) or set(captured) != set(expected)
-                or any(type(captured[k]) not in (int,float) or captured[k] != v
-                       for k,v in expected.items())):
-            raise ValueError("captured evaluation policy differs from replay policy")
-    status = frame["status"]
-    if not isinstance(status, str) or not status:
-        raise ValueError("invalid sampler status")
-    raw_spot = frame["spot"]
-    spot = None
-    if raw_spot is not None:
-        if not _positive(raw_spot["price"]) or not _stamp(raw_spot["timestamp_ns"], now_ns):
-            raise ValueError("invalid spot evidence")
-        spot = SimpleNamespace(price=raw_spot["price"], timestamp_ns=raw_spot["timestamp_ns"])
-    raw_rows = frame["live_samples"]
-    if not isinstance(raw_rows, list) or len(raw_rows) > (26 if symbol == "NIFTY" else 22):
-        raise ValueError("invalid live frame size")
-    if status not in {"LIVE", "LAST_KNOWN"} and raw_rows:
-        raise ValueError("non-live frame contains live samples")
-    rows, tokens, legs = [], set(), set()
-    for raw in raw_rows:
-        row = OptionObservation(**raw)
-        leg = (row.strike, row.option_type)
-        if (not isinstance(row.token, str) or not row.token or row.token in tokens
-                or leg in legs or row.underlying != symbol or row.expiry != expiry
-                or row.option_type not in {"CE","PE"} or not _positive(row.strike)
-                or not _stamp(row.source_timestamp_ns, now_ns)
-                or not _stamp(row.sampled_at_ns, now_ns)
-                or not _stamp(row.spot_timestamp_ns, now_ns)
-                or max(row.source_timestamp_ns,row.spot_timestamp_ns) > row.sampled_at_ns
-                or not _positive(row.spot_price)):
-            raise ValueError("invalid or ambiguous option frame identity")
-        if row.iv_input is not None and row.iv_input != "BROKER_NATIVE":
-            raise ValueError("replay requires broker-native IV, not display/model/legacy IV")
-        if row.iv_timestamp_ns is not None and not _stamp(row.iv_timestamp_ns,row.sampled_at_ns):
-            raise ValueError("future or invalid IV capture")
-        if row.oi_timestamp_ns is not None and not _stamp(row.oi_timestamp_ns,row.sampled_at_ns):
-            raise ValueError("future or invalid OI capture")
-        tokens.add(row.token)
-        legs.add(leg)
-        rows.append(row)
-    return symbol, expiry, now_ns, status, spot, tuple(rows)
+    return decode_frame(frame, observation_factory=OptionObservation)
 
 
 def _update_outcomes(active, spot):

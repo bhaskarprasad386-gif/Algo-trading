@@ -619,8 +619,8 @@ def publish(report, output):
 
 def run_tape(args, path, symbols, *, job=None):
     """Verified evaluator-prefix input, with independent minute coverage pass."""
-    from app.scanner.iv_skew_flip.alerts.replay import _decode, replay_frames
-    from app.scanner.iv_skew_flip.alerts.tape_verification import verified_tape
+    from app.backtesting.iv_tape_readiness import decode_tape_frame, offered_context, native_rows_for_coverage
+    from app.backtesting.iv_tape_verification import verified_tape
     start,end=bounds(args.session)
 
     def selected_with_audit(stream,details,captured_spots=None):
@@ -632,10 +632,7 @@ def run_tape(args, path, symbols, *, job=None):
                 detail=details[symbol]
                 spot=frame["spot"]
                 stamp=spot["timestamp_ns"] if spot is not None else None
-                context=frame.get("futures_context") or {}
-                future=(context.get("latest") or {}).get("future_timestamp_ns")
-                if future is None:
-                    future=(context.get("market_flow") or {}).get("source_timestamp_ns")
+                _,future=offered_context(frame)
                 if valid_clock(stamp,now) and stamp>=start:
                     # Actual receipt time is not part of the evaluator tape.
                     detail.source("spot",stamp,None)
@@ -643,13 +640,13 @@ def run_tape(args, path, symbols, *, job=None):
                         captured_spots.append({"underlying":symbol,"source_timestamp_ns":stamp,"price":spot["price"]})
                 if valid_clock(future,now) and future>=start:
                     detail.source("future",future,None)
-                detail.frame(now,frame["live_samples"],stamp,future,status=frame["status"])
+                detail.frame(now,native_rows_for_coverage(frame),stamp,future,status=frame["status"])
             yield frame
 
     def new_details():
         return {s:MinuteEvidence(start,LIMITS[s],scope="OFFERED_EVALUATOR_FRAMES_NOT_RAW_RECEIVE_JOURNAL") for s in symbols}
 
-    with verified_tape(path,_decode) as (stream,evidence):
+    with verified_tape(path,decode_tape_frame) as (stream,evidence):
         if evidence["session_date"]!=args.session.isoformat():
             raise ValueError("original tape session does not match requested date")
         details=new_details()
@@ -671,11 +668,12 @@ def run_tape(args, path, symbols, *, job=None):
         raise ValueError("historical tape coverage incomplete: "+"; ".join(errors))
     # Reopen and reverify the exact sealed offered prefix; consume only after
     # preflight has passed or explicit partial-research authorization.
+    from app.scanner.iv_skew_flip.alerts.replay import replay_frames
     from app.backtesting.iv_signal_intelligence import DecisionTimeline
     timeline=DecisionTimeline()
     captured_spots=[]
     second=new_details()
-    with verified_tape(path,_decode) as (stream,second_evidence):
+    with verified_tape(path,decode_tape_frame) as (stream,second_evidence):
         if second_evidence!=evidence:
             raise ValueError("verified tape evidence changed after preflight")
         selected=selected_with_audit(stream,second,captured_spots)

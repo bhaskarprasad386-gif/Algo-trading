@@ -280,7 +280,25 @@ def catalog(root, manifest_name, manifest_sha256, *, deep_coverage=False):
             info["status"]=("IV_SAMPLED_SCHEMA_PRESENT" if all(info["schemas"][r]=="PRESENT" for r in ("option","spot")) else
                             "JOURNAL_ONLY_NO_IV_SAMPLED_SCHEMA" if info["schemas"]["future"]=="PRESENT" else
                             "RECEIPT_SCHEMA_PRESENT" if info["schemas"]["receipts"]=="PRESENT" else "NO_COMPLETE_SUPPORTED_SCHEMA")
-    sets=[]; seen=set(); deep_count=0
+    # Explicitly pinned tape + corresponding seal only. The seal name is
+    # mandated by the existing tape contract; do not read unlisted sidecars.
+    deep_count=0
+    if deep_coverage:
+        from app.backtesting.iv_tape_readiness import audit_tape
+        for name,info in files.items():
+            if info["kind"]!="SEALED_TAPE":
+                continue
+            seal_name=name+".seal.json"
+            if seal_name not in files or files[seal_name]["kind"]!="TAPE_SEAL":
+                info["status"]="BLOCKED_MISSING_PINNED_TAPE_SEAL"
+                continue
+            deep_count+=1
+            if deep_count>MAX_SESSIONS:
+                raise ValueError("deep coverage session budget exceeded; split manifest")
+            info["deep_tape_readiness"]=audit_tape(paths[name],budget=budget)
+            info["status"]="DEEP_TAPE_OFFERED_PREFIX_VERIFIED"
+            files[seal_name]["status"]="ASSOCIATED_PINNED_SEAL_VERIFIED"
+    sets=[]; seen=set()
     for item in doc["sets"]:
         if not isinstance(item,dict) or set(item)!={"id","iv_db","futures_db","native_receipts_db"}:
             raise ValueError("invalid explicit archive set")

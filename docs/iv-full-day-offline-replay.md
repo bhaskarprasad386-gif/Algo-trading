@@ -586,8 +586,9 @@ with the detached copies):
 Use an absolute, canonical detached research directory. Each optional receipt
 bundle must be pinned separately as `SQLITE`. Tape and seal files may also be
 listed as `SEALED_TAPE` and `TAPE_SEAL`, but they receive **byte integrity
-metadata only**, not a validated tape session or native IV receipt claim.
-Use the existing isolated tape preflight for deep tape validation.
+metadata only without `--deep-coverage`**, not a validated tape session or
+native IV receipt claim. Batch 10 extends deep coverage to explicitly pinned
+tape/seal pairs as described below.
 
 ```sh
 cd backend
@@ -641,3 +642,40 @@ The Batch 8 comparison also accepts production positive integer event IDs
 without coercing them into strings; opaque historical string identifiers remain
 supported. Booleans, nonpositive integers and out-of-range values are rejected.
 This preserves identity type and the exact one-to-one matching contract.
+
+
+### Batch 10: Deep sealed offered-input tape readiness
+
+The same date-free archive inventory command now validates a `SEALED_TAPE`
+when `--deep-coverage` is present and the corresponding exact
+`<tape-name>.seal.json` is independently pinned as `TAPE_SEAL` in the
+manifest. The catalog will not read an unlisted seal. A missing pinned seal
+is reported as blocked; digest, loss accounting, policy, frame sequence,
+session, or causal validation failure blocks the report. Tape scans count
+toward the existing 12-session deep coverage limit and retain the tape
+contract's 64 MiB/50,000-frame/64 KiB line bounds and catalog deadline.
+
+The decoder and captured futures-context validator are shared with the
+actual replay adapter, relocated solely into offline standard-library code.
+Legacy module imports remain available. Even the isolated worker's tape
+preflight now avoids loading the production evaluator and its persistence
+dependencies before explicit execution. The deep verifier checks both
+passes of the existing sealed reader and verifies captured observed flow
+point order, source/observation clocks, bounded point history and causal spot
+timestamps. No missing flow, OI or IV is synthesized. The catalog distinguishes
+full-minute offered coverage from partial/inconsistent coverage and reports
+source/carry gaps, option pair coverage, observed flow availability, spot
+regressions and expiry anomalies. Canonical offered-frame SHA-256 is an
+input fingerprint, not an alert or output fingerprint. Native values in tape
+are source-labeled observations, not independent native receipt proof.
+
+The deep report deliberately says `VERIFIED_OFFERED_PREFIX_ONLY`, with
+`runtime_parity=false`, including on synthetic full-minute coverage.
+Neither the seal nor the catalog proves completeness of pre-evaluator
+admission, initial runtime history, restored state, raw receive order, real
+broker authenticity, expiry-roster history, output equivalence or live-feed
+continuity. Raw option field counts describe offered rows, not independent
+proof of OI/volume quality. Exact production runtime parity would require
+additional production provenance and recorded decision/output evidence on
+the same pinned input. No replay date selected, evaluator invocation,
+Telegram, live order, automatic job, or deploy is authorized by this audit.
