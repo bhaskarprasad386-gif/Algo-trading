@@ -160,3 +160,31 @@ def test_fast_sequence_index_is_explicit_offline_schema_only(tmp_path):
         ))
         assert any("idx_data_catalog_source_timeframe_sequence" in str(row) for row in plan)
     assert read_shard_watermarks(path, source="shared", timeframe="tick") == (18, 0)
+
+
+def test_durable_ledger_audit_does_not_confuse_reserved_with_committed(tmp_path):
+    from app.market_data.recorder_startup_watermarks import audit_durable_sequence_ledger
+
+    ledger = tmp_path / "journal_arrival_sequence.sqlite3"
+    with sqlite3.connect(ledger) as db:
+        db.execute(
+            "CREATE TABLE arrival_sequence (source TEXT, timeframe TEXT, last_sequence INTEGER, "
+            "PRIMARY KEY(source,timeframe))"
+        )
+        db.execute("INSERT INTO arrival_sequence VALUES('shared','tick',100)")
+    audit = audit_durable_sequence_ledger(
+        ledger, source="shared", timeframe="tick", exact_shard_maximum=80,
+    )
+    assert audit == {
+        "reserved_sequence": 100,
+        "exact_shard_maximum": 80,
+        "covers_committed_floor": True,
+        "proves_committed_prefix": False,
+    }
+    assert not audit_durable_sequence_ledger(
+        ledger, source="shared", timeframe="tick", exact_shard_maximum=101,
+    )["covers_committed_floor"]
+    with pytest.raises(ValueError):
+        audit_durable_sequence_ledger(
+            ledger, source="shared", timeframe="tick", exact_shard_maximum=-1,
+        )
