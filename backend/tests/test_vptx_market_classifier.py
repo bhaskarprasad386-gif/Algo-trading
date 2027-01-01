@@ -25,7 +25,7 @@ def test_gap_is_unknown_not_reversal():
 
 
 def test_uptrend_pullback_does_not_trigger_reversal():
-    one = [110] * 31 + [109, 108, 107, 106]
+    one = [110] * 31 + [109.8, 109.6, 109.4, 109.2]
     data = _snapshot(one, [90, 94, 98, 102, 106, 110])
     result = classify_context(data)
     assert result["trend"] == "UPTREND"
@@ -34,7 +34,7 @@ def test_uptrend_pullback_does_not_trigger_reversal():
 
 
 def test_downtrend_pullback_does_not_trigger_reversal():
-    one = [90] * 31 + [91, 92, 93, 94]
+    one = [90] * 31 + [90.2, 90.4, 90.6, 90.8]
     data = _snapshot(one, [110, 106, 102, 98, 94, 90])
     result = classify_context(data)
     assert result["trend"] == "DOWNTREND"
