@@ -51,6 +51,8 @@ def verify_worker(*, input_root, output_root):
         raise ValueError("dedicated non-root replay user required")
     if os.environ.get("DATABASE_URL")!="sqlite:///:memory:" or os.environ.get("IV_REPLAY_ISOLATED")!="1":
         raise ValueError("private replay environment required")
+    from app.backtesting.iv_replay_bootstrap import validate_offline_environment
+    validate_offline_environment(os.environ)
     if not re.fullmatch(r"[0-9a-f]{40}",os.environ.get("IV_REPLAY_CODE_SHA","")):
         raise ValueError("verified code revision required")
     rows=[line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")]

@@ -108,5 +108,11 @@ systemd-run --unit=algo-iv-offline-replay --wait --collect --pipe --service-type
   -p "ReadOnlyPaths=$code $input /srv/iv-replay/venv" \
   /usr/bin/env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
   "PYTHONPATH=$code/backend" DATABASE_URL=sqlite:///:memory: IV_REPLAY_ISOLATED=1 \
+  TELEGRAM_ENABLED=false WHATSAPP_ENABLED=false EMAIL_ENABLED=false \
+  BACKTESTING_ENABLED=false BACKTEST_CONTRACT_MASTER_AUTO_SYNC=false \
+  LIVE_MARKET_DATA_PERSISTENCE_ENABLED=false SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED=false \
+  SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE=false SHARED_INDEX_RECORDER_PROCESS_ENABLED=false \
+  SHOONYA_MARKET_DATA_ENABLED=false VMI_ENABLED=false VMI_AUTO_ENABLED=false VMI_MANUAL_ENABLED=false \
+  VMI_AI_SCANNER_INFLUENCE_ENABLED=false VMI_AUTO_TRADING_ENABLED=false \
   "IV_REPLAY_CODE_SHA=$revision" "IV_REPLAY_DEVICE=$device" "$python" -m app.backtesting.iv_full_day \
   "$@" --input-root "$input" --output "$output"

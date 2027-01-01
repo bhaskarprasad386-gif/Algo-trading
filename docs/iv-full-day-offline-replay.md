@@ -911,3 +911,37 @@ the chosen systemd host; the CI/development fixture never substitutes for
 it. A real archive preflight/evaluation still needs the operator's later
 date and pinned evidence. No live services, automatic replay/backtest,
 production feed ownership, recording or order settings are changed.
+
+### Batch 15 — actual evaluator initialization without a replay date
+
+Qualification v3 additionally checks the real evaluator's dependencies and
+private alert, cooldown and outbox schema initialization in the **same**
+dedicated worker, after the synthetic reader workload has cleaned up its two
+synthetic databases. It calls the existing replay entry point with zero
+frames and requires its explicit `empty replay` rejection. A frame evaluation
+is actively forbidden for this smoke. It reads no market date or archive,
+generates no signals and does not start a notification worker.
+
+The transient launcher explicitly disables notification, automatic historical
+work, live observation recording, Shoonya and VMI integration flags in its
+clean environment. The bootstrap checks the resolved settings, empty broker/
+notification credentials and the private in-memory global database URL.
+A scoped Python audit fence rejects attempted file SQLite connections, socket
+operations, external process creation, background thread starts and selected
+live startup imports during initialization; the kernel cgroup, filesystem
+and network restrictions remain independently required. These guards are
+not a general Python sandbox or evidence of live-feed continuity.
+
+Full qualification now requires pinned v3 evidence of the successful
+no-frame bootstrap, at least one actual in-memory SQLite connection, zero
+prohibited attempts and startup time included in the worker measurement.
+Older v2 reports, missing bootstrap results and incomplete/contradictory
+evidence cannot authorize preflight or replay. The small diagnostic probe
+remains insufficient for full admission. Backend CI runs the real
+dependency/bootstrap smoke in a fresh credential-free subprocess; the
+standalone stdlib acceptance remains synthetic reader-only.
+
+No historical date is selected; no production service configuration, feed,
+recorder, scanner thresholds or execution policy is edited. Actual host
+qualification remains an explicit off-market operator step using the same
+`--qualify-isolation --synthetic-load` command with the new exact SHA.

@@ -71,3 +71,83 @@ class QualificationTests(unittest.TestCase):
                     full.main(["--session","2000-01-03","--input-root",str(root),"--output",str(out),
                                "--iv-db","not-read.sqlite","--iv-sha256","a"*64])
                 fingerprint.assert_not_called()
+
+
+class BootstrapTests(unittest.TestCase):
+    def test_explicit_offline_flags_and_launcher_match(self):
+        import shlex
+        from app.backtesting import iv_replay_bootstrap as b
+        env = {"DATABASE_URL": b.MEMORY_URL, **dict.fromkeys(b.OFFLINE_FALSE_FLAGS, "false")}
+        b.validate_offline_environment(env)
+        for flag in env:
+            changed = dict(env); changed.pop(flag)
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                b.validate_offline_environment(changed)
+        launcher = Path(__file__).resolve().parents[1]/"scripts/run_iv_full_day_isolated.sh"
+        shell = launcher.read_text().replace("\\\n", " ")
+        tokens = shlex.split(shell)
+        for flag, value in env.items():
+            self.assertIn(flag+"="+value, tokens)
+
+    def test_fence_detects_attempts_even_if_dependency_catches_error(self):
+        import importlib
+        import sqlite3
+        import threading
+        from app.backtesting import iv_replay_bootstrap as b
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp)/"forbidden.sqlite"
+            with b.bootstrap_fence() as observed:
+                db = sqlite3.connect(":memory:")
+                db.close()
+                for action in (lambda: sqlite3.connect(target),
+                               lambda: __import__("sys").audit("socket.connect", None),
+                               lambda: __import__("sys").audit("subprocess.Popen", None),
+                               lambda: threading.Thread(target=lambda: None).start(),
+                               lambda: importlib.import_module("app.main") if "app.main" not in __import__("sys").modules
+                               else __import__("sys").meta_path[0].find_spec("app.main")):
+                    with self.assertRaisesRegex(RuntimeError, "forbidden operation"):
+                        action()
+            self.assertFalse(target.exists())
+            self.assertEqual(observed["memory_sqlite_connections"], 1)
+            for counter in ("file_sqlite_connections", "socket_attempts", "process_spawn_attempts",
+                            "background_thread_starts", "live_module_import_attempts"):
+                self.assertEqual(observed[counter], 1)
+            # Test guards are scoped; a normal local test DB is usable afterward.
+            sqlite3.connect(target).close()
+            self.assertTrue(target.exists())
+
+    def test_invalid_bootstrap_evidence_fails_closed(self):
+        from app.backtesting import iv_replay_bootstrap as b
+        from copy import deepcopy
+        correct = {"contract": b.CONTRACT, "status": "EMPTY_INPUT_INITIALIZED_AND_REJECTED",
+                   **dict.fromkeys(b.ZERO_COUNTS, 0), "memory_sqlite_connections": 1,
+                   "bootstrap_seconds": 1.5, "private_database_verified": True,
+                   "offline_settings_verified": True, "historical_data_used": False,
+                   "live_startup_modules_imported": False}
+        b.validate_bootstrap(correct)
+        for key in correct:
+            bad = deepcopy(correct); bad.pop(key)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "bootstrap"):
+                b.validate_bootstrap(bad)
+        for key, invalid in (("memory_sqlite_connections", True), ("memory_sqlite_connections", 0),
+                             ("evaluator_frames", 1), ("socket_attempts", False),
+                             ("historical_data_used", True), ("bootstrap_seconds", float("nan"))):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "bootstrap"):
+                b.validate_bootstrap({**correct,key:invalid})
+
+
+def test_actual_no_frame_evaluator_bootstrap(tmp_path):
+    """Backend pytest with real dependencies; isolated subprocess, no market input."""
+    import os
+    import subprocess
+    import sys
+    from app.backtesting import iv_replay_bootstrap as b
+    backend = str(Path(__file__).resolve().parents[1])
+    env = {"PATH": os.defpath, "PYTHONPATH": backend, "PYTHONDONTWRITEBYTECODE": "1",
+           "DATABASE_URL": b.MEMORY_URL, **dict.fromkeys(b.OFFLINE_FALSE_FLAGS, "false")}
+    child = subprocess.run([sys.executable, "-B", "-c",
+        "import json; from app.backtesting.iv_replay_bootstrap import probe_evaluator_bootstrap;"
+        "print(json.dumps(probe_evaluator_bootstrap(),allow_nan=False))"],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False)
+    assert child.returncode == 0, child.stderr
+    b.validate_bootstrap(json.loads(child.stdout.strip().splitlines()[-1]))

@@ -9,7 +9,7 @@ from pathlib import Path
 import socket
 import tempfile
 
-CONTRACT="iv-offline-worker-qualification-v2"
+CONTRACT="iv-offline-worker-qualification-v3"
 LOAD_CADENCE=5
 LOAD_COUNTS={"option_rows":216000,"futures_rows":9000,"spot_rows":9000,"frames":9000,
              "minute_buckets_per_index":375}
@@ -68,6 +68,7 @@ def run_qualification(root,out,isolation,*,synthetic_load=False):
         if probe.read_bytes()!=payload: raise ValueError("private replay output probe mismatch")
         probe.unlink()
         load=None
+        bootstrap=None
         if synthetic_load:
             from app.backtesting.iv_replay_benchmark import benchmark
             # Only two synthetic databases in this private staging directory.
@@ -75,13 +76,15 @@ def run_qualification(root,out,isolation,*,synthetic_load=False):
             load=benchmark(LOAD_CADENCE,p)
             for name in ("synthetic_iv.sqlite","synthetic_futures.sqlite"):
                 (p/name).unlink()
+            from app.backtesting.iv_replay_bootstrap import probe_evaluator_bootstrap
+            bootstrap=probe_evaluator_bootstrap()
         telemetry=worker_measurement(before,worker_sample(isolation))
         ended_at=datetime.now(timezone.utc).isoformat()
         report={"contract":CONTRACT,"context":context,
                 "checks":{"internet_socket_families_denied":denied,"protected_paths_inaccessible":True,
                           "research_roots_read_only":True,"private_output_roundtrip":True},
                 "worker_resource_measurement":telemetry,"status":"QUALIFIED_OFFLINE_WORKER",
-                "started_at":started_at,"ended_at":ended_at,"synthetic_reader_load":load,
+                "started_at":started_at,"ended_at":ended_at,"synthetic_reader_load":load,"evaluator_bootstrap":bootstrap,
                 "real_market_data_used":False,"evaluator_executed":False,
                 "live_feed_continuity_certified":False,"production_recorder_certified":False}
         validate_record(report,context,require_load=synthetic_load)
@@ -105,7 +108,7 @@ def validate_record(record,context,*,require_load=False):
               "protected_paths_inaccessible":True,"research_roots_read_only":True,"private_output_roundtrip":True}
     if record.get("checks")!=expected:
         raise ValueError("replay worker qualification checks incomplete")
-    if require_load or record.get("synthetic_reader_load") is not None:
+    if require_load or record.get("synthetic_reader_load") is not None or record.get("evaluator_bootstrap") is not None:
         validate_load(record,context)
 
 
@@ -134,6 +137,9 @@ def validate_load(record,context):
     """Confirm exact workload accounting, not a throughput/production SLA."""
     load=record.get("synthetic_reader_load")
     validate_reader_load(load)
+    from app.backtesting.iv_replay_bootstrap import validate_bootstrap
+    bootstrap=record.get("evaluator_bootstrap")
+    validate_bootstrap(bootstrap)
     controls=context.get("controls",{})
     measurement=record.get("worker_resource_measurement")
     if (not isinstance(measurement,dict) or measurement.get("contract")!="iv-replay-worker-resource-v1"
@@ -141,7 +147,7 @@ def validate_load(record,context):
             or measurement.get("live_feed_continuity_certified") is not False
             or measurement.get("production_latency_measured") is not False
             or not positive(measurement.get("wall_seconds"))
-            or measurement["wall_seconds"]+0.01<load["reader_wall_seconds"]+load["fixture_generation_seconds"]):
+            or measurement["wall_seconds"]+0.02<load["reader_wall_seconds"]+load["fixture_generation_seconds"]+bootstrap["bootstrap_seconds"]):
         raise ValueError("synthetic load missing worker resource measurement")
     events=measurement.get("memory_event_delta",{})
     cpu=measurement.get("cpu_delta",{})
@@ -175,4 +181,5 @@ def verify_qualification(path,pin,isolation,*,require_load=False):
     validate_record(record,qualification_context(isolation),require_load=require_load)
     return {"qualification_sha256":pin,"qualified_offline_worker":True,
             "synthetic_reader_load_qualified":record.get("synthetic_reader_load") is not None,
+            "evaluator_bootstrap_qualified":record.get("evaluator_bootstrap") is not None,
             "live_feed_continuity_certified":False,"production_recorder_certified":False}

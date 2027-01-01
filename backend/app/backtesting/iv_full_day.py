@@ -704,7 +704,7 @@ def main(argv=None):
         # historical DB, execution, resume, or other trading options.
         p=argparse.ArgumentParser(description="Manual isolated worker qualification; no market data")
         p.add_argument("--qualify-isolation",action="store_true",required=True)
-        p.add_argument("--synthetic-load",action="store_true",help="run bounded full-session synthetic reader qualification")
+        p.add_argument("--synthetic-load",action="store_true",help="run bounded synthetic reader plus date-free real evaluator startup qualification")
         p.add_argument("--input-root",required=True)
         p.add_argument("--output",required=True)
         q=p.parse_args(actual)
