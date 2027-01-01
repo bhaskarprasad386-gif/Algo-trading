@@ -60,6 +60,11 @@ from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
 from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
+from app.vmi.routes import (
+    get_vmi_worker,
+    router as vmi_router,
+    shutdown_vmi_runtime,
+)
 from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
 from app.scanner.early_impulse_alerts import EarlyImpulseAlerts
 from app.scanner.early_impulse_health import EarlyImpulseHealth
@@ -478,9 +483,19 @@ async def lifespan(app: FastAPI):
                 positioning_options.start()
             except Exception:
                 app_logger.exception("Optional positioning option exporter could not start")
+    if settings.VMI_ENABLED:
+        try:
+            get_vmi_worker().start()
+        except Exception:
+            app_logger.exception("Optional VMI worker could not start")
     try:
         yield
     finally:
+        if settings.VMI_ENABLED:
+            try:
+                await shutdown_vmi_runtime(timeout_seconds=3.0)
+            except Exception:
+                app_logger.exception("VMI worker shutdown failed")
         early_impulse_page_push_task.cancel()
         await asyncio.gather(early_impulse_page_push_task, return_exceptions=True)
         if _early_impulse_recovery_task is not None:
@@ -658,6 +673,7 @@ if settings.BACKTESTING_ENABLED:
     app.include_router(create_replay_router(settings.BACKTEST_DATA_DB))
 app.include_router(page_push_websocket_router)
 app.include_router(intelligence_router)
+app.include_router(vmi_router)
 app.include_router(early_impulse_router)
 app.include_router(vpt_x_reversal_router)
 app.include_router(positioning_router)

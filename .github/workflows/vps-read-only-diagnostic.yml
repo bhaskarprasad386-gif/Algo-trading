@@ -2,6 +2,12 @@ name: VPS Read-Only Diagnostic
 
 on:
   workflow_dispatch:
+    inputs:
+      historical_sessions:
+        description: 'Closed IST dates separated by spaces (empty = recent days)'
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: vps-read-only-diagnostic
@@ -21,6 +27,7 @@ jobs:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          HISTORICAL_SESSIONS: ${{ inputs.historical_sessions }}
         run: |
           set -euo pipefail
           printf '%s' "$VPS_KEY_B64" | base64 --decode > /tmp/vps_key
@@ -148,6 +155,16 @@ jobs:
           echo "=== SCANNER_EVIDENCE_RO ==="
           # Explicit, manually dispatched workflow only; no historical replay,
           # archive, repair, restart or modification of VPS source data.
+          SCANNER_ARGS=''
+          if [[ -n "$HISTORICAL_SESSIONS" ]]; then
+            # A strict date-only allowlist before building the remote command.
+            DATE_PATTERN='^[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9]{4}-[0-9]{2}-[0-9]{2}){0,6}$'
+            if [[ ! "$HISTORICAL_SESSIONS" =~ $DATE_PATTERN ]]; then
+              echo "Invalid historical session dates"
+              exit 1
+            fi
+            SCANNER_ARGS="--sessions $HISTORICAL_SESSIONS"
+          fi
           ssh "${SSH_OPTS[@]}" "$VPS_USER@$VPS_HOST" \
-            'timeout 100s nice -n 15 python3 -I - --app-dir /opt/Algo-Trading --journal-base /opt/Algo-Trading/backend/shared_index_observations.sqlite3' \
+            "timeout 115s nice -n 15 python3 -I - --app-dir /opt/Algo-Trading --journal-base /opt/Algo-Trading/backend/shared_index_observations.sqlite3 $SCANNER_ARGS" \
             < backend/scripts/scanner_production_preflight.py || echo "SCANNER_EVIDENCE_UNVERIFIED"

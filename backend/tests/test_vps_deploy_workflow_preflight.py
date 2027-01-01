@@ -83,3 +83,12 @@ def test_intelligence_readiness_waits_for_worker_not_primary_ready():
         wait(lambda unit, _: "observe" if unit == "algo-trading.service" else "off",
              lambda _: pytest.fail("mode mismatch must not pass"),
              timeout=5, now=lambda: clock[0], sleep=sleep)
+
+
+def test_shipped_backend_and_vptx_intelligence_modes_match():
+    root = WORKFLOW_PATH.parents[2]
+    def mode(unit):
+        match = re.search(r"^Environment=ALGO_MARKET_INTELLIGENCE_MODE=(\w+)$",
+                          (root / "deploy" / unit).read_text(), re.M)
+        return match.group(1) if match else "off"
+    assert mode("algo-trading.service") == mode("algo-vptx.service") == "enforce"

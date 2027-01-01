@@ -1638,3 +1638,32 @@ def test_progress_cannot_forge_recorder_ready(tmp_path):
     finally:
         with pytest.raises(SpoolRecorderError):
             proxy.close()
+
+
+def test_control_plane_startup_isolates_real_child_timeout_and_recovers_same_owner(tmp_path):
+    from unittest.mock import Mock
+    from app.market_data.shared_index_recorder_process import _recorder_child
+    from app.market_data.shared_index_recovery_controller import (
+        recover_shared_index_recorder, start_shared_index_recorder_isolated,
+    )
+
+    proxy = _new(tmp_path, _child_target=_stalled_startup_stage_child,
+                 startup_timeout_seconds=2, live_only=True)
+    try:
+        assert not start_shared_index_recorder_isolated(proxy, app_logger=Mock())
+        failed = proxy.recorder_snapshot()
+        assert failed["failed"] and not failed["running"]
+        assert proxy._process is None
+        with pytest.raises(SpoolRecorderError):
+            proxy.submit_admission(_record(1))
+        # Test-only change of child target simulates resolved storage stall.
+        # The journal object and exclusive ownership lifetime remain the same.
+        proxy._child_target = _recorder_child
+        assert recover_shared_index_recorder(proxy) == (False, True)
+        ready = proxy.recorder_snapshot()
+        assert ready["running"] and ready["startup_stage"] == "READY"
+        assert ready["process_generation"] == failed["process_generation"] + 1
+        assert proxy.admit(_record(1))
+        _wait(lambda: _count_events(tmp_path) == 1)
+    finally:
+        proxy.close()

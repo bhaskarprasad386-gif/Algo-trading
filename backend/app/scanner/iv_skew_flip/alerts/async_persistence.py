@@ -14,7 +14,7 @@ from hashlib import sha256
 import json
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 
 from ..durable_spool import DurableIVSpool
@@ -164,8 +164,8 @@ class AsyncIVAlertPersistence:
 
     def _stage(self):
         # Keep the oldest un-staged item owned even if spool disk is full or
-        # temporarily inaccessible. Stop requests exit boundedly while keeping
-        # _pending and _stage_error explicit so stop() returns False visibly.
+        # temporarily inaccessible. stop() has a bounded join; a timed-out
+        # owner keeps its FIFO item and retries at a bounded rate.
         try:
             stage_backoff = 0.1
             while self._spool is None:
@@ -179,8 +179,12 @@ class AsyncIVAlertPersistence:
                         self._stage_error = type(exc).__name__
                         self._metrics["stage_errors"] += 1
                         self._consecutive_stage_errors += 1
-                    if self._stop.wait(stage_backoff):
-                        return
+                    # After admission closes, retain admitted volatile items
+                    # until the spool opens. An empty owner may exit safely.
+                    with self._lock:
+                        if self._stop.is_set() and not self._pending:
+                            return
+                    sleep(stage_backoff)
                     stage_backoff = min(2.0, stage_backoff * 2.0)
             self._ready.set()
             self._wake.set()
@@ -198,9 +202,10 @@ class AsyncIVAlertPersistence:
                             self._stage_error = type(exc).__name__
                             self._metrics["stage_errors"] += 1
                             self._consecutive_stage_errors += 1
-                        if self._stop.wait(append_backoff):
-                            append_backoff = min(0.5, append_backoff * 2.0)
-                            continue
+                        # A set stop event would return immediately on every
+                        # retry and spin forever. Keep the oldest FIFO item
+                        # owned, but back off even after stop() times out.
+                        sleep(append_backoff)
                         append_backoff = min(2.0, append_backoff * 2.0)
                     else:
                         append_backoff = 0.1

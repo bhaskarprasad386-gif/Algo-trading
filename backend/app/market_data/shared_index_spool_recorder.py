@@ -269,9 +269,6 @@ class SharedIndexSpoolRecorder:
         self._batch_wait_seconds = float(batch_wait_seconds)
         self._previous_commit_full = False
         self._last_storage_pressure_at: float | None = None
-        # Last large completed historical I/O stall; bounded recent evidence,
-        # not an estimate of the next I/O or a change to the 500ms SLO.
-        self._recent_historical_stall: tuple[float, int] | None = None
         self._wake = Event()
         self._stop = Event()
         self._lock = Lock()
@@ -372,6 +369,7 @@ class SharedIndexSpoolRecorder:
             "wal_checkpoint_cursor_overlap_deferrals": 0,
             "commit_empty_tail_read_skips": 0,
             "commit_collection_target_ready_count": 0,
+            # Compatibility counter: age-based early exit has been retired.
             "commit_collection_new_pressure_exit_count": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "historical_materialization_count": 0,
@@ -386,6 +384,8 @@ class SharedIndexSpoolRecorder:
             "wal_checkpoint_count": 0, "wal_checkpoint_deferred_count": 0,
             "wal_checkpoint_partial_count": 0, "wal_checkpoint_error_count": 0,
             "wal_checkpoint_last_log_frames": 0, "wal_checkpoint_last_completed_frames": 0,
+            # Legacy status keys stay available to existing diagnostics.
+            # Historical age no longer controls the batch scheduler.
             "commit_ingress_age_collection_shortened": 0,
             "commit_late_ingress_recovery_batches": 0,
             "commit_late_ingress_recovery_frames": 0,
@@ -555,12 +555,6 @@ class SharedIndexSpoolRecorder:
             now = monotonic()
             self._last_storage_pressure_at = now
             self._metrics[f"storage_pressure_slow_{phase}_count"] += 1
-            if phase in ("commit", "checkpoint", "wal_checkpoint") or (
-                    phase == "append" and elapsed_ns > self.HISTORICAL_MATERIALIZATION_BUDGET_NS // 2):
-                previous = getattr(self, "_recent_historical_stall", None)
-                if (previous is None or now - previous[0] > self.COMMIT_PRESSURE_WINDOW_SECONDS
-                        or elapsed_ns >= previous[1]):
-                    self._recent_historical_stall = (now, elapsed_ns)
 
     def _storage_pressure_recent_locked(self) -> bool:
         last = self._last_storage_pressure_at
@@ -640,18 +634,22 @@ class SharedIndexSpoolRecorder:
         if (self._batch_size == self.DEFAULT_COMMIT_BATCH_SIZE
                 and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                 and self._append_recently_active_locked()):
-            # Do not postpone the first SQLite visibility of a new
-            # checkpoint interval. During active, already durable backlog,
-            # amortize FULL-sync transactions but leave the pre-existing
-            # checkpoint deadline and frame watermark unchanged.
+            # A just-completed slow I/O operation is evidence of shared
+            # storage contention even when the cursor has no dirty frames
+            # yet (startup or immediately after a successful checkpoint).
+            # Independent history does not need first-prefix low latency:
+            # amortize the first FULL-sync transaction too. Keep the same
+            # existing 48ms cap, frame watermark and recovery debt.
             if (self._checkpoint_interval_seconds > 0
-                    and self._checkpoint_dirty_since is not None
                     and self._storage_pressure_recent_locked()):
                 if self._checkpoint_dirty_frames >= self._checkpoint_max_frames:
                     return 0.
-                remaining = max(0., self._checkpoint_dirty_since
-                                + self._checkpoint_interval_seconds - monotonic())
-                return min(self.PRESSURED_COMMIT_BATCH_WAIT_SECONDS, remaining)
+                if self._checkpoint_dirty_since is not None:
+                    remaining = max(0., self._checkpoint_dirty_since
+                                    + self._checkpoint_interval_seconds - monotonic())
+                    return min(self.PRESSURED_COMMIT_BATCH_WAIT_SECONDS, remaining)
+                if getattr(self, "_independent_checkpoint", False):
+                    return self.PRESSURED_COMMIT_BATCH_WAIT_SECONDS
             return self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS
         return self._batch_wait_seconds
 
@@ -659,15 +657,16 @@ class SharedIndexSpoolRecorder:
         """Amortize two FULL-sync SQL transactions on a young durable prefix.
 
         Only the default pressured policy may collect toward the existing
-        backlog target. The pre-existing age/deadline limit still controls
-        *time* spent gathering and the bounded transaction limit controls size.
+        backlog target. The monotonic collection and checkpoint deadlines
+        bound time; the existing transaction limit bounds size.
         """
         target = self._batch_size
         if (batch_limit > target
                 and self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                 and self._checkpoint_interval_seconds == self.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS
                 and self._checkpoint_max_frames == self.DEFAULT_CHECKPOINT_MAX_FRAMES
-                and self._checkpoint_dirty_since is not None
+                and (self._checkpoint_dirty_since is not None
+                     or getattr(self, "_independent_checkpoint", False))
                 and self._storage_pressure_recent_locked()):
             target = self.BACKLOG_COMMIT_BATCH_SIZE
         return min(batch_limit, target)
@@ -1639,16 +1638,14 @@ class SharedIndexSpoolRecorder:
                 return False
         return True
 
-    def _wait_for_durable_collection(self, frames, wait: float, target: int, appended: int,
-                                     *, late_recovery: bool = False) -> None:
-        """End optional coalescing when the durable target is ready or headroom shrinks.
+    def _wait_for_durable_collection(self, frames, wait: float, target: int, appended: int) -> None:
+        """Collect only already-fsynced history under an absolute monotonic cap.
 
-        Only the materializer consumes its wake event. The producer count is
-        a monotonic hint, not a delivery receipt: the actual suffix is always
-        reread from the verified spool. Capturing the count after the first
-        read is conservative if an append raced that read. No additional
-        timed wait is started when the target is reached, pressure changes,
-        or shutdown is requested. Older/custom policies retain their window.
+        Ingress-to-SQLite age is diagnostic telemetry, not a batch deadline.
+        A late broker packet must not force a small competing FULL-sync commit.
+        The ready-prefix target, configured collection window, checkpoint
+        deadline, stop and failure predicates are still hard scheduling bounds.
+        The durable prefix is re-read from the spool, never from counters.
         """
         deadline = monotonic() + wait
         while not self._stop.is_set():
@@ -1658,20 +1655,14 @@ class SharedIndexSpoolRecorder:
                         or self._metrics["spool_appended"] - appended >= target - len(frames)):
                     self._metrics["commit_collection_target_ready_count"] += 1
                     return
-                if self._failed_error is not None:
+                if self._failed_error is not None or self._stop.is_set():
                     return
+                due = self._checkpoint_due_at_locked()
+                if due is not None:
+                    deadline = min(deadline, due)
                 remaining = max(0., deadline - monotonic())
                 if not remaining:
                     return
-                # A newly completed slow storage operation can invalidate
-                # the headroom estimate made before collection. Preserve the
-                # original late-recovery cap and original ingress clocks.
-                allowed = (self._late_ingress_recovery_wait(frames, remaining)
-                           if late_recovery else self._limit_collection_by_ingress_age(frames, remaining))
-                if allowed <= 0:
-                    self._metrics["commit_collection_new_pressure_exit_count"] += 1
-                    return
-                deadline = min(deadline, monotonic() + allowed)
             self._wake.wait(max(0., deadline - monotonic()))
 
     def _run(self) -> None:
@@ -1722,49 +1713,26 @@ class SharedIndexSpoolRecorder:
                     continue
                 with self._lock:
                     collection_wait = self._effective_commit_wait_locked()
-                # The historical worker may coalesce only while the oldest
-                # durable observation has headroom. Never extend the live
-                # receipt or wait for a larger prefix when storage is behind.
-                age_limited_wait = self._limit_collection_by_ingress_age(frames, collection_wait)
-                if age_limited_wait < collection_wait:
-                    with self._lock:
-                        self._metrics["commit_ingress_age_collection_shortened"] += 1
-                # A stale core callback may have spent more than the whole
-                # history budget in the *transport*, before append fsync. If
-                # every such callback forces a tiny SQLite FULL-sync commit,
-                # it takes disk bandwidth from incoming healthy callbacks
-                # and prevents recovery. Only under observed pressure and
-                # the production policy, give newly durable, already-late
-                # frames a bounded recovery collection opportunity. The
-                # original ingress timestamp and gate accounting never change.
-                recovery_wait = 0.
+                # The historical worker is independent of live admission.
+                # Do not use the 500ms diagnostic age to shorten bounded
+                # coalescing: old observations still need one durable write,
+                # and prematurely splitting them amplifies competing fsyncs.
+                # Checkpoint overlap retains its existing bounded target.
                 with self._lock:
-                    # Checkpoint overlap must not introduce a larger
-                    # collection target or extra recovery wait.
                     collection_limit = (
                         min(self._batch_size, batch_limit)
                         if overlapping_checkpoint
                         else self._collection_target_locked(batch_limit)
                     )
                     collection_appended = self._metrics["spool_appended"]
-                    if (not overlapping_checkpoint
-                            and age_limited_wait == 0.
-                            and len(frames) < collection_limit
-                            and self._independent_checkpoint
-                            and self._storage_pressure_recent_locked()):
-                        recovery_wait = self._late_ingress_recovery_wait(
-                            frames, collection_wait
-                        )
-                collection_wait = max(age_limited_wait, recovery_wait)
                 if (len(frames) < collection_limit and collection_wait > 0
                         and not self._stop.is_set()):
                     # Production collection has a fixed absolute deadline,
-                    # but ready durable work or newly measured pressure may
+                    # but ready durable work or the checkpoint deadline may
                     # end it early. No callback waits on this materializer.
                     if self._independent_checkpoint:
                         self._wait_for_durable_collection(
-                            frames, collection_wait, collection_limit, collection_appended,
-                            late_recovery=bool(recovery_wait))
+                            frames, collection_wait, collection_limit, collection_appended)
                     else:
                         self._stop.wait(collection_wait)
                     # Read just the new suffix; never decode existing frames twice.
@@ -1789,9 +1757,6 @@ class SharedIndexSpoolRecorder:
                             collection_wait > self._batch_wait_seconds)
                         self._metrics["commit_coalesced_batches"] += 1
                         self._metrics["commit_coalesced_frames"] += len(tail)
-                        if recovery_wait:
-                            self._metrics["commit_late_ingress_recovery_batches"] += 1
-                            self._metrics["commit_late_ingress_recovery_frames"] += len(tail)
                         if (self._batch_wait_seconds == self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS
                                 and collection_wait > self.ACTIVE_COMMIT_BATCH_WAIT_SECONDS):
                             self._metrics["commit_pressure_collection_batches"] += 1
@@ -1960,68 +1925,6 @@ class SharedIndexSpoolRecorder:
                 metrics["legacy_compaction_max_ns"] = max(metrics["legacy_compaction_max_ns"], elapsed)
                 metrics["legacy_compaction_cpu_total_ns"] += cpu_elapsed
                 metrics["legacy_compaction_cpu_max_ns"] = max(metrics["legacy_compaction_cpu_max_ns"], cpu_elapsed)
-
-    def _limit_collection_by_ingress_age(self, frames, wait: float) -> float:
-        """Use actual earliest ingress, not the later spool-fsync timestamp.
-
-        Arrival ordering across lanes need not match receive wall-clock order.
-        Reserve at least half the unchanged SLO for real SQLite work. If
-        a recent completed commit/checkpoint took longer, give it that much
-        headroom instead of spending the same fixed budget on collection.
-        Missing legacy clocks fall back to the journal receipt; invalid future
-        clocks cannot justify any optional collection.
-        """
-        if wait <= 0 or not frames:
-            return wait
-        now = time_ns()
-        oldest = now
-        for _start, _end, payload in frames:
-            stamp = payload["record"].get("received_at_wall_ns")
-            if type(stamp) is not int or stamp <= 0:
-                stamp = payload.get("received_at_ns")
-            if type(stamp) is not int or stamp <= 0 or stamp > now:
-                return 0.
-            oldest = min(oldest, stamp)
-        budget = self.HISTORICAL_MATERIALIZATION_BUDGET_NS
-        reserve = budget // 2
-        recent = getattr(self, "_recent_historical_stall", None)
-        if recent is not None and 0 <= monotonic() - recent[0] <= self.COMMIT_PRESSURE_WINDOW_SECONDS:
-            reserve = max(reserve, min(budget, recent[1]))
-        remaining = budget - reserve - (now - oldest)
-        return min(wait, max(0., remaining / 1e9))
-
-    def _late_ingress_recovery_wait(self, frames, wait: float) -> float:
-        """Bound late-only recovery collection by actual append receipt age.
-
-        Only already-breached ingress may use its spool receipt for this
-        scheduling decision. Never do so for a frame that can still meet the
-        unchanged 500ms SLO, and never restart the normal 12ms collection
-        window for an old spool backlog. Both clocks must be valid. This
-        does not change ingress-to-commit latency measurement.
-        """
-        if wait <= 0 or not frames:
-            return 0.
-        now = time_ns()
-        budget = self.HISTORICAL_MATERIALIZATION_BUDGET_NS
-        cap = int(self.DEFAULT_COMMIT_BATCH_WAIT_SECONDS * 1e9)
-        remaining = min(cap, int(wait * 1e9))
-        late = False
-        reserve = budget // 2
-        recent = self._recent_historical_stall
-        if recent is not None and 0 <= monotonic() - recent[0] <= self.COMMIT_PRESSURE_WINDOW_SECONDS:
-            reserve = max(reserve, min(budget, recent[1]))
-        for _start, _end, payload in frames:
-            ingress = payload["record"].get("received_at_wall_ns")
-            receipt = payload.get("received_at_ns")
-            if (type(ingress) is not int or type(receipt) is not int
-                    or not 0 < ingress <= receipt <= now):
-                return 0.
-            if now - ingress > budget:
-                late = True
-                remaining = min(remaining, cap - (now - receipt))
-            else:
-                remaining = min(remaining, budget - reserve - (now - ingress))
-        return max(0., remaining / 1e9) if late else 0.
 
     def _wal_checkpoint_due_at_locked(self) -> float | None:
         if (getattr(self, "_wal_checkpoint", None) is None or self._wal_checkpoint_inflight

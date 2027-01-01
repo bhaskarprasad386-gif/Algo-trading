@@ -11,6 +11,7 @@ from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
 import math
+import logging
 import multiprocessing as mp
 import os
 import pickle
@@ -135,10 +136,14 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
     journal = None
     try:
         _bind_parent_lifetime(parent_pid)
+        startup_started = monotonic()
+        logger = logging.getLogger(__name__)
+        logger.warning("Recorder startup: initializing journal and durable spool")
         def progress(stage):
             _send(pipe, ("startup_stage", stage))
 
         journal = SharedIndexObservationJournal(path, **options, _startup_progress=progress)
+        logger.warning("Recorder startup: journal initialized in %.3fs", monotonic() - startup_started)
         if checkpoint_delay_ms:
             # Synthetic benchmark injection only; not a production setting.
             recorder = journal._spool_recorder
@@ -169,6 +174,7 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
 
         progress("INITIAL_STATUS")
         _send(pipe, ("ready", status()))
+        logger.warning("Recorder startup: READY sent in %.3fs", monotonic() - startup_started)
         last_status = monotonic()
         while True:
             command, data = _receive(pipe)
