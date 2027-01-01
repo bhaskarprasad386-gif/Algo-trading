@@ -79,6 +79,10 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
                     (source, timeframe),
                 ).fetchone()
             sequence = int(row[0] or 0)
+            _LOG.warning(
+                "Recorder startup: sequence floor from %s in %.3fs (sequence=%s)",
+                path.name, monotonic() - started, sequence,
+            )
         if "callback_observation_identity" in tables:
             receive_started = monotonic()
             indexed = has_receive_floor_index(connection)
