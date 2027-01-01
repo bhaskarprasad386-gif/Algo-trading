@@ -32,6 +32,10 @@ from .shared_index_event_transport import (
 )
 from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
 from .shared_index_consumer_hub import SharedIndexConsumerHub
+from .primary_live_projection import (
+    offer_primary_and_intelligence, configure_primary_and_intelligence,
+    publish_primary_control_and_strategy,
+)
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
 from .shared_index_recovery_health import degraded_event_transport_lanes
 from .common_strategy_feed import shared_common_auth
@@ -464,6 +468,7 @@ class SharedIndexMarketDataRunner:
         from .market_intelligence_live import configured_mode
         self._market_intelligence_mode = configured_mode()
         self._market_intelligence_lane = None
+        self._market_intelligence_start_error = None
         # Separate qualification switch; unchanged default, no silent fallback.
         from os import environ
         self.primary_live_enabled = (environ.get("ALGO_PRIMARY_LIVE_ISOLATION") == "1"
@@ -927,10 +932,9 @@ class SharedIndexMarketDataRunner:
             try:
                 descriptors = self.lifecycle.active_descriptor_roster()
                 with self._primary_ingress_lock:
-                    if primary is not None:
-                        primary.configure(self._run_generation,descriptors)
-                    if lane is not None:
-                        lane.configure(self._run_generation,descriptors)
+                    configure_primary_and_intelligence(
+                        primary, lane, self._run_generation, descriptors
+                    )
             except Exception:
                 if primary is not None:
                     primary.fence("PRIMARY_ROSTER_UNAVAILABLE")
@@ -1100,32 +1104,22 @@ class SharedIndexMarketDataRunner:
         with self._primary_ingress_lock:
             if self._ingress_generation != event.owner_generation:
                 return
-            primary = self._primary_live
-            intelligence = self._market_intelligence_lane
-            if primary is None or intelligence is None:
-                return  # startup has not committed its scanner roster
-            try:
-                if event.sequence_status in {"GAP", "STALE_EPOCH", "DUPLICATE", "OUT_OF_ORDER"}:
-                    reason = "PRIMARY_PROVIDER_SEQUENCE_GAP" if event.sequence_status == "GAP" else (
-                        "PRIMARY_PROVIDER_" + event.sequence_status)
-                    primary.fence(reason)
-                    intelligence.fence(reason)
-                    return
-                if not primary.offer(event.record,event.owner_generation):
-                    intelligence.fence("PRIMARY_LIVE_NOT_ADMITTED")
-                    return
-                if not intelligence.offer(event.record,event.owner_generation):
-                    primary.fence("SHARED_INTELLIGENCE_NOT_ADMITTED")
-            except Exception:
-                primary.fence("PRIMARY_INGRESS_ERROR")
-                intelligence.fence("PRIMARY_INGRESS_ERROR")
+            offer_primary_and_intelligence(
+                self._primary_live, self._market_intelligence_lane, event
+            )
 
     def primary_live_ready(self):
         if not getattr(self,"primary_live_enabled",False):
             return True
         lane = self._primary_live
-        return (lane is not None and lane.ready() and self._market_intelligence_lane is not None
-                and not self._market_intelligence_lane.snapshot()["fenced"])
+        intelligence = self._market_intelligence_lane
+        # Preserve the existing fail-closed strategy gate. Diagnostic
+        # failures are not allowed to fault the primary projection worker.
+        try:
+            return (lane is not None and lane.ready() and intelligence is not None
+                    and intelligence.strategy_available())
+        except Exception:
+            return False
 
     def strategy_live_state(self):
         if not getattr(self,"primary_live_enabled",False):
@@ -1134,10 +1128,13 @@ class SharedIndexMarketDataRunner:
         return lane.read_state() if lane is not None and self.primary_live_ready() else self._empty_primary_state
 
     def _publish_primary_record(self, record, generation):
-        if self._ingress_generation != generation or not self.primary_live_ready():
+        primary = self._primary_live
+        if self._ingress_generation != generation or primary is None or not primary.ready():
             return
-        self._consumer_hub.publish(record,primary_live=True)
-        self._publish_control_spot(record,generation)
+        publish_primary_control_and_strategy(
+            record, generation, control=self._publish_control_spot,
+            strategy_ready=self.primary_live_ready, publish=self._consumer_hub.publish,
+        )
 
     def _start_primary_live(self,generation):
         if not getattr(self,"primary_live_enabled",False):
@@ -1170,32 +1167,49 @@ class SharedIndexMarketDataRunner:
 
     def market_intelligence_health(self):
         lane = getattr(self,"_market_intelligence_lane",None)
+        try:
+            sample = lane.snapshot() if lane is not None else {"enabled":False, "fenced":True}
+        except Exception:
+            sample = {"enabled":False, "fenced":True, "error":"INTELLIGENCE_DIAGNOSTICS_FAILED"}
         return {"mode":getattr(self,"_market_intelligence_mode","off"),
                 "primary_ready":self.primary_live_ready(),
-                **(lane.snapshot() if lane is not None else {"enabled":False})}
+                "startup_error":getattr(self,"_market_intelligence_start_error",None),
+                **sample}
 
     def _start_market_intelligence(self, generation):
         if getattr(self,"_market_intelligence_mode","off") == "off":
             return
-        from pathlib import Path
-        from os import environ
-        from .market_intelligence_live import MarketIntelligenceLiveLane,DEFAULT_MAILBOX
+        lane = None
         old = self._market_intelligence_lane
-        if old is not None and not old.stop(timeout=0):
-            old.fence("PREVIOUS_INTELLIGENCE_WORKER_NOT_DRAINED")
-            return
-        lane = MarketIntelligenceLiveLane(
-            mailbox=Path(environ.get("ALGO_MARKET_INTELLIGENCE_MAILBOX",DEFAULT_MAILBOX)),
-            reference_directory=Path(environ.get("ALGO_MARKET_INTELLIGENCE_REFERENCE_DIR",
-                                                  "/var/lib/algo-trading/market-intelligence")))
         try:
+            from pathlib import Path
+            from os import environ
+            from .market_intelligence_live import MarketIntelligenceLiveLane,DEFAULT_MAILBOX
+            if old is not None and not old.stop(timeout=0):
+                old.fence("PREVIOUS_INTELLIGENCE_WORKER_NOT_DRAINED")
+                self._market_intelligence_start_error = "PREVIOUS_INTELLIGENCE_WORKER_NOT_DRAINED"
+                return
+            self._market_intelligence_lane = None
+            lane = MarketIntelligenceLiveLane(
+                mailbox=Path(environ.get("ALGO_MARKET_INTELLIGENCE_MAILBOX",DEFAULT_MAILBOX)),
+                reference_directory=Path(environ.get("ALGO_MARKET_INTELLIGENCE_REFERENCE_DIR",
+                                                      "/var/lib/algo-trading/market-intelligence")))
+            # Retain the owner before starting any subordinate thread.
+            self._market_intelligence_lane = lane
             lane.configure(generation,self.lifecycle.active_descriptor_roster())
             lane.start()
-            self._market_intelligence_lane = lane
-        except Exception:
-            lane.fence("INTELLIGENCE_START_FAILED")
-            lane.stop(timeout=0)
-            self._market_intelligence_lane = lane
+            self._market_intelligence_start_error = None
+        except Exception as exc:
+            self._market_intelligence_start_error = f"{type(exc).__name__}: {exc}"[:240]
+            # Keep any partially started worker reachable for controlled
+            # shutdown. Derived startup failure is not a broker startup fault.
+            retained = self._market_intelligence_lane
+            if retained is not None:
+                retained.fence("INTELLIGENCE_START_FAILED")
+                try:
+                    retained.stop(timeout=0)
+                except Exception:
+                    pass
 
     def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
         """Register a read-only consumer with an independent bounded delivery lane."""
@@ -2317,5 +2331,6 @@ class SharedIndexMarketDataRunner:
 
 
 __all__ = ["SharedIndexMarketDataRunner", "choose_locked_expiry"]
+
 
 

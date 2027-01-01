@@ -123,7 +123,7 @@ class SharedIndexConsumerHub:
             consumer.primary_live = primary_live
             self._consumers[key] = consumer
             if self._running:
-                self._start_worker_locked(consumer)
+                self._start_worker_for_live_hub_locked(consumer)
 
     def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None, projection_guard: Callable[[], None] | None = None, projection_scan_pages: int = 1, projection_record_limit: int | None = None, sequenced_projection: bool = False, projection_worker_context=None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
@@ -224,6 +224,21 @@ class SharedIndexConsumerHub:
                                  name=f"shared-index-consumer-{consumer.name}", daemon=True)
         consumer.thread.start()
 
+    def _start_worker_for_live_hub_locked(self, consumer: _Consumer) -> None:
+        try:
+            self._start_worker_locked(consumer)
+        except Exception as exc:
+            if not consumer.primary_live:
+                raise  # legacy/durable owner startup semantics unchanged
+            # A secondary strategy cannot veto the sole feed owner's startup.
+            # Thread.start may have failed before an ident was allocated.
+            # Retain any actually running handle so STOP cannot lose it.
+            if consumer.thread is not None and consumer.thread.ident is None:
+                consumer.thread = None
+            consumer.failed = True
+            consumer.error = f"primary consumer startup failed: {type(exc).__name__}: {exc}"[:240]
+            consumer.errors += 1
+
     def start(self) -> None:
         with self._lock:
             if self._running:
@@ -243,7 +258,7 @@ class SharedIndexConsumerHub:
                 )
             self._running = True
             for consumer in self._consumers.values():
-                self._start_worker_locked(consumer)
+                self._start_worker_for_live_hub_locked(consumer)
 
     def recover(self, name: str) -> bool:
         """Restart a failed worker from its retained queue or durable checkpoint.
@@ -295,9 +310,13 @@ class SharedIndexConsumerHub:
         try:
             if self._running:
                 self._start_worker_locked(consumer)
-        except Exception:
+        except Exception as exc:
+            if consumer.thread is not None and consumer.thread.ident is None:
+                consumer.thread = None
             consumer.failed = True
             consumer.stopping = True
+            consumer.errors += 1
+            consumer.error = f"consumer recovery failed: {type(exc).__name__}: {exc}"[:240]
             raise
         consumer.recoveries += 1
         return True
@@ -337,6 +356,14 @@ class SharedIndexConsumerHub:
                     consumer.errors += 1
                     consumer.rejected += 1
                     consumer.error = "consumer queue full; fenced pending explicit recovery"
+                    results[consumer.name] = False
+                except Exception as exc:
+                    # A secondary queue/scheduler implementation fault cannot
+                    # propagate through the publisher and fence every peer.
+                    consumer.failed = True
+                    consumer.errors += 1
+                    consumer.rejected += 1
+                    consumer.error = f"consumer delivery failed: {type(exc).__name__}: {exc}"[:240]
                     results[consumer.name] = False
                 else:
                     consumer.accepted += 1
@@ -671,7 +698,7 @@ class SharedIndexConsumerHub:
                 cpu_started_ns = thread_time_ns()
                 try:
                     consumer.callback(record)
-                except Exception as exc:
+                except BaseException as exc:
                     # Preserve the failed record outside the bounded queue so
                     # queue pressure cannot silently discard the retry item.
                     with consumer.retry_lock:
@@ -811,4 +838,5 @@ class SharedIndexConsumerHub:
                     } for c in consumers
                 },
             }
+
 

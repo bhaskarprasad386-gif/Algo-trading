@@ -193,10 +193,21 @@ class MarketIntelligenceLiveLane:
 
     def fence(self, reason):
         with self._lock:
+            # Keep the first causal fault (overflow, roster, worker error).
+            # Further rejected offers must not overwrite that evidence.
+            if not self._fenced:
+                self._error = reason
             self._fenced = True
             self._latest = None
             self._history.clear()
-            self._error = reason
+
+    def strategy_available(self) -> bool:
+        # Advisory availability only, never an intelligence frame or an ACK.
+        # No diagnostic snapshot lock on the raw projection worker. Fencing
+        # is monotonic within this lane; read_frames still validates under lock.
+        worker = self._worker
+        return bool(worker is not None and worker.is_alive()
+                    and not self._stop.is_set() and not self._fenced)
 
     def offer(self, record, generation) -> bool:
         # No strategy, broker, SQLite, fsync, JSON, or callback invocation.
@@ -276,7 +287,7 @@ class MarketIntelligenceLiveLane:
         self.fence("INTELLIGENCE_STOPPED")
         self._stop.set()
         for worker in (self._worker, self._writer, self._mailbox_worker):
-            if worker is not None:
+            if worker is not None and worker.ident is not None:
                 worker.join(timeout)
         return not any(w is not None and w.is_alive() for w in (self._worker,self._writer,self._mailbox_worker))
 
@@ -762,3 +773,4 @@ class MarketIntelligenceLiveLane:
                 self.mailbox.unlink(missing_ok=True)
         except OSError:
             pass
+
