@@ -21,14 +21,14 @@ def start_shared_index_recorder_isolated(journal, *, app_logger) -> bool:
 
     # Only the isolated child-backed recorder may start asynchronously.
     # Embedded journals retain their original synchronous safety semantics.
-    background_start = getattr(journal, "start_in_background", None)
+    background_start = getattr(type(journal), "start_in_background", None)
     if callable(background_start):
         def _report_startup_failure(exc):
             app_logger.error(
                 "Isolated durable recorder startup failed; durable admission fenced: {}", exc
             )
         try:
-            background_start(on_failure=_report_startup_failure)
+            journal.start_in_background(on_failure=_report_startup_failure)
         except Exception:
             # Thread creation, an already-fenced recorder, or a rejected
             # startup request must not abort ASGI lifespan. No readiness or
@@ -65,7 +65,7 @@ def recover_shared_index_recorder(journal) -> tuple[bool, bool]:
     # Never issue concurrent recovery or mistake this transient state for
     # durable readiness; the next recovery iteration rechecks the owner.
     startup_thread = getattr(journal, "_background_start_thread", None)
-    if startup_thread is not None and startup_thread.is_alive():
+    if startup_thread is not None and startup_thread.is_alive() is True:
         return True, False
 
     recorder_state = reader()
@@ -103,6 +103,14 @@ async def run_shared_index_recovery_loop(
     # drained. Retry that OFF through the same FIFO owner, not merely ON.
     teardown_pending = False
     storage_recovery_rows = None
+    # Only the explicitly qualified primary-live mode has an independent
+    # non-durable input path. Legacy/durable-first mode must wait for ACK
+    # readiness exactly as before.
+    primary_live = (
+        getattr(shared_index_market_data_runner, "primary_live_enabled", False) is True
+        and getattr(shared_index_observation_journal, "supports_independent_live_start", False) is True
+    )
+    recorder_task = None
     try:
         while True:
             # A live runner is healthy only while all three bounded event lanes
@@ -128,13 +136,33 @@ async def run_shared_index_recovery_loop(
                 await sleep(5.0)
                 continue
             recorder_failed = False
+            recorder_pending = False
             recorder_restarted = False
             journal = shared_index_observation_journal
             if journal is not None:
                 try:
-                    recorder_failed, recorder_restarted = await owned_recovery_step(
-                        recover_shared_index_recorder, journal,
-                    )
+                    if primary_live:
+                        # Never await a slow child startup/recovery on the live
+                        # lifecycle supervisor. Retain exactly one owned task;
+                        # only its completed readiness sample can clear a fence.
+                        if recorder_task is None:
+                            recorder_task = asyncio.create_task(
+                                owned_recovery_step(recover_shared_index_recorder, journal),
+                                name="shared-index-recorder-recovery",
+                            )
+                        if recorder_task.done():
+                            completed, recorder_task = recorder_task, None
+                            recorder_failed, recorder_restarted = completed.result()
+                        else:
+                            # Unknown readiness is not a successful receipt
+                            # or a confirmed storage fault. Wait for a sample
+                            # without backing off the live health polling.
+                            recorder_pending = True
+                            recorder_failed = True
+                    else:
+                        recorder_failed, recorder_restarted = await owned_recovery_step(
+                            recover_shared_index_recorder, journal,
+                        )
                     if recorder_restarted:
                         app_logger.warning(
                             "Shared index durable recorder restarted from its last committed checkpoint"
@@ -160,7 +188,9 @@ async def run_shared_index_recovery_loop(
                 or recovery.get("worker_alive") is True
                 or any(consumer.get("worker_alive") for consumer in hub.get("consumers", {}).values())
             )
-            if recorder_failed:
+            if recorder_failed and (
+                not primary_live or health.get("enabled") or teardown_pending or retained_off
+            ):
                 # An isolated durable-recorder fault must NOT tear down healthy
                 # broker sockets or interrupt live scanner evaluation. Keep an
                 # active runner alive while the recorder recovers in-place; only
@@ -175,13 +205,17 @@ async def run_shared_index_recovery_loop(
                         teardown_pending = True
                         await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
                         teardown_pending = False
-                    app_logger.warning("Shared index durable recorder fault isolated; keeping healthy broker sockets active")
+                    if not recorder_pending:
+                        app_logger.warning("Shared index durable recorder fault isolated; keeping healthy broker sockets active")
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     app_logger.error("Shared index storage-fault teardown failed: {}", exc)
-                await sleep(retry_delay)
-                retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                if recorder_pending:
+                    await sleep(5.0)
+                else:
+                    await sleep(retry_delay)
+                    retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
                 continue
             if health.get("enabled") or teardown_pending or retained_off:
                 degraded = classify_lanes(transport) if health.get("enabled") else {}
@@ -288,6 +322,11 @@ async def run_shared_index_recovery_loop(
                     retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
                     continue
             try:
+                if recorder_failed:
+                    app_logger.warning(
+                        "Starting independent primary live feed before historical readiness is confirmed; "
+                        "no durable receipts are authorized"
+                    )
                 rows = storage_recovery_rows
                 if not rows:
                     rows = await run_blocking_daemon(
@@ -322,3 +361,12 @@ async def run_shared_index_recovery_loop(
             app_logger.exception("Shared index data runner shutdown failed")
             if strict_shutdown:
                 raise
+        finally:
+            if recorder_task is not None:
+                # Shutdown still owns the mutating recorder operation. The
+                # production owned-recovery helper joins on cancellation.
+                # Stop the broker first, then retire the recorder task before
+                # its caller closes the journal. Never abandon a child startup.
+                recorder_task.cancel()
+                await asyncio.gather(recorder_task, return_exceptions=True)
+

@@ -306,6 +306,10 @@ class SharedIndexRecorderProcess:
         self._checkpoint_delay_ms = float(checkpoint_delay_ms)
         self._child_target = _child_target
         self._lifecycle = Lock()
+        # Scheduling must never acquire the lifecycle lock held by a slow
+        # child startup. This lock protects only the worker reference.
+        self._background_start_lock = Lock()
+        self._background_start_thread: Thread | None = None
         self._condition = Condition()
         self._pending = deque()
         self._active = []
@@ -1013,11 +1017,18 @@ class SharedIndexRecorderProcess:
         with self._lifecycle:
             with self._receipt_guard():
                 self._check_locked()
+                if self._closing or self._closed:
+                    raise RuntimeError("durable recorder process is closing or closed")
+                if self._failed:
+                    raise SpoolRecorderError(self._failed)
                 if self._process is not None:
-                    if self._failed:
-                        raise SpoolRecorderError(self._failed)
                     return
             self._start_locked(monotonic() + self._startup_timeout)
+
+    @property
+    def supports_independent_live_start(self) -> bool:
+        """Only explicit embedded live-only mode can start the feed unready."""
+        return self._live_only
 
     def start_in_background(self, *, on_failure=None) -> Thread:
         """Opt-in nonblocking startup for a separately supervised recorder.
@@ -1029,19 +1040,26 @@ class SharedIndexRecorderProcess:
         """
         if on_failure is not None and not callable(on_failure):
             raise TypeError("on_failure must be callable or None")
-        with self._lifecycle:
-            if getattr(self, "_background_start_thread", None) is not None:
-                worker = self._background_start_thread
-                if worker.is_alive():
-                    return worker
-            # A failed start must be explicitly recovered by the supervisor;
-            # repeated calls cannot spawn another child after a failure.
-            if self._failed is not None:
-                raise SpoolRecorderError(self._failed)
+        with self._background_start_lock:
+            worker = self._background_start_thread
+            if worker is not None and worker.is_alive():
+                return worker
+            with self._receipt_guard():
+                if self._closing or self._closed:
+                    raise RuntimeError("durable recorder process is closing or closed")
+                if self._failed:
+                    raise SpoolRecorderError(self._failed)
+
             def _run():
                 try:
                     self.start()
                 except Exception as exc:
+                    # Errors even before process creation must be visible to
+                    # recovery and admission. Never leave a silent non-ready
+                    # owner that can neither acknowledge nor be retried.
+                    with self._receipt_guard():
+                        if not self._closing and not self._closed:
+                            self._fence_locked(f"background startup failed: {type(exc).__name__}: {exc}")
                     logging.getLogger(__name__).exception(
                         "Isolated durable recorder background startup failed"
                     )
@@ -1052,9 +1070,17 @@ class SharedIndexRecorderProcess:
                             logging.getLogger(__name__).exception(
                                 "Recorder startup failure notification failed"
                             )
-            worker = Thread(target=_run, name="shared-index-recorder-startup", daemon=True)
-            self._background_start_thread = worker
-            worker.start()
+
+            try:
+                worker = Thread(target=_run, name="shared-index-recorder-startup", daemon=True)
+                self._background_start_thread = worker
+                worker.start()
+            except Exception as exc:
+                self._background_start_thread = None
+                with self._receipt_guard():
+                    if not self._closing and not self._closed:
+                        self._fence_locked(f"could not schedule recorder startup: {type(exc).__name__}: {exc}")
+                raise
             return worker
 
     def submit_admission(self, record: MarketDataRecord) -> AdmissionTicket:
@@ -1310,3 +1336,4 @@ class SharedIndexRecorderProcess:
                 raise SpoolRecorderError(self._failed or "recorder did not close cleanly")
         finally:
             self._lifecycle.release()
+
