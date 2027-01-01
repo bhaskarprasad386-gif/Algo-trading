@@ -3,13 +3,14 @@
 Only forward exchange timestamps are accepted. A gap never creates synthetic bars.
 The forming 1m/5m bars are provisional and excluded from confirmed pivots.
 """
-from collections import deque
 from math import isfinite
 
 MINUTE_MS = 60_000
 WINDOW_MS = 180 * MINUTE_MS
 DECISION_WINDOW_MS = 60 * MINUTE_MS
 SYMBOLS = frozenset(("NIFTY", "BANKNIFTY"))
+IST_OFFSET_MS = 330 * MINUTE_MS
+DAY_MS = 24 * 60 * MINUTE_MS
 
 
 class RollingContext:
@@ -25,6 +26,11 @@ class RollingContext:
             raise ValueError("invalid price")
         if self._last_ms is not None and source_ms < self._last_ms:
             raise ValueError("out-of-order exchange timestamp")
+        # Never blend completed candles across different IST trading dates.
+        if (self._last_ms is not None and
+                (source_ms + IST_OFFSET_MS) // DAY_MS !=
+                (self._last_ms + IST_OFFSET_MS) // DAY_MS):
+            self._minute.clear()
         bucket = source_ms // MINUTE_MS
         start = bucket * MINUTE_MS
         bar = self._minute.get(start)
