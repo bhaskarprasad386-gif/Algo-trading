@@ -4,9 +4,10 @@ No socket ownership, recorder access, alert routing, or production decision
 authority. Never submit directly from a broker callback: a separate bounded
 publisher must prepare already-owned, compact immutable payloads.
 """
+import json
 from multiprocessing import get_context
 from queue import Empty, Full
-from app.scanner.vptx_shadow_contract import validate_shadow_payload
+from app.scanner.vptx_shadow_contract import validate_shadow_payload, MAX_PAYLOAD_BYTES
 
 def _evaluate(inbox, outbox, stop):
     from app.scanner.vptx_shadow_comparison import shadow_compare
@@ -22,7 +23,7 @@ def _evaluate(inbox, outbox, stop):
         except Empty:
             continue
         try:
-            snapshot, candidates, futures_rows, asof_ms = item
+            snapshot, candidates, futures_rows, asof_ms = json.loads(item)
             result = {"status": "OK", "result": shadow_compare(
                 snapshot, candidates, futures_rows, asof_ms=asof_ms)}
         except Exception as exc:
@@ -92,8 +93,19 @@ class IsolatedShadowProcess:
         if validate_shadow_payload(snapshot, candidates, futures_rows, asof_ms) is not None:
             self.rejected += 1
             return False
+        # Serialize synchronously so a later caller mutation cannot alter queued data.
+        # Only the opt-in shadow publisher may invoke this; never a live callback.
         try:
-            self._in.put_nowait((snapshot, candidates, futures_rows, asof_ms))
+            payload = json.dumps((snapshot, candidates, futures_rows, asof_ms),
+                                 allow_nan=False, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError, OverflowError):
+            self.rejected += 1
+            return False
+        if len(payload) > MAX_PAYLOAD_BYTES:
+            self.rejected += 1
+            return False
+        try:
+            self._in.put_nowait(payload)
             return True
         except Full:
             self.dropped += 1
