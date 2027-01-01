@@ -118,7 +118,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(before,self.iv.read_bytes())
 
     def test_worker_preflight_publishes_exact_predicted_plan_without_job(self):
-        r=self.run_plan(allow_partial=True,move_bps=10)
+        r=self.run_plan(allow_partial=True,move_bps=10,job_label="repeat-a")
         # Actual reader + offline preflight; only the unavailable kernel
         # environment/qualification probes are mocked. No evaluator execution.
         work=tempfile.TemporaryDirectory()
@@ -135,13 +135,29 @@ class PlannerTests(unittest.TestCase):
              patch("socket.socket",side_effect=AssertionError("network forbidden")), \
              patch("builtins.print"):
             full.main([*r["preflight_only_arguments"],"--input-root",str(self.root),"--output",str(out)])
-        published=json.loads(next(out.glob("*/report.json")).read_text())
+        proof=next(out.glob("*/report.json"))
+        published=json.loads(proof.read_text())
         self.assertEqual(published["status"],"PREFLIGHT_ONLY")
         self.assertEqual(published["signals"],[])
         self.assertFalse(published["authorizes_execution"])
         self.assertEqual(published["preflight_execution_plan"],r["conditional_execution_plan"])
         self.assertEqual(published["preflight_job_id"],r["conditional_job_id"])
         self.assertEqual(len(list(out.iterdir())),1)
+        self.assertIn("--job-label=repeat-a",r["preflight_only_arguments"])
+        from app.backtesting.iv_replay_admission import verify_proof
+        pin=sha256(proof.read_bytes()).hexdigest()
+        qualification_pin=sha256(self.qual.read_bytes()).hexdigest()
+        approved=verify_proof(proof,pin,plan=r["conditional_execution_plan"],qualification_sha256=qualification_pin)
+        self.assertEqual(approved,published["execution_readiness"]["coverage_sha256"])
+        with self.assertRaisesRegex(ValueError,"exact execution plan"):
+            verify_proof(proof,pin,plan=r["conditional_execution_plan"],qualification_sha256="b"*64)
+        # Even a newly hashed report with an edited readiness flag/digest does
+        # not pass internal consistency or actual source recheck.
+        published["execution_readiness"]["coverage_sha256"]="0"*64
+        proof.write_text(json.dumps(published))
+        with self.assertRaisesRegex(ValueError,"blocked or inconsistent"):
+            verify_proof(proof,sha256(proof.read_bytes()).hexdigest(),plan=r["conditional_execution_plan"],
+                         qualification_sha256=qualification_pin)
 
     def test_allow_partial_cannot_override_no_usable_data(self):
         for kwargs in ({"index":"BOTH"},{"session_date":"2000-01-04"}):
@@ -153,7 +169,7 @@ class PlannerTests(unittest.TestCase):
     def test_strict_receipts_not_waived_by_allow_partial(self):
         r=self.run_plan(allow_partial=True,require_native_receipts=True)
         self.assertEqual(r["status"],"BLOCKED_MANUAL_PREFLIGHT")
-        self.assertIn("required exact native receipt evidence unavailable or incomplete",r["fatal_input_blockers"])
+        self.assertIn("strict native receipt verification incomplete",r["fatal_input_blockers"])
 
     def test_missing_or_wrong_worker_qualification(self):
         r=self.run_plan(use_qual=False,allow_partial=True)

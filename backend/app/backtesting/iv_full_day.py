@@ -470,7 +470,8 @@ def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None, 
     if required and receipt_path is None: raise ValueError("required native receipt verification needs a pinned bundle")
     # Preflight never imports the production strategy modules.
     report=job.cached_preflight() if job is not None else None
-    if report is None:
+    fresh_preflight=report is None
+    if fresh_preflight:
         audit=new_audit(symbols)
         with database(path) as db, (database(future_path) if future_path else null_db()) as fdb, \
                 (database(receipt_path) if receipt_path else null_db()) as rdb:
@@ -486,16 +487,14 @@ def run_saved(args, path, future_path, symbols, *, job=None, check_inputs=None, 
                 "coverage":observed,"coverage_errors":errors,"runtime_parity":False,
                 "native_receipt_verification":receipt_summary(observed,symbols,bundle_supplied=receipt_path is not None,required=required),
                 "original_alert_delivery_reproduced":False,"status":"PREFLIGHT_ONLY","signals":[]}
-        if job is not None:
-            check_inputs()
-            job.checkpoint_preflight(report)
-    errors=report["coverage_errors"]
+    from app.backtesting.iv_replay_admission import enforce
+    enforce(args,report,symbols)
     if not args.execute:
         return report
-    if required and not report["native_receipt_verification"]["requirements_met"]:
-        raise ValueError("strict native receipt verification incomplete")
-    if errors and not args.allow_partial:
-        raise ValueError("historical coverage incomplete: "+"; ".join(errors))
+    if check_inputs is not None:
+        check_inputs()
+    if fresh_preflight and job is not None:
+        job.checkpoint_preflight(report)
     from app.scanner.iv_skew_flip.alerts.replay import replay_frames
     from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
     from app.backtesting.iv_signal_intelligence import DecisionTimeline
@@ -617,13 +616,14 @@ def publish(report, output):
     return final
 
 
-def run_tape(args, path, symbols, *, job=None):
+def run_tape(args, path, symbols, *, job=None, check_inputs=None):
     """Verified evaluator-prefix input, with independent minute coverage pass."""
-    from app.backtesting.iv_tape_readiness import decode_tape_frame, offered_context, native_rows_for_coverage
+    from app.backtesting.iv_tape_readiness import decode_tape_frame, offered_context, native_rows_for_coverage, TapeCausalDiagnostics
+    from app.backtesting.iv_replay_admission import enforce
     from app.backtesting.iv_tape_verification import verified_tape
     start,end=bounds(args.session)
 
-    def selected_with_audit(stream,details,captured_spots=None):
+    def selected_with_audit(stream,details,causal,captured_spots=None):
         for frame in stream:
             symbol=frame["underlying"]
             if symbol not in symbols: continue
@@ -640,7 +640,9 @@ def run_tape(args, path, symbols, *, job=None):
                         captured_spots.append({"underlying":symbol,"source_timestamp_ns":stamp,"price":spot["price"]})
                 if valid_clock(future,now) and future>=start:
                     detail.source("future",future,None)
-                detail.frame(now,native_rows_for_coverage(frame),stamp,future,status=frame["status"])
+                rows=native_rows_for_coverage(frame)
+                causal.observe(frame,rows)
+                detail.frame(now,rows,stamp,future,status=frame["status"])
             yield frame
 
     def new_details():
@@ -650,7 +652,8 @@ def run_tape(args, path, symbols, *, job=None):
         if evidence["session_date"]!=args.session.isoformat():
             raise ValueError("original tape session does not match requested date")
         details=new_details()
-        for _ in selected_with_audit(stream,details): pass
+        causal=TapeCausalDiagnostics(symbols,start,args.session.isoformat())
+        for _ in selected_with_audit(stream,details,causal): pass
     detailed={s:d.report() for s,d in details.items()}
     errors=[s+": incomplete regular minute coverage" for s in symbols
             if evidence["indices"][s]["regular_minute_buckets"]!=375
@@ -660,12 +663,13 @@ def run_tape(args, path, symbols, *, job=None):
             if d["covered_minutes"][flag]!=375:
                 errors.append(symbol+": incomplete offered tape "+flag+" coverage")
     report={"session_date":args.session.isoformat(),"input_mode":"VERIFIED_EVALUATOR_TAPE",
-            "coverage":{**evidence,"data_quality":detailed},"coverage_errors":errors,"runtime_parity":False,
+            "coverage":{**evidence,"data_quality":detailed,"diagnostics":causal.rows},"coverage_errors":errors,"runtime_parity":False,
             "native_receipt_verification":{"status":"UNAVAILABLE_IN_TAPE_CONTRACT","authorizes_signals":False,"requirements_met":False},
             "status":"PREFLIGHT_ONLY","signals":[]}
+    enforce(args,report,symbols)
     if not args.execute: return report
-    if errors and not args.allow_partial:
-        raise ValueError("historical tape coverage incomplete: "+"; ".join(errors))
+    if check_inputs is not None:
+        check_inputs()
     # Reopen and reverify the exact sealed offered prefix; consume only after
     # preflight has passed or explicit partial-research authorization.
     from app.scanner.iv_skew_flip.alerts.replay import replay_frames
@@ -673,13 +677,14 @@ def run_tape(args, path, symbols, *, job=None):
     timeline=DecisionTimeline()
     captured_spots=[]
     second=new_details()
+    second_causal=TapeCausalDiagnostics(symbols,start,args.session.isoformat())
     with verified_tape(path,decode_tape_frame) as (stream,second_evidence):
         if second_evidence!=evidence:
             raise ValueError("verified tape evidence changed after preflight")
-        selected=selected_with_audit(stream,second,captured_spots)
+        selected=selected_with_audit(stream,second,second_causal,captured_spots)
         report["evaluation"]=replay_frames(job.track(selected) if job is not None else selected,
             research_candidates=True,move_audit_bps=args.move_bps,decision_observer=timeline.observe)
-    if {s:d.report() for s,d in second.items()}!=detailed:
+    if {s:d.report() for s,d in second.items()}!=detailed or second_causal.rows!=causal.rows:
         raise ValueError("tape minute evidence differs from preflight")
     report["signals"]=report["evaluation"]["events"]
     for signal in report["signals"]:
@@ -730,12 +735,18 @@ def main(argv=None):
     parser.add_argument("--output",required=True)
     parser.add_argument("--move-bps",type=float,default=None,help="explicit research move barrier")
     parser.add_argument("--allow-partial",action="store_true")
+    parser.add_argument("--preflight-proof",help="detached prior matching worker preflight report.json")
+    parser.add_argument("--preflight-proof-sha256",help="explicit SHA256 of reviewed preflight report")
     parser.add_argument("--execute",action="store_true",help="explicitly execute production evaluator offline")
     parser.add_argument("--resume",action="store_true",help="explicitly recover the exact same execution job")
     parser.add_argument("--job-label",default="",help="optional distinct run label for reproducibility research")
     args=parser.parse_args(argv)
-    if (args.resume or args.job_label) and not args.execute:
-        parser.error("--resume and --job-label require --execute")
+    if args.resume and not args.execute:
+        parser.error("--resume requires --execute")
+    if args.execute and not (args.preflight_proof and args.preflight_proof_sha256):
+        parser.error("--execute requires reviewed --preflight-proof and --preflight-proof-sha256")
+    if not args.execute and (args.preflight_proof or args.preflight_proof_sha256):
+        parser.error("preflight proof arguments require --execute")
     if args.job_label and not re.fullmatch(r"[a-z0-9-]{1,32}",args.job_label):
         parser.error("invalid job label")
     root=detached_root(args.input_root)
@@ -771,7 +782,7 @@ def main(argv=None):
         inputs=[(path,args.tape_sha256),(seal,args.seal_sha256)]
         mode="VERIFIED_EVALUATOR_TAPE"
         def evaluate(job=None):
-            return run_tape(args,path,symbols,job=job)
+            return run_tape(args,path,symbols,job=job,check_inputs=check_identity)
     else:
         if not args.iv_sha256 or args.tape_sha256 or args.seal_sha256:
             raise ValueError("saved SQLite mode requires IV database pin")
@@ -791,10 +802,21 @@ def main(argv=None):
     if qualification in {p for p,_ in inputs}:
         raise ValueError("worker qualification report cannot be a market-data input")
     before={p:fingerprint(p,pin) for p,pin in inputs}
+    proof=None
+    proof_identity=None
+    if args.execute:
+        proof=safe_path(root,args.preflight_proof)
+        if proof==qualification or proof in before:
+            raise ValueError("preflight proof must be distinct from qualification and market-data inputs")
+        proof_identity=identity(proof)
     def check_identity():
-        if identity(qualification)!=qual_identity or any(identity(p)!=before[p] for p,_ in inputs):
-            raise ValueError("input changed after fingerprint verification")
+        if (identity(qualification)!=qual_identity or any(identity(p)!=before[p] for p,_ in inputs)
+                or (proof is not None and (safe_path(root,args.preflight_proof)!=proof or identity(proof)!=proof_identity))):
+            raise ValueError("input or preflight proof changed after fingerprint verification")
     def check_pins():
+        check_identity()
+        if proof is not None and fingerprint(proof,args.preflight_proof_sha256)!=proof_identity:
+            raise ValueError("preflight proof changed during run")
         if fingerprint(qualification,args.qualification_sha256)!=qual_identity:
             raise ValueError("worker qualification report changed during run")
         for p,pin in inputs:
@@ -819,10 +841,16 @@ def main(argv=None):
     if not args.execute:
         report=prepare(evaluate())
         report.update(run_id=os.urandom(16).hex(),preflight_execution_plan=plan,
-                      preflight_job_id=digest(plan),authorizes_execution=False)
+                      preflight_job_id=digest(plan),preflight_qualification_sha256=args.qualification_sha256,
+                      authorizes_execution=False)
         print(publish(report,out))
         return
+    from app.backtesting.iv_replay_admission import verify_proof, bind_job
+    args.approved_coverage_sha256=verify_proof(proof,args.preflight_proof_sha256,plan=plan,
+                                               qualification_sha256=args.qualification_sha256)
+    check_identity()
     with ReplayJob(out,plan,resume=args.resume).acquired() as job:
+        bind_job(job,args.approved_coverage_sha256)
         final=job.recover_result()
         if final is not None:
             check_identity()
@@ -830,7 +858,14 @@ def main(argv=None):
             return
         job.begin_attempt()
         report=prepare(evaluate(job))
+        gate=report.get("execution_readiness",{})
+        if (gate.get("coverage_sha256")!=args.approved_coverage_sha256
+                or gate.get("status")!="ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION"):
+            raise ValueError("replay result missing matching worker admission evidence")
         report["run_id"]=job.id
+        report["manual_preflight_evidence"]={"proof_sha256":args.preflight_proof_sha256,
+            "coverage_sha256":args.approved_coverage_sha256,"qualification_sha256":args.qualification_sha256,
+            "authorizes_live_orders_or_deployment":False}
         report["replay_job"]={"job_id":job.id,"attempt":job.state["attempt"],
                               "evaluated_input_prefix":job.state["prefix"],
                               "resume_mode":"FULL_CAUSAL_REBUILD_OR_VERIFIED_RESULT_RECOVERY",

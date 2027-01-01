@@ -90,6 +90,25 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(result["signals"],[])
         self.assertFalse(result["runtime_parity"])
 
+    def test_partial_does_not_waive_missing_causal_pair_for_selected_indices(self):
+        args=SimpleNamespace(session=DAY,execute=False,allow_partial=True,move_bps=None)
+        result=m.run_saved(args,self.path,None,m.SYMBOLS)
+        self.assertEqual(result["execution_readiness"]["status"],"BLOCKED")
+        self.assertTrue(any("BANKNIFTY" in x for x in result["execution_readiness"]["fatal_input_blockers"]))
+        args.execute=True
+        with self.assertRaisesRegex(ValueError,"BANKNIFTY: no reconstructed causal"):
+            m.run_saved(args,self.path,None,m.SYMBOLS)
+        with sqlite3.connect(self.path) as db:
+            db.execute("DELETE FROM iv_spot_observations")
+        with self.assertRaisesRegex(ValueError,"NIFTY: no reconstructed causal"):
+            m.run_saved(args,self.path,None,("NIFTY",))
+
+    def test_actual_coverage_mismatch_blocks_before_evaluator_import(self):
+        args=SimpleNamespace(session=DAY,execute=True,allow_partial=True,move_bps=None,
+                             approved_coverage_sha256="0"*64)
+        with self.assertRaisesRegex(ValueError,"actual worker coverage differs"):
+            m.run_saved(args,self.path,None,("NIFTY",))
+
     def test_outcomes_censor_gap_and_keep_direction(self):
         event={"underlying":"NIFTY","direction":"BEARISH","decision_ns":START,"reference_spot":100.}
         spots=[{"underlying":"NIFTY","source_timestamp_ns":START+i*m.NS,"price":100-i/10} for i in range(1,61)]

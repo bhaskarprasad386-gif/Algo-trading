@@ -18,6 +18,7 @@ from app.backtesting.iv_replay_qualification import MAX_RECORD
 from app.backtesting.iv_replay_release import validate_worker_record
 from app.backtesting.iv_replay_receipts import MAX_BUNDLE_BYTES
 from app.backtesting.iv_tape_readiness import audit_tape
+from app.backtesting.iv_replay_admission import saved_input_blockers, tape_input_blockers
 from app.backtesting.iv_tape_verification import MAX_BYTES as MAX_TAPE_BYTES
 
 CONTRACT="iv-manual-session-preflight-plan-v1"
@@ -59,7 +60,7 @@ def manifest(root,name,sha,budget):
 
 def prepare(root, *, manifest_name, manifest_sha256, session_date, index, expected_code_sha,
             set_id=None, tape=None, qualification=None, qualification_sha256=None,
-            allow_partial=False, require_native_receipts=False, move_bps=None):
+            allow_partial=False, require_native_receipts=False, move_bps=None, job_label=""):
     cmp.require(isinstance(session_date,str) and date.fromisoformat(session_date).isoformat()==session_date,
                 "explicit canonical session date required")
     day=date.fromisoformat(session_date)
@@ -74,6 +75,8 @@ def prepare(root, *, manifest_name, manifest_sha256, session_date, index, expect
     # match its JSON plan even when a direct caller provides an integer.
     if move_bps is not None:
         move_bps=float(move_bps)
+    cmp.require(isinstance(job_label,str) and (job_label=="" or re.fullmatch(r"[a-z0-9-]{1,32}",job_label)),
+                "invalid manual job label")
     cmp.require(bool(set_id)!=bool(tape),"choose exactly one explicit archive set or sealed tape")
     cmp.require(bool(qualification)==bool(qualification_sha256),"qualification file and pin required together")
     root=archive.root_path(root)
@@ -101,12 +104,7 @@ def prepare(root, *, manifest_name, manifest_sha256, session_date, index, expect
             row=observed["indices"][s]
             gaps=row["missing_full_coverage_flags"]
             errors.extend(s+": incomplete offered tape "+flag+" coverage" for flag in gaps)
-            d=row["diagnostics"]
-            if d["native_pair_with_causal_spot_frames"]==0:
-                fatal.append(s+": no causal spot and native CE/PE pair in a LIVE offered frame")
-            for kind in ("expiry_before_session_frames","regressed_spot_frames","conflicting_latest_spot_frames"):
-                if d[kind]:
-                    fatal.append(s+": inconsistent offered tape "+kind)
+        fatal=tape_input_blockers({s:observed["indices"][s]["diagnostics"] for s in symbols},symbols)
         mode="VERIFIED_EVALUATOR_TAPE"
         source_args=["--tape="+tape,"--tape-sha256="+pins[tape],"--seal-sha256="+pins[seal]]
         selector={"tape":tape}
@@ -126,11 +124,9 @@ def prepare(root, *, manifest_name, manifest_sha256, session_date, index, expect
                             "selected archive missing required schema: "+role)
         observed=archive.audit_session(paths,roles,day,budget,symbols=symbols)
         errors=observed["coverage_errors"]
-        for s in symbols:
-            if not observed["indices"][s]["coverage"]["joint_minutes"]:
-                fatal.append(s+": no reconstructed causal spot/native CE/PE evidence")
-        if require_native_receipts and not observed["native_receipt_verification"]["requirements_met"]:
-            fatal.append("required exact native receipt evidence unavailable or incomplete")
+        fatal=saved_input_blockers({s:observed["indices"][s]["coverage"] for s in symbols},symbols,
+                                   receipt_required=require_native_receipts,
+                                   receipts_met=observed["native_receipt_verification"]["requirements_met"])
         mode="RECONSTRUCTED_SAMPLER_ROWS"
         source_args=[]
         for role,file_flag,pin_flag in (("iv_db","iv-db","iv-sha256"),("futures_db","futures-db","futures-sha256"),
@@ -162,7 +158,7 @@ def prepare(root, *, manifest_name, manifest_sha256, session_date, index, expect
     if ctx is not None and not blockers:
         plan={"contract":job.CONTRACT,"code_sha":expected_code_sha,"runtime":ctx["runtime"],
               "session_date":session_date,"input_mode":mode,"inputs":pins,"ordered_input_names":list(pins),
-              "symbols":list(symbols),**policy,"job_label":""}
+              "symbols":list(symbols),**policy,"job_label":job_label}
         cmp._validate_plan(plan)
         expected_job_id=job.digest(plan)
         # Arguments only, never a shell command, never --execute or --resume.
@@ -174,6 +170,8 @@ def prepare(root, *, manifest_name, manifest_sha256, session_date, index, expect
             argv.append("--require-native-receipts")
         if move_bps is not None:
             argv.append("--move-bps="+str(move_bps))
+        if job_label:
+            argv.append("--job-label="+job_label)
     for name,path in paths.items():
         cmp.require(full.safe_path(root,name)==path and full.identity(path)==identities[name],
                     "selected archive changed during planning")
@@ -186,7 +184,7 @@ def prepare(root, *, manifest_name, manifest_sha256, session_date, index, expect
             "manifest_sha256":manifest_sha256,"selected_input_pins":pins,"selected_bytes":total,
             "expected_code_sha":expected_code_sha,"qualification_sha256":qualification_sha256,
             "qualification_status":"DETACHED_RECORD_CONSISTENT_TARGET_RECHECK_REQUIRED" if ctx is not None else "MISSING",
-            "policy":policy,"coverage_errors":errors,"fatal_input_blockers":fatal,"blockers":blockers,
+            "policy":policy,"job_label":job_label,"coverage_errors":errors,"fatal_input_blockers":fatal,"blockers":blockers,
             "selected_archive_evidence":observed,"conditional_execution_plan":plan,
             "conditional_job_id":expected_job_id,"preflight_only_arguments":argv,
             "target_worker_recheck_required":True,"exact_head_ci_verified":False,

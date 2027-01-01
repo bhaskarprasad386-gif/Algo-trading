@@ -70,8 +70,12 @@ sudo IV_REPLAY_BLOCK_DEVICE=/dev/VERIFIED_DEVICE bash /srv/iv-replay/code/backen
   --futures-db FUTURES_COPY.sqlite3 --futures-sha256 FUTURES_SHA256 --index BOTH
 ```
 
-Add `--execute` only after reviewing preflight; `--allow-partial` is a separate
-explicit decision for incomplete data and never certifies parity. For original
+After reviewing an eligible preflight, copy its exact report.json to a new
+detached input filename and pin those bytes. Add `--execute --preflight-proof
+PREFLIGHT_COPY.json --preflight-proof-sha256 PREFLIGHT_SHA256` only on explicit
+operator instruction; without both proof arguments the worker refuses execution.
+`--allow-partial` is a separate explicit decision for incomplete data and never
+certifies parity. Set it during preflight as well as execution. For original
 tapes replace SQLite arguments with `--tape DATE-GENERATION.jsonl --tape-sha256
 TAPE_SHA256 --seal-sha256 SEAL_SHA256`. The matching .seal.json is mandatory.
 No date defaults, and startup never automatically executes replay. The CLI
@@ -163,11 +167,13 @@ the independent venv must remain immutable to the worker.
   timings. It is not proof of live runtime parity or byte-identical reports.
 
 Use the same explicit operator command and the same arguments including
-`--execute` and pins, adding `--resume` to recover an existing job. A
+`--execute`, matching preflight proof and pins, adding `--resume` to recover
+an existing job. A
 different input, selected index, code revision, environment signature, barrier,
 partial policy, or job label is a different job; resume refuses it. To run an
 independent repeat for reproducibility (only on explicit request), use a
-distinct `--job-label` value of lowercase letters, digits and hyphens.
+distinct `--job-label` value of lowercase letters, digits and hyphens, included
+in both the new preflight and execution plan.
 No service restart, timer, automatic recovery, live notification or replay
 is enabled. Checkpoints are limited to the dedicated replay output directory;
 the resource and off-market controls are unchanged.
@@ -808,3 +814,45 @@ runtime, resource controls, exact-head CI and production safety gates.
 Never run the planner against active production databases or during market
 hours on a shared production machine. No real session is replayed by this
 tool; automatic replay/backtesting, backup and order controls are unchanged.
+
+### Batch 13 — enforced manual preflight admission
+
+The worker's `report.json` now contains `execution_readiness`, with policy,
+fatal input blockers, a deterministic coverage SHA256, and either BLOCKED
+or ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION. Eligibility is not authorization
+and never certifies actual live performance or production parity.
+
+Both the detached planner and the worker share the non-waivable evidence
+checks. Explicit partial research cannot waive a selected index with no
+causal spot/native CE/PE pair, a sealed tape with inconsistent regular-session
+spot chronology or expired option frames, or required-but-unverified native
+receipts. No new live signal freshness gate is introduced. The worker
+independently verifies all the input evidence before importing the evaluator.
+
+Only after the operator selects the historical date and reviews an eligible
+actual worker preflight, copy its exact `report.json` as a distinct file under
+the read-only detached worker input root. Verify and record its SHA256. For
+an explicit later execution, pass the same arguments used for preflight plus
+`--execute --preflight-proof PREFLIGHT_COPY.json --preflight-proof-sha256
+PREFLIGHT_SHA256`. There is no automatic copy, approval or execution.
+
+The worker requires this matching bounded (2 MiB) preflight evidence in
+addition to all existing host, boot, runtime, cgroup, input and qualification
+checks. The preflight must match the exact canonical plan, code, runtime,
+session, selected index, input digests, qualification digest, job label and
+partial/receipt/research policy, and contain zero signals and no live
+authority. Blocked, mutated, oversized or mismatched reports fail closed
+before evaluation. The worker recomputes its coverage admission SHA256 during
+its normal preflight and compares it against the supplied proof before
+evaluation; a recovered saved-rows checkpoint must match that same digest.
+The specific coverage digest is durably bound in the private job ledger
+before execution or resume. An exact completed-job recovery still verifies
+the same approval coverage and sealed output integrity, without re-running
+the evaluator. The result records the supplied proof, coverage and
+qualification pins; none are authenticated host attestations.
+
+A different independent repeat label requires a new matching preflight;
+a blocked preflight is not reusable as approval. The operator must provision
+and qualify the actual target worker and verify exact-head CI before any
+historical-date execution. No production runtime, recorder, sockets,
+resource limits, automatic scheduling or live publication policy is changed.

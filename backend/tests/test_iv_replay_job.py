@@ -190,29 +190,56 @@ with ReplayJob(root,json.loads(sys.argv[2]),resume=False).acquired() as job:
         out=self.root/"output"; out.mkdir()
         source=root/"synthetic.sqlite"; source.write_bytes(b"synthetic fixture")
         qual=root/"qualification.json"; qual.write_bytes(b"synthetic worker qualification")
+        from app.backtesting.iv_replay_admission import enforce
         cli=["--session","2000-01-03","--input-root",str(root),"--output",str(out),
              "--qualification-report",qual.name,"--qualification-sha256",sha256(qual.read_bytes()).hexdigest(),
              "--iv-db",source.name,"--iv-sha256",sha256(source.read_bytes()).hexdigest(),
-             "--index","NIFTY","--execute"]
-        def evaluate(args,path,future,symbols,*,job,check_inputs,receipt_path=None):
-            list(job.track(frames(12)))
-            return report()
+             "--index","NIFTY"]
+        def evaluate(args,path,future,symbols,*,job=None,check_inputs,receipt_path=None):
+            r={"session_date":"2000-01-03","input_mode":"RECONSTRUCTED_SAMPLER_ROWS",
+               "status":"PREFLIGHT_ONLY","runtime_parity":False,"signals":[],"coverage_errors":[],
+               "coverage":{"indices":{"NIFTY":{"joint_minutes":375}}},
+               "native_receipt_verification":{"requirements_met":False}}
+            enforce(args,r,symbols)
+            if args.execute:
+                list(job.track(frames(12)))
+                r.update(status="PARTIAL_REPLAY",evaluation={"indices":{}},elapsed_outcomes=[])
+            return r
         with patch.dict(os.environ,{"IV_REPLAY_CODE_SHA":"a"*40}), \
              patch("app.backtesting.iv_replay_isolation.verify_worker",return_value={"host_continuity_certified":False}), \
              patch("app.backtesting.iv_replay_isolation.guard_output"), \
              patch("app.backtesting.iv_replay_isolation.worker_sample"), \
              patch("app.backtesting.iv_replay_isolation.worker_measurement",return_value={"synthetic":True}), \
              patch("app.backtesting.iv_replay_qualification.verify_qualification",return_value={"qualified_offline_worker":True}), \
-             patch.object(j,"runtime_signature",return_value={"python":"synthetic"}), \
+             patch.object(j,"runtime_signature",return_value={"python":"synthetic","installed_packages_sha256":"d"*64}), \
              patch.object(full,"run_saved",side_effect=evaluate) as run, \
              patch("builtins.print"):
+            with self.assertRaises(SystemExit): full.main(cli+["--execute"])
+            self.assertEqual(run.call_count,0)
             full.main(cli)
+            proof=root/"preflight-copy.json"
+            proof.write_bytes(next(out.glob("*/report.json")).read_bytes())
+            execution=cli+["--execute","--preflight-proof",proof.name,
+                           "--preflight-proof-sha256",sha256(proof.read_bytes()).hexdigest()]
+            with self.assertRaisesRegex(ValueError,"exact execution plan"):
+                full.main(execution+["--move-bps","30"])
             self.assertEqual(run.call_count,1)
-            full.main(cli+["--resume"])
-            self.assertEqual(run.call_count,1)
-            with self.assertRaisesRegex(ValueError,"already exists"): full.main(cli)
-            with self.assertRaisesRegex(ValueError,"no matching"): full.main(cli+["--resume","--move-bps","30"])
-        self.assertEqual(len(list(out.glob("iv-2000-*"))),1)
+            self.assertEqual(len(list(out.glob("iv-job-*"))),0)
+            full.main(execution)
+            self.assertEqual(run.call_count,2)
+            full.main(execution+["--resume"])
+            self.assertEqual(run.call_count,2)
+            with self.assertRaisesRegex(ValueError,"already exists"): full.main(execution)
+            with self.assertRaisesRegex(ValueError,"exact execution plan"): full.main(execution+["--resume","--move-bps","30"])
+            proof.write_bytes(proof.read_bytes()+b" ")
+            with self.assertRaisesRegex(ValueError,"SHA256 mismatch"): full.main(execution+["--resume"])
+            self.assertEqual(run.call_count,2)
+        self.assertEqual(len(list(out.glob("iv-2000-*"))),2)
+        state=j.read_record(next(out.glob("iv-job-*/state.json")))
+        result=next(out.glob("iv-2000-*/manifest.json")).parent
+        import json
+        output=json.loads((result/"report.json").read_text())
+        self.assertEqual(output["manual_preflight_evidence"]["coverage_sha256"],state["manual_preflight_coverage_sha256"])
 
     def test_semantic_hash_ignores_random_ids_but_not_decisions(self):
         a=report()

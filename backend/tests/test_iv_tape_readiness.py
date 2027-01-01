@@ -86,6 +86,41 @@ class TapeReadinessTests(unittest.TestCase):
         self.assertEqual(report["signals"],[])
         self.assertTrue(report["coverage_errors"])
 
+    def test_worker_partial_missing_index_blocks_before_evaluator(self):
+        self.write([frame()])
+        args=SimpleNamespace(session=DAY,execute=False,allow_partial=True)
+        result=full.run_tape(args,self.tape,full.SYMBOLS)
+        self.assertEqual(result["execution_readiness"]["status"],"BLOCKED")
+        self.assertIn("BANKNIFTY: no causal spot and native CE/PE pair in a LIVE offered frame",
+                      result["execution_readiness"]["fatal_input_blockers"])
+        args.execute=True
+        with self.assertRaisesRegex(ValueError,"BANKNIFTY: no causal spot"):
+            full.run_tape(args,self.tape,full.SYMBOLS)
+
+    def test_tape_planner_worker_inconsistent_chronology_same_gate(self):
+        first=frame(now=START+NS,flow=False)
+        second=frame(now=START+2*NS,flow=False)
+        second["spot"]["timestamp_ns"]=START
+        self.write([first,second])
+        args=SimpleNamespace(session=DAY,execute=False,allow_partial=True)
+        r=full.run_tape(args,self.tape,("NIFTY",))
+        d=self.catalog()["files"][self.tape.name]["deep_tape_readiness"]["indices"]["NIFTY"]["diagnostics"]
+        self.assertEqual(r["coverage"]["diagnostics"]["NIFTY"]["regressed_spot_frames"],1)
+        self.assertEqual(r["coverage"]["diagnostics"]["NIFTY"]["regressed_spot_frames"],d["regressed_spot_frames"])
+        args.execute=True
+        with self.assertRaisesRegex(ValueError,"inconsistent offered tape regressed_spot_frames"):
+            full.run_tape(args,self.tape,("NIFTY",))
+
+    def test_valid_partial_tape_coverage_digest_mismatch_blocks(self):
+        self.write([frame()])
+        args=SimpleNamespace(session=DAY,execute=False,allow_partial=True)
+        r=full.run_tape(args,self.tape,("NIFTY",))
+        self.assertEqual(r["execution_readiness"]["status"],"ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION")
+        args.execute=True
+        args.approved_coverage_sha256="0"*64
+        with self.assertRaisesRegex(ValueError,"actual worker coverage differs"):
+            full.run_tape(args,self.tape,("NIFTY",))
+
     def test_missing_pin_no_seal_read(self):
         self.write([frame()])
         r=self.catalog(with_seal=False)

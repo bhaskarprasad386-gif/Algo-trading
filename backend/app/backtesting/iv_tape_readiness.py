@@ -82,6 +82,38 @@ def decode_tape_frame(frame):
     return decoded
 
 
+class TapeCausalDiagnostics:
+    """Common pre-evaluator coverage safety checks for planner and worker."""
+    def __init__(self, symbols, start, day):
+        self.start = start
+        self.day = day
+        self.last_spot = {}
+        self.rows = {s:{"native_pair_with_causal_spot_frames":0,
+                        "expiry_before_session_frames":0,"regressed_spot_frames":0,
+                        "conflicting_latest_spot_frames":0} for s in symbols}
+
+    def observe(self, frame, rows):
+        symbol,now,status=frame["underlying"],frame["now_ns"],frame["status"]
+        diag=self.rows[symbol]
+        diag["expiry_before_session_frames"]+=frame["expiry"]<self.day
+        spot=frame["spot"]
+        stamp=spot["timestamp_ns"] if spot else None
+        if not full.valid_clock(stamp,now) or stamp<self.start:
+            return
+        prior=self.last_spot.get(symbol)
+        if prior is not None:
+            diag["regressed_spot_frames"]+=stamp<prior[0]
+            diag["conflicting_latest_spot_frames"]+=stamp==prior[0] and spot["price"]!=prior[1]
+        if prior is None or stamp>prior[0]:
+            self.last_spot[symbol]=(stamp,spot["price"])
+        if status=="LIVE":
+            paired={}
+            for row in rows:
+                if row.get("iv_input")=="BROKER_NATIVE" and full.positive(row.get("iv")):
+                    paired.setdefault(row["strike"],set()).add(row["option_type"])
+            diag["native_pair_with_causal_spot_frames"]+=any(v=={"CE","PE"} for v in paired.values())
+
+
 def audit_tape(path, *, budget):
     """Validate the same sealed bytes twice; report only after complete consumption."""
     def decode(frame):
@@ -93,11 +125,9 @@ def audit_tape(path, *, budget):
         start,end=full.bounds(day)
         details={s:MinuteEvidence(start,full.LIMITS[s],scope="OFFERED_EVALUATOR_FRAMES_NOT_RAW_RECEIVE_JOURNAL") for s in full.SYMBOLS}
         diagnostics={s:{"statuses":{},"flow_observed_frames":0,"flow_causal_frames":0,
-                        "flow_latest_oi_frames":0,"flow_latest_volume_frames":0,"flow_latest_book_frames":0,
-                        "native_pair_with_causal_spot_frames":0,
-                        "expiry_before_session_frames":0,"regressed_spot_frames":0,"conflicting_latest_spot_frames":0}
+                        "flow_latest_oi_frames":0,"flow_latest_volume_frames":0,"flow_latest_book_frames":0}
                      for s in full.SYMBOLS}
-        last_spot={}
+        causal=TapeCausalDiagnostics(full.SYMBOLS,start,day.isoformat())
         prefix=sha256()
         for frame in stream:
             budget.check()
@@ -110,17 +140,10 @@ def audit_tape(path, *, budget):
             # Bound attacker-controlled diagnostic labels; preserve actual known states.
             status_key=status if status in ("LIVE","LAST_KNOWN","WARMING","UNAVAILABLE","STALE") else "OTHER"
             diag["statuses"][status_key]=diag["statuses"].get(status_key,0)+1
-            diag["expiry_before_session_frames"]+=frame["expiry"]<day.isoformat()
             spot=frame["spot"]
             spot_stamp=spot["timestamp_ns"] if spot else None
             if spot and start<=spot_stamp<=now:
                 d.source("spot",spot_stamp,None)
-                prior=last_spot.get(symbol)
-                if prior is not None:
-                    diag["regressed_spot_frames"]+=spot_stamp<prior[0]
-                    diag["conflicting_latest_spot_frames"]+=spot_stamp==prior[0] and spot["price"]!=prior[1]
-                if prior is None or spot_stamp>prior[0]:
-                    last_spot[symbol]=(spot_stamp,spot["price"])
             point,future=offered_context(frame)
             if point is not None:
                 diag["flow_observed_frames"]+=1
@@ -141,19 +164,14 @@ def audit_tape(path, *, budget):
                 # Count validated native values only; do not change raw input.
                 d.option_row(row,native=native)
             rows=native_rows_for_coverage(frame)
-            if status=="LIVE" and full.valid_clock(spot_stamp,now) and spot_stamp>=start:
-                paired={}
-                for row in rows:
-                    if row.get("iv_input")=="BROKER_NATIVE" and full.positive(row.get("iv")):
-                        paired.setdefault(row["strike"],set()).add(row["option_type"])
-                diag["native_pair_with_causal_spot_frames"]+=any(v=={"CE","PE"} for v in paired.values())
+            causal.observe(frame,rows)
             d.frame(now,rows,spot_stamp,future,status=status)
         indices={}
         for s,d in details.items():
             quality=d.report()
             gaps=[flag for flag in ("sample","same_minute_native_pair","same_minute_spot","same_minute_future","joint_same_minute")
                   if quality["covered_minutes"][flag]!=375]
-            diag=diagnostics[s]
+            diag={**diagnostics[s],**causal.rows[s]}
             inconsistencies=any(diag[k] for k in ("expiry_before_session_frames","regressed_spot_frames","conflicting_latest_spot_frames"))
             indices[s]={"status":"OBSERVED_FULL_MINUTE_OFFERED_COVERAGE" if not gaps and not inconsistencies else
                         "PARTIAL_OR_INCONSISTENT_OFFERED_COVERAGE",
