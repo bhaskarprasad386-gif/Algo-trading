@@ -45,3 +45,20 @@ def test_existing_embedded_journal_keeps_synchronous_start():
     journal = Embedded()
     assert start_shared_index_recorder_isolated(journal, app_logger=_Logger()) is True
     assert journal.started
+
+
+def test_background_schedule_failure_does_not_abort_asgi():
+    class Recorder:
+        def start_in_background(self, *, on_failure):
+            raise RuntimeError("thread creation rejected")
+    assert start_shared_index_recorder_isolated(Recorder(), app_logger=_Logger()) is False
+
+
+def test_background_failure_notification_does_not_grant_readiness():
+    callbacks = []
+    class Recorder:
+        def start_in_background(self, *, on_failure):
+            callbacks.append(on_failure)
+    assert start_shared_index_recorder_isolated(Recorder(), app_logger=_Logger()) is True
+    callbacks[0](RuntimeError("disk stalled"))
+    assert len(callbacks) == 1
