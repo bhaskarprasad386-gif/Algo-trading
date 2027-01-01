@@ -6,6 +6,7 @@ publisher must prepare already-owned, compact immutable payloads.
 """
 from multiprocessing import get_context
 from queue import Empty, Full
+from app.scanner.vptx_shadow_contract import validate_shadow_payload
 
 def _evaluate(inbox, outbox, stop):
     from app.scanner.vptx_shadow_comparison import shadow_compare
@@ -42,6 +43,7 @@ class IsolatedShadowProcess:
         self._process = None
         self.capacity = capacity
         self.dropped = 0
+        self.rejected = 0
 
     def start(self):
         if self._process is not None:
@@ -57,6 +59,9 @@ class IsolatedShadowProcess:
     def submit(self, snapshot, candidates, futures_rows=None, *, asof_ms=None):
         if self._process is None or not self._process.is_alive():
             self.dropped += 1
+            return False
+        if validate_shadow_payload(snapshot, candidates, futures_rows, asof_ms) is not None:
+            self.rejected += 1
             return False
         try:
             self._in.put_nowait((snapshot, candidates, futures_rows, asof_ms))
