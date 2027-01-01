@@ -39,6 +39,7 @@ def alert_text(signal: dict) -> str:
         evidence = ("\n".join(intelligence)+"\n") if intelligence else ""
         return (f"{color} EARLY IMPULSE PRO | {signal['underlying']}\n"
                 f"CONFIRMED {signal['direction']} | EARLY ENTRY\n"
+                f"Policy: {signal['decision_policy']}\n"
                 f"Entry: {signal['entry']:.2f}\n"
                 f"Invalidation: {signal['invalidation']:.2f}\n"
                 f"Projected target: {signal['target_1']:.2f}\n"

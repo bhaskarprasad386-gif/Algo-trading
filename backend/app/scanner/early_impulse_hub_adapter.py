@@ -145,6 +145,7 @@ class EarlyImpulseHubAdapter:
         self._last_error: str | None = None
         self._rebinds = 0
         self._rejected = 0
+        self._primary_not_ready_skips = 0
         self._attempts = 0
         self._failures = 0
         self._max_evaluation_ns = 0
@@ -393,7 +394,10 @@ class EarlyImpulseHubAdapter:
 
     def _on_record(self, record: Any, registration: int) -> None:
         primary_ready = getattr(self.runner,"primary_live_ready",lambda:True)
-        if self._off.is_set() or not isinstance(record, MarketDataRecord) or not primary_ready():
+        if self._off.is_set() or not isinstance(record, MarketDataRecord):
+            return
+        if not primary_ready():
+            self._primary_not_ready_skips += 1
             return
         state = getattr(self.runner,"strategy_live_state",lambda:self.runner.state)()
         started = monotonic_ns()
@@ -582,10 +586,12 @@ class EarlyImpulseHubAdapter:
     def snapshot(self) -> dict:
         hub = self._hub()
         lane = hub.get("consumers", {}).get(self.consumer_name, {})
+        primary_ready = bool(getattr(self.runner, "primary_live_ready", lambda: True)())
         with self._lock:
             plan = self._plan
             state = self.signal_runner.snapshot()
             current = (plan is not None and not self._off.is_set() and self._session_open()
+                       and primary_ready
                        and lane.get("status") == "RUNNING"
                        and self.runner.strategy_epoch_snapshot() == (True, plan.epoch))
             if current:
@@ -604,11 +610,14 @@ class EarlyImpulseHubAdapter:
                          "option_pair_frame_aligned": False, "option_pair_evaluation_usable": False}
             selection = plan.selection if current else None
             quotes = self.signal_runner.accepted_option_quotes() if current else {}
+            last_error = self._last_error or lane.get("last_error")
+            if last_error is None and plan is not None and not primary_ready:
+                last_error = "PRIMARY_FEED_NOT_READY"
             return {
                 "status": "RUNNING" if current else "RETIRING" if self._owned and self._off.is_set() else "WAITING" if self._desired and not self._off.is_set() else "STOPPED",
                 "desired_enabled": self._desired and not self._off.is_set(),
                 "consumer": self.consumer_name, "transport": "SHARED_INDEX_CONSUMER_HUB",
-                "configured_roles": dict(self._roles), "last_error": self._last_error or lane.get("last_error"),
+                "configured_roles": dict(self._roles), "last_error": last_error,
                 "local_feed": hub, "runner": state,
                 "option_context": {"selection": {plan.underlying: selection} if selection else {},
                     "pair_ready": state["option_pair_ready"], "frame_aligned": state["option_pair_frame_aligned"],
@@ -619,7 +628,8 @@ class EarlyImpulseHubAdapter:
                     "selected_contract_count": len(plan.pair) if selection else 0},
                 "recovery": {"attempts_total": self._attempts, "failures_total": self._failures,
                              "rebinds_total": self._rebinds, "retirement_pending": self._owned and self._off.is_set()},
-                "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
+                "latency": {"rejected_records": self._rejected, "primary_not_ready_skips": self._primary_not_ready_skips,
+                            "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
                 "alert_callback_errors": self._alert_callback_errors,
                 "intraday_shadow": {"enabled":self._intraday_enabled,"live_alert_authority":False,
                     "evidence":self._intraday_shadow.snapshot(time_ns()) if current and self._intraday_shadow is not None else None},

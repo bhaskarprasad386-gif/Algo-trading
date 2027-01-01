@@ -30,6 +30,9 @@ class EarlyImpulseAutoRuntime:
             from .early_impulse_structure import ImpulseStructureReader
             self._structure_reader = ImpulseStructureReader()
         self._prior_structure_available: bool | None = None if self._structure_reader is None else False
+        self._prior_structure_status: str | None = None if self._structure_reader is None else "UNINITIALIZED"
+        self._prior_structure_reason: str | None = None
+        self._last_pushed_structure: Any = None
         self._lock = RLock()
         self._desired = True
         self._configured = set()
@@ -57,11 +60,18 @@ class EarlyImpulseAutoRuntime:
                         self._errors[index] = str(exc)
                 return
             structure = self._structure_reader.snapshot_for(time_ns()) if self._structure_reader is not None else None
+            structure_changed = False
             if self._structure_reader is not None:
+                diag = self._structure_reader.diagnostics()
                 self._prior_structure_available = structure is not None
+                self._prior_structure_status = diag["status"]
+                self._prior_structure_reason = diag["reason"]
+                if structure != self._last_pushed_structure:
+                    structure_changed = True
+                    self._last_pushed_structure = structure
             for index, adapter in self.adapters.items():
                 try:
-                    if self._structure_reader is not None:
+                    if self._structure_reader is not None and (structure_changed or index not in self._configured):
                         adapter.signal_runner.set_confirmation_structure(structure)
                     if index not in self._configured:
                         other = "BANKNIFTY" if index == "NIFTY" else "NIFTY"
@@ -119,6 +129,8 @@ class EarlyImpulseAutoRuntime:
                 "indices": states,
                 "auto_selected": True,
                 "prior_structure_available": self._prior_structure_available,
+                "prior_structure_status": self._prior_structure_status,
+                "prior_structure_reason": self._prior_structure_reason,
                 "auto_errors": dict(self._errors),
                 "telegram": self.telegram_snapshot(),
             }

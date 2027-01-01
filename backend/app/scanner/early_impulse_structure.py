@@ -96,23 +96,64 @@ def build_structure(cache, rolling, trading):
         "weekly_observations":len(weekly),"indices":indices})
 
 
+def _classify_load_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, PermissionError):
+        return "PERMISSION_DENIED", "PERMISSION_ERROR"
+    if isinstance(exc, FileNotFoundError):
+        return "MISSING", "MISSING_ROLLING_HISTORY"
+    if isinstance(exc, json.JSONDecodeError):
+        return "INVALID", "CORRUPT_CACHE"
+    msg = str(exc)
+    if "wrong target session" in msg:
+        return "STALE", "WRONG_TARGET_SESSION"
+    if "not a completed prior session" in msg:
+        return "STALE", "NOT_COMPLETED_PRIOR_SESSION"
+    if "prior week not observed" in msg:
+        return "INVALID", "PRIOR_WEEK_UNOBSERVED"
+    if "rolling/daily snapshot mismatch" in msg:
+        return "INVALID", "ROLLING_DAILY_MISMATCH"
+    return "INVALID", "INVALID_STRUCTURE_SCHEMA"
+
+
+def load_structure_diagnostic(cache_path, trading):
+    """Bounded local regular-file reads with explicit missing/stale/invalid classification."""
+    try:
+        fd = os.open(cache_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None, "INVALID", "NON_REGULAR_DAILY_CACHE"
+            raw_daily = stream.read(4096 + 1)
+        if len(raw_daily) > 4096:
+            return None, "INVALID", "OVERSIZED_DAILY_CACHE"
+        cache = validate(json.loads(raw_daily), trading)
+    except FileNotFoundError:
+        return None, "MISSING", "MISSING_DAILY_CACHE"
+    except PermissionError:
+        return None, "PERMISSION_DENIED", "PERMISSION_ERROR"
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, json.JSONDecodeError) as exc:
+        status, reason = _classify_load_error(exc)
+        return None, status, reason
+
+    try:
+        path = Path(cache_path).parent / "common-index-history.json"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None, "INVALID", "NON_REGULAR_ROLLING_HISTORY"
+            raw = stream.read(MAX_ROLLING_BYTES + 1)
+        if len(raw) > MAX_ROLLING_BYTES:
+            return None, "INVALID", "OVERSIZED_ROLLING_HISTORY"
+        snapshot = build_structure(cache, json.loads(raw), trading)
+        return snapshot, "LOADED", None
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, json.JSONDecodeError) as exc:
+        status, reason = _classify_load_error(exc)
+        return None, status, reason
+
+
 def load_structure(cache_path, trading):
     """Bounded local regular-file reads; wrong-session/partial data is unavailable."""
-    try:
-        cache = load_cache(cache_path,trading)
-        if cache is None:
-            return None
-        path = Path(cache_path).parent/"common-index-history.json"
-        fd = os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-        with os.fdopen(fd,"rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return None
-            raw = stream.read(MAX_ROLLING_BYTES+1)
-        if len(raw)>MAX_ROLLING_BYTES:
-            return None
-        return build_structure(cache,json.loads(raw),trading)
-    except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError):
-        return None
+    snapshot, _, _ = load_structure_diagnostic(cache_path, trading)
+    return snapshot
 
 
 class ImpulseStructureReader:
@@ -125,6 +166,8 @@ class ImpulseStructureReader:
         self.loaded_day=None
         self.snapshot=None
         self.next_retry_ns=0
+        self.status="UNINITIALIZED"
+        self.reason=None
 
     def snapshot_for(self,wall_ns):
         now=datetime.fromtimestamp(wall_ns/1e9,IST)
@@ -132,11 +175,30 @@ class ImpulseStructureReader:
             self.snapshot=None
             self.loaded_day=now.date()
             self.next_retry_ns=0
+            self.status="PRE_OPEN_WAITING" if now.time()<time(9,0) else "UNINITIALIZED"
+            self.reason=None
+        if now.time()<time(9,0) and self.snapshot is None:
+            self.status="PRE_OPEN_WAITING"
+            self.reason=None
         if (now.time()>=time(9,0) and self.snapshot is None
                 and wall_ns>=self.next_retry_ns):
             self.next_retry_ns=wall_ns+self.RETRY_NS
-            self.snapshot=self.loader(self.path,self.loaded_day)
+            if self.loader is load_structure:
+                self.snapshot,self.status,self.reason=load_structure_diagnostic(self.path,self.loaded_day)
+            else:
+                self.snapshot=self.loader(self.path,self.loaded_day)
+                self.status="LOADED" if self.snapshot is not None else "UNAVAILABLE"
+                self.reason=None if self.snapshot is not None else "STRUCTURE_LOAD_RETURNED_NONE"
         return self.snapshot
+
+    def diagnostics(self):
+        return {
+            "available": self.snapshot is not None,
+            "status": self.status,
+            "reason": self.reason,
+            "for_session": self.snapshot.get("for_session") if isinstance(self.snapshot, dict) else (self.loaded_day.isoformat() if self.loaded_day else None),
+            "previous_session": self.snapshot.get("previous_session") if isinstance(self.snapshot, dict) else None,
+        }
 
 
 def session_matches(stamp, session):

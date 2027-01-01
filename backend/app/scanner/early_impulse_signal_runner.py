@@ -795,7 +795,7 @@ class EarlyImpulseLiveRunner:
                     self._pressure_latest = self._pressure_lane.observe(observation)
                     if self._confirmation_only:
                         evidence = self._pressure_latest.evidence
-                        if (type(record.oi) is not int or not 0 <= record.oi <= 10**15
+                        if (type(record.oi) is not int or not 0 < record.oi <= 10**15
                                 or evidence.status != "OBSERVED" or evidence.volume_status == "CUMULATIVE_RESET"):
                             self._confirmation_oi = None
                         elif evidence.oi_delta is not None:
@@ -1264,6 +1264,12 @@ class EarlyImpulseLiveRunner:
                 "stale_quote_count": max(0, len(self._roles) - fresh_count),
                 "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
                 "generated_signals": self._signals, "last_result": deepcopy(current_result),
+                "progress": {
+                    "inputs_received": self._evaluations,
+                    "eligible_evaluations": self._aligned_evaluations,
+                    "completed_evaluations": self._aligned_evaluations,
+                    "committed_candidates": self._signals,
+                },
                 "impulse_lifecycle": self._impulse.snapshot() if self._impulse is not None else None,
                 "option_quote_count": len(self._option_quotes),
                 "option_pair_selection": (dict(self._option_pair_selection) if self._option_pair_selection is not None else None),

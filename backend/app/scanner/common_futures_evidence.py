@@ -185,7 +185,7 @@ class FuturesEvidenceLane:
             # Same-source-time updates still contribute delta; rate is deferred.
 
         doi = oi_dp = oi_start = positioning = None
-        if oi is None:
+        if oi is None or oi <= 0:
             self._oi_anchor = None
         elif self._oi_anchor is None:
             self._oi_anchor = (oi, price, o.source_ns)
