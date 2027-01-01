@@ -42,3 +42,15 @@ def test_symbols_are_isolated():
     assert ctx.snapshot("BANKNIFTY")["provisional_1m"] is None
     with pytest.raises(KeyError):
         ctx.observe("SENSEX", MINUTE_MS, 100)
+
+
+def test_three_hour_warmup_preserves_one_hour_decision_window():
+    ctx = RollingContext()
+    for minute in range(190):
+        ctx.observe(minute * MINUTE_MS + 1, 100 + minute * 0.01)
+    view = ctx.snapshot()
+    assert len(view["one_minute"]) == 59
+    assert len(view["five_minute"]) == 35
+    assert view["five_minute"][0]["start_ms"] == 15 * MINUTE_MS
+    assert view["five_minute"][-1]["start_ms"] == 180 * MINUTE_MS
+    assert view["provisional_5m"]["start_ms"] == 185 * MINUTE_MS
