@@ -270,8 +270,8 @@ class SharedIndexSegmentedSpool:
     def append_many(self, payloads: list[Mapping[str, Any]]) -> tuple[int, ...]:
         if not payloads:
             return ()
-        if len(payloads) > 64:
-            raise ValueError("segment append group exceeds 64 frames")
+        if len(payloads) > 256:
+            raise ValueError("segment append group exceeds 256 frames")
         started = monotonic_ns()
         frames = tuple(SharedIndexDurableSpool._frame(p) for p in payloads)
         batch = b"".join(frames)

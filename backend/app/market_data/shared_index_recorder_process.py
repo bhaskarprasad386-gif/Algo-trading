@@ -28,8 +28,11 @@ from .shared_index_spool_recorder import (
 )
 
 MAX_BATCH = 64
+MAX_INFLIGHT_IPC_BATCHES = 4
+MAX_COALESCED_APPEND_RECORDS = 256
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 STATUS_INTERVAL = .2
+MAX_STATUS_DEFER_SECONDS = 1.0
 # Fixed, bounded startup protocol. Progress never renews the absolute deadline
 # or authorizes admission; only a validated ready sample does.
 _STARTUP_STAGES = (
@@ -176,8 +179,13 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
         _send(pipe, ("ready", status()))
         logger.warning("Recorder startup: READY sent in %.3fs", monotonic() - startup_started)
         last_status = monotonic()
+        deferred_command = None
         while True:
-            command, data = _receive(pipe)
+            if deferred_command is not None:
+                command, data = deferred_command
+                deferred_command = None
+            else:
+                command, data = _receive(pipe)
             if command == "close":
                 # The parent owns the shutdown deadline; historical drainage
                 # must not silently fall back to the journal's 10s default.
@@ -191,22 +199,49 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
                 _send(pipe, ("status", status()))
                 last_status = monotonic()
                 continue
-            if command != "append" or not isinstance(data, tuple) or not 1 <= len(data) <= MAX_BATCH:
+            if command not in ("append", "append_dicts") or not isinstance(data, tuple) or not 1 <= len(data) <= MAX_BATCH:
                 raise ValueError("invalid recorder IPC command")
-            if any(not isinstance(record, MarketDataRecord) for record in data):
+            expected_type = MarketDataRecord if command == "append" else dict
+            if any(not isinstance(record, expected_type) for record in data):
                 raise TypeError("invalid recorder IPC record")
+            ack_counts = [len(data)]
+            combined = list(data)
+            # Drain already-queued append commands from the pipe without waiting,
+            # up to MAX_COALESCED_APPEND_RECORDS, to amortize fsync under backlog.
+            while len(combined) + MAX_BATCH <= MAX_COALESCED_APPEND_RECORDS and pipe.poll(0):
+                next_command, next_data = _receive(pipe)
+                if next_command != command:
+                    deferred_command = (next_command, next_data)
+                    break
+                if not isinstance(next_data, tuple) or not 1 <= len(next_data) <= MAX_BATCH:
+                    raise ValueError("invalid recorder IPC command")
+                if any(not isinstance(record, expected_type) for record in next_data):
+                    raise TypeError("invalid recorder IPC record")
+                ack_counts.append(len(next_data))
+                combined.extend(next_data)
             # The entire group is validated before submission. A response is
             # sent only after the original spool fsync fence acknowledges it.
-            journal.admit_spool_batch(data)
-            if monotonic() - last_status >= STATUS_INTERVAL:
-                # Publish the completed fsync receipt before diagnostic work.
-                # The parent drains the following status before sending any
-                # new command, so a failed sample still fences later admission.
-                _send(pipe, ("ack_status_pending", (len(data), None)))
-                _send(pipe, ("status", status()))
-                last_status = monotonic()
+            if command == "append_dicts":
+                journal._admit_spool_dicts(tuple(combined))
+            elif len(ack_counts) == 1:
+                journal.admit_spool_batch(data)
             else:
-                _send(pipe, ("ack", (len(data), None)))
+                journal._admit_coalesced_spool_batches(tuple(combined))
+            now = monotonic()
+            emit_status = (
+                (deferred_command is None and not pipe.poll(0) and now - last_status >= STATUS_INTERVAL)
+                or (now - last_status >= MAX_STATUS_DEFER_SECONDS)
+            )
+            for idx, count in enumerate(ack_counts):
+                if emit_status and idx == len(ack_counts) - 1:
+                    # Publish the completed fsync receipt before diagnostic work.
+                    # The parent drains the following status before sending any
+                    # new command, so a failed sample still fences later admission.
+                    _send(pipe, ("ack_status_pending", (count, None)))
+                    _send(pipe, ("status", status()))
+                    last_status = monotonic()
+                else:
+                    _send(pipe, ("ack", (count, None)))
     except (EOFError, BrokenPipeError):
         pass
     except BaseException as exc:
@@ -274,6 +309,7 @@ class SharedIndexRecorderProcess:
         self._condition = Condition()
         self._pending = deque()
         self._active = []
+        self._active_batches = deque()
         self._exchange_head = None
         self._pending_records = self._active_records = 0
         self._process = None
@@ -419,6 +455,7 @@ class SharedIndexRecorderProcess:
                     self._fault_wakeups.append(wakeup)
             self._pending.clear()
             self._active = []
+            self._active_batches.clear()
             self._exchange_head = None
             self._pending_records = self._active_records = 0
         self._ready.set()
@@ -646,10 +683,11 @@ class SharedIndexRecorderProcess:
             # A whole following group did not fit; do not fragment it to
             # make utilization look better.
             self._metrics["ipc_group_boundary_limited_batches"] += 1
-        self._exchange_head = head
-        self._active = batch
+        if self._exchange_head is None:
+            self._exchange_head = head
+        self._active.extend(batch)
         self._pending_records -= count
-        self._active_records = count
+        self._active_records += count
         self._observe_ipc_locked("queue_wait", weighted_wait,
                                  count=count, maximum_ns=max_wait)
         self._ipc_queue_wait_samples_ns.append(max_wait)
@@ -694,8 +732,11 @@ class SharedIndexRecorderProcess:
                     self._record_startup_stage_locked("READY")
                 self._ready.set()
             while True:
+                to_send = []
+                single_command = None
+                single_data = None
                 with self._receipt_guard():
-                    if not self._pending and not self._closing and not self._failed:
+                    if not self._pending and not self._active_batches and not self._closing and not self._failed:
                         # Ignore spurious notifications without extending the
                         # original bounded heartbeat deadline.
                         self._condition.wait_for(
@@ -704,7 +745,7 @@ class SharedIndexRecorderProcess:
                         )
                     if self._failed:
                         return
-                    if self._pending:
+                    if self._pending and not self._active_batches:
                         # Collect at most 2ms normally or 8ms after slow
                         # durable exchanges, anchored to the oldest enqueue, leaving
                         # dispatch headroom before its existing ACK deadline.
@@ -750,56 +791,49 @@ class SharedIndexRecorderProcess:
                         if self._collection_pressure.active:
                             self._metrics["ipc_pressured_collection_batches"] += 1
                             self._metrics["ipc_pressured_collection_records"] += len(data)
-                        command = "append"
-                    else:
-                        command = "close" if self._closing else "status"
-                        # Reserve time for child retirement and fault settlement.
-                        data = (self._close_deadline - monotonic()
-                                if command == "close" else None)
-                        if command == "close" and data <= 0:
-                            raise TimeoutError("recorder close deadline exceeded")
-                    self._ipc_phase = command.upper() + "_EXCHANGE"
-                kind, result, send_ns, receive_ns, send_cpu, receive_cpu = self._exchange(command, data)
-                wakeups = []
-                status_pending = command == "append" and kind == "ack_status_pending"
-                try:
-                    with self._receipt_guard():
-                        if command == "append":
-                            self._observe_ipc_locked("send", send_ns, cpu_ns=send_cpu)
-                            self._observe_ipc_locked("receive", receive_ns, cpu_ns=receive_cpu)
+                        entry = [batch, len(data), 0, 0, 0]
+                        self._active_batches.append(entry)
+                        to_send.append((entry, data))
+                    while self._pending and len(self._active_batches) < MAX_INFLIGHT_IPC_BATCHES and not self._failed:
                         self._check_locked(check_process=False)
                         if self._failed:
-                            # Timeout already fenced all callers: a late fsync
-                            # remains on disk, never turns into a live ACK.
+                            return
+                        oldest = self._pending[0]
+                        window = self._effective_collection_window_locked()
+                        target = self._effective_ready_target_locked()
+                        exit_reason = _ipc_collection_exit(
+                            self._pending_records, target, self._closing, monotonic(), oldest, window)
+                        if exit_reason is None:
+                            break
+                        self._metrics[f"ipc_collection_exit_{exit_reason}"] += 1
+                        if any(item.get("urgent_core", False) for item in self._pending):
+                            self._metrics["ipc_urgent_core_flush_batches"] += 1
+                        batch, data = self._claim_ipc_batch_locked()
+                        if self._collection_pressure.active:
+                            self._metrics["ipc_pressured_collection_batches"] += 1
+                            self._metrics["ipc_pressured_collection_records"] += len(data)
+                        entry = [batch, len(data), 0, 0, 0]
+                        self._active_batches.append(entry)
+                        to_send.append((entry, data))
+                    if not to_send and not self._active_batches:
+                        single_command = "close" if self._closing else "status"
+                        # Reserve time for child retirement and fault settlement.
+                        single_data = (self._close_deadline - monotonic()
+                                       if single_command == "close" else None)
+                        if single_command == "close" and single_data <= 0:
+                            raise TimeoutError("recorder close deadline exceeded")
+                        self._ipc_phase = single_command.upper() + "_EXCHANGE"
+                    else:
+                        self._ipc_phase = "APPEND_EXCHANGE"
+                if single_command is not None:
+                    kind, result, send_ns, receive_ns, send_cpu, receive_cpu = self._exchange(single_command, single_data)
+                    with self._receipt_guard():
+                        self._check_locked(check_process=False)
+                        if self._failed:
                             return
                         self._last_reply = monotonic()
-                        self._ipc_phase = "RESOLVING_" + command.upper()
-                        if command == "append":
-                            if (kind not in ("ack", "ack_status_pending") or not isinstance(result, tuple)
-                                    or len(result) != 2 or type(result[0]) is not int or result[0] != len(data)
-                                    or (status_pending and result[1] is not None)):
-                                raise RuntimeError("incomplete durable recorder ACK")
-                            # Wall exchange time includes durable fsync and
-                            # scheduling/IPC contention, not causal disk attribution.
-                            # Do not modify any outstanding receipt deadline.
-                            self._collection_pressure.observe(send_ns + receive_ns)
-                            self._ipc_rtt_samples_ns.append(send_ns + receive_ns)
-                            self._metrics["ipc_acked"] += len(data)
-                            self._metrics["ipc_batches"] += 1
-                            self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
-                            self._active = []
-                            self._exchange_head = None
-                            self._active_records = 0
-                            resolve_started, resolve_cpu = monotonic_ns(), thread_time_ns()
-                            for request in batch:
-                                wakeup = request["ticket"]._settle()
-                                if wakeup is not None:
-                                    wakeups.append(wakeup)
-                            self._observe_ipc_locked("receipt_resolution", monotonic_ns() - resolve_started,
-                                                     cpu_ns=thread_time_ns() - resolve_cpu)
-                            if result[1] is not None:
-                                self._apply_status_locked(result[1])
-                        elif command == "status":
+                        self._ipc_phase = "RESOLVING_" + single_command.upper()
+                        if single_command == "status":
                             self._observe_ipc_locked("idle_status_exchange", send_ns + receive_ns,
                                                      cpu_ns=send_cpu + receive_cpu)
                             if kind != "status":
@@ -810,6 +844,69 @@ class SharedIndexRecorderProcess:
                                 raise RuntimeError("recorder close was not acknowledged")
                             self._manifest = None
                             return
+                        if not self._failed:
+                            self._ipc_phase = "IDLE"
+                    continue
+                use_dicts = self._child_target is _recorder_child
+                for entry, data in to_send:
+                    started, cpu_started = monotonic_ns(), thread_time_ns()
+                    if use_dicts:
+                        _send(self._pipe, ("append_dicts", tuple(record.as_dict() for record in data)))
+                    else:
+                        _send(self._pipe, ("append", data))
+                    sent, cpu_sent = monotonic_ns(), thread_time_ns()
+                    entry[2] = sent - started
+                    entry[3] = cpu_sent - cpu_started
+                    entry[4] = sent
+                    with self._receipt_guard():
+                        if self._failed:
+                            return
+                        self._observe_ipc_locked("send", entry[2], cpu_ns=entry[3])
+                recv_started, recv_cpu_started = monotonic_ns(), thread_time_ns()
+                kind, result = _receive(self._pipe)
+                received, recv_cpu = monotonic_ns(), thread_time_ns()
+                if kind == "error":
+                    raise SpoolRecorderError(str(result))
+                receive_ns = received - recv_started
+                receive_cpu = recv_cpu - recv_cpu_started
+                wakeups = []
+                status_pending = kind == "ack_status_pending"
+                try:
+                    with self._receipt_guard():
+                        self._observe_ipc_locked("receive", receive_ns, cpu_ns=receive_cpu)
+                        self._check_locked(check_process=False)
+                        if self._failed:
+                            # Timeout already fenced all callers: a late fsync
+                            # remains on disk, never turns into a live ACK.
+                            return
+                        batch, data_len, send_ns, send_cpu, sent_ns = self._active_batches.popleft()
+                        self._last_reply = monotonic()
+                        self._ipc_phase = "RESOLVING_APPEND"
+                        if (kind not in ("ack", "ack_status_pending") or not isinstance(result, tuple)
+                                or len(result) != 2 or type(result[0]) is not int or result[0] != data_len
+                                or (status_pending and result[1] is not None)):
+                            raise RuntimeError("incomplete durable recorder ACK")
+                        rtt_ns = max(0, received - sent_ns) + send_ns
+                        # Wall exchange time includes durable fsync and
+                        # scheduling/IPC contention, not causal disk attribution.
+                        # Do not modify any outstanding receipt deadline.
+                        self._collection_pressure.observe(rtt_ns)
+                        self._ipc_rtt_samples_ns.append(rtt_ns)
+                        self._metrics["ipc_acked"] += data_len
+                        self._metrics["ipc_batches"] += 1
+                        self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], data_len)
+                        del self._active[:len(batch)]
+                        self._active_records -= data_len
+                        self._exchange_head = self._active[0] if self._active else None
+                        resolve_started, resolve_cpu = monotonic_ns(), thread_time_ns()
+                        for request in batch:
+                            wakeup = request["ticket"]._settle()
+                            if wakeup is not None:
+                                wakeups.append(wakeup)
+                        self._observe_ipc_locked("receipt_resolution", monotonic_ns() - resolve_started,
+                                                 cpu_ns=thread_time_ns() - resolve_cpu)
+                        if result[1] is not None:
+                            self._apply_status_locked(result[1])
                 finally:
                     # A confirmed receipt is terminal before releasing the lock.
                     # Always dispatch settled wakeups, even if an accompanying

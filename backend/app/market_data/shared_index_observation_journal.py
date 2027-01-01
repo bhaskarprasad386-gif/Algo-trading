@@ -907,6 +907,30 @@ class SharedIndexObservationJournal:
             raise RuntimeError("observation journal is closing or closed")
         self._spool_recorder.append_records(records)
 
+    def _admit_coalesced_spool_batches(self, records: tuple[Any, ...]) -> None:
+        """Internal child-only coalesced append across already-validated IPC batches."""
+        if self._spool_recorder is None:
+            raise RuntimeError("spooled admission is required")
+        if not 1 <= len(records) <= 256:
+            raise ValueError("coalesced admission group must contain 1..256 records")
+        for record in records:
+            self._validate_admission_record(record)
+        self._claim_write_mode("spooled")
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        self._spool_recorder._append_exclusive(records)
+
+    def _admit_spool_dicts(self, serialized: tuple[dict[str, Any], ...]) -> None:
+        """Internal child-only append for parent-validated pre-serialized dicts."""
+        if self._spool_recorder is None:
+            raise RuntimeError("spooled admission is required")
+        if not 1 <= len(serialized) <= 256:
+            raise ValueError("serialized admission group must contain 1..256 records")
+        self._claim_write_mode("spooled")
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        self._spool_recorder._append_exclusive((), pre_serialized=serialized)
+
     def submit_admission(self, record: Any) -> AdmissionTicket:
         """Embedded receipt path; same spool and durability as synchronous admission."""
         return self.submit_batch_admission((record,))

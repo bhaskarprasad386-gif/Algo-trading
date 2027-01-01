@@ -948,14 +948,14 @@ class SharedIndexSpoolRecorder:
         self._append_condition.notify_all()
         self._wake.set()
 
-    def _append_exclusive(self, records: tuple[MarketDataRecord, ...]) -> tuple[int, ...]:
+    def _append_exclusive(self, records: tuple[MarketDataRecord, ...], *, pre_serialized=None) -> tuple[int, ...]:
         """Single IPC child owner: no second queue, thread or per-record Event.
 
         Only the serial private child command loop enables this mode. The
         independent parent receipt watchdog still fences a blocked syscall.
         Concurrent callers are rejected, never interleaved or queued here.
         """
-        count = len(records)
+        count = len(pre_serialized) if pre_serialized is not None else len(records)
         started = monotonic_ns()
         with self._append_condition:
             if self._closed or self._closing:
@@ -982,11 +982,14 @@ class SharedIndexSpoolRecorder:
             # were on the 2,000-tick/s ACK critical path, although the group
             # is already bounded to 64 records. Keep the per-record count and
             # total; the max is a conservative upper bound for any one record.
-            serialize_started_ns = monotonic_ns()
-            serialized = [record.as_dict() for record in records]
-            serialize_total = max(0, monotonic_ns() - serialize_started_ns)
-            serialize_count = count
-            serialize_max = serialize_total
+            if pre_serialized is not None:
+                serialized = pre_serialized
+            else:
+                serialize_started_ns = monotonic_ns()
+                serialized = [record.as_dict() for record in records]
+                serialize_total = max(0, monotonic_ns() - serialize_started_ns)
+                serialize_count = count
+                serialize_max = serialize_total
             identity_started_ns = monotonic_ns()
             try:
                 identities = self._reserve_receive_identities(count)

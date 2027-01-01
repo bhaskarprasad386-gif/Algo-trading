@@ -1667,3 +1667,56 @@ def test_control_plane_startup_isolates_real_child_timeout_and_recovers_same_own
         _wait(lambda: _count_events(tmp_path) == 1)
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize("segmented_spool", [False, True])
+def test_pipelined_ipc_coalesces_backlog_and_preserves_exact_fifo(tmp_path, segmented_spool):
+    proxy = _new(tmp_path, spool_segmented=segmented_spool, live_only=False, external_replay_enabled=True)
+    proxy.start()
+    try:
+        total_records = 320
+        tickets = []
+        for start in range(1, total_records + 1, 16):
+            batch = tuple(_record(i) for i in range(start, start + 16))
+            tickets.append(proxy.submit_batch_admission(batch))
+        assert all(ticket.result(10) == (True, None) for ticket in tickets)
+        snap = proxy.recorder_snapshot()
+        assert snap["ipc_acked"] == total_records
+        assert snap["ipc_rejected"] == 0
+        assert snap["ipc_max_batch"] <= 64
+        assert snap["append_fsync_count"] <= snap["ipc_batches"]
+        _wait(lambda: _count_events(tmp_path) == total_records, timeout=10)
+        import json, sqlite3
+        rows = []
+        for shard in Path(tmp_path).glob("journal_????_??_??.sqlite3"):
+            with sqlite3.connect(shard) as conn:
+                rows.extend(conn.execute(
+                    "SELECT sequence, payload_json FROM data_catalog WHERE source='shared-index-runner' ORDER BY sequence"
+                ))
+        ltps = [json.loads(payload)["ltp"] for _, payload in sorted(rows)]
+        assert ltps == [100 + i for i in range(1, total_records + 1)]
+    finally:
+        proxy.close()
+
+
+def test_pipelined_ipc_fences_all_inflight_batches_on_blocked_ack_timeout(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=100,
+                 ack_timeout_seconds=0.35, ipc_capacity=256)
+    proxy.start()
+    try:
+        tickets = [
+            proxy.submit_batch_admission(tuple(_record(i) for i in range(start, start + 16)))
+            for start in (1, 17, 33, 49, 65, 81)
+        ]
+        for ticket in tickets:
+            with pytest.raises(SpoolRecorderError, match="deadline exceeded"):
+                ticket.result(5)
+        snap = proxy.recorder_snapshot()
+        assert snap["failed"]
+        assert snap["ipc_ack_timeouts"] >= 1
+        assert snap["ipc_uncertain"] > 0
+        assert snap["ipc_in_flight"] == 0 and snap["ipc_pending"] == 0
+    finally:
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+

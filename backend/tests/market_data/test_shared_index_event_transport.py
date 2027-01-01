@@ -1416,3 +1416,148 @@ def test_option_backlog_hint_is_age_bounded_and_scoped(monkeypatch):
     with pytest.raises(RuntimeError, match="worker fault"):
         invoke(handle, None, lane="options", enqueued_ns=12_000_000)
     assert not OPTIONS_BACKLOG.get()
+
+
+def test_52_instruments_48_options_burst_blocked_ack_stale_epoch_and_restart():
+    from collections import defaultdict
+    from threading import Event, Lock
+    from time import time_ns
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket, DeferredBatchAdmission
+    from app.market_data.shared_index_event_transport import (
+        PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS,
+        PRODUCTION_PARTITION_COUNTS, SharedIndexEventTransport, TransportAdmission,
+    )
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    blocked_key = "NFO:NFO:2000"
+    blocked_entered = Event()
+    release_blocked = Event()
+    pending_tickets = []
+    lock = Lock()
+    published_by_key = defaultdict(list)
+
+    def make_record(lane, idx, seq, *, session="proc:3:0:1"):
+        symbol = "NIFTY" if idx % 2 == 0 else "BANKNIFTY"
+        stamp = time_ns() - 60_000_000_000 + seq
+        if lane == "options":
+            return MarketDataRecord(
+                InstrumentKey("NFO", "NFO", str(2000 + idx)), f"{symbol}-OPT-{idx}",
+                InstrumentType.OPTION, stamp, ltp=100.0 + seq, oi=1000 + seq, volume=2000 + seq,
+                underlying=symbol, expiry="2026-12-29", strike=25000 + idx * 50,
+                option_type=OptionType.CALL if idx % 2 == 0 else OptionType.PUT,
+                provider_session_id=session, provider_sequence_number=seq,
+            )
+        if lane == "spot":
+            return MarketDataRecord(
+                InstrumentKey("NSE", "NSE", str(100 + idx)), symbol,
+                InstrumentType.INDEX, stamp, ltp=25000.0 + seq, underlying=symbol,
+                provider_session_id=session, provider_sequence_number=None,
+            )
+        return MarketDataRecord(
+            InstrumentKey("NFO", "NFO", str(300 + idx)), f"{symbol}-FUT",
+            InstrumentType.FUTURE, stamp, ltp=25000.0 + seq, oi=1000 + seq, volume=2000 + seq,
+            underlying=symbol, expiry="2026-12-29",
+            provider_session_id=session, provider_sequence_number=seq,
+        )
+
+    def submit_batch(records):
+        ticket = AdmissionTicket()
+        if records[0].instrument.value == blocked_key:
+            with lock:
+                pending_tickets.append(ticket)
+            blocked_entered.set()
+        else:
+            ticket._resolve()
+        return ticket
+
+    state = SharedIndexMarketDataState(
+        admit=lambda _rec: (True, None),
+        submit_admission=lambda rec: submit_batch((rec,)),
+        submit_batch_admission=submit_batch,
+        publish=lambda rec: published_by_key[rec.instrument.value].append((rec.provider_sequence_number, rec.ltp)),
+    )
+
+    def handle_batch(events):
+        admission = state.begin_batch(tuple(e.record for e in events))
+        if not isinstance(admission, DeferredBatchAdmission):
+            return admission
+        return DeferredBatchAdmission(
+            admission.ticket, admission.admitted,
+            lambda idx, fence: admission.resume_one(idx, fence),
+        )
+
+    transport = SharedIndexEventTransport(
+        lambda _e: True,
+        partition_counts=PRODUCTION_PARTITION_COUNTS,
+        keyed_dispatch=True,
+        continuation_limits=PRODUCTION_CONTINUATION_LIMITS,
+        batch_handler=handle_batch,
+        microbatch_limits=PRODUCTION_MICROBATCH_LIMITS,
+    )
+    transport.start()
+    try:
+        # 52 instruments: 2 spot, 2 futures, 48 options; burst 4 ticks each = 208 ticks.
+        expected_by_key = defaultdict(list)
+        for seq in range(1, 5):
+            for idx in range(2):
+                for lane in ("spot", "futures"):
+                    rec = make_record(lane, idx, seq)
+                    assert transport.enqueue_result(rec) is TransportAdmission.ACCEPTED
+                    expected_by_key[rec.instrument.value].append((rec.provider_sequence_number, rec.ltp))
+            for idx in range(48):
+                rec = make_record("options", idx, seq)
+                assert transport.enqueue_result(rec) is TransportAdmission.ACCEPTED
+                expected_by_key[rec.instrument.value].append((rec.provider_sequence_number, rec.ltp))
+
+        assert blocked_entered.wait(3)
+        # All 51 unblocked instruments complete despite the blocked option key.
+        deadline = time_ns() + 5_000_000_000
+        while time_ns() < deadline:
+            unblocked_done = sum(len(published_by_key[k]) for k in expected_by_key if k != blocked_key)
+            if unblocked_done == 51 * 4:
+                break
+            Event().wait(0.01)
+        assert sum(len(published_by_key[k]) for k in expected_by_key if k != blocked_key) == 51 * 4
+        assert len(published_by_key[blocked_key]) == 0
+
+        # Unblock the stalled option key and verify exact FIFO completion across all 52 instruments.
+        release_blocked.set()
+        with lock:
+            for t in pending_tickets:
+                if not t.done():
+                    t._resolve()
+        deadline = time_ns() + 5_000_000_000
+        while time_ns() < deadline:
+            if len(published_by_key[blocked_key]) == 4:
+                break
+            with lock:
+                for t in pending_tickets:
+                    if not t.done():
+                        t._resolve()
+            Event().wait(0.01)
+        assert dict(published_by_key) == dict(expected_by_key)
+
+        # Stale epoch callback is rejected without corrupting live state.
+        newer = make_record("options", 1, 5, session="proc:3:0:2")
+        stale = make_record("options", 1, 6, session="proc:3:0:1")
+        assert transport.enqueue_result(newer) is TransportAdmission.ACCEPTED
+        expected_by_key[newer.instrument.value].append((newer.provider_sequence_number, newer.ltp))
+        assert transport.enqueue_result(stale) is TransportAdmission.REJECTED
+        deadline = time_ns() + 3_000_000_000
+        while time_ns() < deadline and len(published_by_key[newer.instrument.value]) < 5:
+            Event().wait(0.01)
+        assert dict(published_by_key) == dict(expected_by_key)
+        snap = transport.snapshot()["lanes"]
+        assert all(snap[lane]["local_delivery_loss_events"] == 0 for lane in snap)
+        assert transport.stop(timeout=3, drain=True)
+        # Restart cleanly after full drain.
+        transport.start()
+        assert transport.stop(timeout=3, drain=True)
+    finally:
+        with lock:
+            for t in pending_tickets:
+                if not t.done():
+                    t._resolve()
+        transport.stop(timeout=2, drain=False)
+
