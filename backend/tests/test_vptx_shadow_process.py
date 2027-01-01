@@ -47,3 +47,21 @@ def test_isolated_process_does_not_change_production_decisions():
 def test_capacity_is_bounded():
     with pytest.raises(ValueError):
         IsolatedShadowProcess(capacity=65)
+
+
+def test_shadow_child_crash_is_reported_once_and_never_auto_restarted():
+    worker = IsolatedShadowProcess(capacity=1)
+    worker.start()
+    try:
+        worker._process.terminate()
+        worker._process.join(timeout=3)
+        assert not worker._process.is_alive()
+        first = worker.health()
+        second = worker.health()
+        assert first["state"] == second["state"] == "FAILED"
+        assert first["crashes"] == second["crashes"] == 1
+        assert not worker.submit({"one_minute": [], "five_minute": []}, [])
+        assert worker.health()["state"] == "FAILED"
+        assert worker._process is not None
+    finally:
+        worker.stop()
