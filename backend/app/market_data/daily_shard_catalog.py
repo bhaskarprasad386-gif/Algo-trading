@@ -555,6 +555,25 @@ class DailyMarketDataShardCatalog:
             for catalog in self._catalogs_for_read()
         }
 
+    def read_live_startup_watermarks(self, *, source: str, timeframe: str) -> tuple[dict[Path, int], int]:
+        """Exact restart floors without opening historical shards for writes.
+
+        The exclusive live recorder calls this before accepting observations.
+        Query both floors from one read transaction per shard, including any
+        committed WAL frames. Never trust a possibly partial watermark table.
+        The normal legacy/replay catalog paths remain unchanged.
+        """
+        from .recorder_startup_watermarks import read_shard_watermarks
+
+        paths = ([self.base_path] if self.base_path.is_file() else []) + list(self.shard_paths())
+        baseline: dict[Path, int] = {}
+        receive_maximum = 0
+        for path in dict.fromkeys(path.resolve() for path in paths):
+            sequence, receive = read_shard_watermarks(path, source=source, timeframe=timeframe)
+            baseline[path] = sequence
+            receive_maximum = max(receive_maximum, receive)
+        return baseline, receive_maximum
+
     def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
         """Return the durable arrival-sequence watermark across legacy + daily shards."""
         values = [
