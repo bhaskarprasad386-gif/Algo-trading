@@ -20,7 +20,7 @@ import pytest
 
 from app.core.config import settings
 from app.core.security import create_access_token
-from app.main import app
+from app.vmi.service import app
 from app.vmi.chart_renderer import render_vmi_chart
 from app.vmi.contracts import (
     AnalysisSource,
@@ -389,6 +389,7 @@ def test_manual_upload_api_auth_and_persistence(monkeypatch):
         worker = VMIWorker(store=store, vision_router=router)
         configure_vmi_runtime(store, worker)
 
+        monkeypatch.setattr("app.vmi.routes.read_system_pressure", lambda **kw: (False, {}))
         monkeypatch.setenv("REAL_TRADING_OWNER_PASSWORD", "super-secret-owner-password-1234")
         monkeypatch.setattr(settings, "SECRET_KEY", "a" * 40)
         token = create_access_token({"sub": "real-trading-owner", "scope": "real-trading-owner"})

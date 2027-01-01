@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import os
-from pathlib import Path
 import time
 from typing import Any, Callable, Sequence
 
@@ -24,17 +23,12 @@ from app.vmi.contracts import (
 )
 from app.vmi.data_quality import (
     CandleSeries,
-    ReadOnlyShardReader,
     RecordedTick,
-    SECOND_NS,
-    TIMEFRAME_SECONDS,
     aggregate_candles_strict,
     summarize_coverage,
 )
 from app.vmi.indicators import (
     DerivativesMetrics,
-    OptionStrikeObservation,
-    compute_derivatives_metrics,
     compute_indicators,
 )
 from app.vmi.storage import VMIStore, ValidatedImage
@@ -135,8 +129,7 @@ class VMIWorker:
         *,
         store: VMIStore,
         vision_router: VisionProviderRouter,
-        shard_paths_provider: Callable[[], Sequence[Path]] | None = None,
-        shared_cache_getter: Callable[[], Any] | None = None,
+        tick_loader: Callable[..., tuple[list[RecordedTick], DerivativesMetrics]] | None = None,
         auto_queue_max: int = 16,
         max_concurrent_renders: int = 1,
         max_concurrent_ai: int = 1,
@@ -145,8 +138,7 @@ class VMIWorker:
     ) -> None:
         self.store = store
         self.vision_router = vision_router
-        self._shard_paths_provider = shard_paths_provider or self._default_shard_paths
-        self._shared_cache_getter = shared_cache_getter
+        self._tick_loader = tick_loader
         self._auto_queue: asyncio.Queue[AutoVMIJob] = asyncio.Queue(maxsize=max(1, auto_queue_max))
         self._render_sem = asyncio.Semaphore(max(1, max_concurrent_renders))
         self._ai_sem = asyncio.Semaphore(max(1, max_concurrent_ai))
@@ -157,22 +149,14 @@ class VMIWorker:
         self._skipped_pressure = 0
         self._completed_auto = 0
         self._completed_manual = 0
+        self._completed_auto_ai = 0
+        self._last_ai_success_ns = None
+        self._last_auto_success_ns = None
+        self._last_enqueue_ns = None
+        self._last_auto_outcome: dict[str, dict[str, Any]] = {}
         self._last_error: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
-
-    @staticmethod
-    def _default_shard_paths() -> list[Path]:
-        base = Path(settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB)
-        paths: list[Path] = []
-        if base.exists():
-            paths.append(base)
-        parent = base.parent
-        if parent.exists():
-            for p in sorted(parent.glob(f"{base.stem}*.sqlite3"), reverse=True)[:3]:
-                if p not in paths:
-                    paths.append(p)
-        return paths
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -203,6 +187,7 @@ class VMIWorker:
         try:
             self._auto_queue.put_nowait(job)
             self._pending_keys.add(key)
+            self._last_enqueue_ns = time.time_ns()
             return True
         except asyncio.QueueFull:
             self._dropped_jobs += 1
@@ -230,56 +215,25 @@ class VMIWorker:
                     instrument=job.instrument,
                     timeframe=job.timeframe,
                     analysis_type=job.analysis_type,
-                    run_ai=True,
+                    run_ai=bool(settings.GEMINI_API_KEY.strip()),
                 )
+                self._last_error = None
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                self._last_error = str(exc)[:256]
+                # Never echo provider response bodies or credentials into public status.
+                self._last_error = type(exc).__name__
             finally:
                 self._pending_keys.discard(key)
                 self._auto_queue.task_done()
 
     def _load_market_ticks(
-        self,
-        instrument: SupportedInstrument,
-        timeframe: SupportedTimeframe,
-        now_ns: int,
+        self, instrument: SupportedInstrument, timeframe: SupportedTimeframe, now_ns: int,
     ) -> tuple[list[RecordedTick], DerivativesMetrics]:
-        period_s = TIMEFRAME_SECONDS[timeframe.value]
-        lookback_ns = period_s * 120 * SECOND_NS
-        start_ns = max(1, now_ns - lookback_ns)
-
-        reader = ReadOnlyShardReader(self._shard_paths_provider(), max_rows=20_000)
-        ticks = reader.read_ticks(instrument=instrument.value, start_ns=start_ns, end_ns=now_ns)
-
-        # Also inspect approved shared-cache snapshot without creating any broker connection
-        opt_obs: list[OptionStrikeObservation] = []
-        fut_price: float | None = None
-        fut_oi: int | None = None
-        if self._shared_cache_getter is not None:
-            cache = self._shared_cache_getter()
-            if cache is not None and hasattr(cache, "get"):
-                for suffix in ("NSE:INDEX:" + instrument.value, f"NSE|INDEX|{instrument.value}", instrument.value):
-                    snap = cache.get(suffix)
-                    if isinstance(snap, dict) and snap.get("ltp"):
-                        ts = int(snap.get("timestamp_ns") or now_ns)
-                        ticks.append(
-                            RecordedTick(
-                                timestamp_ns=ts,
-                                price=float(snap["ltp"]),
-                                volume=int(snap["volume"]) if snap.get("volume") is not None else None,
-                                instrument=instrument.value,
-                            )
-                        )
-                        break
-
-        deriv = compute_derivatives_metrics(
-            opt_obs,
-            futures_price=fut_price,
-            futures_oi=fut_oi,
-        )
-        return ticks, deriv
+        # Fail closed: never connect to a broker, shared cache, or recorder DB.
+        if self._tick_loader is None:
+            return [], DerivativesMetrics(available=False, scope="NONE")
+        return self._tick_loader(instrument, timeframe, now_ns)
 
     async def generate_auto_chart(
         self,
@@ -338,8 +292,16 @@ class VMIWorker:
             derivatives_scope=deriv.scope,
         )
         candle_close_ns = series.candles[-1].end_ns if series.candles else ref_ns
+        outcome_key = f"{instrument.value}:{timeframe.value}"
+        self._last_auto_outcome[outcome_key] = {
+            "data_quality": series.status.value, "complete_candles": len(series.candles),
+            "freshness_seconds": series.freshness_seconds, "ai_executed": False,
+            "reason": "AI_PENDING" if run_ai else "AI_NOT_REQUESTED_OR_KEY_MISSING",
+        }
 
-        if not run_ai or series.status == DataQualityStatus.MISSING_DATA:
+        if not run_ai or series.status not in (DataQualityStatus.VALID, DataQualityStatus.PARTIAL):
+            if series.status not in (DataQualityStatus.VALID, DataQualityStatus.PARTIAL):
+                self._last_auto_outcome[outcome_key]["reason"] = "DATA_QUALITY_" + series.status.value
             # Deterministic chart-only record when data is missing or AI skipped
             from app.vmi.contracts import NumericalValidation, NumericalValidationStatus, ProviderInfo, SupportingEvidence
             import uuid
@@ -357,7 +319,7 @@ class VMIWorker:
                 summary=(
                     "INSUFFICIENT_DATA: No recorded market candles available to run Vision AI."
                     if series.status == DataQualityStatus.MISSING_DATA
-                    else f"Chart rendered ({series.status.value}); AI inference not requested."
+                    else f"Chart rendered ({series.status.value}); AI inference omitted due to data quality or request."
                 ),
                 bias="UNCERTAIN",
                 pattern_candidates=[],
@@ -378,6 +340,7 @@ class VMIWorker:
             chart_file = self.store.save_chart_png(result.analysis_id, chart.png_bytes)
             self.store.save_analysis(result, chart_file_name=chart_file)
             self._completed_auto += 1
+            self._last_auto_success_ns = time.time_ns()
             return result
 
         req = VisionAnalysisRequest(
@@ -409,6 +372,9 @@ class VMIWorker:
         chart_file = self.store.save_chart_png(result.analysis_id, chart.png_bytes)
         self.store.save_analysis(result, chart_file_name=chart_file)
         self._completed_auto += 1
+        self._last_auto_outcome[outcome_key].update(ai_executed=True, reason="AI_COMPLETED")
+        self._completed_auto_ai += 1
+        self._last_auto_success_ns = self._last_ai_success_ns = time.time_ns()
         return result
 
     async def run_manual_analysis(
@@ -471,6 +437,7 @@ class VMIWorker:
             self.store.save_manual_upload(result.analysis_id, im)
         self.store.save_analysis(result, chart_file_name=None)
         self._completed_manual += 1
+        self._last_ai_success_ns = time.time_ns()
         return result
 
     def status(self) -> dict[str, Any]:
@@ -491,6 +458,13 @@ class VMIWorker:
             "skipped_under_pressure": self._skipped_pressure,
             "completed_auto": self._completed_auto,
             "completed_manual": self._completed_manual,
+            "completed_auto_ai": self._completed_auto_ai,
+            "last_ai_success_ns": self._last_ai_success_ns,
+            "last_auto_success_ns": self._last_auto_success_ns,
+            "last_enqueue_ns": self._last_enqueue_ns,
+            "worker_running": self._task is not None and not self._task.done(),
+            "last_auto_outcome": dict(self._last_auto_outcome),
+            "provider_key_configured": bool(settings.GEMINI_API_KEY.strip()),
             "last_error": self._last_error,
             "system_pressure": sys_info,
             "provider_health": self.vision_router.health(),
