@@ -86,7 +86,10 @@ def semantic_signature(report):
     """Stable projection, excluding event IDs, latency, run IDs and host metadata."""
     keys=("underlying","strategy","direction","expiry","strike","observed_at_ns","decision_ns",
           "spot","research_features","outcomes","native_receipt_frame_evidence")
-    signals=[{k:r.get(k) for k in keys} for r in report["signals"]]
+    # Legacy report semantic hashes are unchanged. For newly produced
+    # reports include the explicit publication projection, never its DB ID.
+    signals=[{**{k:r.get(k) for k in keys},**({"publication_evidence":r["publication_evidence"]}
+              if "publication_evidence" in r else {})} for r in report["signals"]]
     outcomes=[{k:v for k,v in r.items() if k!="event_id"} for r in report.get("elapsed_outcomes",[])]
     evaluation=report.get("evaluation",{})
     data={"session_date":report["session_date"],"input_mode":report["input_mode"],

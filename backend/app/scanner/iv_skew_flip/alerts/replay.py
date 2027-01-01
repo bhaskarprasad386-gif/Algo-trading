@@ -25,11 +25,13 @@ from app.models.iv_early_entry_alert import IVEarlyEntryAlertEvent, IVEarlyEntry
 from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbox
 
 from app.backtesting.iv_tape_codec import POLICY, decode_frame, _stamp, _positive
+from app.backtesting.iv_publication_evidence import from_payload, validate as validate_publication
 from .models import OptionObservation
 from .orchestrator import IVEarlyEntryAlertEngine
 from .session_notice import session_window
 from .store import AlertCooldownStore
-from .research_features import captured_futures_context, accepted_signal_features
+from app.backtesting.iv_tape_context import captured_futures_context
+from .research_features import accepted_signal_features
 from .research_dataset import QualifiedSetupResearch
 from .research_chart import ChartHistory, load_chart_history
 from .research_labels import load_label_policy
@@ -279,8 +281,24 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, c
                     "flat":sum(x["directional_move_points"]==0 for x in known),
                     "median_directional_move_points":median([x["directional_move_points"] for x in known]) if known else None,
                 }
+        # The private outbox retains the publication-time reason/state even
+        # if the event row was invalidated later. Read only our transient DB,
+        # never the production outbox or delivery worker.
+        by_id={event["id"]:event for event in events}
+        seen=set()
         with store.session_factory() as session:
-            outbox_count = session.query(IVEarlyEntryNotificationOutbox).count()
+            for eid, raw in session.query(IVEarlyEntryNotificationOutbox.event_id,
+                                          IVEarlyEntryNotificationOutbox.payload_json):
+                payload=json.loads(raw)
+                if (eid not in by_id or eid in seen or type(payload.get("event_id")) is not int
+                        or payload["event_id"]!=eid):
+                    raise RuntimeError("replay notification/event identity mismatch")
+                ev=by_id[eid]
+                evidence=from_payload(payload)
+                validate_publication(evidence,ev)
+                ev["publication_evidence"]=evidence
+                seen.add(eid)
+        outbox_count=len(seen)
         if outbox_count != len(events):
             raise RuntimeError("replay notification/event count mismatch")
         for event in events:

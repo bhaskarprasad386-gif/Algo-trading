@@ -679,3 +679,81 @@ proof of OI/volume quality. Exact production runtime parity would require
 additional production provenance and recorded decision/output evidence on
 the same pinned input. No replay date selected, evaluator invocation,
 Telegram, live order, automatic job, or deploy is authorized by this audit.
+
+### Batch 11: Original publication evidence vs sealed replay result
+
+Manual, detached research-host review only. No evaluator invocation, date
+selection, network, live SQLite connection, automatic archive, or order/
+notification delivery. The session and index scope come from the already
+completed, independently pinned replay job, not a requested current date.
+
+The production event row is mutable: its state and reason can change after
+invalidation/expiry/conflict. The existing Telegram outbox persists the
+original accepted EARLY_ENTRY payload. The reviewer reads only the copied
+`iv_early_entry_alert_events` and `iv_early_entry_notification_outbox` tables
+from one closed SQLite file. It verifies event/outbox identity, stable
+candidate fields, original state, and unique channel association; later
+lifecycle updates do not rewrite the historical decision. Missing outbox
+links (including ambiguous conflicts), orphan notifications and inconsistent
+payloads cannot be silently promoted to accepted historical publications.
+Raw notification metadata, leases, destination information and error text
+are not exported. The persisted delivery status is not proof that Telegram
+delivered anything.
+
+New offline replay results include a bounded publication projection sourced
+from the **private transient** replay outbox: contract, side, observed clock,
+spot, premium, IV change, volume ratio, reason and original state. The
+projection is included in the deterministic semantic digest, excluding
+ephemeral event IDs. Existing v2/v3 report digests remain compatible for
+reports without the projection; those reports support limited identity
+matching only, never full publication-field comparison.
+
+Run only on a separate research machine with independently copied/pinned
+files and a completed replay result:
+
+```sh
+cd backend
+PYTHONPATH=. python scripts/review_iv_original_publications.py \
+  --detached-research-host-only \
+  --evidence-root /research/iv-publication-review \
+  --alert-db copied-alerts.sqlite --alert-db-sha256 "$ALERT_DB_SHA256" \
+  --replay-result "$RESULT_DIR" --replay-state state.json \
+  --manifest-sha256 "$MANIFEST_SHA256" --state-sha256 "$STATE_SHA256" \
+  --match-tolerance-seconds 0
+```
+
+All file and result names are single components below the separate evidence
+root. For tape-mode reports, also copy the exact tape and its seal using the
+names in the completed job's plan; both are independently hashed against the
+plan pins. The reviewer revalidates the sealed tape, recomputes the selected
+canonical evaluator-frame prefix in recorded order and checks every replay
+alert's exact evaluator frame key. A reconstructed-row report is explicitly
+not original evaluator-input evidence.
+
+The original production model stores **candidate observed_at_ns**, not actual
+evaluation or Telegram delivery time. Match that recorded clock against the
+replay candidate's observed clock, with an explicitly chosen tolerance
+(0–600 seconds). Never substitute the replay decision clock for an
+unrecorded production clock. Matching is bounded, one-to-one and exact by
+index/strategy/direction/expiry/strike and (new results) CE/PE side, maximizing
+paired rows, then exact clocks, then minimizing shifts. Report matched,
+shifted, original-only, replay-only, and changed publication fields, separately
+by index/strategy/direction. Rows outside the original regular observed-clock
+window are flagged. An original-only row is not proof of a missed market
+opportunity, and a replay-only row is not proof of a false signal.
+
+The status `SUPPLIED_PUBLICATIONS_AGREE` describes the supplied, nonempty,
+outbox-backed publication projections only; it is never a proof of a complete
+snapshot, original code revision, original evaluator-frame association,
+initial strategy/cooldown state, all candidate dispositions, market accuracy,
+delivery receipt or production parity. Zero alerts and legacy/missing
+publication evidence cannot earn equality status. The result always retains
+`full_runtime_parity=false` and no release authorization. All review I/O
+uses detached SHA-pinned inputs, immutable SQLite and existing bounded
+result/tape validation (20,000 alert rows, 250,000 matching edges,
+256 KiB outbox payload, 32 GiB snapshot and one-hour cooperative review
+deadline). No live engine or recording policy is modified.
+
+Regression note: the Batch 10 shared futures-context compatibility import
+is now lazy in the old feature-whitelist module, preserving the standalone
+compact exporter runpy path's strict no-application-import invariant.

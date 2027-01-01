@@ -17,6 +17,7 @@ from statistics import median
 
 from app.backtesting.iv_replay_job import CONTRACT, MAX_LEDGER, MAX_ARTIFACT, digest, file_digest, semantic_signature
 from app.backtesting.iv_full_day import bounds, detached_root
+from app.backtesting.iv_publication_evidence import validate as validate_publication
 
 NS=10**9
 SYMBOLS=("NIFTY","BANKNIFTY")
@@ -301,11 +302,17 @@ def compact_completed(report,plan,prefix,manifest,state,*,pins):
         own=by_id[r["id"]]
         require(_alert_key(r)==_alert_key(own) and r["observed_at_ns"]==own["observed_at_ns"],
                 "accepted evaluator event values mismatch")
+        require(("publication_evidence" in r)==("publication_evidence" in own)
+                and r.get("publication_evidence")==own.get("publication_evidence"),
+                "accepted evaluator publication evidence mismatch")
     observed=_observed(report,by_id)
     compact=[]
     for eid,row in by_id.items():
         compact.append({**{k:row[k] for k in MATCH_FIELDS},"event_id":eid,"decision_ns":row["decision_ns"],
-                        "observed_at_ns":row["observed_at_ns"],"outcome":observed[eid]})
+                        "observed_at_ns":row["observed_at_ns"],"outcome":observed[eid],
+                        "publication":validate_publication(row["publication_evidence"],row)
+                            if "publication_evidence" in row else None,
+                        "spot":row.get("spot")})
     candidates=_candidate_projection(report,by_id,symbols)
     inventory=report.get("independent_session_moves")
     require((inventory is None)==(plan["move_bps"] is None),"move inventory does not match declared policy")

@@ -5,7 +5,6 @@ are whitelisted independently of outcome labels. Missing means missing.
 Accepted-alert sampling cannot estimate recall of rejected/missed setups.
 """
 from math import isfinite
-from app.backtesting.iv_tape_context import captured_futures_context
 
 NS=10**9
 DIRECTIONS={"LONG_BUILD_UP","SHORT_COVERING","SHORT_BUILD_UP","LONG_UNWINDING","PRICE_FLAT"}
@@ -17,6 +16,14 @@ def _number(value):
 
 def _mapping(value):
     return value if isinstance(value,dict) else {}
+
+
+def captured_futures_context(raw, *, underlying, now_ns, day):
+    # Compatibility for replay callers. The compact exporter loads this
+    # feature whitelist with runpy and must never import the app package.
+    # Resolve the shared context validator only when actually called.
+    from app.backtesting.iv_tape_context import captured_futures_context as validate
+    return validate(raw, underlying=underlying, now_ns=now_ns, day=day)
 
 
 def accepted_signal_features(saved):

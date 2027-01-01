@@ -290,6 +290,10 @@ def test_actual_evaluator_rebuild_matches_uninterrupted(tmp_path,monkeypatch):
         full.attach_decision_times(recovered)
         assert resumed.state["prefix"]==first_digest
         assert len(recovered["signals"])==1
+        publication=recovered["signals"][0]["publication_evidence"]
+        assert publication["contract"]=="iv-accepted-publication-evidence-v1"
+        assert publication["values"]["state"]=="EARLY_ENTRY"
+        assert publication["values"]["option_type"]=="CE"
         intelligence=recovered["signal_intelligence"]
         assert intelligence["frame_timeline"]["frame_count"]==16
         assert intelligence["qualified_candidate_count"]>=1
