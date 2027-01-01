@@ -19,6 +19,17 @@ def start_shared_index_recorder_isolated(journal, *, app_logger) -> bool:
     """
     from .shared_index_spool_recorder import SpoolRecorderError
 
+    # Only the isolated child-backed recorder may start asynchronously.
+    # Embedded journals retain their original synchronous safety semantics.
+    background_start = getattr(journal, "start_in_background", None)
+    if callable(background_start):
+        def _report_startup_failure(exc):
+            app_logger.error(
+                "Isolated durable recorder startup failed; durable admission fenced: {}", exc
+            )
+        background_start(on_failure=_report_startup_failure)
+        return True  # Scheduled, NOT a durable-ready acknowledgement.
+
     try:
         journal.start()
     except SpoolRecorderError:
@@ -39,6 +50,13 @@ def recover_shared_index_recorder(journal) -> tuple[bool, bool]:
         return (isinstance(state, dict) and state.get("failed") is False
                 and state.get("running", True) is True
                 and state.get("enabled", True) is True)
+
+    # A newly spawned recorder has not yet completed its bounded startup.
+    # Never issue concurrent recovery or mistake this transient state for
+    # durable readiness; the next recovery iteration rechecks the owner.
+    startup_thread = getattr(journal, "_background_start_thread", None)
+    if startup_thread is not None and startup_thread.is_alive():
+        return True, False
 
     recorder_state = reader()
     # Explicit non-spool journal configurations have no recorder owner to
