@@ -4,7 +4,7 @@ import pytest
 
 from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalRecord
 from app.market_data.recorder_committed_checkpoint import read_checkpoint_witness, read_committed_checkpoint
-from historical_catalog_sql_probe import assert_bounded_inserts, capture_catalog_calls
+from algo_test_support.historical_catalog_sql_probe import assert_bounded_inserts, capture_catalog_calls
 
 
 def test_conflicting_record_rolls_back_only_the_active_batch(tmp_path):
