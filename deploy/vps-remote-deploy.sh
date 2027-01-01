@@ -239,6 +239,11 @@ publish_runtime_marker() {
 DEPLOYED_SHA_FILE="/opt/algo-trading-runtime-deployed.sha"
 verify_approved_target "$EXPECTED_SHA" || exit 1
 PREVIOUS_DEPLOYED_SHA="$(read_rollback_target "$DEPLOYED_SHA_FILE" "$EXPECTED_SHA")" || exit 1
+if ! systemctl is-active --quiet algo-trading.service; then
+  printf 'PRE_DEPLOY_SERVICE_INACTIVE: starting algo-trading.service before preflight\n'
+  systemctl start algo-trading.service
+  bash "$APP_DIR/deploy/vps-health-gate.sh" "http://127.0.0.1:8000/health" "PRE_DEPLOY_HEALTH" 18 5 2 || exit 1
+fi
 verify_orders_off || exit 1
 PRE_RESTART_IDENTITY="$(read_service_identity)" || exit 1
 IST_HHMM="$(TZ=Asia/Kolkata date +%H%M)"
