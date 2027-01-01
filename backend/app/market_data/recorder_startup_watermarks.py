@@ -128,3 +128,35 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
     finally:
         connection.close()
 
+
+
+def audit_durable_sequence_ledger(
+    ledger_path: Path, *, source: str, timeframe: str, exact_shard_maximum: int,
+) -> dict[str, int | bool]:
+    """Read-only restart checkpoint audit; never use a reservation as commit proof.
+
+    The arrival ledger is durable, but its last_sequence includes reservations
+    whose event writes may not have committed. This comparison establishes only
+    whether the ledger can safely cover an exact shard floor, not whether old
+    shards can be skipped. Missing/corrupt ledgers fail closed.
+    """
+    if not source.strip() or not timeframe.strip() or type(exact_shard_maximum) is not int or exact_shard_maximum < 0:
+        raise ValueError("valid source, timeframe and nonnegative shard maximum required")
+    connection = sqlite3.connect(ledger_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        row = connection.execute(
+            "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+            (source, timeframe),
+        ).fetchone()
+        reserved = int(row[0]) if row is not None else 0
+        if reserved < 0:
+            raise ValueError("negative durable reservation watermark")
+        return {
+            "reserved_sequence": reserved,
+            "exact_shard_maximum": exact_shard_maximum,
+            "covers_committed_floor": reserved >= exact_shard_maximum,
+            "proves_committed_prefix": False,
+        }
+    finally:
+        connection.close()
