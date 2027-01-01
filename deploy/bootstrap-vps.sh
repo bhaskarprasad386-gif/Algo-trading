@@ -149,9 +149,10 @@ elif [[ "$JOURNAL_DB" != /* ]]; then
   JOURNAL_DB="$BACKEND_DIR/$JOURNAL_DB"
 fi
 systemctl stop "$SERVICE_NAME" || true
+pkill -f migrate_recorder_checkpoints.py || true
 if [[ -f "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" ]]; then
-  log "Running offline recorder checkpoint and index migration on $JOURNAL_DB"
-  "$VENV_DIR/bin/python" "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" "$JOURNAL_DB"
+  log "Running offline recorder checkpoint backfill (--no-indexes) on $JOURNAL_DB"
+  "$VENV_DIR/bin/python" "$APP_DIR/backend/scripts/migrate_recorder_checkpoints.py" --no-indexes "$JOURNAL_DB"
 fi
 systemctl restart "$SERVICE_NAME"
 
