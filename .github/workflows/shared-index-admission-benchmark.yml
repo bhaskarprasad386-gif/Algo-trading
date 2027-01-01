@@ -6,6 +6,9 @@ on:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/shared_index_primary_live_qualification.py"
+      - "backend/tests/market_data/test_primary_live_paced_gate.py"
+      - "backend/tests/market_data/test_recorder_background_start.py"
       - "backend/benchmarks/shared_index_http_pressure.py"
       - "backend/tests/market_data/test_shared_index_http_pressure.py"
       - "backend/benchmarks/benchmark_recorder_fault_recovery.py"
@@ -161,6 +164,9 @@ on:
       - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/shared_index_primary_live_qualification.py"
+      - "backend/tests/market_data/test_primary_live_paced_gate.py"
+      - "backend/tests/market_data/test_recorder_background_start.py"
       - "backend/benchmarks/shared_index_http_pressure.py"
       - "backend/tests/market_data/test_shared_index_http_pressure.py"
       - "backend/benchmarks/benchmark_recorder_fault_recovery.py"
@@ -329,6 +335,7 @@ jobs:
           python -m py_compile app/market_data/shared_cache.py
           python -m py_compile app/market_data/shared_index_market_data_runner.py
           python -m py_compile benchmarks/benchmark_shared_index_production_paced.py
+          python -m py_compile benchmarks/shared_index_primary_live_qualification.py
           python -m py_compile benchmarks/shared_index_http_pressure.py
           python -m py_compile benchmarks/benchmark_shared_index_external_replay.py
           python -m py_compile app/market_data/shared_index_external_replay.py
@@ -377,6 +384,8 @@ jobs:
           tests/market_data/test_shared_index_spool_recorder_fenced_restart.py
           tests/market_data/test_shared_index_spool_worker_safety.py
           tests/market_data/test_shared_index_recorder_process.py
+          tests/market_data/test_recorder_background_start.py
+          tests/market_data/test_primary_live_paced_gate.py
           tests/market_data/test_live_only_isolation_profile.py
           tests/market_data/test_shared_durable_append_phases.py
           tests/market_data/test_shared_index_admission_benchmark.py
