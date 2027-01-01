@@ -123,6 +123,25 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
             ).fetchone()[0] or 0)
             _LOG.warning("Recorder startup: receive floor from %s in %.3fs (indexed=%s)",
                          path.name, monotonic() - receive_started, indexed)
+        # Read the opt-in committed maxima from the SAME snapshot as the
+        # exact shard floors. Never use them to skip old shards or spool
+        # validation: maxima are not proof of a gap-free committed prefix.
+        if "recorder_committed_checkpoints" in tables:
+            from .recorder_committed_checkpoint import read_committed_checkpoint
+            checkpoint = read_committed_checkpoint(
+                connection, source=source, timeframe=timeframe,
+            )
+            if checkpoint is not None:
+                checkpoint_sequence, checkpoint_receive = checkpoint
+                if checkpoint_sequence > sequence or checkpoint_receive > receive:
+                    raise ValueError(
+                        f"committed checkpoint exceeds exact durable floors in {path.name}"
+                    )
+                _LOG.warning(
+                    "Recorder startup: checkpoint from %s sequence=%s receive=%s "
+                    "verified_against_exact_floors=True skip_historical_scan=False",
+                    path.name, checkpoint_sequence, checkpoint_receive,
+                )
         _LOG.warning("Recorder startup: allocator floors read from %s in %.3fs", path.name, monotonic() - started)
         return sequence, receive
     finally:
