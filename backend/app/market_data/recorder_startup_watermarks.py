@@ -52,6 +52,7 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         sequence = receive = 0
         if "data_catalog" in tables:
+            sequence_started = monotonic()
             instrument_not_null = any(
                 row[1] == "instrument" and row[3] for row in connection.execute("PRAGMA table_info(data_catalog)")
             )
@@ -81,7 +82,7 @@ def read_shard_watermarks(path: Path, *, source: str, timeframe: str) -> tuple[i
             sequence = int(row[0] or 0)
             _LOG.warning(
                 "Recorder startup: sequence floor from %s in %.3fs (sequence=%s)",
-                path.name, monotonic() - started, sequence,
+                path.name, monotonic() - sequence_started, sequence,
             )
         if "callback_observation_identity" in tables:
             receive_started = monotonic()
