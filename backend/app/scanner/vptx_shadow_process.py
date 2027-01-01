@@ -10,6 +10,12 @@ from app.scanner.vptx_shadow_contract import validate_shadow_payload
 
 def _evaluate(inbox, outbox, stop):
     from app.scanner.vptx_shadow_comparison import shadow_compare
+    from app.scanner.vptx_shadow_resources import apply_shadow_priority
+    resource_policy = apply_shadow_priority()
+    try:
+        outbox.put_nowait({"status": "RESOURCE_POLICY", "policy": resource_policy})
+    except Full:
+        pass
     while not stop.is_set():
         try:
             item = inbox.get(timeout=0.1)
