@@ -342,11 +342,16 @@ class SnapshotPublisher:
                 buckets: dict[tuple[str, str], list[tuple[str, str, int, str]]] = {
                     (inst, seg): [] for inst in allowed_instruments for seg in ("index", "deriv")
                 }
-                scan_limit = min(400_000, self._max_rows * 4)
+                scan_limit = min(50_000, self._max_rows)
                 sources = (source,) if source else ("shared-index-runner", "angelone-live")
                 src_placeholders = ",".join("?" for _ in sources)
+                deadline_mono = t0 + 25.0
 
                 for raw_path in recorder_db_paths:
+                    if time.monotonic() >= deadline_mono:
+                        break
+                    if all(len(b) >= per_inst_budget for b in buckets.values()):
+                        break
                     db_path = Path(raw_path)
                     if not db_path.exists():
                         continue
@@ -361,14 +366,15 @@ class SnapshotPublisher:
                             SELECT source, instrument, timestamp_ns, payload_json
                             FROM data_catalog
                             WHERE source IN ({src_placeholders})
-                              AND timestamp_ns >= ?
-                              AND timestamp_ns <= ?
-                            ORDER BY timestamp_ns DESC
+                            ORDER BY rowid DESC
                             LIMIT ?
                             """,
-                            (*sources, min_window_ns, ref_ns, scan_limit),
+                            (*sources, scan_limit),
                         )
                         for r_source, r_inst, r_ts, r_payload in cur.fetchall():
+                            ts_val = int(r_ts)
+                            if ts_val < min_window_ns or ts_val > ref_ns:
+                                continue
                             try:
                                 payload = json.loads(r_payload)
                             except (TypeError, ValueError):
@@ -381,7 +387,7 @@ class SnapshotPublisher:
                             seg_class = "index" if _classify_segment(payload) == "index" else "deriv"
                             b_list = buckets[(underlying, seg_class)]
                             if len(b_list) < per_inst_budget:
-                                b_list.append((str(r_source), underlying, int(r_ts), str(r_payload)))
+                                b_list.append((str(r_source), underlying, ts_val, str(r_payload)))
                     except sqlite3.Error:
                         continue
                     finally:
@@ -661,7 +667,12 @@ def discover_recorder_shard_paths(base_db_path: str | Path, *, max_shards: int =
     parent = base.parent
     if parent.exists():
         daily = sorted(
-            parent.glob(f"{base.stem}_*.sqlite3"),
+            [
+                p
+                for p in parent.glob(f"{base.stem}_*.sqlite3")
+                if not p.name.endswith("_arrival_sequence.sqlite3")
+                and ".consumer-checkpoints" not in p.name
+            ],
             key=lambda p: p.name,
             reverse=True,
         )
