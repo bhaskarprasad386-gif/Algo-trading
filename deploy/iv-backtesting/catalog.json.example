@@ -1,0 +1,10 @@
+{
+  "contract": "iv-backtesting-dashboard-catalog-v1",
+  "worker_sha": "d4ca35a61f2d8cb905b8d426b05876fddea95f55",
+  "block_device": "/dev/vda1",
+  "qualification": {
+    "name": "qualification.json",
+    "sha256": "7a4b8361244fceaa3e0105f4932e9f8b83d1d0b54c5e47cd886ca3bb08ecea4b"
+  },
+  "sessions": {}
+}

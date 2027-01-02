@@ -1,0 +1,124 @@
+name: IV Backtesting Dashboard
+on:
+  pull_request:
+    paths:
+      - 'frontend/app/backtesting/**'
+      - 'frontend/components/app-shell.tsx'
+      - 'deploy/iv-backtesting/**'
+      - '.github/workflows/iv-backtesting-dashboard.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Manual job, gateway and report contracts (no production access)
+        run: python3 -B -m unittest discover -s deploy/iv-backtesting -p 'test_*.py' -v
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+  dispatcher-identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Actual dispatcher unit identity transition (no data or replay)
+        shell: bash
+        run: |
+          # No tokens or data are read in this job. Trace guard failures so
+          # a host check cannot be mistaken for a privilege transition error.
+          set -euxo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(cat /proc/1/comm)" = systemd
+          test "$(id -u)" != 0
+          for p in /srv/iv-replay /srv/iv-backtesting-control /etc/algo-iv-backtesting /var/lib/algo-iv-offline-replay /var/lib/algo-iv-dashboard-dispatch /run/algo-iv-dashboard; do
+            test ! -e "$p" && test ! -L "$p"
+          done
+          for u in algo-iv-replay algo-iv-dashboard; do
+            ! getent passwd "$u" >/dev/null
+            ! getent group "$u" >/dev/null
+          done
+          for u in algo-trading algo-vptx algo-positioning algo-frontend algo-iv-offline-replay algo-iv-backtesting-dispatch algo-iv-backtesting-gateway; do
+            test "$(systemctl show "$u.service" -p LoadState --value)" = not-found
+          done
+          fs_id=$(stat -c '%Hd:%Ld' /srv)
+          # lsblk can repeat one mapped root under multiple parents.
+          # Resolve the kernel device node directly, not a display-tree row.
+          device=$(readlink -e "/dev/block/$fs_id")
+          test -n "$device"
+          test -b "$device"
+          test "$(lsblk -dnr -o MAJ:MIN "$device")" = "$fs_id"
+          [[ "$device" =~ ^/dev/[A-Za-z0-9_-]+$ ]]
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin algo-iv-replay
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin algo-iv-dashboard
+          sudo install -d -m 0755 /srv/iv-replay/input /srv/iv-backtesting-control
+          sudo install -d -m 0700 /etc/algo-iv-backtesting
+          sudo install -d -m 0700 -o algo-iv-replay -g algo-iv-replay /var/lib/algo-iv-offline-replay
+          echo "IV_GATEWAY_UID=$(id -u algo-iv-dashboard)" | sudo tee /etc/algo-iv-backtesting/dispatcher.env >/dev/null
+          sudo install -m 0644 deploy/iv-backtesting/dispatcher.py /srv/iv-backtesting-control/
+          sed "s@/dev/vda1 @$device @g" deploy/iv-backtesting/algo-iv-backtesting-dispatch.service > "$RUNNER_TEMP/identity.service"
+          sudo install -m 0644 "$RUNNER_TEMP/identity.service" /etc/systemd/system/algo-iv-backtesting-dispatch.service
+          sudo install -d /etc/systemd/system/algo-iv-backtesting-dispatch.service.d
+          # Only replace the main command. The actual service's ExecStartPre,
+          # credentials, capabilities, mount policies and bounds are unchanged.
+          printf '[Service]\nType=oneshot\nExecStart=\nExecStart=/usr/bin/true\n' | sudo tee /etc/systemd/system/algo-iv-backtesting-dispatch.service.d/identity-only.conf >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl cat algo-iv-backtesting-dispatch.service
+          sudo systemctl start algo-iv-backtesting-dispatch.service
+          sudo journalctl --sync
+          sudo journalctl -u algo-iv-backtesting-dispatch.service --no-pager | grep -F IV_DISPATCHER_IDENTITY_PASS
+      - name: Identity evidence
+        if: always()
+        run: sudo journalctl -u algo-iv-backtesting-dispatch.service --no-pager -n 50
+  real-systemd-synthetic:
+    needs: dispatcher-identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact dashboard candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: dashboard
+          persist-credentials: false
+      - name: Checkout exact worker hardening candidate (separate repository tree)
+        uses: actions/checkout@v4
+        with:
+          ref: 19a696e4d2e7562d2f31eef4f5a67402a81fc7f8
+          path: worker
+          persist-credentials: false
+      - name: Detached compact export and exact digest handoff regressions
+        run: |
+          PYTHONPATH="$GITHUB_WORKSPACE/worker/backend:$GITHUB_WORKSPACE/dashboard/deploy/iv-backtesting" \
+            python3 -B -m unittest discover -s dashboard/deploy/iv-backtesting -p 'compact_export_contract.py' -v
+      - name: Actual systemd gateway, dispatcher, qualification, compact handoff, preflight and evaluator
+        run: bash dashboard/deploy/iv-backtesting/ci_systemd_acceptance.sh "$GITHUB_WORKSPACE/dashboard" "$GITHUB_WORKSPACE/worker"
+      - name: Diagnostic logs if real integration fails
+        if: failure()
+        run: |
+          sudo journalctl --no-pager -n 80 -u algo-iv-offline-replay.service -u algo-iv-backtesting-dispatch.service -u algo-iv-backtesting-gateway.service
+      - name: Publish synthetic acceptance summary
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iv-dashboard-real-systemd-synthetic
+          path: ${{ runner.temp }}/iv-dashboard-real-systemd.json
+          if-no-files-found: error
+          retention-days: 7

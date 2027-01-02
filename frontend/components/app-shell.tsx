@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Activity, Bell, ChartNoAxesCombined, Eye, Home, Menu, Settings2, X } from "lucide-react";
+import { Activity, Bell, ChartNoAxesCombined, Eye, History, Home, Menu, Settings2, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { themeOptions, useTheme, type ThemeName } from "@/components/theme-provider";
 import { PagePushProvider } from "@/components/page-push-provider";
@@ -15,6 +15,7 @@ const nav = [
   { href: "/strategies/vpt-x", label: "VPT-X Reversal Scanner", icon: Activity },
   { href: "/strategies/bi-directional-microstructure", label: "Bi-Directional System", icon: Activity },
   { href: "/strategies/iv-skew-flip", label: "Volatility Pulse Pro", icon: Activity },
+  { href: "/backtesting", label: "Backtesting", icon: History },
   { href: "/custom-alert", label: "Custom Alert", icon: Bell },
 ];
 
