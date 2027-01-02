@@ -1,0 +1,70 @@
+[Unit]
+Description=Isolated Visual Market Intelligence (VMI) Service
+After=network-online.target
+Wants=network-online.target
+# Explicit disable switch: touch /etc/algo-vmi/disabled to keep VMI off.
+ConditionPathExists=!/etc/algo-vmi/disabled
+# Strictly NO PartOf=, BindsTo=, or Requires= coupling with algo-trading.service
+# or any live market-data / scanner / recorder service.
+
+[Service]
+Type=simple
+User=algo-vmi
+Group=algo-vmi
+WorkingDirectory=/opt/Algo-Trading/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SECRET_KEY=vmi-isolated-service-placeholder-not-used-for-jwt
+Environment=LIVE_MARKET_DATA_PERSISTENCE_ENABLED=false
+EnvironmentFile=-/etc/algo-vmi/vmi.env
+
+ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.vmi.service
+
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+
+# Resource & I/O isolation (yields to live feed, scanners, and recorder)
+CPUAccounting=yes
+CPUQuota=25%
+CPUWeight=10
+MemoryAccounting=yes
+MemoryHigh=512M
+MemoryMax=768M
+MemorySwapMax=0
+OOMScoreAdjust=500
+TasksAccounting=yes
+TasksMax=32
+IOAccounting=yes
+Nice=10
+IOSchedulingClass=idle
+IOWeight=10
+# Optional block-device bandwidth cap after verifying root block device on VPS:
+# IOReadBandwidthMax=/dev/vda 10M
+# IOWriteBandwidthMax=/dev/vda 5M
+
+# Filesystem & privilege hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0027
+
+RuntimeDirectory=algo-vmi
+RuntimeDirectoryMode=0750
+ReadOnlyPaths=/opt/Algo-Trading /var/lib/algo-vmi/snapshots
+ReadWritePaths=/var/lib/algo-vmi/db /var/lib/algo-vmi/uploads /var/lib/algo-vmi/charts /run/algo-vmi
+# Never allow VMI to read main backend .env (broker credentials) or live feed runtime
+InaccessiblePaths=-/opt/Algo-Trading/backend/.env -/run/algo-vptx-feed
+
+[Install]
+WantedBy=multi-user.target

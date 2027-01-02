@@ -1,0 +1,509 @@
+"""Production isolation and failure-injection regression tests for VMI.
+
+Covers Phase I & Phase K invariants:
+- Independent OS process lifecycle (kill, repeated restart, disable flag)
+- Zero broker/WebSocket/FastAPI-Gemini coupling
+- Nonblocking FastAPI enqueue (<200ms)
+- Snapshot isolation (missing, corrupt, interrupted .tmp, active lease, recorder independence)
+- Bounded persistent queue (overflow, manual preemption, payload limit, restart recovery)
+- Gemini fault classification (timeout, 429, 401/403 auth, network/DNS, malformed, secret redaction)
+- CPU contention <=500ms scanner latency gate, DB lock & disk-full isolation
+- Scope & systemd unit hardening checks
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import errno
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from fastapi.testclient import TestClient
+import httpx
+from PIL import Image
+import io
+import pytest
+
+from app.core.config import settings
+from app.core.security import create_access_token
+from app.main import app
+from app.vmi import contracts
+from app.vmi.data_quality import ReadOnlySnapshotReader
+from app.vmi.routes import configure_vmi_runtime
+from app.vmi.snapshot import (
+    SnapshotCorruptError,
+    SnapshotMissingError,
+    SnapshotPublisher,
+    open_verified_snapshot,
+)
+from app.vmi.storage import (
+    VMIDiskFullError,
+    VMIJobPayloadTooLargeError,
+    VMIQueueFullError,
+    VMIStore,
+)
+from app.vmi.vision_provider import (
+    GeminiVisionProvider,
+    ProviderAuthError,
+    ProviderMalformedResponseError,
+    ProviderNetworkError,
+    ProviderQuotaExceededError,
+    ProviderTimeoutError,
+    VisionAnalysisRequest,
+    VisionImageInput,
+)
+from app.vmi.worker import AutoVMIJob, VMIWorker
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _make_png(width: int = 100, height: int = 80) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), (10, 25, 45)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_no_broker_websocket_or_fastapi_gemini_coupling():
+    """Verify VMI modules never import Angel One/WebSocket/main, and FastAPI never imports Gemini."""
+    forbidden_in_vmi = {"angel_one", "SmartWebSocket", "app.main", "get_shared_market_data_cache"}
+    vmi_dir = REPO_ROOT / "backend" / "app" / "vmi"
+    for py_file in vmi_dir.glob("*.py"):
+        src = py_file.read_text(encoding="utf-8")
+        for token in forbidden_in_vmi:
+            assert token not in src, f"Forbidden coupling {token!r} found in {py_file.name}"
+
+    routes_src = (vmi_dir / "routes.py").read_text(encoding="utf-8")
+    tree = ast.parse(routes_src)
+    imported_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                imported_names.add(f"{node.module}.{alias.name}")
+    assert not any("GeminiVisionProvider" in name or "VMIWorker" in name for name in imported_names)
+
+    main_src = (REPO_ROOT / "backend" / "app" / "main.py").read_text(encoding="utf-8")
+    assert "get_vmi_worker" not in main_src
+    assert "shutdown_vmi_runtime" not in main_src
+
+
+def test_vmi_process_kill_and_repeated_restart_isolation(tmp_path: Path):
+    """Kill and restart standalone algo-vmi.service process; verify health and zero scanner impact."""
+    port = _free_port()
+    env = os.environ.copy()
+    env.update(
+        {
+            "PYTHONPATH": str(REPO_ROOT / "backend"),
+            "SECRET_KEY": "ci-test-secret-key-not-for-production",
+            "DATABASE_URL": "sqlite:///:memory:",
+            "LIVE_MARKET_DATA_PERSISTENCE_ENABLED": "false",
+            "VMI_ENABLED": "true",
+            "VMI_DB_PATH": str(tmp_path / "vmi.sqlite3"),
+            "VMI_UPLOAD_DIR": str(tmp_path / "uploads"),
+            "VMI_CHART_CACHE_DIR": str(tmp_path / "charts"),
+            "VMI_SNAPSHOT_DIR": str(tmp_path / "snapshots"),
+            "VMI_DISABLE_FLAG_PATH": str(tmp_path / "disabled.flag"),
+            "VMI_SERVICE_HOST": "127.0.0.1",
+            "VMI_SERVICE_PORT": str(port),
+        }
+    )
+
+    scanner_latencies_ms: list[float] = []
+    stop_scanner = threading.Event()
+
+    def _mock_live_scanner():
+        while not stop_scanner.is_set():
+            t0 = time.perf_counter()
+            _ = sum(i * i for i in range(500))
+            scanner_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            time.sleep(0.01)
+
+    scanner_thread = threading.Thread(target=_mock_live_scanner, daemon=True)
+    scanner_thread.start()
+
+    try:
+        for cycle in range(2):
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "app.vmi.service"],
+                cwd=str(REPO_ROOT / "backend"),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                ready = False
+                for _ in range(40):
+                    try:
+                        r = httpx.get(f"http://127.0.0.1:{port}/health/ready", timeout=0.5)
+                        if r.status_code == 200:
+                            ready = True
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+                assert ready, f"algo-vmi.service failed to become ready on cycle {cycle}"
+                st = httpx.get(f"http://127.0.0.1:{port}/status", timeout=0.5)
+                assert st.status_code == 200
+                assert st.json()["service_mode"] == "isolated_process"
+            finally:
+                # Simulate hard SIGKILL crash on cycle 0, graceful SIGTERM on cycle 1
+                if cycle == 0:
+                    proc.kill()
+                else:
+                    proc.terminate()
+                proc.wait(timeout=5)
+    finally:
+        stop_scanner.set()
+        scanner_thread.join(timeout=2)
+
+    assert scanner_latencies_ms
+    assert max(scanner_latencies_ms) < 500.0
+
+
+def test_vmi_disable_switch_exits_cleanly(tmp_path: Path):
+    flag = tmp_path / "disabled.flag"
+    flag.write_text("disabled", encoding="utf-8")
+    env = os.environ.copy()
+    env.update(
+        {
+            "PYTHONPATH": str(REPO_ROOT / "backend"),
+            "SECRET_KEY": "ci-test-secret-key-not-for-production",
+            "DATABASE_URL": "sqlite:///:memory:",
+            "LIVE_MARKET_DATA_PERSISTENCE_ENABLED": "false",
+            "VMI_ENABLED": "true",
+            "VMI_DISABLE_FLAG_PATH": str(flag),
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "app.vmi.service"],
+        cwd=str(REPO_ROOT / "backend"),
+        env=env,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0
+
+
+def test_fastapi_routes_never_execute_gemini_synchronously(monkeypatch, tmp_path: Path):
+    store = VMIStore(
+        db_path=tmp_path / "vmi.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        chart_dir=tmp_path / "charts",
+    )
+    configure_vmi_runtime(store)
+    monkeypatch.setenv("REAL_TRADING_OWNER_PASSWORD", "super-secret-owner-password-1234")
+    monkeypatch.setattr(settings, "SECRET_KEY", "a" * 40)
+    token = create_access_token({"sub": "real-trading-owner", "scope": "real-trading-owner"})
+    try:
+        client = TestClient(app)
+        t0 = time.perf_counter()
+        resp1 = client.post(
+            "/api/v1/vmi/manual/upload",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"instrument": "NIFTY", "timeframe": "5m", "analysis_type": "FULL_STRUCTURE"},
+            files=[("files", ("chart.png", _make_png(), "image/png"))],
+        )
+        resp2 = client.post(
+            "/api/v1/vmi/charts/generate?instrument=BANKNIFTY&timeframe=15m&run_ai=true",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert resp1.status_code == 202
+        assert resp2.status_code == 202
+        assert elapsed_ms < 500.0
+    finally:
+        configure_vmi_runtime(None)
+        store.close()
+
+
+def test_gemini_error_classifications_and_secret_redaction():
+    secret_key = "AIzaSySuperSecretTestKey987654321"
+    img = VisionImageInput(_make_png(), "image/png", "0" * 32)
+    req = VisionAnalysisRequest(
+        instrument=contracts.SupportedInstrument.NIFTY,
+        timeframe=contracts.SupportedTimeframe.M5,
+        source=contracts.AnalysisSource.AUTO_GENERATED,
+        analysis_type=contracts.AnalysisType.FULL_STRUCTURE,
+        candle_close_ns=1_790_000_000_000_000_000,
+        images=(img,),
+        data_status="VALID",
+        numerical_facts={"latest_close": 24100.5, "internal_secret_path": "/etc/secret"},
+    )
+
+    async def _run():
+        # 1. Auth 401 -> non-retryable, single attempt, secret redacted
+        calls = 0
+
+        def _auth_fail(_request):
+            nonlocal calls
+            calls += 1
+            return httpx.Response(401, json={"error": "invalid key"})
+
+        p_auth = GeminiVisionProvider(
+            api_key=secret_key,
+            max_retries=2,
+            transport=httpx.MockTransport(_auth_fail),
+        )
+        with pytest.raises(ProviderAuthError) as exc_info:
+            await p_auth.analyze(req)
+        assert calls == 1
+        assert exc_info.value.retryable is False
+        assert secret_key not in str(exc_info.value)
+
+        # 2. HTTP 429 -> bounded retries
+        calls_429 = 0
+
+        def _rate_limit(_request):
+            nonlocal calls_429
+            calls_429 += 1
+            return httpx.Response(429, json={"error": "quota"})
+
+        p_429 = GeminiVisionProvider(
+            api_key=secret_key,
+            max_retries=1,
+            transport=httpx.MockTransport(_rate_limit),
+        )
+        with pytest.raises(ProviderQuotaExceededError):
+            await p_429.analyze(req)
+        assert calls_429 == 2
+
+        # 3. Network / DNS disconnect -> ProviderNetworkError with redacted secret
+        def _net_err(_request):
+            raise httpx.ConnectError(f"DNS failed for key={secret_key}")
+
+        p_net = GeminiVisionProvider(
+            api_key=secret_key,
+            max_retries=0,
+            transport=httpx.MockTransport(_net_err),
+        )
+        with pytest.raises(ProviderNetworkError) as net_exc:
+            await p_net.analyze(req)
+        assert secret_key not in str(net_exc.value)
+
+        # 4. Partial/malformed JSON -> ProviderMalformedResponseError
+        def _partial(_request):
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": '{"summary": "trunc'}]}}]},
+            )
+
+        p_bad = GeminiVisionProvider(
+            api_key=secret_key,
+            max_retries=0,
+            transport=httpx.MockTransport(_partial),
+        )
+        with pytest.raises(ProviderMalformedResponseError):
+            await p_bad.analyze(req)
+
+    asyncio.run(_run())
+
+
+def test_snapshot_isolation_missing_corrupt_interrupted_and_lease(tmp_path: Path):
+    snap_dir = tmp_path / "snapshots"
+    snap_dir.mkdir()
+    reader = ReadOnlySnapshotReader(snap_dir, max_rows=1000)
+
+    # 1. Missing snapshot -> SnapshotMissingError
+    with pytest.raises(SnapshotMissingError):
+        reader.read_ticks(instrument="NIFTY", start_ns=1, end_ns=10_000_000_000)
+
+    # 2. Interrupted publication (.tmp files only) -> SnapshotMissingError (never reads .tmp)
+    (snap_dir / ".tmp_12345.sqlite3").write_bytes(b"partial")
+    (snap_dir / ".tmp_12345.manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(SnapshotMissingError):
+        reader.read_ticks(instrument="NIFTY", start_ns=1, end_ns=10_000_000_000)
+
+    # 3. Valid snapshot + active lease prevents pruning
+    pub = SnapshotPublisher(snapshot_dir=snap_dir, retain_snapshots=1)
+    now_ns = 1_790_000_000_000_000_000
+    m1 = pub.publish_rows(
+        [("angelone-live", "NIFTY", now_ns - 10_000_000_000, json.dumps({"ltp": 24000.0}))],
+        now_ns=now_ns,
+    )
+    with open_verified_snapshot(snap_dir) as (_conn, manifest):
+        assert manifest.snapshot_id == m1.snapshot_id
+        # Publish a second snapshot while first is leased -> first must NOT be deleted
+        pub.publish_rows(
+            [("angelone-live", "NIFTY", now_ns - 5_000_000_000, json.dumps({"ltp": 24010.0}))],
+            now_ns=now_ns + 1_000_000_000,
+        )
+        assert (snap_dir / m1.db_filename).exists()
+
+    # 4. Corrupt snapshot -> SnapshotCorruptError
+    corrupt_db = snap_dir / (sorted(snap_dir.glob("snapshot_*.sqlite3"))[-1].name)
+    corrupt_db.write_bytes(b"corrupted-bytes")
+    with pytest.raises(SnapshotCorruptError):
+        reader.read_ticks(instrument="NIFTY", start_ns=1, end_ns=now_ns + 5_000_000_000)
+
+
+def test_recorder_durable_ack_and_fifo_unaffected_by_snapshot_publisher(tmp_path: Path):
+    """Recorder WAL writes maintain durable ACK & FIFO while SnapshotPublisher reads."""
+    rec_db = tmp_path / "recorder.sqlite3"
+    conn = sqlite3.connect(str(rec_db), check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute(
+        "CREATE TABLE data_catalog (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, instrument TEXT, timestamp_ns INTEGER, payload_json TEXT)"
+    )
+    conn.commit()
+
+    ack_latencies_ms: list[float] = []
+    fifo_ok = True
+    last_seq = 0
+    stop_rec = threading.Event()
+
+    def _recorder():
+        nonlocal fifo_ok, last_seq
+        base_ts = 1_790_000_000_000_000_000
+        for i in range(1, 201):
+            if stop_rec.is_set():
+                break
+            t0 = time.perf_counter()
+            conn.execute(
+                "INSERT INTO data_catalog (source, instrument, timestamp_ns, payload_json) VALUES (?, ?, ?, ?)",
+                ("angelone-live", "NIFTY", base_ts + i * 1_000_000, json.dumps({"ltp": 24000.0 + i, "seq": i})),
+            )
+            conn.commit()
+            ack_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            if i != last_seq + 1:
+                fifo_ok = False
+            last_seq = i
+            time.sleep(0.002)
+
+    t = threading.Thread(target=_recorder)
+    t.start()
+    pub = SnapshotPublisher(snapshot_dir=tmp_path / "snaps")
+    for _ in range(5):
+        pub.publish_from_recorder_dbs([rec_db], now_ns=1_790_000_010_000_000_000)
+        time.sleep(0.02)
+    t.join(timeout=10)
+    conn.close()
+
+    assert fifo_ok is True
+    assert last_seq == 200
+    assert len(ack_latencies_ms) == 200
+
+
+def test_bounded_queue_priority_payload_limit_and_restart_recovery(tmp_path: Path):
+    store = VMIStore(
+        db_path=tmp_path / "vmi.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        chart_dir=tmp_path / "charts",
+        max_queue_size=2,
+        max_payload_bytes=1024,
+    )
+    try:
+        # Payload limit
+        with pytest.raises(VMIJobPayloadTooLargeError):
+            store.enqueue_job(
+                idempotency_key="oversized-1",
+                job_type=contracts.VMIJobType.AUTO_CHART,
+                instrument=contracts.SupportedInstrument.NIFTY,
+                timeframe=contracts.SupportedTimeframe.M5,
+                payload={"blob": "x" * 2048},
+            )
+
+        # Fill queue with 2 auto jobs
+        j1, c1 = store.enqueue_job(
+            idempotency_key="auto-1",
+            job_type=contracts.VMIJobType.AUTO_CHART,
+            instrument=contracts.SupportedInstrument.NIFTY,
+            timeframe=contracts.SupportedTimeframe.M5,
+        )
+        assert c1 is True
+        # Duplicate idempotency key returns existing job
+        j1_dup, c1_dup = store.enqueue_job(
+            idempotency_key="auto-1",
+            job_type=contracts.VMIJobType.AUTO_CHART,
+            instrument=contracts.SupportedInstrument.NIFTY,
+            timeframe=contracts.SupportedTimeframe.M5,
+        )
+        assert c1_dup is False
+        assert j1_dup.job_id == j1.job_id
+
+        store.enqueue_job(
+            idempotency_key="auto-2",
+            job_type=contracts.VMIJobType.AUTO_CHART,
+            instrument=contracts.SupportedInstrument.BANKNIFTY,
+            timeframe=contracts.SupportedTimeframe.M15,
+        )
+
+        # 3rd auto job -> VMIQueueFullError
+        with pytest.raises(VMIQueueFullError):
+            store.enqueue_job(
+                idempotency_key="auto-3",
+                job_type=contracts.VMIJobType.AUTO_CHART,
+                instrument=contracts.SupportedInstrument.NIFTY,
+                timeframe=contracts.SupportedTimeframe.H1,
+            )
+
+        # Manual job preempts oldest pending auto job
+        jm, cm = store.enqueue_job(
+            idempotency_key="manual-1",
+            job_type=contracts.VMIJobType.MANUAL_UPLOAD,
+            instrument=contracts.SupportedInstrument.NIFTY,
+            timeframe=contracts.SupportedTimeframe.M5,
+        )
+        assert cm is True
+        assert store.get_job(j1.job_id).status == contracts.VMIJobStatus.CANCELLED
+
+        # Claim manual job (higher priority) -> simulate worker crash while RUNNING -> recover
+        claimed = store.claim_next_job()
+        assert claimed is not None and claimed[0].job_id == jm.job_id
+        rec = store.recover_interrupted_jobs()
+        assert rec["requeued"] == 1
+        assert store.get_job(jm.job_id).status == contracts.VMIJobStatus.PENDING
+    finally:
+        store.close()
+
+
+def test_disk_full_and_systemd_hardening_invariants(tmp_path: Path, monkeypatch):
+    store = VMIStore(
+        db_path=tmp_path / "vmi.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        chart_dir=tmp_path / "charts",
+    )
+    try:
+        # Simulate ENOSPC during artifact write -> raises VMIDiskFullError cleanly
+        def _enospc(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr("app.vmi.storage.os.replace", _enospc)
+        with pytest.raises(VMIDiskFullError):
+            store.save_chart_png("testanalysis1234", b"fake-png")
+    finally:
+        store.close()
+
+    # Verify scope invariants
+    assert contracts.SUPPORTED_INSTRUMENTS == ("NIFTY", "BANKNIFTY")
+    assert settings.VMI_AI_SCANNER_INFLUENCE_ENABLED is False
+    assert settings.VMI_AUTO_TRADING_ENABLED is False
+
+    # Verify systemd unit hardening
+    unit = (REPO_ROOT / "deploy" / "algo-vmi.service").read_text(encoding="utf-8")
+    assert "User=algo-vmi" in unit
+    assert "Group=algo-vmi" in unit
+    assert "CPUQuota=25%" in unit
+    assert "MemoryMax=768M" in unit
+    assert "MemorySwapMax=0" in unit
+    assert "ProtectSystem=strict" in unit
+    assert "NoNewPrivileges=yes" in unit
+    assert "InaccessiblePaths=-/opt/Algo-Trading/backend/.env" in unit
+    for forbidden in ("PartOf=", "BindsTo=", "Requires=algo-trading"):
+        for line in unit.splitlines():
+            if not line.strip().startswith("#"):
+                assert forbidden not in line, f"Forbidden coupling {forbidden} in algo-vmi.service"

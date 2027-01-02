@@ -405,15 +405,37 @@ def test_manual_upload_api_auth_and_persistence(monkeypatch):
             )
             assert unauth.status_code == 401
 
-            # Authenticated -> 200, MANUAL_VISUAL, research_only=True, VISUAL_ONLY
+            # Authenticated -> 202 Accepted (queued without executing Gemini in FastAPI)
             ok = client.post(
                 "/api/v1/vmi/manual/upload",
                 headers={"Authorization": f"Bearer {token}"},
                 data={"instrument": "NIFTY", "timeframe": "5m", "analysis_type": "FULL_STRUCTURE"},
                 files=[("files", ("../../evil.png", png, "image/png"))],
             )
-            assert ok.status_code == 200
-            body = ok.json()
+            assert ok.status_code == 202
+            job_body = ok.json()
+            assert job_body["status"] == "PENDING"
+            assert job_body["job_type"] == "MANUAL_UPLOAD"
+
+            # Isolated worker claims & executes the job outside FastAPI
+            async def _drain():
+                claimed = store.claim_next_job()
+                assert claimed is not None
+                job, payload = claimed
+                await worker._job_sem.acquire()
+                await worker._execute_claimed_job(job, payload)
+
+            asyncio.run(_drain())
+
+            job_res = client.get(f"/api/v1/vmi/jobs/{job_body['job_id']}")
+            assert job_res.status_code == 200
+            completed_job = job_res.json()
+            assert completed_job["status"] == "COMPLETED"
+            assert completed_job["analysis_id"]
+
+            analysis_res = client.get(f"/api/v1/vmi/analyses/{completed_job['analysis_id']}")
+            assert analysis_res.status_code == 200
+            body = analysis_res.json()
             assert body["source"] == "MANUAL_VISUAL"
             assert body["research_only"] is True
             assert body["is_calibrated_probability"] is False
