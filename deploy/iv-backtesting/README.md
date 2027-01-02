@@ -1,0 +1,75 @@
+# Backtesting dashboard — manual, offline IV research
+
+This is an opt-in implementation for the existing frontend. It does not add a
+route, task, scheduler, broker subscription, or database dependency to the
+production FastAPI application. Visiting the page does not start any service,
+job, or live WebSocket. The owner token stays in React memory (not localStorage,
+URL, cookies, or browser history).
+
+## Operator prerequisites (not automatic deployment)
+
+* Review the exact qualified worker commit and its live-host qualification.
+  The catalog example refers to the observed VPS qualification of the listed
+  commit. It is not a certificate for this new dashboard or a new boot.
+* Use the existing detached readonly inputs produced by the reviewed archive
+  preparation workflow. **Never** use the live database, live WAL, live
+  journal, production working copy, or a path supplied by the browser. Stage
+  the qualification record under `/srv/iv-replay/input/qualification.json`,
+  verifying its exact digest, ownership and mode using the existing worker
+  procedure. Do not copy a live database. No historical dates are seeded.
+* Install the two Python scripts only into root-owned, non-writable-to-other
+  `/srv/iv-backtesting-control`. Review the opt-in service files; create a
+  dedicated non-root `algo-iv-dashboard` user/group, with no other required
+  group memberships, and set `IV_GATEWAY_UID` to that account's numeric UID
+  in root-owned `/etc/algo-iv-backtesting/dispatcher.env`. The dispatcher is
+  a narrow administrative interface (local peer UID and fixed command, not
+  an HTTP server). The gateway is unprivileged and loopback only.
+* Catalog must be root-owned, not writable by group/others, and use fixed
+  basenames and exact SHA-256 for all inputs. Populate `sessions` only when
+  detached files are actually verified. A session entry is
+  `{"iv":{"name":"IV_FILE","sha256":"64-hex"},"futures":{"name":"FUTURES_FILE","sha256":"64-hex"},"move_bps":null}`.
+  A non-null movement threshold must be an explicitly selected research
+  parameter, not a default trade rule. Empty catalog is valid and shows no dates.
+* Generate a new dedicated 256-bit random hex owner token, stored only at
+  `/etc/algo-iv-backtesting/owner-token` (root-owned, mode 0600). Never reuse
+  a broker credential or expose the token in logs. Route only the specific
+  gateway prefix through the existing HTTPS virtual host, after config review
+  and validation. Do not expose the loopback port directly.
+* These example units/configs are not installed by main deploy, enabled, or
+  triggered on boot. Before enabling actual operator use, test the **entire**
+  gateway→dispatcher→qualified worker chain on a disposable Ubuntu 24.04
+  host with synthetic pinned inputs, confirm mount/device/cgroup effective
+  limits and credential/peer-UID fences; then perform an explicit off-market
+  qualification on the VPS. Check production PIDs/restarts/health and the
+  shared feed continuity independently. Do not assume a root launcher tested
+  directly is evidence for the new unit sandbox. The dispatcher intentionally
+  needs local systemd admin access to launch the fixed transient worker.
+  Verify actual I/O backing disk; the example /dev/vda1 is host-specific.
+  Do not deploy on production until this new integration gate passes.
+
+## Workflow
+
+1. Connect with the dedicated token. Select an operator-pinned date.
+2. Click **Check historical data**. Strict preflight checks both NIFTY and
+   BANKNIFTY, no partial-execution override. Blocked or failed preflight
+   cannot start replay. Normal weekday market hours are blocked by controller
+   and worker; operator must also check unusual exchange sessions.
+3. Review coverage. Confirm the exact preflight and click **Run IV replay**.
+   Only the same pinned worker/session/qualification and preflight digest
+   are accepted. Maximum one concurrent job, fixed transient worker name.
+   The worker independently enforces runtime limits and proof validity.
+4. View accepted replay alerts, all qualified setups (including repeated and
+   rejected candidates), 5/10-minute historical spot outcomes and optional
+   independent observed crossings. Time is IST. Missing/censored outcomes
+   are explicit, never turned into zero. These are reconstructed historical
+   research results, not observed live alert parity, actual option P&L,
+   market onset, or certified market recall.
+5. A restart marks in-progress dashboard records interrupted; it never starts
+   replay. An already-running transient worker must be handled explicitly by
+   the operator. The controller caps persistent jobs at 31; retention/cleanup
+   is manual, never deletes original worker reports. Report or projection
+   exceeding the dashboard cap fails closed (original artifacts retained).
+
+Local tests: `python3 -B -m unittest discover -s deploy/iv-backtesting -p 'test_*.py'`.
+These are contract, state-machine, routing and report projection tests; they
+do not substitute for actual worker integration qualification.

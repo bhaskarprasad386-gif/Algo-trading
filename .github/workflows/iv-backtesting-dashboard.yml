@@ -1,0 +1,35 @@
+name: IV Backtesting Dashboard
+on:
+  pull_request:
+    paths:
+      - 'frontend/app/backtesting/**'
+      - 'frontend/components/app-shell.tsx'
+      - 'deploy/iv-backtesting/**'
+      - '.github/workflows/iv-backtesting-dashboard.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Manual job, gateway and report contracts (no production access)
+        run: python3 -B -m unittest discover -s deploy/iv-backtesting -p 'test_*.py' -v
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'

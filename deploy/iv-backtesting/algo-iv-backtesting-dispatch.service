@@ -1,0 +1,38 @@
+[Unit]
+Description=Manual IV backtesting administrative dispatcher (not a live service)
+
+[Service]
+Type=simple
+User=root
+Group=algo-iv-dashboard
+EnvironmentFile=/etc/algo-iv-backtesting/dispatcher.env
+RuntimeDirectory=algo-iv-dashboard
+RuntimeDirectoryMode=0750
+StateDirectory=algo-iv-dashboard-dispatch
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /srv/iv-backtesting-control/dispatcher.py --catalog /etc/algo-iv-backtesting/catalog.json --state /var/lib/algo-iv-dashboard-dispatch --socket /run/algo-iv-dashboard/dispatch.sock --gateway-uid ${IV_GATEWAY_UID}
+Restart=no
+CPUQuota=10%
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=16
+Nice=15
+IOWeight=10
+IOSchedulingClass=idle
+# Host-specific: verify the actual disk and effective io.max before acceptance.
+IOReadBandwidthMax=/dev/vda1 1M
+IOWriteBandwidthMax=/dev/vda1 1M
+LimitNOFILE=128
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/iv-replay/input /var/lib/algo-iv-offline-replay /var/lib/algo-iv-dashboard-dispatch /run/algo-iv-dashboard
+InaccessiblePaths=-/opt -/var/lib/algo-trading
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+# No Install section: no automatic enable/start or timer.
