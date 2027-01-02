@@ -9,7 +9,7 @@ test "$(id -u)" != 0
 test "$#" = 2
 dashboard=$(realpath -e "$1")
 worker=$(realpath -e "$2")
-SHA=d4ca35a61f2d8cb905b8d426b05876fddea95f55
+SHA=fbfd6df34a1be21e4d2bd392a347b3b801079ee5
 test "$(git -C "$worker" rev-parse HEAD)" = "$SHA"
 # No reruns on a machine with an existing installation, and no removal of
 # any directories or users even in cleanup.
@@ -69,6 +69,7 @@ sudo systemd-run --unit=algo-iv-offline-replay --wait --collect --pipe --service
   -p RestrictAddressFamilies=AF_UNIX -p RestrictSUIDSGID=yes \
   -p 'InaccessiblePaths=-/opt -/var/lib/algo-trading' \
   -p RestrictNamespaces=yes -p CapabilityBoundingSet= -p MountFlags=private \
+  -p 'NoExecPaths=/run' \
   -p 'TemporaryFileSystem=/run:ro,nosuid,nodev,noexec,mode=000,size=16M /tmp:size=128M' \
   -p 'ReadOnlyPaths=/srv/iv-replay/code /srv/iv-replay/input /srv/iv-replay/venv' \
   /usr/bin/env -i PATH=/usr/bin:/bin IV_DISPOSABLE_CI=1 \

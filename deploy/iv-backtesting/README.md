@@ -94,3 +94,8 @@ Before qualification the disposable gate captures the actual service mount
 metadata using the pinned worker's unchanged privilege and runtime validators.
 A disagreement fails the gate with mount evidence; it never permits replay
 under an unverified namespace or substitutes diagnostic output for qualification.
+
+Runner evidence showed the internal incoming mount lacked noexec. The gate
+now pins the strengthened worker candidate with explicit NoExecPaths=/run.
+The existing production catalog example stays pinned to the earlier
+VPS-qualified worker until a new actual VPS qualification is obtained.

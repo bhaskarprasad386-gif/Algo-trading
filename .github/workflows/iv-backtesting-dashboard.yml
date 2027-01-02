@@ -43,10 +43,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: dashboard
           persist-credentials: false
-      - name: Checkout exact previously qualified worker (separate repository tree)
+      - name: Checkout exact worker hardening candidate (separate repository tree)
         uses: actions/checkout@v4
         with:
-          ref: d4ca35a61f2d8cb905b8d426b05876fddea95f55
+          ref: fbfd6df34a1be21e4d2bd392a347b3b801079ee5
           path: worker
           persist-credentials: false
       - name: Actual systemd gateway, dispatcher, qualification, preflight and evaluator
