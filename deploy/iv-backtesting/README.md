@@ -89,3 +89,8 @@ block is NOT a passing gate and must be tested off-market without weakening
 the launcher. The workflow summary is synthetic evidence, not production
 market data, actual VPS validation or feed-continuity certification. A
 separate explicit VPS integration/continuity approval remains required.
+
+Before qualification the disposable gate captures the actual service mount
+metadata using the pinned worker's unchanged privilege and runtime validators.
+A disagreement fails the gate with mount evidence; it never permits replay
+under an unverified namespace or substitutes diagnostic output for qualification.

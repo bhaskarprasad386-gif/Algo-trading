@@ -51,6 +51,28 @@ sudo /srv/iv-replay/venv/bin/python -m pip install --no-cache-dir -r /srv/iv-rep
 sudo /srv/iv-replay/venv/bin/python -m pip check
 launcher=/srv/iv-replay/code/backend/scripts/run_iv_full_day_isolated.sh
 sudo env -i PATH=/usr/bin:/bin IV_REPLAY_EXPECTED_SHA="$SHA" IV_REPLAY_BLOCK_DEVICE="$device" bash "$launcher" --check-host-only
+# Diagnose the actual mount topology under the upstream worker's identical
+# systemd options. This is a no-data probe; never substitutes for qualification.
+sudo install -m 0644 "$dashboard/deploy/iv-backtesting/ci_mount_probe.py" /srv/iv-backtesting-control/
+systemd --version
+sudo systemd-run --unit=algo-iv-offline-replay --wait --collect --pipe --service-type=exec \
+  -p User=algo-iv-replay -p Group=algo-iv-replay \
+  -p StateDirectory=algo-iv-offline-replay -p StateDirectoryMode=0700 \
+  -p WorkingDirectory=/var/lib/algo-iv-offline-replay -p UMask=0077 \
+  -p CPUQuota=25% -p MemoryMax=768M -p MemorySwapMax=0 -p TasksMax=16 \
+  -p IOWeight=10 -p IOSchedulingClass=idle -p Nice=15 \
+  -p "IOReadBandwidthMax=$device 4M" -p "IOWriteBandwidthMax=$device 1M" \
+  -p RuntimeMaxSec=30 -p LimitFSIZE=268435456 -p LimitNOFILE=128 \
+  -p NoNewPrivileges=yes -p PrivateNetwork=yes -p PrivateDevices=yes \
+  -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes \
+  -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
+  -p RestrictAddressFamilies=AF_UNIX -p RestrictSUIDSGID=yes \
+  -p 'InaccessiblePaths=-/opt -/var/lib/algo-trading' \
+  -p RestrictNamespaces=yes -p CapabilityBoundingSet= -p MountFlags=private \
+  -p 'TemporaryFileSystem=/run:ro,nosuid,nodev,noexec,mode=000,size=16M /tmp:size=128M' \
+  -p 'ReadOnlyPaths=/srv/iv-replay/code /srv/iv-replay/input /srv/iv-replay/venv' \
+  /usr/bin/env -i PATH=/usr/bin:/bin IV_DISPOSABLE_CI=1 \
+  /usr/bin/python3 -I -B /srv/iv-backtesting-control/ci_mount_probe.py
 qualification=$(sudo env -i PATH=/usr/bin:/bin IV_REPLAY_EXPECTED_SHA="$SHA" IV_REPLAY_BLOCK_DEVICE="$device" bash "$launcher" --qualify-isolation --synthetic-load)
 # This is the actual same-boot worker record (no pre-recorded VPS digest).
 sudo /usr/bin/python3 -I -B - "$qualification" <<'PY'
