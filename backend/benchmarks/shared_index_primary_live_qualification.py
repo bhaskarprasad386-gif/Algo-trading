@@ -84,8 +84,8 @@ class PrimaryLiveLatencyAudit:
 
 
 def gate_paced_delivery(lanes, budget_ms, *, independent_primary, primary_audit=None):
-    # Legacy/durable-first profiles retain their existing qualification.
-    # In explicit isolated live-only mode the existing measurements are
+    # Embedded legacy/durable-first profiles retain their existing qualification.
+    # In isolated recorder-process mode the existing measurements are
     # receipt/SQLite-facing state diagnostics, not the primary scanner SLO.
     violations = [lane for lane, info in lanes.items() if info["status"] != "RUNNING"]
     if independent_primary:
@@ -96,4 +96,31 @@ def gate_paced_delivery(lanes, budget_ms, *, independent_primary, primary_audit=
     else:
         violations.extend(lane for lane, info in lanes.items()
                           if info["status"] == "RUNNING" and info["p99_ms"] > budget_ms)
+    return violations
+
+
+def requires_independent_primary(*, recorder_process):
+    """Every isolated recorder, including external replay + sync fallback.
+
+    Embedded legacy profiles retain their existing separate qualification.
+    Neither the admission batching mode nor external pressure can opt out of
+    the strict live callback gate for an isolated recorder.
+    """
+    return recorder_process is True
+
+
+def gate_profile_delivery(lanes, budget_ms, *, recorder_process, primary_audit,
+                          recorder, expected):
+    """Keep the primary scanner SLA separate from durable receipt integrity."""
+    independent = requires_independent_primary(recorder_process=recorder_process)
+    violations = gate_paced_delivery(lanes, budget_ms, independent_primary=independent,
+                                     primary_audit=primary_audit)
+    if independent:
+        # A fast primary callback is not a substitute for historical durability.
+        # Exact FIFO and SQLite drain are also reconciled by the caller.
+        for key, value in (("ipc_acked", expected), ("ipc_ack_timeouts", 0),
+                           ("ipc_uncertain", 0), ("ipc_rejected", 0)):
+            actual = recorder.get(key)
+            if type(actual) is not int or actual != value:
+                violations.append(key)
     return violations

@@ -1,8 +1,9 @@
 """Paced synthetic 52-instrument load using production queue/spool defaults.
 
-Legacy profiles measure normalized enqueue -> durable state publication.
-Explicit isolated live-only profiles also run the real primary projection and
-measure normalized receipt -> healthy primary consumer callback completion.
+Embedded legacy profiles measure normalized enqueue -> durable state publication.
+Every isolated recorder-process profile also runs the real primary projection
+and measures normalized receipt -> healthy primary consumer callback completion,
+including synchronous admission and concurrent external replay/API pressure.
 Neither measures broker network, strategy rules or Telegram latency. A
 deliberately blocked consumer must not affect the healthy consumer or history.
 """
@@ -23,7 +24,7 @@ from time import monotonic, monotonic_ns, sleep, time_ns
 
 from benchmarks.shared_index_queue_delay_evidence import queue_delay_evidence
 from benchmarks.shared_index_primary_live_qualification import (
-    PrimaryLiveLatencyAudit, gate_paced_delivery,
+    PrimaryLiveLatencyAudit, gate_profile_delivery, requires_independent_primary,
 )
 from benchmarks.shared_index_http_pressure import (
     COUNTER_COUNT, INGRESS_OFFSET, SERVER_CPU_NS, CLIENT_CPU_NS, api_pressure_client, freeze_ingress, serve_pressure_app,
@@ -395,7 +396,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                           submit_admission=journal.submit_admission if continuation_admission else None,
                                           submit_batch_admission=journal.submit_batch_admission if (continuation_admission and (microbatch_admission or backlog_batch_only)) else None,
                                           submit_sync_batch_admission=journal.submit_batch_admission if synchronous_backlog_batching else None)
-        independent_primary = recorder_process and continuation_admission and not external_consumers
+        # Recorder isolation is the policy boundary, not the presence of
+        # continuations or external replay. Even the synchronous fallback
+        # must qualify the actual primary callback independently of fsync.
+        independent_primary = requires_independent_primary(recorder_process=recorder_process)
         primary_audit = PrimaryLiveLatencyAudit() if independent_primary else None
         primary = None
         # One atomic list append retains the phase pairing across lane workers.
@@ -409,7 +413,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             return (item.timestamp_ns, item.provider_session_id, item.provider_sequence_number,
                     item.ltp, item.oi, item.volume)
         def fast_consume(item):
-            if continuation_admission or synchronous_backlog_batching:
+            if independent_primary or continuation_admission or synchronous_backlog_batching:
                 live_by_key[item.instrument.value].append(identity(item))
             fast.append(item.timestamp_ns)
             if primary_audit is not None:
@@ -504,7 +508,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                        provider_session_id="benchmark:3:0:1",
                                        provider_sequence_number=None if lane == "spot" else i // (48 if lane == "options" else 2) + 1,
                                        ltp=25000 + i / 10000 if lane == "spot" else tick.ltp)
-                    if continuation_admission or synchronous_backlog_batching:
+                    if independent_primary or continuation_admission or synchronous_backlog_batching:
                         expected_by_key[tick.instrument.value].append(identity(tick))
                     if transport.enqueue(tick, owner_generation=1 if independent_primary else 0):
                         accepted[lane] += 1
@@ -954,7 +958,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "pressured_samples": pressured, "unavailable_samples": unavailable_psi,
                     "max_grants_by_slot_bps": dict(zip(("fast", "cpu-heavy", "api"), max_slots)),
                     "synthetic_pressure": synthetic_shared_pressure}
-            if continuation_admission or synchronous_backlog_batching:
+            if independent_primary or continuation_admission or synchronous_backlog_batching:
                 # Count alone cannot detect a duplicate replacing a missing tick.
                 # Check exact per-key FIFO identities in the live consumer and
                 # committed-prefix external reader *after* paced ingress ends.
@@ -1027,17 +1031,12 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     targets, p99_budget_ms, projection=primary.snapshot(),
                     consumer=hub.snapshot()["consumers"]["fast-reader"])
                 report["primary_live_latency"] = primary_result
-            violations = gate_paced_delivery(
-                report["lanes"], p99_budget_ms, independent_primary=independent_primary,
-                primary_audit=primary_result)
-            if independent_primary:
-                # Latency is independent, durability is not optional. Every
-                # historical record still needs its original fsync ACK, exact
-                # materialization and per-key FIFO, with no uncertain receipt.
-                for key, value in (("ipc_acked", expected), ("ipc_ack_timeouts", 0),
-                                   ("ipc_uncertain", 0), ("ipc_rejected", 0)):
-                    if recorder.get(key) != value:
-                        violations.append(key)
+            # No recorder-process variant can accidentally fall back to
+            # durable P99 gating. The gate independently requires the real
+            # callback evidence AND all durable receipts for those profiles.
+            violations = gate_profile_delivery(
+                report["lanes"], p99_budget_ms, recorder_process=recorder_process,
+                primary_audit=primary_result, recorder=recorder, expected=expected)
             history_ok = (
                 type(history["count"]) is int and history["count"] == expected
                 and type(history["ingress_timestamp_count"]) is int

@@ -945,3 +945,26 @@ No historical date is selected; no production service configuration, feed,
 recorder, scanner thresholds or execution policy is edited. Actual host
 qualification remains an explicit off-market operator step using the same
 `--qualify-isolation --synthetic-load` command with the new exact SHA.
+
+### Batch 16 — isolated recorder mixed-load release gate
+
+The failed Batch 15 admission run (53217032707, job 164798724163)
+accepted, delivered and durably committed all 60,000 records, with exact
+live/durable per-key FIFO and 60,000 IPC ACKs, zero rejections, uncertain
+receipts or ACK timeouts. Its options P99 was 509.749 ms (maximum 774.179 ms).
+That profile measured enqueue-to-durable-state publication, including
+synchronous admission, not the independent primary scanner callback.
+The timing evidence does not establish the cause of host scheduling or
+storage stalls, nor does it prove a primary live latency violation.
+
+Every isolated recorder-process paced benchmark now exercises the existing
+primary live projection and hub callback from normalized ingress, including
+synchronous backlog batching and concurrent external replay/API workloads.
+A missing or late primary sample fails the strict 500 ms maximum gate;
+all original recorder data, IPC ACK, exact FIFO, materialization accounting,
+external reader reconciliation, queue failure and drain checks remain.
+Historical/durable publication timings remain reported separately as
+diagnostics; embedded legacy profiles retain their existing gates.
+No production code, workload rate, duration, parallelism, budget, or
+automatic backtest/replay policy changes. This requires a new exact-head
+CI qualification, not a retry of the failed run or a production deployment.
