@@ -968,3 +968,17 @@ diagnostics; embedded legacy profiles retain their existing gates.
 No production code, workload rate, duration, parallelism, budget, or
 automatic backtest/replay policy changes. This requires a new exact-head
 CI qualification, not a retry of the failed run or a production deployment.
+
+### Batch 17 — VPS device identity normalization
+
+The target Ubuntu host reported all four research roots on ext4
+`/dev/vda1` (253:1) with matching filesystem st_dev, but both util-linux
+commands printed padded MAJ:MIN columns. The host-only launcher previously
+stripped spaces from lsblk but compared the padded findmnt string verbatim.
+The launcher now accepts exactly one numeric MAJ:MIN token with optional
+horizontal padding, rejects ambiguous/malformed identities, and independently
+requires each path's filesystem st_dev to match the selected device.
+This is a formatting correction, not a bypass: actual worker cgroup I/O
+limits remain mandatory and still require host qualification. The launcher
+helpers are sourceable only for read-only regression tests; sourcing does
+not run the launcher. Production files/services and replay policy unchanged.

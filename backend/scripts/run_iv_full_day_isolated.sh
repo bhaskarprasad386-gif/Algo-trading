@@ -1,5 +1,25 @@
 #!/usr/bin/env bash
 # Explicit operator tool. Never installed, timer-triggered or called by backend.
+# util-linux column output is padded on some hosts. Accept only one numeric
+# MAJ:MIN token surrounded by horizontal whitespace, never merged rows.
+normalize_device_identity() {
+  [[ $1 =~ ^[[:blank:]]*([0-9]+:[0-9]+)[[:blank:]]*$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+verify_research_mount_device() {
+  local dir=$1 expected=$2 raw mounted actual
+  raw=$(findmnt -n -o MAJ:MIN -T "$dir") || return 1
+  mounted=$(normalize_device_identity "$raw") || return 1
+  # Independent filesystem st_dev check: never trust formatting normalization
+  # or mount-table output alone to authorize the throttled worker.
+  actual=$(stat -c '%Hd:%Ld' -- "$dir") || return 1
+  [[ "$mounted" == "$expected" && "$actual" == "$expected" ]]
+}
+
+# Importing these pure/read-only helpers in regression tests never starts a
+# unit or runs the operator launcher.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 set -euo pipefail
 [[ $# -gt 0 ]] || { echo 'Use --check-host-only, then --qualify-isolation --synthetic-load; later specify an explicit session and pinned evidence.' >&2; exit 2; }
 check_only=false
@@ -58,10 +78,12 @@ gid=$(getent group algo-iv-replay | cut -d: -f3)
 # Hard throttle against the actual block device, not a guessed device name.
 : "${IV_REPLAY_BLOCK_DEVICE:?Set the verified block device holding research inputs/outputs}"
 [[ -b "$IV_REPLAY_BLOCK_DEVICE" && -d "$output" ]] || { echo 'Expected actual research block device and preprovisioned output.' >&2; exit 2; }
-device=$(lsblk -dn -o MAJ:MIN "$IV_REPLAY_BLOCK_DEVICE" | tr -d ' ')
-[[ "$device" =~ ^[0-9]+:[0-9]+$ ]] || { echo 'Unambiguous block-device identity required.' >&2; exit 2; }
+raw_device=$(lsblk -dn -o MAJ:MIN "$IV_REPLAY_BLOCK_DEVICE")
+device=$(normalize_device_identity "$raw_device") || {
+  echo 'Unambiguous block-device identity required.' >&2; exit 2;
+}
 for dir in "$input" "$output" "$code" /srv/iv-replay/venv; do
-  [[ $(findmnt -n -o MAJ:MIN -T "$dir") == "$device" ]] || {
+  verify_research_mount_device "$dir" "$device" || {
     echo "Research path not on throttled device: $dir" >&2; exit 2;
   }
 done

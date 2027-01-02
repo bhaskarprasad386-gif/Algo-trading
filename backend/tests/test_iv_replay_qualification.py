@@ -151,3 +151,45 @@ def test_actual_no_frame_evaluator_bootstrap(tmp_path):
         env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False)
     assert child.returncode == 0, child.stderr
     b.validate_bootstrap(json.loads(child.stdout.strip().splitlines()[-1]))
+
+
+class LauncherDeviceIdentityTests(unittest.TestCase):
+    """Real Bash helpers, stubbed host metadata; never start systemd."""
+    def run_shell(self, command, *args):
+        import subprocess
+        launcher = Path(__file__).resolve().parents[1]/"scripts/run_iv_full_day_isolated.sh"
+        return subprocess.run(["bash", "-c", 'source "$1"; shift; ' + command,
+                               "launcher-device-test", str(launcher), *args],
+                              capture_output=True, text=True, check=False)
+
+    def test_padded_util_linux_output_is_single_verified_identity(self):
+        for sample in ("253:1", "253:1  ", " 253:1\t", "\t253:1 "):
+            with self.subTest(sample=sample):
+                result = self.run_shell('normalize_device_identity "$1"', sample)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "253:1\n")
+
+    def test_ambiguous_or_malformed_device_identity_rejected(self):
+        for sample in ("", "253: 1", "25 3:1", "253:1 253:2", "253:1\n253:2",
+                       "253:1\n253:1", "253:1/root", "253:1\r", "a:1"):
+            with self.subTest(sample=sample):
+                result = self.run_shell('normalize_device_identity "$1"', sample)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_mount_and_stat_must_both_match_expected_device(self):
+        cmd = """
+        findmnt() { printf '%s' "$MOUNT_VALUE"; return "$MOUNT_RC"; }
+        stat() { printf '%s' "$STAT_VALUE"; return "$STAT_RC"; }
+        MOUNT_VALUE=$1 STAT_VALUE=$2 MOUNT_RC=$3 STAT_RC=$4
+        verify_research_mount_device /unused 253:1
+        """
+        for mount, actual, mr, sr, ok in (
+                ("253:1  ", "253:1", "0", "0", True),
+                ("253:2  ", "253:1", "0", "0", False),
+                ("253:1  ", "253:2", "0", "0", False),
+                ("253:1\n253:1", "253:1", "0", "0", False),
+                ("253:1", "253:1", "1", "0", False),
+                ("253:1", "253:1", "0", "1", False)):
+            with self.subTest(mount=mount, actual=actual, mr=mr, sr=sr):
+                result = self.run_shell(cmd, mount, actual, mr, sr)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
