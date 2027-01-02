@@ -41,7 +41,9 @@ jobs:
       - name: Actual dispatcher unit identity transition (no data or replay)
         shell: bash
         run: |
-          set -euo pipefail
+          # No tokens or data are read in this job. Trace guard failures so
+          # a host check cannot be mistaken for a privilege transition error.
+          set -euxo pipefail
           test "${GITHUB_ACTIONS:-}" = true
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(cat /proc/1/comm)" = systemd
@@ -76,7 +78,9 @@ jobs:
           # credentials, capabilities, mount policies and bounds are unchanged.
           printf '[Service]\nType=oneshot\nExecStart=\nExecStart=/usr/bin/true\n' | sudo tee /etc/systemd/system/algo-iv-backtesting-dispatch.service.d/identity-only.conf >/dev/null
           sudo systemctl daemon-reload
+          sudo systemctl cat algo-iv-backtesting-dispatch.service
           sudo systemctl start algo-iv-backtesting-dispatch.service
+          sudo journalctl --sync
           sudo journalctl -u algo-iv-backtesting-dispatch.service --no-pager | grep -F IV_DISPATCHER_IDENTITY_PASS
       - name: Identity evidence
         if: always()
