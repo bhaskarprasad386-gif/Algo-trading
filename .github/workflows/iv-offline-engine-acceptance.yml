@@ -75,7 +75,7 @@ jobs:
             -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
             -p RestrictAddressFamilies=AF_UNIX -p RestrictSUIDSGID=yes \
             -p RestrictNamespaces=yes -p CapabilityBoundingSet= -p MountFlags=private \
-            -p 'NoExecPaths=/run' \
+            -p 'NoExecPaths=/run/systemd/incoming' \
             -p 'InaccessiblePaths=-/opt -/var/lib/algo-trading' \
             -p 'TemporaryFileSystem=/run:ro,nosuid,nodev,noexec,mode=000,size=16M /tmp:size=128M' \
             /usr/bin/python3 -I -B -c '
