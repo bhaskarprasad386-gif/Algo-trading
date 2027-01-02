@@ -993,6 +993,16 @@ class VMIStore:
         except sqlite3.Error:
             return False
 
+    def last_successful_analysis_ns(self) -> int | None:
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT MAX(analysis_timestamp_ns) FROM vmi_analyses"
+                ).fetchone()
+            return int(row[0]) if row and row[0] is not None else None
+        except sqlite3.Error:
+            return None
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

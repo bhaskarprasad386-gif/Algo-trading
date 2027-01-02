@@ -62,7 +62,7 @@ UMask=0027
 RuntimeDirectory=algo-vmi
 RuntimeDirectoryMode=0750
 ReadOnlyPaths=/opt/Algo-Trading /var/lib/algo-vmi/snapshots
-ReadWritePaths=/var/lib/algo-vmi/db /var/lib/algo-vmi/uploads /var/lib/algo-vmi/charts /run/algo-vmi
+ReadWritePaths=/var/lib/algo-vmi/db /var/lib/algo-vmi/uploads /var/lib/algo-vmi/charts /var/lib/algo-vmi/leases /run/algo-vmi
 # Never allow VMI to read main backend .env (broker credentials) or live feed runtime
 InaccessiblePaths=-/opt/Algo-Trading/backend/.env -/run/algo-vptx-feed
 

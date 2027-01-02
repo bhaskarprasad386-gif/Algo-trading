@@ -174,6 +174,7 @@ class Settings(BaseSettings):
     VMI_UPLOAD_DIR: str = "./var/vmi_uploads"
     VMI_CHART_CACHE_DIR: str = "./var/vmi_charts"
     VMI_SNAPSHOT_DIR: str = "./var/vmi_snapshots"
+    VMI_LEASE_DIR: str = "./var/vmi_leases"
     VMI_SERVICE_HOST: str = "127.0.0.1"
     VMI_SERVICE_PORT: int = 8011
     VMI_DISABLE_FLAG_PATH: str = "/etc/algo-vmi/disabled"

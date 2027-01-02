@@ -945,4 +945,163 @@ def test_production_recorder_schema_options_pcr_expiry_and_pdh_pdl_pdc(tmp_path:
         store.close()
 
 
+def test_p0_deploy_wiring_path_alignment_and_no_live_restart():
+    """Verify deploy-vmi.sh, vps-remote-deploy.sh VMI-only isolation, and algo-trading.service path alignment."""
+    deploy_vmi = REPO_ROOT / "deploy" / "deploy-vmi.sh"
+    assert deploy_vmi.exists()
+    script_text = deploy_vmi.read_text(encoding="utf-8")
+    assert "systemd-analyze verify" in script_text
+    assert "/health/ready" in script_text
+    assert "systemctl restart algo-trading" not in script_text
+    proc = subprocess.run(["bash", "-n", str(deploy_vmi)], capture_output=True, text=True, timeout=5)
+    assert proc.returncode == 0, proc.stderr
+
+    remote_deploy = (REPO_ROOT / "deploy" / "vps-remote-deploy.sh").read_text(encoding="utf-8")
+    assert "deploy-vmi.sh" in remote_deploy
+    assert "backend/app/vmi/*|deploy/algo-vmi*|deploy/deploy-vmi.sh) VMI_CHANGE=true;;" in remote_deploy
+
+    main_unit = (REPO_ROOT / "deploy" / "algo-trading.service").read_text(encoding="utf-8")
+    vmi_env = (REPO_ROOT / "deploy" / "algo-vmi.env.example").read_text(encoding="utf-8")
+    for var in (
+        "VMI_DB_PATH=/var/lib/algo-vmi/db/vmi_intelligence.sqlite3",
+        "VMI_UPLOAD_DIR=/var/lib/algo-vmi/uploads",
+        "VMI_CHART_CACHE_DIR=/var/lib/algo-vmi/charts",
+        "VMI_SNAPSHOT_DIR=/var/lib/algo-vmi/snapshots",
+        "VMI_LEASE_DIR=/var/lib/algo-vmi/leases",
+    ):
+        assert var in main_unit, f"Missing {var} in algo-trading.service"
+        assert var in vmi_env, f"Missing {var} in algo-vmi.env.example"
+
+    vmi_unit = (REPO_ROOT / "deploy" / "algo-vmi.service").read_text(encoding="utf-8")
+    snap_unit = (REPO_ROOT / "deploy" / "algo-vmi-snapshot.service").read_text(encoding="utf-8")
+    assert "/var/lib/algo-vmi/snapshots" in vmi_unit
+    assert "/var/lib/algo-vmi/leases" in vmi_unit
+    assert "/var/lib/algo-vmi/leases" in snap_unit
+
+
+def test_p0_snapshot_ro_dir_separate_lease_dir_and_stale_pid_cleanup(tmp_path: Path):
+    """Snapshot dir must be strictly read-only for readers while leases live in separate lease_dir."""
+    snap_dir = tmp_path / "snapshots"
+    lease_dir = tmp_path / "leases"
+    pub = SnapshotPublisher(snapshot_dir=snap_dir, lease_dir=lease_dir)
+    now_ns = 1_790_000_000_000_000_000
+    pub.publish_rows(
+        [("shared-index-runner", "NIFTY", now_ns - 5_000_000_000, json.dumps({"ltp": 24100.0}))],
+        now_ns=now_ns,
+    )
+
+    # Plant a stale dead-PID lease in lease_dir
+    stale_lease = lease_dir / "dead_snap.99999999.deadbeef.lease"
+    stale_lease.write_text(json.dumps({"pid": 99999999, "acquired_at_ns": now_ns}), encoding="utf-8")
+
+    # Make snapshot_dir read-only (0o555) to prove open_verified_snapshot never writes to snapshot_dir
+    os.chmod(snap_dir, 0o555)
+    try:
+        with open_verified_snapshot(snap_dir, lease_dir=lease_dir) as (conn, _manifest):
+            cnt = conn.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0]
+            assert cnt == 1
+        assert not stale_lease.exists()
+    finally:
+        os.chmod(snap_dir, 0o755)
+
+
+def test_p0_cross_process_fastapi_ipc_to_vmi_service(tmp_path: Path, monkeypatch):
+    """Verify Frontend/FastAPI -> local HTTP IPC -> algo-vmi.service -> VMI DB end-to-end."""
+    from app.vmi.routes import _reset_vmi_status_cache
+
+    _reset_vmi_status_cache()
+    port = _free_port()
+    db_path = tmp_path / "vmi.sqlite3"
+    upload_dir = tmp_path / "uploads"
+    chart_dir = tmp_path / "charts"
+    snap_dir = tmp_path / "snapshots"
+    lease_dir = tmp_path / "leases"
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PYTHONPATH": str(REPO_ROOT / "backend"),
+            "SECRET_KEY": "ci-test-secret-key-not-for-production",
+            "DATABASE_URL": "sqlite:///:memory:",
+            "LIVE_MARKET_DATA_PERSISTENCE_ENABLED": "false",
+            "VMI_ENABLED": "true",
+            "VMI_DB_PATH": str(db_path),
+            "VMI_UPLOAD_DIR": str(upload_dir),
+            "VMI_CHART_CACHE_DIR": str(chart_dir),
+            "VMI_SNAPSHOT_DIR": str(snap_dir),
+            "VMI_LEASE_DIR": str(lease_dir),
+            "VMI_DISABLE_FLAG_PATH": str(tmp_path / "disabled.flag"),
+            "VMI_SERVICE_HOST": "127.0.0.1",
+            "VMI_SERVICE_PORT": str(port),
+        }
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "app.vmi.service"],
+        cwd=str(REPO_ROOT / "backend"),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    store = VMIStore(db_path=db_path, upload_dir=upload_dir, chart_dir=chart_dir)
+    configure_vmi_runtime(store)
+    monkeypatch.setenv("REAL_TRADING_OWNER_PASSWORD", "super-secret-owner-password-1234")
+    monkeypatch.setattr(settings, "SECRET_KEY", "a" * 40)
+    monkeypatch.setattr(settings, "VMI_SERVICE_HOST", "127.0.0.1")
+    monkeypatch.setattr(settings, "VMI_SERVICE_PORT", port)
+    monkeypatch.setattr(settings, "VMI_SNAPSHOT_DIR", str(snap_dir))
+    token = create_access_token({"sub": "real-trading-owner", "scope": "real-trading-owner"})
+
+    try:
+        ready = False
+        for _ in range(40):
+            try:
+                if httpx.get(f"http://127.0.0.1:{port}/health/ready", timeout=0.5).status_code == 200:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert ready
+
+        client = TestClient(app)
+        resp = client.post(
+            "/api/v1/vmi/charts/generate?instrument=NIFTY&timeframe=5m&run_ai=false",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+
+        # Wait for standalone algo-vmi.service subprocess to complete the deterministic chart job
+        final_job = None
+        for _ in range(40):
+            jr = client.get(f"/api/v1/vmi/jobs/{job_id}")
+            assert jr.status_code == 200
+            if jr.json()["status"] == "COMPLETED":
+                final_job = jr.json()
+                break
+            time.sleep(0.1)
+        assert final_job is not None
+        assert final_job["analysis_id"]
+        ar = client.get(f"/api/v1/vmi/analyses/{final_job['analysis_id']}")
+        assert ar.status_code == 200
+        assert ar.json()["chart_available"] is True
+    finally:
+        _reset_vmi_status_cache()
+        configure_vmi_runtime(None)
+        store.close()
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_p0_weekend_7_shard_discovery(tmp_path: Path):
+    from app.vmi.snapshot import discover_recorder_shard_paths
+
+    base = tmp_path / "shared_index_observations.sqlite3"
+    for d in range(1, 9):
+        (tmp_path / f"shared_index_observations_2027_01_0{d}.sqlite3").touch()
+    found = discover_recorder_shard_paths(base, max_shards=7)
+    assert len(found) == 7
+
+
+
 

@@ -50,5 +50,5 @@ IPAddressDeny=any
 UMask=0027
 
 ReadOnlyPaths=/opt/Algo-Trading
-ReadWritePaths=/var/lib/algo-vmi/snapshots
+ReadWritePaths=/var/lib/algo-vmi/snapshots /var/lib/algo-vmi/leases
 InaccessiblePaths=-/opt/Algo-Trading/backend/.env -/run/algo-vptx-feed

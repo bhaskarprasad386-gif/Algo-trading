@@ -450,11 +450,13 @@ class ReadOnlySnapshotReader:
         self,
         snapshot_dir: Path | str,
         *,
+        lease_dir: Path | str | None = None,
         max_rows: int = 20_000,
         max_lookback_seconds: int = 7 * 86400,
         max_snapshot_age_seconds: float | None = None,
     ) -> None:
         self._snapshot_dir = Path(snapshot_dir)
+        self._lease_dir = Path(lease_dir) if lease_dir is not None else None
         self._max_rows = max(100, min(50_000, int(max_rows)))
         self._max_lookback_ns = max(60, int(max_lookback_seconds)) * SECOND_NS
         self._max_snapshot_age_seconds = max_snapshot_age_seconds
@@ -477,6 +479,7 @@ class ReadOnlySnapshotReader:
         ticks: list[RecordedTick] = []
         with open_verified_snapshot(
             self._snapshot_dir,
+            lease_dir=self._lease_dir,
             max_age_seconds=self._max_snapshot_age_seconds,
             now_ns=now_ns,
         ) as (conn, manifest):

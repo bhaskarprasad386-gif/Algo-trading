@@ -64,34 +64,90 @@ class VMIHealthServer:
         return True, "ready"
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        from app.vmi.contracts import AnalysisType, SupportedInstrument, SupportedTimeframe, VMIJobType
+        from app.vmi.storage import VMIDatabaseError, VMIDiskFullError, VMIJobPayloadTooLargeError, VMIQueueFullError
+
         try:
-            raw = await asyncio.wait_for(reader.read(2048), timeout=2.0)
-            first_line = raw.decode("utf-8", errors="replace").splitlines()[0] if raw else ""
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+        except Exception:
+            try:
+                raw_head = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            except Exception:
+                raw_head = b""
+
+        try:
+            head_str = raw_head.decode("utf-8", errors="replace")
+            lines = head_str.splitlines()
+            first_line = lines[0] if lines else ""
             parts = first_line.split()
             method = parts[0] if len(parts) >= 1 else "GET"
             path = parts[1].split("?")[0] if len(parts) >= 2 else "/"
 
-            if method != "GET":
-                status_code, body = 405, {"error": "Method not allowed"}
-            elif path == "/health/live":
+            content_length = 0
+            for hline in lines[1:]:
+                if hline.lower().startswith("content-length:"):
+                    try:
+                        content_length = min(131_072, max(0, int(hline.split(":", 1)[1].strip())))
+                    except ValueError:
+                        content_length = 0
+
+            req_body = b""
+            if content_length > 0:
+                req_body = await asyncio.wait_for(reader.readexactly(content_length), timeout=2.0)
+
+            if method == "GET" and path == "/health/live":
                 status_code, body = 200, {"status": "live", "service": "algo-vmi"}
-            elif path == "/health/ready":
+            elif method == "GET" and path == "/health/ready":
                 ok, reason = self._is_ready()
                 if ok:
                     status_code, body = 200, {"status": "ready", "service": "algo-vmi"}
                 else:
                     status_code, body = 503, {"status": "not_ready", "reason": reason, "service": "algo-vmi"}
-            elif path == "/status":
+            elif method == "GET" and path == "/status":
                 status_code, body = 200, self._worker.status()
+            elif method == "GET" and path.startswith("/internal/jobs/"):
+                job_id = path.rsplit("/", 1)[-1]
+                job = self._store.get_job(job_id) if (job_id and job_id.isalnum()) else None
+                if job is None:
+                    status_code, body = 404, {"error": "VMI job not found"}
+                else:
+                    status_code, body = 200, job.model_dump()
+            elif method == "POST" and path == "/internal/jobs/enqueue":
+                try:
+                    req_data = json.loads(req_body.decode("utf-8"))
+                    job, _ = self._store.enqueue_job(
+                        idempotency_key=str(req_data["idempotency_key"]),
+                        job_type=VMIJobType(req_data["job_type"]),
+                        instrument=SupportedInstrument(req_data["instrument"]),
+                        timeframe=SupportedTimeframe(req_data["timeframe"]),
+                        analysis_type=AnalysisType(req_data.get("analysis_type", "FULL_STRUCTURE")),
+                        payload=req_data.get("payload") or {},
+                        max_retries=int(req_data.get("max_retries", settings.VMI_JOB_MAX_RETRIES)),
+                    )
+                    status_code, body = 202, job.model_dump()
+                except VMIQueueFullError as exc:
+                    status_code, body = 429, {"detail": str(exc)}
+                except VMIDiskFullError as exc:
+                    status_code, body = 507, {"detail": str(exc)}
+                except (VMIJobPayloadTooLargeError, KeyError, ValueError, TypeError) as exc:
+                    status_code, body = 400, {"detail": str(exc)}
+                except VMIDatabaseError as exc:
+                    status_code, body = 503, {"detail": str(exc)}
+            elif method not in ("GET", "POST"):
+                status_code, body = 405, {"error": "Method not allowed"}
             else:
                 status_code, body = 404, {"error": "Not found"}
 
             payload = json.dumps(body, default=str).encode("utf-8")
             reason_phrase = {
                 200: "OK",
+                202: "Accepted",
+                400: "Bad Request",
                 404: "Not Found",
                 405: "Method Not Allowed",
+                429: "Too Many Requests",
                 503: "Service Unavailable",
+                507: "Insufficient Storage",
             }.get(status_code, "OK")
             header = (
                 f"HTTP/1.1 {status_code} {reason_phrase}\r\n"
@@ -134,6 +190,7 @@ async def run_vmi_service(stop_event: asyncio.Event | None = None) -> int:
         store=store,
         vision_router=build_default_vision_router(),
         snapshot_dir=settings.VMI_SNAPSHOT_DIR,
+        lease_dir=settings.VMI_LEASE_DIR,
         auto_queue_max=settings.VMI_AUTO_QUEUE_MAX,
         max_concurrent_jobs=settings.VMI_MAX_CONCURRENT_JOBS,
         max_concurrent_renders=settings.VMI_MAX_CONCURRENT_RENDERS,

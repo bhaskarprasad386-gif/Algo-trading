@@ -218,6 +218,44 @@ def _classify_segment(payload: dict[str, Any]) -> str:
     return "index"
 
 
+def _resolve_lease_dir(snapshot_dir: Path, lease_dir: Path | str | None) -> Path:
+    if lease_dir is not None:
+        return Path(lease_dir).resolve()
+    return (snapshot_dir.resolve().parent / "leases").resolve()
+
+
+def _cleanup_stale_leases(lease_dir: Path, *, max_lease_age_seconds: float = 300.0, now_ns: int | None = None) -> None:
+    if not lease_dir.exists():
+        return
+    ref_ns = now_ns if now_ns is not None else time.time_ns()
+    max_age_ns = int(max(10.0, max_lease_age_seconds) * 1_000_000_000)
+    for lease in lease_dir.glob("*.lease"):
+        try:
+            raw = lease.read_text(encoding="utf-8").strip()
+            pid: int | None = None
+            acquired_ns: int | None = None
+            if raw.startswith("{"):
+                data = json.loads(raw)
+                pid = int(data.get("pid")) if data.get("pid") is not None else None
+                acquired_ns = int(data.get("acquired_at_ns")) if data.get("acquired_at_ns") is not None else None
+            elif raw.isdigit():
+                pid = int(raw)
+
+            expired = acquired_ns is not None and (ref_ns - acquired_ns) > max_age_ns
+            pid_dead = False
+            if pid is not None and pid > 0:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pid_dead = True
+                except PermissionError:
+                    pid_dead = False
+            if expired or pid_dead:
+                lease.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError):
+            continue
+
+
 class SnapshotPublisher:
     """Publishes bounded, immutable read-only market-data snapshots for VMI."""
 
@@ -225,6 +263,7 @@ class SnapshotPublisher:
         self,
         *,
         snapshot_dir: Path | str,
+        lease_dir: Path | str | None = None,
         max_rows_per_publish: int = 50_000,
         max_lookback_seconds: int = 7 * 86400,
         retain_snapshots: int = 3,
@@ -233,7 +272,7 @@ class SnapshotPublisher:
     ) -> None:
         self._dir = Path(snapshot_dir).resolve()
         self._dir.mkdir(parents=True, exist_ok=True)
-        self._lease_dir = self._dir / ".leases"
+        self._lease_dir = _resolve_lease_dir(self._dir, lease_dir)
         self._lease_dir.mkdir(parents=True, exist_ok=True)
         self._lock_file = self._dir / ".snapshot_publisher.lock"
         self._max_rows = max(100, min(200_000, int(max_rows_per_publish)))
@@ -487,6 +526,7 @@ class SnapshotPublisher:
             raise
 
     def _is_leased(self, snapshot_id: str) -> bool:
+        _cleanup_stale_leases(self._lease_dir)
         for lease in self._lease_dir.glob(f"{snapshot_id}.*.lease"):
             if lease.exists():
                 return True
@@ -514,7 +554,9 @@ class SnapshotPublisher:
 def open_verified_snapshot(
     snapshot_dir: Path | str,
     *,
+    lease_dir: Path | str | None = None,
     max_age_seconds: float | None = None,
+    max_lease_age_seconds: float = 300.0,
     now_ns: int | None = None,
 ) -> Iterator[tuple[sqlite3.Connection, SnapshotManifest]]:
     """Validate and open the latest finalized snapshot in immutable read-only mode."""
@@ -550,10 +592,20 @@ def open_verified_snapshot(
     if actual_sha != manifest.sha256:
         raise SnapshotCorruptError("Snapshot SHA-256 mismatch; refusing potentially corrupt snapshot")
 
-    lease_dir = sdir / ".leases"
-    lease_dir.mkdir(parents=True, exist_ok=True)
-    lease_path = lease_dir / f"{manifest.snapshot_id}.{os.getpid()}.{uuid.uuid4().hex[:8]}.lease"
-    lease_path.write_text(str(os.getpid()), encoding="utf-8")
+    resolved_lease_dir = _resolve_lease_dir(sdir, lease_dir)
+    resolved_lease_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_leases(resolved_lease_dir, max_lease_age_seconds=max_lease_age_seconds, now_ns=now_ns)
+    lease_path = resolved_lease_dir / f"{manifest.snapshot_id}.{os.getpid()}.{uuid.uuid4().hex[:8]}.lease"
+    lease_payload = json.dumps({
+        "snapshot_id": manifest.snapshot_id,
+        "pid": os.getpid(),
+        "acquired_at_ns": now_ns if now_ns is not None else time.time_ns(),
+    })
+    fd = os.open(str(lease_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        os.write(fd, lease_payload.encode("utf-8"))
+    finally:
+        os.close(fd)
 
     conn: sqlite3.Connection | None = None
     try:
@@ -578,8 +630,8 @@ def open_verified_snapshot(
             pass
 
 
-def discover_recorder_shard_paths(base_db_path: str | Path, *, max_shards: int = 2) -> list[Path]:
-    """Discover the newest daily recorder shards plus legacy base DB without scanning everything."""
+def discover_recorder_shard_paths(base_db_path: str | Path, *, max_shards: int = 7) -> list[Path]:
+    """Discover the newest daily recorder shards plus legacy base DB (7 shards covers weekends/holidays)."""
     base = Path(base_db_path)
     candidates: list[Path] = []
     parent = base.parent
@@ -612,9 +664,10 @@ def main() -> int:
         log.info("VMI snapshot publisher disabled; exiting cleanly.")
         return 0
 
-    shard_paths = discover_recorder_shard_paths(settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB, max_shards=2)
+    shard_paths = discover_recorder_shard_paths(settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB, max_shards=7)
     publisher = SnapshotPublisher(
         snapshot_dir=settings.VMI_SNAPSHOT_DIR,
+        lease_dir=settings.VMI_LEASE_DIR,
         max_rows_per_publish=50_000,
         max_lookback_seconds=7 * 86400,
         retain_snapshots=3,

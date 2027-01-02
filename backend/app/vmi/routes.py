@@ -266,8 +266,65 @@ def get_vmi_job(job_id: str) -> VMIJobRecord:
     return job
 
 
+async def _enqueue_via_ipc_or_store(
+    *,
+    idempotency_key: str,
+    job_type: VMIJobType,
+    instrument: SupportedInstrument,
+    timeframe: SupportedTimeframe,
+    analysis_type: AnalysisType,
+    payload: dict[str, Any],
+    max_retries: int,
+) -> VMIJobRecord:
+    """Prefer bounded local HTTP IPC to algo-vmi.service; fall back to shared VMIStore if unreachable."""
+    ipc_url = f"http://{settings.VMI_SERVICE_HOST}:{settings.VMI_SERVICE_PORT}/internal/jobs/enqueue"
+    body = {
+        "idempotency_key": idempotency_key,
+        "job_type": job_type.value,
+        "instrument": instrument.value,
+        "timeframe": timeframe.value,
+        "analysis_type": analysis_type.value,
+        "payload": payload,
+        "max_retries": max_retries,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=0.4) as client:
+            resp = await client.post(ipc_url, json=body)
+            if resp.status_code in (200, 202):
+                return VMIJobRecord.model_validate(resp.json())
+            if resp.status_code == 429:
+                raise HTTPException(status_code=429, detail=resp.json().get("detail", "VMI queue full"))
+            if resp.status_code == 507:
+                raise HTTPException(status_code=507, detail=resp.json().get("detail", "VMI disk full"))
+            if resp.status_code == 400:
+                raise HTTPException(status_code=400, detail=resp.json().get("detail", "Invalid VMI job"))
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    store = get_vmi_store()
+    try:
+        job, _ = store.enqueue_job(
+            idempotency_key=idempotency_key,
+            job_type=job_type,
+            instrument=instrument,
+            timeframe=timeframe,
+            analysis_type=analysis_type,
+            payload=payload,
+            max_retries=max_retries,
+        )
+        return job
+    except VMIQueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except VMIDiskFullError as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
+    except VMIDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @router.post("/charts/generate", response_model=VMIJobRecord, status_code=202)
-def enqueue_auto_vmi_chart(
+async def enqueue_auto_vmi_chart(
     instrument: SupportedInstrument = Query(...),
     timeframe: SupportedTimeframe = Query(...),
     analysis_type: AnalysisType = Query(default=AnalysisType.FULL_STRUCTURE),
@@ -280,28 +337,18 @@ def enqueue_auto_vmi_chart(
     if timeframe.value not in CHART_TIMEFRAMES:
         raise HTTPException(status_code=400, detail="1m timeframe is numerical-only; use 5m, 15m, 1h, or 1d for charts")
 
-    store = get_vmi_store()
     now_ns = time.time_ns()
     bucket = now_ns // (15 * 1_000_000_000)
     idem_key = f"auto:{instrument.value}:{timeframe.value}:{analysis_type.value}:{int(run_ai)}:{bucket}"
-    try:
-        job, _ = store.enqueue_job(
-            idempotency_key=idem_key,
-            job_type=VMIJobType.AUTO_CHART,
-            instrument=instrument,
-            timeframe=timeframe,
-            analysis_type=analysis_type,
-            payload={"run_ai": bool(run_ai)},
-            max_retries=settings.VMI_JOB_MAX_RETRIES,
-            now_ns=now_ns,
-        )
-        return job
-    except VMIQueueFullError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except VMIDiskFullError as exc:
-        raise HTTPException(status_code=507, detail=str(exc)) from exc
-    except VMIDatabaseError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return await _enqueue_via_ipc_or_store(
+        idempotency_key=idem_key,
+        job_type=VMIJobType.AUTO_CHART,
+        instrument=instrument,
+        timeframe=timeframe,
+        analysis_type=analysis_type,
+        payload={"run_ai": bool(run_ai)},
+        max_retries=settings.VMI_JOB_MAX_RETRIES,
+    )
 
 
 @router.post("/manual/upload", response_model=VMIJobRecord, status_code=202)
@@ -366,27 +413,25 @@ async def upload_manual_vmi_chart(
                     "height": im.height,
                 }
             )
-        hashes_digest = hashlib.sha256(",".join(im.sha256 for im in validated_images).encode("ascii")).hexdigest()[:24]
-        idem_key = f"manual:{instrument.value}:{timeframe.value}:{analysis_type.value}:{chart_ts_ns}:{hashes_digest}"
-        job, _ = store.enqueue_job(
-            idempotency_key=idem_key,
-            job_type=VMIJobType.MANUAL_UPLOAD,
-            instrument=instrument,
-            timeframe=timeframe,
-            analysis_type=analysis_type,
-            payload={
-                "chart_timestamp_ns": chart_ts_ns,
-                "staged_files": staged_files,
-            },
-            max_retries=settings.VMI_JOB_MAX_RETRIES,
-        )
-        return job
-    except VMIQueueFullError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except VMIDiskFullError as exc:
         raise HTTPException(status_code=507, detail=str(exc)) from exc
     except VMIDatabaseError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    hashes_digest = hashlib.sha256(",".join(im.sha256 for im in validated_images).encode("ascii")).hexdigest()[:24]
+    idem_key = f"manual:{instrument.value}:{timeframe.value}:{analysis_type.value}:{chart_ts_ns}:{hashes_digest}"
+    return await _enqueue_via_ipc_or_store(
+        idempotency_key=idem_key,
+        job_type=VMIJobType.MANUAL_UPLOAD,
+        instrument=instrument,
+        timeframe=timeframe,
+        analysis_type=analysis_type,
+        payload={
+            "chart_timestamp_ns": chart_ts_ns,
+            "staged_files": staged_files,
+        },
+        max_retries=settings.VMI_JOB_MAX_RETRIES,
+    )
 
 
 @router.get("/compare")

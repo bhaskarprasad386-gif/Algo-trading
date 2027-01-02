@@ -141,6 +141,7 @@ class VMIWorker:
         store: VMIStore,
         vision_router: VisionProviderRouter,
         snapshot_dir: Path | str | None = None,
+        lease_dir: Path | str | None = None,
         shard_paths_provider: Callable[[], Sequence[Path]] | None = None,
         shared_cache_getter: Callable[[], Any] | None = None,
         auto_queue_max: int = 16,
@@ -154,6 +155,7 @@ class VMIWorker:
         self.store = store
         self.vision_router = vision_router
         self._snapshot_dir = Path(snapshot_dir) if snapshot_dir is not None else Path(settings.VMI_SNAPSHOT_DIR)
+        self._lease_dir = Path(lease_dir) if lease_dir is not None else Path(settings.VMI_LEASE_DIR)
         self._shard_paths_provider = shard_paths_provider
         # Kept only as optional injected test hook; never wired to live feed in production service
         self._shared_cache_getter = shared_cache_getter
@@ -390,6 +392,7 @@ class VMIWorker:
         else:
             snap_reader = ReadOnlySnapshotReader(
                 self._snapshot_dir,
+                lease_dir=self._lease_dir,
                 max_rows=20_000,
                 max_snapshot_age_seconds=settings.VMI_SNAPSHOT_MAX_AGE_SECONDS,
             )
@@ -751,6 +754,8 @@ class VMIWorker:
             "recovered_jobs": self._recovered_jobs,
             "completed_auto": self._completed_auto,
             "completed_manual": self._completed_manual,
+            "last_successful_analysis_ns": self.store.last_successful_analysis_ns(),
+            "effective_commit": os.environ.get("ALGO_DEPLOYED_SHA", "unknown"),
             "last_error": self._last_error,
             "system_pressure": sys_info,
             "provider_health": provider_health,
