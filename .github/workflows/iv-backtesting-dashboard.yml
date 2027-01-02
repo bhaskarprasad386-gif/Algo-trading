@@ -33,7 +33,56 @@ jobs:
       - run: npm run build
         env:
           NEXT_TELEMETRY_DISABLED: '1'
+  dispatcher-identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Actual dispatcher unit identity transition (no data or replay)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(cat /proc/1/comm)" = systemd
+          test "$(id -u)" != 0
+          for p in /srv/iv-replay /srv/iv-backtesting-control /etc/algo-iv-backtesting /var/lib/algo-iv-offline-replay /var/lib/algo-iv-dashboard-dispatch /run/algo-iv-dashboard; do
+            test ! -e "$p" && test ! -L "$p"
+          done
+          for u in algo-iv-replay algo-iv-dashboard; do
+            ! getent passwd "$u" >/dev/null
+            ! getent group "$u" >/dev/null
+          done
+          for u in algo-trading algo-vptx algo-positioning algo-frontend algo-iv-offline-replay algo-iv-backtesting-dispatch algo-iv-backtesting-gateway; do
+            test "$(systemctl show "$u.service" -p LoadState --value)" = not-found
+          done
+          fs_id=$(stat -c '%Hd:%Ld' /srv)
+          device=$(lsblk -nr -o PATH,MAJ:MIN | awk -v d="$fs_id" '$2==d {print $1}')
+          test -n "$device"
+          device=$(readlink -f "$device")
+          test -b "$device"
+          [[ "$device" =~ ^/dev/[A-Za-z0-9_-]+$ ]]
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin algo-iv-replay
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin algo-iv-dashboard
+          sudo install -d -m 0755 /srv/iv-replay/input /srv/iv-backtesting-control
+          sudo install -d -m 0700 /etc/algo-iv-backtesting
+          sudo install -d -m 0700 -o algo-iv-replay -g algo-iv-replay /var/lib/algo-iv-offline-replay
+          echo "IV_GATEWAY_UID=$(id -u algo-iv-dashboard)" | sudo tee /etc/algo-iv-backtesting/dispatcher.env >/dev/null
+          sudo install -m 0644 deploy/iv-backtesting/dispatcher.py /srv/iv-backtesting-control/
+          sed "s@/dev/vda1 @$device @g" deploy/iv-backtesting/algo-iv-backtesting-dispatch.service > "$RUNNER_TEMP/identity.service"
+          sudo install -m 0644 "$RUNNER_TEMP/identity.service" /etc/systemd/system/algo-iv-backtesting-dispatch.service
+          sudo install -d /etc/systemd/system/algo-iv-backtesting-dispatch.service.d
+          # Only replace the main command. The actual service's ExecStartPre,
+          # credentials, capabilities, mount policies and bounds are unchanged.
+          printf '[Service]\nType=oneshot\nExecStart=\nExecStart=/usr/bin/true\n' | sudo tee /etc/systemd/system/algo-iv-backtesting-dispatch.service.d/identity-only.conf >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl start algo-iv-backtesting-dispatch.service
+          sudo journalctl -u algo-iv-backtesting-dispatch.service --no-pager | grep -F IV_DISPATCHER_IDENTITY_PASS
+      - name: Identity evidence
+        if: always()
+        run: sudo journalctl -u algo-iv-backtesting-dispatch.service --no-pager -n 50
   real-systemd-synthetic:
+    needs: dispatcher-identity
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:

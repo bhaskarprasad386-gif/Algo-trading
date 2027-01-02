@@ -12,6 +12,9 @@ from hashlib import sha256
 import json
 import math
 import os
+import pwd
+import grp
+import sys
 from pathlib import Path
 import re
 import secrets
@@ -53,6 +56,63 @@ def canonical(value):
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+IDENTITY_FIELDS = ("Uid", "Gid", "Groups", "CapInh", "CapPrm", "CapEff",
+                   "CapBnd", "CapAmb", "NoNewPrivs", "Seccomp")
+IDENTITY_CHILD = """import json, os
+from pathlib import Path
+keys = ("Uid", "Gid", "Groups", "CapInh", "CapPrm", "CapEff",
+        "CapBnd", "CapAmb", "NoNewPrivs", "Seccomp")
+status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+print(json.dumps({"uid": os.getresuid(), "gid": os.getresgid(), "groups": os.getgroups(),
+                  "status": {k: status[k].strip() for k in keys}}))
+"""
+
+
+def identity_status(raw):
+    fields = dict(line.split(":", 1) for line in raw.splitlines() if ":" in line)
+    require(all(k in fields for k in IDENTITY_FIELDS), "incomplete kernel identity evidence")
+    return {k: fields[k].strip() for k in IDENTITY_FIELDS}
+
+
+def validate_worker_identity(record, uid, gid):
+    require(record["uid"] == [uid]*3 and record["gid"] == [gid]*3 and record["groups"] == [],
+            "worker UID/GID transition not exact")
+    status = record["status"]
+    require(status["NoNewPrivs"] == "1" and all(
+        int(status[k], 16) == 0 for k in ("CapPrm", "CapEff", "CapAmb", "CapInh")),
+        "worker identity probe retained privilege")
+
+
+def verify_runtime_identity():
+    """Run before listening; match the launcher's actual setpriv transition.
+    Only fixed OS users and a metadata-only child; no inputs, services or jobs.
+    """
+    parent = identity_status(Path("/proc/self/status").read_text())
+    print("IV_DISPATCHER_IDENTITY_PARENT", json.dumps(parent, sort_keys=True), flush=True)
+    worker = pwd.getpwnam("algo-iv-replay")
+    gid = grp.getgrnam("algo-iv-replay").gr_gid
+    gateway = pwd.getpwnam("algo-iv-dashboard")
+    require(os.getresuid() == (0, 0, 0) and worker.pw_uid > 0 and gid > 0
+            and worker.pw_gid == gid and gateway.pw_uid > 0
+            and worker.pw_uid != gateway.pw_uid, "invalid dedicated identities")
+    require(parent["NoNewPrivs"] == "1", "dispatcher no-new-privileges missing")
+    # Use the same shell-to-setpriv path as the worker launcher. Emit stderr
+    # for a failed transition; never expose privileged data in HTTP responses.
+    result = subprocess.run(
+        ["/bin/bash", "-c", 'exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs -- /usr/bin/python3 -I -B -c "$3"',
+         "iv-identity", str(worker.pw_uid), str(gid), IDENTITY_CHILD],
+        env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=10, check=False)
+    if result.returncode:
+        print("IV_DISPATCHER_IDENTITY_FAILURE", result.returncode, result.stderr[:512], flush=True)
+        raise ValueError("dedicated worker privilege transition failed")
+    record = strict_json(result.stdout)
+    print("IV_DISPATCHER_IDENTITY_CHILD", json.dumps(record, sort_keys=True), flush=True)
+    validate_worker_identity(record, worker.pw_uid, gid)
+    cap = int(parent["CapEff"], 16)
+    require(cap & 0xc0 == 0xc0, "dispatcher SETUID/SETGID capability missing")
+    print("IV_DISPATCHER_IDENTITY_PASS", flush=True)
 
 
 def strict_json(raw):
@@ -516,6 +576,9 @@ class Handler(socketserver.StreamRequestHandler):
 
 
 def main():
+    if sys.argv[1:] == ["--verify-runtime-identity"]:
+        verify_runtime_identity()
+        return
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--catalog",required=True,type=Path)
     p.add_argument("--state",required=True,type=Path)

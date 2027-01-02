@@ -42,6 +42,35 @@ def fixture():
                 {"crossing_source_ns":NS+42*10**9,"direction":"BULLISH","crossing_bps":12,
                  "matching_status":"PRIOR_ACCEPTED","lead_seconds_to_crossing":42}]}}}}}
 
+class DispatcherIdentityTests(unittest.TestCase):
+    def test_exact_unprivileged_child(self):
+        record = {"uid":[994]*3, "gid":[985]*3, "groups":[],
+                  "status":{"NoNewPrivs":"1", "CapPrm":"0", "CapEff":"0", "CapAmb":"0", "CapInh":"0"}}
+        d.validate_worker_identity(record,994,985)
+        for key in ("CapPrm","CapEff","CapAmb","CapInh","NoNewPrivs"):
+            altered=deepcopy(record)
+            altered["status"][key]="0" if key=="NoNewPrivs" else "80"
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                d.validate_worker_identity(altered,994,985)
+        for key, value in (("uid",[994,994,0]),("gid",[985,985,0]),("groups",[0])):
+            altered=deepcopy(record)
+            altered[key]=value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                d.validate_worker_identity(altered,994,985)
+
+    def test_kernel_status_evidence_required(self):
+        raw="\n".join(k+": 0" for k in d.IDENTITY_FIELDS)
+        self.assertEqual(set(d.identity_status(raw)),set(d.IDENTITY_FIELDS))
+        with self.assertRaises(ValueError):
+            d.identity_status("Uid: 0")
+
+    def test_identity_gate_precedes_service(self):
+        service=Path(__file__).with_name("algo-iv-backtesting-dispatch.service").read_text()
+        self.assertIn("ExecStartPre=/usr/bin/python3 -I -B /srv/iv-backtesting-control/dispatcher.py --verify-runtime-identity",service)
+        self.assertIn("NoNewPrivileges=yes",service)
+        self.assertIn("Restart=no",service)
+
+
 class ProjectionTests(unittest.TestCase):
     def test_real_contract_projection(self):
         result=d.project(fixture(),DAY,SHA)

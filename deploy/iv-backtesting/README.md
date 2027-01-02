@@ -101,3 +101,11 @@ NoExecPaths=/run/systemd/incoming. Whole-root NoExecPaths=/run was
 rejected by the unchanged validator because it removed the mode-000 tmpfs.
 The existing production catalog example stays pinned to the earlier
 VPS-qualified worker until a new actual VPS qualification is obtained.
+
+Dispatcher startup now requires an actual metadata-only setpriv transition
+with exact real/effective/saved worker UID and GID, no supplementary groups,
+no effective/permitted/inheritable/ambient capabilities and NoNewPrivs.
+The fast disposable CI identity job runs the actual service's ExecStartPre
+with only the main command replaced by /usr/bin/true. Any failure blocks the
+full synthetic acceptance gate and the real dispatcher cannot open its socket.
+No capability expansion or worker relaxation is implicit in this gate.

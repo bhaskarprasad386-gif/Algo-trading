@@ -11,6 +11,7 @@ RuntimeDirectoryMode=0750
 StateDirectory=algo-iv-dashboard-dispatch
 StateDirectoryMode=0700
 UMask=0077
+ExecStartPre=/usr/bin/python3 -I -B /srv/iv-backtesting-control/dispatcher.py --verify-runtime-identity
 ExecStart=/usr/bin/python3 -I -B /srv/iv-backtesting-control/dispatcher.py --catalog /etc/algo-iv-backtesting/catalog.json --state /var/lib/algo-iv-dashboard-dispatch --socket /run/algo-iv-dashboard/dispatch.sock --gateway-uid ${IV_GATEWAY_UID}
 Restart=no
 CPUQuota=10%
