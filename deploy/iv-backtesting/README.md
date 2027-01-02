@@ -115,3 +115,17 @@ transition; every launcher invocation and the startup probe clears all
 ambient and inheritable capabilities before the fixed shell runs.
 The isolated transient replay service remains unchanged with an empty
 capability bounding set; no worker privilege relaxation is permitted.
+
+The disposable end-to-end runner may use a device-mapper COW root.
+Before provisioning dependencies or creating service users, the CI storage
+selector checks native /srv and /var/lib, then existing runner scratch
+locations. It requires the exact pinned worker's direct-disk resolver,
+matching kernel device and mount identities, a writable executable ext4/xfs
+filesystem, and 8 GiB free. If native roots are unsuitable, fresh CI-only
+directories on a verified scratch filesystem are bind-mounted at the fixed
+research and output roots; the launcher and worker still revalidate the
+mounts and actual cgroup caps. There is no block-device formatting, loop
+device, topology exception, or production change. If no suitable existing
+mount is available, CI fails explicitly before qualification; a dedicated
+direct-disk CI runner is then required. Cleanup only stops the test units
+and unmounts bind mounts created by this attempt.

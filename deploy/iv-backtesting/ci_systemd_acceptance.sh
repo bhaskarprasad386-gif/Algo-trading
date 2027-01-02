@@ -29,22 +29,48 @@ if (( day <= 5 && 10#$clock >= 900 && 10#$clock <= 1545 )); then
   echo "BLOCKED_MARKET_HOURS: real worker gate must run off market; no guard override."
   exit 2
 fi
-fs_id=$(stat -c '%Hd:%Ld' /srv)
-# Resolve the unique kernel node, even if lsblk repeats the path under
-# multiple parents. The pinned worker still rejects unsupported topology.
-device=$(readlink -e "/dev/block/$fs_id")
-test -n "$device"
-test -b "$device"
-test "$(lsblk -dnr -o MAJ:MIN "$device")" = "$fs_id"
-[[ "$device" =~ ^/dev/[A-Za-z0-9_-]+$ ]]
-test "$(stat -c %d /srv)" = "$(stat -c %d /var/lib)"
-echo "Disposable synthetic gate on filesystem device $device"
-trap 'sudo systemctl stop algo-iv-backtesting-gateway.service algo-iv-backtesting-dispatch.service algo-iv-offline-replay.service >/dev/null 2>&1 || true' EXIT
+# The runner root can be a COW/device-mapper filesystem. Select only an
+# existing direct disk accepted by the exact pinned worker before provisioning.
+storage=$(/usr/bin/python3 -I -B "$dashboard/deploy/iv-backtesting/ci_storage.py" \
+  "$worker/backend/app/backtesting/iv_replay_isolation.py")
+storage_field() {
+  /usr/bin/python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$storage" "$1"
+}
+device=$(storage_field device)
+fs_id=$(storage_field filesystem)
+io_id_expected=$(storage_field io_device)
+bind_required=$(storage_field bind_required)
+scratch_root=$(storage_field root)
+echo "Disposable synthetic gate on filesystem device $device ($fs_id -> $io_id_expected)"
+# Only unmount mounts created by this attempt; never remove files or users.
+mounted_research=false
+mounted_output=false
+cleanup() {
+  sudo systemctl stop algo-iv-backtesting-gateway.service algo-iv-backtesting-dispatch.service algo-iv-offline-replay.service >/dev/null 2>&1 || true
+  if $mounted_output; then sudo umount /var/lib/algo-iv-offline-replay || true; fi
+  if $mounted_research; then sudo umount /srv/iv-replay || true; fi
+}
+trap cleanup EXIT
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin algo-iv-replay
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin algo-iv-dashboard
-sudo install -d -m 0755 /srv/iv-replay /srv/iv-replay/input /srv/iv-backtesting-control
-sudo install -d -m 0700 /etc/algo-iv-backtesting
-sudo install -d -m 0700 -o algo-iv-replay -g algo-iv-replay /var/lib/algo-iv-offline-replay
+sudo install -d -m 0755 /srv/iv-replay /srv/iv-backtesting-control
+sudo install -d -m 0700 /etc/algo-iv-backtesting /var/lib/algo-iv-offline-replay
+if [[ "$bind_required" == True ]]; then
+  scratch=$(sudo mktemp -d "$scratch_root/iv-dashboard-ci.XXXXXXXX")
+  sudo install -d -m 0755 "$scratch/research"
+  sudo install -d -m 0700 "$scratch/output"
+  sudo mount --bind "$scratch/research" /srv/iv-replay
+  mounted_research=true
+  sudo mount --bind "$scratch/output" /var/lib/algo-iv-offline-replay
+  mounted_output=true
+fi
+for path in /srv/iv-replay /var/lib/algo-iv-offline-replay; do
+  test "$(stat -c '%Hd:%Ld' "$path")" = "$fs_id"
+  test "$(findmnt -nr -o MAJ:MIN -T "$path")" = "$fs_id"
+done
+sudo install -d -m 0755 /srv/iv-replay/input
+sudo chown algo-iv-replay:algo-iv-replay /var/lib/algo-iv-offline-replay
+sudo chmod 0700 /var/lib/algo-iv-offline-replay
 sudo cp -a "$worker" /srv/iv-replay/code
 sudo chown -R root:root /srv/iv-replay/code
 sudo chmod -R go-w /srv/iv-replay/code
@@ -124,6 +150,7 @@ sudo systemctl start algo-iv-backtesting-gateway.service
 # Prove the effective cgroups, not solely requested systemd properties.
 dev_id=$(stat -c '%Hd:%Ld' /srv/iv-replay/input)
 io_id=$(sudo /srv/iv-replay/venv/bin/python -I -B /srv/iv-replay/code/backend/app/backtesting/iv_replay_isolation.py --resolve-io-device "$dev_id")
+test "$io_id" = "$io_id_expected"
 sudo /usr/bin/python3 -I -B - "$io_id" <<'PY'
 import sys,subprocess
 from pathlib import Path
