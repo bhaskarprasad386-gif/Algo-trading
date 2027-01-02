@@ -108,4 +108,10 @@ no effective/permitted/inheritable/ambient capabilities and NoNewPrivs.
 The fast disposable CI identity job runs the actual service's ExecStartPre
 with only the main command replaced by /usr/bin/true. Any failure blocks the
 full synthetic acceptance gate and the real dispatcher cannot open its socket.
-No capability expansion or worker relaxation is implicit in this gate.
+Actual CI recorded CAP_SETUID absent from effective and permitted sets (but
+present in bounding set). The dispatcher service explicitly requests only
+CAP_SETUID/CAP_SETGID as ambient capabilities for the administrative
+transition; every launcher invocation and the startup probe clears all
+ambient and inheritable capabilities before the fixed shell runs.
+The isolated transient replay service remains unchanged with an empty
+capability bounding set; no worker privilege relaxation is permitted.

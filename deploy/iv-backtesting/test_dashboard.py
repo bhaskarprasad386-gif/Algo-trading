@@ -66,6 +66,8 @@ class DispatcherIdentityTests(unittest.TestCase):
 
     def test_identity_gate_precedes_service(self):
         service=Path(__file__).with_name("algo-iv-backtesting-dispatch.service").read_text()
+        self.assertEqual(d.IDENTITY_EXEC, ("/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--"))
+        self.assertIn("AmbientCapabilities=CAP_SETUID CAP_SETGID",service)
         self.assertIn("ExecStartPre=/usr/bin/python3 -I -B /srv/iv-backtesting-control/dispatcher.py --verify-runtime-identity",service)
         self.assertIn("NoNewPrivileges=yes",service)
         self.assertIn("Restart=no",service)

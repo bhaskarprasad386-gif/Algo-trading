@@ -58,6 +58,10 @@ def require(ok, message):
         raise ValueError(message)
 
 
+# The dispatcher needs the UID/GID transition for the pinned launcher's
+# host-side discretionary access checks. Do not pass ambient/inheritable
+# capabilities to that launcher or its unprivileged helpers.
+IDENTITY_EXEC = ("/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--")
 IDENTITY_FIELDS = ("Uid", "Gid", "Groups", "CapInh", "CapPrm", "CapEff",
                    "CapBnd", "CapAmb", "NoNewPrivs", "Seccomp")
 IDENTITY_CHILD = """import json, os
@@ -101,7 +105,7 @@ def verify_runtime_identity():
     # Use the same shell-to-setpriv path as the worker launcher. Emit stderr
     # for a failed transition; never expose privileged data in HTTP responses.
     result = subprocess.run(
-        ["/bin/bash", "-c", 'exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs -- /usr/bin/python3 -I -B -c "$3"',
+        [*IDENTITY_EXEC, "/bin/bash", "-c", 'exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs -- /usr/bin/python3 -I -B -c "$3"',
          "iv-identity", str(worker.pw_uid), str(gid), IDENTITY_CHILD],
         env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=10, check=False)
     if result.returncode:
@@ -394,7 +398,7 @@ class Worker:
         # pins and real CPU/memory/I/O/IPC isolation. No privileged shell input.
         env = {"PATH": "/usr/bin:/bin", "IV_REPLAY_EXPECTED_SHA": self.config["worker_sha"],
                "IV_REPLAY_BLOCK_DEVICE": self.config["block_device"]}
-        with subprocess.Popen(self.arguments(job, execute), cwd=CODE, env=env,
+        with subprocess.Popen([*IDENTITY_EXEC, *self.arguments(job, execute)], cwd=CODE, env=env,
                               stdout=subprocess.PIPE) as proc:
             captured=bytearray()
             overflow=False

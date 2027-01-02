@@ -25,6 +25,9 @@ IOSchedulingClass=idle
 IOReadBandwidthMax=/dev/vda1 1M
 IOWriteBandwidthMax=/dev/vda1 1M
 LimitNOFILE=128
+# Only the existing administrative UID/GID transition is required.
+# The launcher wrapper clears ambient and inheritable bits before exec.
+AmbientCapabilities=CAP_SETUID CAP_SETGID
 NoNewPrivileges=yes
 PrivateNetwork=yes
 PrivateTmp=yes
