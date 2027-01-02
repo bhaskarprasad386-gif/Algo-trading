@@ -977,6 +977,10 @@ def test_p0_deploy_wiring_path_alignment_and_no_live_restart():
     assert "/var/lib/algo-vmi/snapshots" in vmi_unit
     assert "/var/lib/algo-vmi/leases" in vmi_unit
     assert "/var/lib/algo-vmi/leases" in snap_unit
+    assert "WorkingDirectory=/var/lib/algo-vmi" in vmi_unit
+    assert "Environment=PYTHONPATH=/opt/Algo-Trading/backend" in vmi_unit
+    assert "WorkingDirectory=/var/lib/algo-vmi" in snap_unit
+    assert "Environment=PYTHONPATH=/opt/Algo-Trading/backend" in snap_unit
 
 
 def test_p0_snapshot_ro_dir_separate_lease_dir_and_stale_pid_cleanup(tmp_path: Path):
