@@ -129,3 +129,67 @@ device, topology exception, or production change. If no suitable existing
 mount is available, CI fails explicitly before qualification; a dedicated
 direct-disk CI runner is then required. Cleanup only stops the test units
 and unmounts bind mounts created by this attempt.
+
+## VPS catalog readiness (manual, read-only)
+
+Use `prepare_vps_catalog.py` from the reviewed dashboard revision as an
+explicit off-market root-operator command. It requires the exact worker
+`19a696e4d2e7562d2f31eef4f5a67402a81fc7f8` rather than the older example
+qualification. First, on the independent research checkout, confirm the
+reviewed worker SHA, pristine tree, and host-only check. Obtain a **new**
+actual `--qualify-isolation --synthetic-load` record on this VPS. Do not
+reuse the CI qualification, the earlier VPS record for another commit,
+or a record from a different boot or dependency set.
+
+Stage the verified qualification and an explicit JSON input plan in the
+existing root-controlled `/srv/iv-replay/input` directory using fresh
+basenames, with root ownership and mode 0444. The input plan format is:
+
+```json
+{
+  "contract": "iv-dashboard-detached-input-plan-v1",
+  "sessions": {
+    "YYYY-MM-DD": {
+      "iv": {"name": "DETACHED_IV_FILE", "sha256": "ACTUAL_SHA256"},
+      "futures": {"name": "DETACHED_FUTURES_FILE", "sha256": "ACTUAL_SHA256"},
+      "move_bps": null
+    }
+  }
+}
+```
+
+Replace every placeholder with the actual past session, detached input
+basename and exact independently verified digest. Never copy a live DB
+or treat an inventory listing as an archived input. Leave the explicit
+movement threshold null unless you chose a research threshold in bps.
+No filenames, dates, archive hashes or movement thresholds are inferred.
+This command reports a blocked result if no valid plan is provided.
+
+From a separate reviewed dashboard checkout (not the immutable worker
+checkout), invoke manually with the actual pinned SHA-256 values:
+
+```bash
+sudo /usr/bin/python3 -I -B deploy/iv-backtesting/prepare_vps_catalog.py \
+  --block-device /dev/vda1 \
+  --qualification qualification.json \
+  --qualification-sha256 ACTUAL_QUALIFICATION_SHA256 \
+  --input-plan input-plan.json \
+  --input-plan-sha256 ACTUAL_INPUT_PLAN_SHA256
+```
+
+The compiler checks the worker identity, unchanged launcher blob, host-only
+prerequisites, current boot/kernel/runtime signature, qualification contract,
+actual dedicated UID/GID/capability transition, and detached file metadata.
+It does not open market databases, calculate their hashes, install services,
+write configuration, run the evaluator or start replay. It compares active
+production unit identities before/after; a change fails closed. This is
+**not** evidence of live-feed continuity or actual historical coverage.
+
+A successful result contains a `proposed_catalog` and marks every historical
+date `PENDING_ISOLATED_PREFLIGHT`. Review that catalog before separate manual
+installation in the root-owned controller config. Worker strict preflight
+must still independently hash and validate each detached archive including
+both indices. A blocked preflight cannot run replay. The disposable real
+systemd CI additionally exercises the catalog preparation primitives using
+its own real synthetic qualification; it does not claim production identity
+or VPS acceptance from a runner with no live services.

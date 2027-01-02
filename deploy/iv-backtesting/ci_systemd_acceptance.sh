@@ -122,19 +122,31 @@ sudo env -i PATH=/usr/bin:/bin PYTHONPATH=/srv/iv-replay/code/backend PYTHONDONT
   /srv/iv-replay/venv/bin/python -B "$dashboard/deploy/iv-backtesting/ci_fixture.py" \
   --synthetic-only --output "$fixture" > "$RUNNER_TEMP/iv-dashboard-fixture.json"
 sudo install -m 0444 "$fixture/synthetic-iv.sqlite" "$fixture/synthetic-futures.sqlite" /srv/iv-replay/input/
-sudo /usr/bin/python3 -I -B - "$SHA" "$device" "$RUNNER_TEMP/iv-dashboard-fixture.json" <<'PY'
+# Exercise the same read-only catalog preparation primitives against the real
+# qualification and detached fixture. Do not manufacture production services
+# or pass the production identity gate on a disposable synthetic host.
+sudo /usr/bin/python3 -I -B - "$SHA" "$device" "$RUNNER_TEMP/iv-dashboard-fixture.json" "$dashboard/deploy/iv-backtesting" <<'PY'
+from datetime import date
 from hashlib import sha256
 import json,os,pwd,secrets,sys
 from pathlib import Path
-sha,dev,fixture=sys.argv[1:]
+sha,dev,fixture,control=sys.argv[1:]
+sys.path.insert(0,control)
+from prepare_vps_catalog import WORKER_SHA,host_check,read_pinned,validate_qualification,compile_catalog
+assert sha==WORKER_SHA
 r=json.loads(Path(fixture).read_text())
 assert r["synthetic_only"] is True and r["date"]=="2000-01-03"
 root=Path("/srv/iv-replay/input"); config=Path("/etc/algo-iv-backtesting")
 for p in r["session"].values(): assert sha256((root/p["name"]).read_bytes()).hexdigest()==p["sha256"]
 r["session"]["move_bps"]=10
-catalog={"contract":"iv-backtesting-dashboard-catalog-v1","worker_sha":sha,"block_device":dev,
-    "qualification":{"name":"qualification.json","sha256":sha256((root/"qualification.json").read_bytes()).hexdigest()},
-    "sessions":{r["date"]:r["session"]}}
+q={"name":"qualification.json","sha256":sha256((root/"qualification.json").read_bytes()).hexdigest()}
+plan={"contract":"iv-dashboard-detached-input-plan-v1","sessions":{r["date"]:r["session"]}}
+host=host_check(dev)
+validate_qualification(read_pinned(root,q),host)
+catalog,rows=compile_catalog(plan,q,dev,today=date.today(),root=root)
+assert rows[0]["status"]=="PENDING_ISOLATED_PREFLIGHT" and rows[0]["coverage_verified"] is False
+assert rows[0]["archive_hashes_verified"] is False
+print("SYNTHETIC_CATALOG_PRIMITIVES_PASS")
 os.umask(0o077)
 (config/"catalog.json").write_text(json.dumps(catalog))
 (config/"dispatcher.env").write_text("IV_GATEWAY_UID="+str(pwd.getpwnam("algo-iv-dashboard").pw_uid)+"\n")
