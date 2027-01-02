@@ -11,7 +11,8 @@ ConditionPathExists=!/etc/algo-vmi/disabled
 Type=simple
 User=algo-vmi
 Group=algo-vmi
-WorkingDirectory=/opt/Algo-Trading/backend
+WorkingDirectory=/var/lib/algo-vmi
+Environment=PYTHONPATH=/opt/Algo-Trading/backend
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=SECRET_KEY=vmi-isolated-service-placeholder-not-used-for-jwt
