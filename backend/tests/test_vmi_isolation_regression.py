@@ -507,3 +507,85 @@ def test_disk_full_and_systemd_hardening_invariants(tmp_path: Path, monkeypatch)
         for line in unit.splitlines():
             if not line.strip().startswith("#"):
                 assert forbidden not in line, f"Forbidden coupling {forbidden} in algo-vmi.service"
+
+
+def test_snapshot_publisher_production_wiring_and_systemd_units(tmp_path: Path):
+    """Verify python -m app.vmi.snapshot discovers daily shards, publishes, and VMIWorker reads it."""
+    journal_base = tmp_path / "shared_index_observations.sqlite3"
+    shard_path = tmp_path / "shared_index_observations_2027_01_02.sqlite3"
+    snap_dir = tmp_path / "snapshots"
+
+    now_ns = time.time_ns()
+    conn = sqlite3.connect(str(shard_path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "CREATE TABLE data_catalog (source TEXT, instrument TEXT, timestamp_ns INTEGER, payload_json TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+        ("angelone-live", "NIFTY", now_ns - 30_000_000_000, json.dumps({"ltp": 24150.5, "volume": 1000})),
+    )
+    conn.commit()
+    conn.close()
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PYTHONPATH": str(REPO_ROOT / "backend"),
+            "SECRET_KEY": "ci-test-secret-key-not-for-production",
+            "DATABASE_URL": "sqlite:///:memory:",
+            "LIVE_MARKET_DATA_PERSISTENCE_ENABLED": "false",
+            "VMI_ENABLED": "true",
+            "SHARED_INDEX_OBSERVATION_JOURNAL_DB": str(journal_base),
+            "VMI_SNAPSHOT_DIR": str(snap_dir),
+            "VMI_DISABLE_FLAG_PATH": str(tmp_path / "disabled.flag"),
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "app.vmi.snapshot"],
+        cwd=str(REPO_ROOT / "backend"),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # Verify VMIWorker reads the published snapshot cleanly
+    store = VMIStore(
+        db_path=tmp_path / "vmi.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        chart_dir=tmp_path / "charts",
+    )
+    try:
+        from app.vmi.vision_provider import VisionProviderRouter, GeminiVisionProvider
+
+        worker = VMIWorker(
+            store=store,
+            vision_router=VisionProviderRouter(primary=GeminiVisionProvider(api_key="test-key")),
+            snapshot_dir=snap_dir,
+        )
+        ticks, _ = worker._load_market_ticks(
+            contracts.SupportedInstrument.NIFTY,
+            contracts.SupportedTimeframe.M5,
+            now_ns,
+        )
+        assert len(ticks) == 1
+        assert ticks[0].price == 24150.5
+        assert worker._snapshot_status == "HEALTHY"
+    finally:
+        store.close()
+
+    # Verify snapshot systemd unit + timer hardening
+    snap_unit = (REPO_ROOT / "deploy" / "algo-vmi-snapshot.service").read_text(encoding="utf-8")
+    snap_timer = (REPO_ROOT / "deploy" / "algo-vmi-snapshot.timer").read_text(encoding="utf-8")
+    assert "CPUQuota=10%" in snap_unit
+    assert "MemoryMax=256M" in snap_unit
+    assert "IPAddressDeny=any" in snap_unit
+    assert "InaccessiblePaths=-/opt/Algo-Trading/backend/.env" in snap_unit
+    assert "OnUnitActiveSec=5min" in snap_timer
+    for forbidden in ("PartOf=", "BindsTo=", "Requires=algo-trading"):
+        for line in snap_unit.splitlines():
+            if not line.strip().startswith("#"):
+                assert forbidden not in line, f"Forbidden coupling {forbidden} in algo-vmi-snapshot.service"
+

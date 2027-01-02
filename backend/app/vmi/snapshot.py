@@ -371,3 +371,60 @@ def open_verified_snapshot(
             lease_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def discover_recorder_shard_paths(base_db_path: str | Path, *, max_shards: int = 2) -> list[Path]:
+    """Discover the newest daily recorder shards plus legacy base DB without scanning everything."""
+    base = Path(base_db_path)
+    candidates: list[Path] = []
+    parent = base.parent
+    if parent.exists():
+        daily = sorted(
+            parent.glob(f"{base.stem}_*.sqlite3"),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for p in daily[: max(1, int(max_shards))]:
+            if p.exists():
+                candidates.append(p)
+    if base.exists() and base not in candidates:
+        candidates.append(base)
+    return candidates
+
+
+def main() -> int:
+    import logging
+    import sys
+    from app.core.config import settings
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    log = logging.getLogger("algo.vmi.snapshot")
+
+    if not settings.VMI_ENABLED or Path(settings.VMI_DISABLE_FLAG_PATH).exists():
+        log.info("VMI snapshot publisher disabled; exiting cleanly.")
+        return 0
+
+    shard_paths = discover_recorder_shard_paths(settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB, max_shards=2)
+    publisher = SnapshotPublisher(
+        snapshot_dir=settings.VMI_SNAPSHOT_DIR,
+        max_rows_per_publish=50_000,
+        max_lookback_seconds=7 * 86400,
+        retain_snapshots=3,
+    )
+    manifest = publisher.publish_from_recorder_dbs(shard_paths)
+    log.info(
+        "Published VMI snapshot %s (rows=%d, sources=%d)",
+        manifest.snapshot_id,
+        manifest.row_count,
+        len(shard_paths),
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())
+
