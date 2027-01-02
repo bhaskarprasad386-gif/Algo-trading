@@ -342,13 +342,13 @@ class SnapshotPublisher:
                 buckets: dict[tuple[str, str], list[tuple[str, str, int, str]]] = {
                     (inst, seg): [] for inst in allowed_instruments for seg in ("index", "deriv")
                 }
-                scan_limit = min(25_000, self._max_rows)
+                scan_limit = min(15_000, self._max_rows)
                 allowed_sources = (
                     {source}
                     if source
                     else {"shared-index-runner", "angelone-live", "angelone-live-1s", "shared-index-market-data"}
                 )
-                deadline_mono = t0 + 15.0
+                deadline_mono = t0 + 30.0
 
                 for raw_path in recorder_db_paths:
                     if time.monotonic() >= deadline_mono:

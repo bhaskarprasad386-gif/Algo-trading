@@ -17,7 +17,7 @@ EnvironmentFile=-/etc/algo-vmi/vmi.env
 
 ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.vmi.snapshot
 
-TimeoutStartSec=60s
+TimeoutStartSec=180s
 TimeoutStopSec=5s
 Restart=no
 
