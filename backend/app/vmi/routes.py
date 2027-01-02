@@ -287,9 +287,12 @@ async def _enqueue_via_ipc_or_store(
         "payload": payload,
         "max_retries": max_retries,
     }
+    headers = {}
+    if (settings.VMI_INTERNAL_TOKEN or "").strip():
+        headers["X-VMI-Internal-Token"] = settings.VMI_INTERNAL_TOKEN.strip()
     try:
         async with httpx.AsyncClient(timeout=0.4) as client:
-            resp = await client.post(ipc_url, json=body)
+            resp = await client.post(ipc_url, json=body, headers=headers)
             if resp.status_code in (200, 202):
                 return VMIJobRecord.model_validate(resp.json())
             if resp.status_code == 429:

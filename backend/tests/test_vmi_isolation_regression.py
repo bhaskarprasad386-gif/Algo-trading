@@ -1107,5 +1107,83 @@ def test_p0_weekend_7_shard_discovery(tmp_path: Path):
     assert len(found) == 7
 
 
+def test_empty_snapshot_preserves_previous_valid_snapshot_and_env_recorder_path(tmp_path: Path):
+    """A 0-row publish must not overwrite a previous valid snapshot; algo-vmi.env.example must pin absolute recorder DB."""
+    vmi_env = (REPO_ROOT / "deploy" / "algo-vmi.env.example").read_text(encoding="utf-8")
+    assert "SHARED_INDEX_OBSERVATION_JOURNAL_DB=/opt/Algo-Trading/backend/shared_index_observations.sqlite3" in vmi_env
+
+    snap_dir = tmp_path / "snapshots"
+    lease_dir = tmp_path / "leases"
+    pub = SnapshotPublisher(snapshot_dir=snap_dir, lease_dir=lease_dir)
+    now_ns = 1_790_000_000_000_000_000
+    m1 = pub.publish_rows(
+        [("shared-index-runner", "NIFTY", now_ns - 5_000_000_000, json.dumps({"ltp": 24100.0}))],
+        now_ns=now_ns,
+    )
+    assert m1.row_count == 1
+
+    # Empty recorder DB -> must preserve m1 and record SKIPPED_EMPTY_PRESERVED_PREVIOUS
+    empty_rec = tmp_path / "empty_rec.sqlite3"
+    conn = sqlite3.connect(str(empty_rec))
+    conn.execute("CREATE TABLE data_catalog (source TEXT, instrument TEXT, timestamp_ns INTEGER, payload_json TEXT)")
+    conn.commit()
+    conn.close()
+
+    m2 = pub.publish_from_recorder_dbs([empty_rec], now_ns=now_ns + 1_000_000_000)
+    assert m2.snapshot_id == m1.snapshot_id
+    from app.vmi.snapshot import read_snapshot_status
+
+    st = read_snapshot_status(snap_dir)
+    assert st["last_status"] == "SKIPPED_EMPTY_PRESERVED_PREVIOUS"
+
+
+def test_internal_ipc_token_enforcement(tmp_path: Path, monkeypatch):
+    """Verify POST /internal/jobs/enqueue rejects missing/wrong X-VMI-Internal-Token with 403."""
+    from app.vmi.service import VMIHealthServer
+    from app.vmi.vision_provider import GeminiVisionProvider, VisionProviderRouter
+
+    store = VMIStore(
+        db_path=tmp_path / "vmi.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        chart_dir=tmp_path / "charts",
+    )
+    worker = VMIWorker(
+        store=store,
+        vision_router=VisionProviderRouter(primary=GeminiVisionProvider(api_key="test-key")),
+        snapshot_dir=tmp_path / "snapshots",
+        lease_dir=tmp_path / "leases",
+    )
+    port = _free_port()
+    monkeypatch.setattr(settings, "VMI_INTERNAL_TOKEN", "secret-internal-token-123")
+
+    async def _run():
+        srv = VMIHealthServer(worker, store, host="127.0.0.1", port=port)
+        worker.start()
+        await srv.start()
+        try:
+            payload = {
+                "idempotency_key": "ipc-auth-test-1",
+                "job_type": "AUTO_CHART",
+                "instrument": "NIFTY",
+                "timeframe": "5m",
+            }
+            async with httpx.AsyncClient(timeout=1.0) as client:
+                r_bad = await client.post(f"http://127.0.0.1:{port}/internal/jobs/enqueue", json=payload)
+                assert r_bad.status_code == 403
+                r_ok = await client.post(
+                    f"http://127.0.0.1:{port}/internal/jobs/enqueue",
+                    json=payload,
+                    headers={"X-VMI-Internal-Token": "secret-internal-token-123"},
+                )
+                assert r_ok.status_code == 202
+        finally:
+            await srv.stop()
+            await worker.stop(timeout_seconds=2.0)
+            store.close()
+
+    asyncio.run(_run())
+
+
+
 
 

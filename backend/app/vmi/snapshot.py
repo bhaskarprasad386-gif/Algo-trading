@@ -401,6 +401,30 @@ class SnapshotPublisher:
                     rows.extend(drv_rows[:drv_cap])
 
                 rows.sort(key=lambda r: r[2])
+                if not rows:
+                    existing_manifests = sorted(
+                        [p for p in self._dir.glob("snapshot_*.manifest.json") if not p.name.startswith(".tmp_")],
+                        key=lambda p: p.name,
+                        reverse=True,
+                    )
+                    for m_path in existing_manifests:
+                        try:
+                            existing_m = SnapshotManifest.from_json(m_path.read_text(encoding="utf-8"))
+                            if existing_m.row_count > 0 and (self._dir / existing_m.db_filename).exists():
+                                _write_snapshot_status(
+                                    self._dir,
+                                    {
+                                        **prev_status,
+                                        "last_status": "SKIPPED_EMPTY_PRESERVED_PREVIOUS",
+                                        "last_attempt_ns": ref_ns,
+                                        "publish_duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                                        "defer_or_fail_reason": f"0 rows matched in {len(recorder_db_paths)} shard(s); preserved snapshot {existing_m.snapshot_id}",
+                                    },
+                                )
+                                return existing_m
+                        except (OSError, ValueError, SnapshotError):
+                            continue
+
                 manifest = self.publish_rows(rows, instruments=allowed_instruments, now_ns=ref_ns)
                 dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 _write_snapshot_status(
@@ -411,7 +435,7 @@ class SnapshotPublisher:
                         "last_attempt_ns": ref_ns,
                         "publish_duration_ms": dur_ms,
                         "row_count": manifest.row_count,
-                        "defer_or_fail_reason": None,
+                        "defer_or_fail_reason": None if manifest.row_count > 0 else f"0 rows matched in {len(recorder_db_paths)} shard(s)",
                     },
                 )
                 return manifest
