@@ -73,3 +73,19 @@ URL, cookies, or browser history).
 Local tests: `python3 -B -m unittest discover -s deploy/iv-backtesting -p 'test_*.py'`.
 These are contract, state-machine, routing and report projection tests; they
 do not substitute for actual worker integration qualification.
+
+## Real systemd acceptance gate
+
+The dashboard CI now includes `real-systemd-synthetic`: an explicit disposable
+GitHub-hosted Ubuntu 24.04 VM with a separately checked-out exact worker
+commit, its real same-boot synthetic qualification, verified underlying disk
+throttle, actual gateway/dispatcher service files, synthetic date
+`2000-01-03` only, strict full-session preflight and explicit digest-bound
+execution. It verifies HTTP auth, peer UID, actual cgroup bounds, immutable
+proof handoff, sealed report/CSV, both 375-minute populations, observed
+crossings, paginated IST rows, and no auto-replay on service restart.
+It refuses existing installations and normal market hours; a market-hours
+block is NOT a passing gate and must be tested off-market without weakening
+the launcher. The workflow summary is synthetic evidence, not production
+market data, actual VPS validation or feed-continuity certification. A
+separate explicit VPS integration/continuity approval remains required.

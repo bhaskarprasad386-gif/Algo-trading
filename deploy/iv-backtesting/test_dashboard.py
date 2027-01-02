@@ -1,5 +1,6 @@
 """Tests exercise the dashboard without mounting production data or launching services."""
 from copy import deepcopy
+from hashlib import sha256
 from datetime import datetime
 import json
 from pathlib import Path
@@ -81,6 +82,65 @@ class ProjectionTests(unittest.TestCase):
         self.assertNotIn("--resume",a)
         self.assertNotIn("--synthetic-load",a)
 
+class ArtifactBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.ident="b"*64
+        self.folder=Path(self.tmp.name)/("iv-"+DAY+"-"+self.ident)
+        self.folder.mkdir()
+        self.inputs={CAT["sessions"][DAY][k]["name"]:PIN for k in ("iv","futures")}
+        self.job={"id":ID,"session":DAY,"proof_sha256":PIN,"preflight":{"coverage_sha256":PIN}}
+        self.result={**fixture(),"run_id":self.ident,"inputs":self.inputs,
+            "reproducibility":{"sha256":PIN},"replay_job":{"job_id":self.ident,"evaluated_input_prefix":{"frames":750}},
+            "execution_readiness":{"status":"ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION","coverage_sha256":PIN},
+            "manual_preflight_evidence":{"proof_sha256":PIN,"qualification_sha256":PIN,
+                "authorizes_live_orders_or_deployment":False,"coverage_sha256":PIN}}
+        self.raw=d.canonical(self.result)
+        (self.folder/"report.json").write_bytes(self.raw)
+        self.csv=b"decision_ns,underlying\n"
+        (self.folder/"signals.csv").write_bytes(self.csv)
+        self.manifest={"job_id":self.ident,"plan_sha256":self.ident,"prefix":{"frames":750},"semantic_sha256":PIN,
+            "artifacts":{"report.json":{"bytes":len(self.raw),"sha256":sha256(self.raw).hexdigest()},
+                         "signals.csv":{"bytes":len(self.csv),"sha256":sha256(self.csv).hexdigest()}}}
+        self.write_manifest()
+    def write_manifest(self):
+        (self.folder/"manifest.json").write_bytes(d.canonical({"payload":self.manifest,
+            "sha256":sha256(d.canonical(self.manifest)).hexdigest()}))
+    def verify(self):
+        return d.verify_worker_result(self.folder,self.result,self.raw,self.job,CAT)
+    def test_actual_worker_manifest_envelope(self):
+        self.verify()
+        (self.folder/"manifest.json").write_bytes(d.canonical(self.manifest))
+        with self.assertRaises(ValueError):self.verify()
+    def test_tampered_manifest_digest(self):
+        (self.folder/"manifest.json").write_bytes(d.canonical({"payload":self.manifest,"sha256":"0"*64}))
+        with self.assertRaises(ValueError):self.verify()
+    def test_tampered_csv(self):
+        (self.folder/"signals.csv").write_bytes(self.csv+b"tamper")
+        with self.assertRaises(ValueError):self.verify()
+    def test_resealed_wrong_identity_or_proof_still_rejected(self):
+        self.manifest["prefix"]={"frames":751};self.write_manifest()
+        with self.assertRaises(ValueError):self.verify()
+        self.manifest["prefix"]={"frames":750};self.write_manifest()
+        self.job["proof_sha256"]="c"*64
+        with self.assertRaises(ValueError):self.verify()
+    def test_strict_preflight_plan_binding(self):
+        plan={"code_sha":SHA,"session_date":DAY,"job_label":ID,"inputs":self.inputs,
+              "symbols":list(d.SYMBOLS),"allow_partial":False,"move_bps":None}
+        report={"status":"PREFLIGHT_ONLY","signals":[],"authorizes_execution":False,"automatic_execution":False,
+                "runtime_parity":False,"live_orders":0,"telegram_sent":0,"inputs":self.inputs,
+                "input_mode":"RECONSTRUCTED_SAMPLER_ROWS","coverage_errors":[],
+                "preflight_qualification_sha256":PIN,"preflight_execution_plan":plan,
+                "preflight_job_id":sha256(d.canonical(plan)).hexdigest(),
+                "execution_readiness":{"status":"ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION",
+                    "authorizes_execution":False,"allow_partial":False,"coverage_sha256":PIN,"blockers":[]}}
+        self.assertEqual(d.verify_preflight_result(report,self.job,CAT)["coverage_sha256"],PIN)
+        bad=deepcopy(report);bad["coverage_errors"]=["gap"]
+        with self.assertRaises(ValueError):d.verify_preflight_result(bad,self.job,CAT)
+        bad=deepcopy(report);bad["preflight_execution_plan"]["job_label"]="other"
+        bad["preflight_job_id"]=sha256(d.canonical(bad["preflight_execution_plan"])).hexdigest()
+        with self.assertRaises(ValueError):d.verify_preflight_result(bad,self.job,CAT)
+
 class FakeWorker:
     def __init__(self,blocked=False):
         self.calls=[]; self.event=Event(); self.blocked=blocked
@@ -89,7 +149,7 @@ class FakeWorker:
         if not self.event.wait(2):raise RuntimeError("fixture timed out")
         if execute:return "result",d.project(fixture(),DAY,SHA)
         return "proof",{"gate":"BLOCKED" if self.blocked else "ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION",
-                        "proof_sha256":PIN,"blockers":[],"coverage_errors":[],"coverage":{}}
+                        "proof_sha256":PIN,"coverage_sha256":PIN,"blockers":[],"coverage_errors":[],"coverage":{}}
 
 class StateTests(unittest.TestCase):
     def setUp(self):

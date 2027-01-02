@@ -231,6 +231,67 @@ def project(report, day, expected_sha):
             "runtime_parity": False, "opportunities": items, "crossings": crossings}
 
 
+
+def verify_worker_result(folder, report, raw, job, config):
+    """Match the qualified worker's checksummed record envelope and both artifacts."""
+    envelope = strict_json(read_regular(folder/"manifest.json", 128*1024))
+    require(isinstance(envelope, dict) and set(envelope) == {"payload", "sha256"}
+            and isinstance(envelope["payload"], dict)
+            and envelope["sha256"] == sha256(canonical(envelope["payload"])).hexdigest(),
+            "worker manifest record integrity failed")
+    manifest = envelope["payload"]
+    ident = folder.name.rsplit("-", 1)[1]
+    require(manifest.get("job_id") == manifest.get("plan_sha256") == report.get("run_id") == ident
+            and HEX64.fullmatch(ident)
+            and manifest.get("semantic_sha256") == report["reproducibility"]["sha256"]
+            and manifest.get("prefix") == report["replay_job"]["evaluated_input_prefix"]
+            and report["replay_job"]["job_id"] == ident, "worker result identity mismatch")
+    checks = manifest["artifacts"]
+    require(isinstance(checks, dict) and set(checks) == {"report.json", "signals.csv"}
+            and {p.name for p in folder.iterdir()} == {"report.json", "signals.csv", "manifest.json"},
+            "unexpected worker artifact inventory")
+    csv_raw = read_regular(folder/"signals.csv", MAX_REPORT)
+    require(checks["report.json"] == {"bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+            and checks["signals.csv"] == {"bytes": len(csv_raw), "sha256": sha256(csv_raw).hexdigest()},
+            "worker artifact digest mismatch")
+    proof = report["manual_preflight_evidence"]
+    require(proof["proof_sha256"] == job["proof_sha256"]
+            and proof["qualification_sha256"] == config["qualification"]["sha256"]
+            and proof["authorizes_live_orders_or_deployment"] is False
+            and proof["coverage_sha256"] == job["preflight"]["coverage_sha256"]
+            and report["execution_readiness"]["status"] == "ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION"
+            and report["execution_readiness"]["coverage_sha256"] == proof["coverage_sha256"],
+            "worker result proof binding mismatch")
+    entry = config["sessions"][job["session"]]
+    require(report["inputs"] == {entry[k]["name"]: entry[k]["sha256"] for k in ("iv", "futures")},
+            "worker result input pin mismatch")
+
+
+def verify_preflight_result(report, job, config):
+    entry = config["sessions"][job["session"]]
+    inputs = {entry[k]["name"]: entry[k]["sha256"] for k in ("iv", "futures")}
+    plan = report["preflight_execution_plan"]
+    require(report.get("status") == "PREFLIGHT_ONLY" and report.get("signals") == []
+            and "evaluation" not in report and report.get("authorizes_execution") is False
+            and report.get("automatic_execution") is False and report.get("runtime_parity") is False
+            and report.get("live_orders") == 0 and report.get("telegram_sent") == 0
+            and report["inputs"] == inputs and report["input_mode"] == "RECONSTRUCTED_SAMPLER_ROWS"
+            and report["preflight_qualification_sha256"] == config["qualification"]["sha256"]
+            and report["preflight_job_id"] == sha256(canonical(plan)).hexdigest()
+            and plan["code_sha"] == config["worker_sha"] and plan["session_date"] == job["session"]
+            and plan["job_label"] == job["id"] and plan["inputs"] == inputs
+            and plan["symbols"] == list(SYMBOLS) and plan["allow_partial"] is False
+            and plan["move_bps"] == entry["move_bps"], "not a matching honest strict preflight report")
+    gate = report["execution_readiness"]
+    require(gate["status"] in ("BLOCKED", "ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION")
+            and gate["authorizes_execution"] is False and gate["allow_partial"] is False
+            and HEX64.fullmatch(gate["coverage_sha256"]), "invalid preflight readiness")
+    if gate["status"] == "ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION":
+        require(gate["blockers"] == [] and report["coverage_errors"] == [],
+                "eligible preflight contains blockers or coverage errors")
+    return gate
+
+
 class Worker:
     def __init__(self, config):
         self.config = config
@@ -274,7 +335,7 @@ class Worker:
         env = {"PATH": "/usr/bin:/bin", "IV_REPLAY_EXPECTED_SHA": self.config["worker_sha"],
                "IV_REPLAY_BLOCK_DEVICE": self.config["block_device"]}
         with subprocess.Popen(self.arguments(job, execute), cwd=CODE, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                              stdout=subprocess.PIPE) as proc:
             captured=bytearray()
             overflow=False
             while True:
@@ -297,19 +358,10 @@ class Worker:
         require(report.get("session_date") == job["session"] and report.get("code_sha") == self.config["worker_sha"],
                 "worker report identity mismatch")
         if execute:
-            manifest = strict_json(read_regular(folder/"manifest.json",128*1024))
-            check = manifest["artifacts"]["report.json"]
-            require(manifest["job_id"] == report["run_id"] == folder.name.rsplit("-",1)[1] and
-                    check == {"bytes":len(raw),"sha256":sha256(raw).hexdigest()} and
-                    report["manual_preflight_evidence"]["proof_sha256"] == job["proof_sha256"],
-                    "worker result seal mismatch")
+            verify_worker_result(folder, report, raw, job, self.config)
             return folder.name, project(report, job["session"], self.config["worker_sha"])
-        require(report.get("status") == "PREFLIGHT_ONLY" and report.get("signals") == [] and
-                report.get("authorizes_execution") is False and report.get("automatic_execution") is False,
-                "not an honest preflight report")
-        gate = report["execution_readiness"]
+        gate = verify_preflight_result(report, job, self.config)
         status = gate["status"]
-        require(status in ("BLOCKED","ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION"), "invalid preflight status")
         digest = sha256(raw).hexdigest()
         if status == "ELIGIBLE_FOR_EXPLICIT_MANUAL_EXECUTION":
             dest = INPUT/("dashboard-proof-"+job["id"]+".json")
@@ -330,7 +382,8 @@ class Worker:
             summary[s] = {"frames":r.get("frames"),"joint_minutes":r.get("joint_minutes"),
                           "minutes":r.get("minutes"),"native_pair_frames":r.get("native_pair_frames")}
         return folder.name, {"proof_sha256":digest,"gate":status,"blockers":gate["blockers"],
-                             "coverage_errors":report["coverage_errors"],"coverage":summary}
+                             "coverage_errors":report["coverage_errors"],"coverage":summary,
+                             "coverage_sha256":gate["coverage_sha256"]}
 
 
 class Controller:
@@ -421,7 +474,10 @@ class Controller:
                 return {**j}
             if op == "execute":
                 require(set(r)=={"op","id","proof_sha256"} and j["status"]=="READY"
-                        and r["proof_sha256"]==j["proof_sha256"],"explicit matching reviewed preflight required")
+                        and r["proof_sha256"]==j["proof_sha256"]
+                        and isinstance(j.get("preflight",{}).get("coverage_sha256"),str)
+                        and HEX64.fullmatch(j["preflight"]["coverage_sha256"]),
+                        "explicit matching reviewed preflight required; repeat older preflight")
                 require(j["session"] in self.config["sessions"] and j["binding"]==self.binding(j["session"]),
                         "session catalog or qualification changed; new preflight required")
                 self.start(j,True)
