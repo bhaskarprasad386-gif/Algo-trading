@@ -6,7 +6,7 @@ import { Card, PageTitle, StatusDot } from "@/components/ui";
 import { appConfig } from "@/lib/config";
 
 type Instrument = "NIFTY" | "BANKNIFTY";
-type Timeframe = "5m" | "15m" | "1h" | "1d";
+type Timeframe = "1m" | "5m" | "15m" | "1h" | "1d";
 type AnalysisType = "FULL_STRUCTURE" | "DIVERGENCE" | "BREAKOUT_REVERSAL";
 type TabId = "auto" | "manual" | "results" | "compare" | "health";
 
@@ -73,6 +73,16 @@ interface VMIStatusResponse {
   service_reachable?: boolean;
   degraded?: boolean;
   degraded_reasons?: string[];
+  snapshot_status?: string;
+  snapshot_metrics?: {
+    last_status?: string;
+    last_success_ns?: number | null;
+    publish_duration_ms?: number | null;
+    snapshot_age_seconds?: number | null;
+    row_count?: number | null;
+    incremental_mode?: string | null;
+    defer_or_fail_reason?: string | null;
+  };
   auto_enabled: boolean;
   auto_shadow_mode: boolean;
   manual_enabled: boolean;
@@ -95,6 +105,8 @@ interface VMIStatusResponse {
   provider_health: {
     primary_provider: string;
     primary_model: string;
+    api_key_configured?: boolean;
+    gemini_configured?: boolean;
     fallback_configured: boolean;
     circuit_breaker: { state: string; consecutive_failures: number; cooldown_remaining_seconds: number };
     quota: { rpm_used: number; rpm_limit: number; rpd_used: number; rpd_limit: number };
@@ -374,7 +386,7 @@ export default function VisualIntelligencePage() {
               </button>
             ))}
             <span className="mx-1 h-4 w-px theme-border" />
-            {(["5m", "15m", "1h", "1d"] as Timeframe[]).map((tf) => (
+            {(["1m", "5m", "15m", "1h", "1d"] as Timeframe[]).map((tf) => (
               <button
                 key={tf}
                 onClick={() => setTimeframe(tf)}
@@ -388,6 +400,14 @@ export default function VisualIntelligencePage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className={`inline-flex items-center gap-1.5 rounded-full border theme-border theme-surface-2 px-3 py-1 font-semibold ${statusData?.provider_health?.api_key_configured ? "theme-success" : "theme-danger"}`}>
+              {statusData?.provider_health?.api_key_configured ? "GEMINI CONFIGURED" : "GEMINI UNAVAILABLE (NO KEY)"}
+            </span>
+            {statusData?.snapshot_metrics?.snapshot_age_seconds != null && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border theme-border theme-surface-2 px-3 py-1 font-semibold theme-muted">
+                Snapshot: {statusData.snapshot_metrics.snapshot_age_seconds}s ({statusData.snapshot_metrics.row_count ?? 0} rows)
+              </span>
+            )}
             <span className="inline-flex items-center gap-1.5 rounded-full border theme-border theme-surface-2 px-3 py-1 font-semibold theme-warning">
               <ShieldAlert size={13} />
               {statusData?.auto_shadow_mode ? "SHADOW MODE" : "ACTIVE"} · LIVE ORDERS OFF
@@ -425,8 +445,16 @@ export default function VisualIntelligencePage() {
 
       {errorMsg ? (
         <Card className="border-red-500/40 p-4 text-xs theme-danger">
-          <div className="flex items-center gap-2 font-semibold">
-            <AlertTriangle size={15} /> {errorMsg}
+          <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+            <span className="flex items-center gap-2">
+              <AlertTriangle size={15} /> {errorMsg}
+            </span>
+            <button
+              onClick={() => void refreshAll()}
+              className="rounded-lg border border-red-500/40 px-2.5 py-1 text-[11px] font-semibold hover:opacity-90"
+            >
+              Retry
+            </button>
           </div>
         </Card>
       ) : null}
@@ -555,16 +583,33 @@ export default function VisualIntelligencePage() {
                   </select>
                 </label>
 
-                <label className="block text-xs">
-                  <span className="font-semibold theme-text">Chart Timestamp (optional ISO)</span>
-                  <input
-                    type="text"
-                    value={chartTimestampIso}
-                    onChange={(e) => setChartTimestampIso(e.target.value)}
-                    placeholder="2026-12-31T14:30:00+05:30"
-                    className="mt-1 w-full rounded-lg border theme-border theme-surface-2 px-3 py-2 text-xs theme-text"
-                  />
-                </label>
+                <div className="block text-xs">
+                  <span className="font-semibold theme-text">Historical Date &amp; Time (IST, optional)</span>
+                  <div className="mt-1 flex gap-1.5">
+                    <input
+                      type="date"
+                      aria-label="Historical Analysis Date"
+                      value={chartTimestampIso.slice(0, 10)}
+                      onChange={(e) => {
+                        const d = e.target.value;
+                        const t = chartTimestampIso.length >= 16 ? chartTimestampIso.slice(11, 16) : "15:15";
+                        setChartTimestampIso(d ? `${d}T${t}:00+05:30` : "");
+                      }}
+                      className="w-full rounded-lg border theme-border theme-surface-2 px-2 py-2 text-xs theme-text"
+                    />
+                    <input
+                      type="time"
+                      aria-label="Historical Analysis Time"
+                      value={chartTimestampIso.length >= 16 ? chartTimestampIso.slice(11, 16) : ""}
+                      onChange={(e) => {
+                        const t = e.target.value;
+                        const d = chartTimestampIso.length >= 10 ? chartTimestampIso.slice(0, 10) : new Date().toISOString().slice(0, 10);
+                        setChartTimestampIso(t ? `${d}T${t}:00+05:30` : "");
+                      }}
+                      className="w-28 rounded-lg border theme-border theme-surface-2 px-2 py-2 text-xs theme-text"
+                    />
+                  </div>
+                </div>
               </div>
 
               <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed theme-border theme-surface-2 p-5 text-center hover:opacity-90">
@@ -813,8 +858,11 @@ export default function VisualIntelligencePage() {
                 </div>
               </div>
               <div className="rounded-xl border theme-border theme-surface-2 p-4 space-y-1.5">
-                <div className="font-bold theme-text">Vision Provider &amp; Quota</div>
+                <div className="font-bold theme-text">Vision Provider &amp; Snapshot</div>
                 <div className="theme-muted">Primary: {statusData.provider_health?.primary_provider ?? "gemini"} ({statusData.provider_health?.primary_model ?? "N/A"})</div>
+                <div className={`font-semibold ${statusData.provider_health?.api_key_configured ? "theme-success" : "theme-danger"}`}>
+                  Gemini API Key: {statusData.provider_health?.api_key_configured ? "CONFIGURED" : "NOT SET (UNAVAILABLE)"}
+                </div>
                 <div className={`font-semibold ${statusTone(statusData.provider_health?.circuit_breaker?.state ?? "UNKNOWN")}`}>
                   Circuit Breaker: {statusData.provider_health?.circuit_breaker?.state ?? "UNKNOWN"}
                 </div>
@@ -822,6 +870,16 @@ export default function VisualIntelligencePage() {
                   Quota: {statusData.provider_health?.quota?.rpm_used ?? 0}/{statusData.provider_health?.quota?.rpm_limit ?? 0} RPM ·{" "}
                   {statusData.provider_health?.quota?.rpd_used ?? 0}/{statusData.provider_health?.quota?.rpd_limit ?? 0} RPD
                 </div>
+                <div className="theme-muted">
+                  Snapshot: {statusData.snapshot_metrics?.last_status ?? statusData.snapshot_status ?? "UNKNOWN"} · Age:{" "}
+                  {statusData.snapshot_metrics?.snapshot_age_seconds != null ? `${statusData.snapshot_metrics.snapshot_age_seconds}s` : "N/A"} · Rows:{" "}
+                  {statusData.snapshot_metrics?.row_count ?? 0}
+                </div>
+                {statusData.snapshot_metrics?.last_success_ns ? (
+                  <div className="theme-muted">
+                    Last Snapshot: {fmtIst(statusData.snapshot_metrics.last_success_ns)}
+                  </div>
+                ) : null}
               </div>
             </div>
           ) : (

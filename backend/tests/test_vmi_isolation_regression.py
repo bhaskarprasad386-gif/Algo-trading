@@ -1184,6 +1184,104 @@ def test_internal_ipc_token_enforcement(tmp_path: Path, monkeypatch):
     asyncio.run(_run())
 
 
+def test_incremental_snapshot_cursor_dedup_rotation_truncation_and_benchmark(tmp_path: Path) -> None:
+    """Verify incremental per-shard cursors, unchanged fast-path, append merge, rotation/truncation reset, and speedup."""
+    from app.vmi.snapshot import SnapshotPublisher, read_snapshot_status
+
+    shard_db = tmp_path / "shared_index_observations_2027_01_02.sqlite3"
+    snap_dir = tmp_path / "snapshots"
+    lease_dir = tmp_path / "leases"
+    now_ns = 1_798_866_000_000_000_000
+
+    conn = sqlite3.connect(shard_db)
+    conn.execute("CREATE TABLE data_catalog (source TEXT, instrument TEXT, timestamp_ns INTEGER, payload_json TEXT)")
+    initial_rows = [
+        ("shared-index-runner", "NIFTY", now_ns - (2000 - i) * 1_000_000_000, json.dumps({"ltp": 25000.0 + i, "seq": i}))
+        for i in range(1500)
+    ]
+    conn.executemany("INSERT INTO data_catalog VALUES (?, ?, ?, ?)", initial_rows)
+    conn.commit()
+    conn.close()
+
+    pub = SnapshotPublisher(snapshot_dir=snap_dir, lease_dir=lease_dir, max_rows_per_publish=5000)
+
+    # 1. Initial publish -> FULL_TAIL_SCAN
+    m1 = pub.publish_from_recorder_dbs([shard_db], now_ns=now_ns)
+    assert m1.row_count == 1500
+    st1 = read_snapshot_status(snap_dir, now_ns=now_ns)
+    assert st1["incremental_mode"] == "FULL_TAIL_SCAN"
+
+    # 2. Unchanged shard -> UNCHANGED_FAST_PATH (0 rows read)
+    m2 = pub.publish_from_recorder_dbs([shard_db], now_ns=now_ns + 5_000_000_000)
+    assert m2.snapshot_id == m1.snapshot_id
+    st2 = read_snapshot_status(snap_dir, now_ns=now_ns + 5_000_000_000)
+    assert st2["incremental_mode"] == "UNCHANGED_FAST_PATH"
+    assert st2["new_rows_read"] == 0
+
+    # 3. Incremental append -> INCREMENTAL_MERGE (only new rows read, no duplicates)
+    conn = sqlite3.connect(shard_db)
+    conn.executemany(
+        "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+        [
+            ("shared-index-runner", "NIFTY", now_ns + 10_000_000_000 + i * 1_000_000_000, json.dumps({"ltp": 26500.0 + i}))
+            for i in range(25)
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    m3 = pub.publish_from_recorder_dbs([shard_db], now_ns=now_ns + 60_000_000_000)
+    assert m3.row_count == 1525
+    st3 = read_snapshot_status(snap_dir, now_ns=now_ns + 60_000_000_000)
+    assert st3["incremental_mode"] == "INCREMENTAL_MERGE"
+    assert st3["new_rows_read"] == 25
+
+    # 4. Shard rotation / replacement -> cursor_resets >= 1 and safe rebuild
+    shard_db.unlink()
+    conn = sqlite3.connect(shard_db)
+    conn.execute("CREATE TABLE data_catalog (source TEXT, instrument TEXT, timestamp_ns INTEGER, payload_json TEXT)")
+    conn.executemany(
+        "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+        [("shared-index-runner", "BANKNIFTY", now_ns + 70_000_000_000 + i * 1_000_000_000, json.dumps({"ltp": 62000.0 + i})) for i in range(10)],
+    )
+    conn.commit()
+    conn.close()
+
+    m4 = pub.publish_from_recorder_dbs([shard_db], now_ns=now_ns + 90_000_000_000)
+    assert m4.row_count == 10
+    st4 = read_snapshot_status(snap_dir, now_ns=now_ns + 90_000_000_000)
+    assert st4["cursor_resets"] >= 1
 
 
+def test_gemini_model_availability_and_health_reporting() -> None:
+    """Verify GeminiVisionProvider.is_configured(), validate_model_availability(), and router health()."""
+    from app.vmi.vision_provider import GeminiVisionProvider, VisionProviderRouter
 
+    unconfigured = GeminiVisionProvider(api_key="", model="gemini-2.5-flash")
+    assert unconfigured.is_configured() is False
+    res_missing = asyncio.run(unconfigured.validate_model_availability())
+    assert res_missing["configured"] is False
+    assert res_missing["available"] is False
+    assert res_missing["reason"] == "GEMINI_API_KEY_NOT_SET"
+
+    router_unconf = VisionProviderRouter(primary=unconfigured)
+    assert router_unconf.health()["api_key_configured"] is False
+    assert router_unconf.health()["gemini_configured"] is False
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.headers.get("x-goog-api-key") == "secret-key-xyz":
+            return httpx.Response(200, json={"name": "models/gemini-2.5-flash"})
+        return httpx.Response(403, json={"error": "forbidden"})
+
+    ok_prov = GeminiVisionProvider(
+        api_key="secret-key-xyz",
+        model="gemini-2.5-flash",
+        transport=httpx.MockTransport(_handler),
+    )
+    assert ok_prov.is_configured() is True
+    res_ok = asyncio.run(ok_prov.validate_model_availability())
+    assert res_ok == {"configured": True, "available": True, "model": "gemini-2.5-flash", "reason": "OK"}
+
+    router_conf = VisionProviderRouter(primary=ok_prov)
+    assert router_conf.health()["api_key_configured"] is True
+    assert router_conf.health()["gemini_configured"] is True

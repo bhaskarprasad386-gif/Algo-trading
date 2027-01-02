@@ -233,6 +233,13 @@ _SAFE_FACT_KEYS = frozenset({
     "futures_price",
     "futures_oi",
     "spot_futures_basis",
+    "futures_confirmation",
+    "iv_trend",
+    "iv_expansion",
+    "ce_pe_divergence",
+    "oi_change",
+    "volume_expansion",
+    "market_structure",
     "pdh",
     "pdl",
     "pdc",
@@ -331,6 +338,34 @@ class GeminiVisionProvider:
         self._timeout = max(1.0, float(timeout_seconds))
         self._max_retries = max(0, int(max_retries))
         self._transport = transport
+
+    def is_configured(self) -> bool:
+        return bool(self._api_key)
+
+    async def validate_model_availability(self) -> dict[str, Any]:
+        """Verify Gemini API key presence and model metadata without exposing credentials."""
+        if not self._api_key:
+            return {"configured": False, "available": False, "model": self.model, "reason": "GEMINI_API_KEY_NOT_SET"}
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}"
+        headers = {"x-goog-api-key": self._api_key}
+        try:
+            async with httpx.AsyncClient(timeout=min(5.0, self._timeout), transport=self._transport) as client:
+                resp = await client.get(url, headers=headers)
+            if resp.status_code == 200:
+                return {"configured": True, "available": True, "model": self.model, "reason": "OK"}
+            return {
+                "configured": True,
+                "available": False,
+                "model": self.model,
+                "reason": f"HTTP_{resp.status_code}",
+            }
+        except httpx.HTTPError as exc:
+            return {
+                "configured": True,
+                "available": False,
+                "model": self.model,
+                "reason": _sanitize_error_text(str(exc), self._api_key),
+            }
 
     async def analyze(self, request: VisionAnalysisRequest) -> VisionRawResponse:
         if not self._api_key:
@@ -563,9 +598,12 @@ class VisionProviderRouter:
         return res, False
 
     def health(self) -> dict[str, Any]:
+        configured = bool(getattr(self._primary, "is_configured", lambda: True)())
         return {
             "primary_provider": self._primary.name,
             "primary_model": self._primary.model,
+            "api_key_configured": configured,
+            "gemini_configured": configured if self._primary.name == "gemini" else False,
             "fallback_configured": self._fallback is not None,
             "circuit_breaker": self._breaker.state(),
             "quota": self._limiter.stats(),

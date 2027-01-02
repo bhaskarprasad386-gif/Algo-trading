@@ -29,6 +29,7 @@ import uuid
 
 SNAPSHOT_SCHEMA_VERSION = "vmi.snapshot.v1"
 SNAPSHOT_STATUS_FILENAME = "snapshot_status.json"
+SNAPSHOT_CURSORS_FILENAME = ".snapshot_cursors.json"
 
 
 class SnapshotError(RuntimeError):
@@ -337,8 +338,6 @@ class SnapshotPublisher:
                     allowed_instruments = ("NIFTY", "BANKNIFTY")
 
                 per_inst_budget = max(100, self._max_rows // len(allowed_instruments))
-                # Reserve at least 50% of each instrument's budget for spot index candles,
-                # and up to 50% for options/futures so options ticks never starve spot candles.
                 buckets: dict[tuple[str, str], list[tuple[str, str, int, str]]] = {
                     (inst, seg): [] for inst in allowed_instruments for seg in ("index", "deriv")
                 }
@@ -350,30 +349,112 @@ class SnapshotPublisher:
                 )
                 deadline_mono = t0 + 30.0
 
+                cursors_path = self._dir / SNAPSHOT_CURSORS_FILENAME
+                prev_cursors: dict[str, dict[str, Any]] = {}
+                if cursors_path.exists():
+                    try:
+                        loaded_c = json.loads(cursors_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_c, dict):
+                            prev_cursors = loaded_c
+                    except (OSError, ValueError):
+                        prev_cursors = {}
+
+                prev_manifest: SnapshotManifest | None = None
+                for m_path in sorted(
+                    [p for p in self._dir.glob("snapshot_*.manifest.json") if not p.name.startswith(".tmp_")],
+                    key=lambda p: p.name,
+                    reverse=True,
+                ):
+                    try:
+                        cand_m = SnapshotManifest.from_json(m_path.read_text(encoding="utf-8"))
+                        if cand_m.row_count > 0 and (self._dir / cand_m.db_filename).exists():
+                            prev_manifest = cand_m
+                            break
+                    except (OSError, ValueError, SnapshotError):
+                        continue
+
+                new_cursors: dict[str, dict[str, Any]] = {}
+                any_changed = False
+                used_incremental_merge = False
+                cursor_resets = 0
+                new_rows_read = 0
+                seen_keys: set[tuple[str, str, int, str]] = set()
+                inst_list = list(allowed_instruments)
+
                 for raw_path in recorder_db_paths:
                     if time.monotonic() >= deadline_mono:
-                        break
-                    if all(len(b) >= per_inst_budget for b in buckets.values()):
                         break
                     db_path = Path(raw_path)
                     if not db_path.exists():
                         continue
+                    try:
+                        st = db_path.stat()
+                    except OSError:
+                        continue
+                    shard_key = str(db_path.resolve())
+                    prev_c = prev_cursors.get(shard_key)
+
                     src_conn = None
                     try:
                         uri = f"{db_path.resolve().as_uri()}?mode=ro"
                         src_conn = sqlite3.connect(uri, uri=True, timeout=0.25, check_same_thread=False)
                         src_conn.execute("PRAGMA query_only=ON")
                         src_conn.execute("PRAGMA busy_timeout=100")
-                        cur = src_conn.execute(
-                            """
-                            SELECT source, instrument, timestamp_ns, payload_json
-                            FROM data_catalog
-                            ORDER BY rowid DESC
-                            LIMIT ?
-                            """,
-                            (scan_limit,),
+                        max_row_res = src_conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM data_catalog").fetchone()
+                        cur_max_rowid = int(max_row_res[0]) if max_row_res else 0
+
+                        same_meta = (
+                            prev_c is not None
+                            and prev_manifest is not None
+                            and int(prev_c.get("inode", -1)) == int(st.st_ino)
+                            and prev_c.get("source") == source
+                            and prev_c.get("instruments") == inst_list
                         )
-                        for r_source, r_inst, r_ts, r_payload in cur.fetchall():
+                        unchanged = (
+                            same_meta
+                            and int(prev_c.get("size", -1)) == int(st.st_size)
+                            and int(prev_c.get("mtime_ns", -1)) == int(st.st_mtime_ns)
+                            and int(prev_c.get("max_rowid", -1)) == cur_max_rowid
+                        )
+                        if unchanged:
+                            new_cursors[shard_key] = dict(prev_c)
+                            continue
+
+                        any_changed = True
+                        incremental_ok = (
+                            same_meta
+                            and int(prev_c.get("size", -1)) <= int(st.st_size)
+                            and int(prev_c.get("max_rowid", -1)) < cur_max_rowid
+                        )
+
+                        if incremental_ok:
+                            prev_max_rowid = int(prev_c["max_rowid"])
+                            cur = src_conn.execute(
+                                """
+                                SELECT source, instrument, timestamp_ns, payload_json
+                                FROM data_catalog
+                                WHERE rowid > ?
+                                ORDER BY rowid ASC
+                                LIMIT ?
+                                """,
+                                (prev_max_rowid, scan_limit),
+                            )
+                            used_incremental_merge = True
+                        else:
+                            cursor_resets += 1
+                            cur = src_conn.execute(
+                                """
+                                SELECT source, instrument, timestamp_ns, payload_json
+                                FROM data_catalog
+                                ORDER BY rowid DESC
+                                LIMIT ?
+                                """,
+                                (scan_limit,),
+                            )
+
+                        fetched = cur.fetchall()
+                        new_rows_read += len(fetched)
+                        for r_source, r_inst, r_ts, r_payload in fetched:
                             if str(r_source) not in allowed_sources:
                                 continue
                             ts_val = int(r_ts)
@@ -389,9 +470,21 @@ class SnapshotPublisher:
                             if underlying not in allowed_instruments:
                                 continue
                             seg_class = "index" if _classify_segment(payload) == "index" else "deriv"
+                            row_tuple = (str(r_source), underlying, ts_val, str(r_payload))
+                            if row_tuple in seen_keys:
+                                continue
+                            seen_keys.add(row_tuple)
                             b_list = buckets[(underlying, seg_class)]
-                            if len(b_list) < per_inst_budget:
-                                b_list.append((str(r_source), underlying, ts_val, str(r_payload)))
+                            b_list.append(row_tuple)
+
+                        new_cursors[shard_key] = {
+                            "inode": int(st.st_ino),
+                            "size": int(st.st_size),
+                            "mtime_ns": int(st.st_mtime_ns),
+                            "max_rowid": cur_max_rowid,
+                            "source": source,
+                            "instruments": inst_list,
+                        }
                     except sqlite3.Error:
                         continue
                     finally:
@@ -401,41 +494,90 @@ class SnapshotPublisher:
                             except sqlite3.Error:
                                 pass
 
+                if not any_changed and prev_manifest is not None:
+                    dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    _write_snapshot_status(
+                        self._dir,
+                        {
+                            "last_status": "PUBLISHED",
+                            "last_success_ns": ref_ns,
+                            "last_attempt_ns": ref_ns,
+                            "publish_duration_ms": dur_ms,
+                            "row_count": prev_manifest.row_count,
+                            "incremental_mode": "UNCHANGED_FAST_PATH",
+                            "new_rows_read": 0,
+                            "cursor_resets": 0,
+                            "defer_or_fail_reason": None,
+                        },
+                    )
+                    return prev_manifest
+
+                if used_incremental_merge and prev_manifest is not None:
+                    prev_db = self._dir / prev_manifest.db_filename
+                    if prev_db.exists():
+                        prev_conn = None
+                        try:
+                            prev_uri = f"{prev_db.resolve().as_uri()}?mode=ro&immutable=1"
+                            prev_conn = sqlite3.connect(prev_uri, uri=True, timeout=0.5, check_same_thread=False)
+                            prev_conn.execute("PRAGMA query_only=ON")
+                            for r_source, r_inst, r_ts, r_payload in prev_conn.execute(
+                                "SELECT source, instrument, timestamp_ns, payload_json FROM data_catalog ORDER BY timestamp_ns DESC"
+                            ).fetchall():
+                                ts_val = int(r_ts)
+                                if ts_val < min_window_ns or ts_val > ref_ns:
+                                    continue
+                                underlying = str(r_inst)
+                                if underlying not in allowed_instruments:
+                                    continue
+                                try:
+                                    payload = json.loads(r_payload)
+                                    seg_class = "index" if isinstance(payload, dict) and _classify_segment(payload) == "index" else "deriv"
+                                except (TypeError, ValueError):
+                                    seg_class = "index"
+                                row_tuple = (str(r_source), underlying, ts_val, str(r_payload))
+                                if row_tuple in seen_keys:
+                                    continue
+                                seen_keys.add(row_tuple)
+                                buckets[(underlying, seg_class)].append(row_tuple)
+                        except sqlite3.Error:
+                            pass
+                        finally:
+                            if prev_conn is not None:
+                                try:
+                                    prev_conn.close()
+                                except sqlite3.Error:
+                                    pass
+
                 rows: list[tuple[str, str, int, str]] = []
                 for inst in allowed_instruments:
-                    idx_rows = buckets[(inst, "index")]
-                    drv_rows = buckets[(inst, "deriv")]
+                    idx_rows = sorted(buckets[(inst, "index")], key=lambda r: r[2], reverse=True)
+                    drv_rows = sorted(buckets[(inst, "deriv")], key=lambda r: r[2], reverse=True)
                     idx_cap = max(per_inst_budget // 2, per_inst_budget - len(drv_rows))
                     drv_cap = per_inst_budget - min(len(idx_rows), idx_cap)
                     rows.extend(idx_rows[:idx_cap])
                     rows.extend(drv_rows[:drv_cap])
 
                 rows.sort(key=lambda r: r[2])
-                if not rows:
-                    existing_manifests = sorted(
-                        [p for p in self._dir.glob("snapshot_*.manifest.json") if not p.name.startswith(".tmp_")],
-                        key=lambda p: p.name,
-                        reverse=True,
+                if not rows and prev_manifest is not None:
+                    _write_snapshot_status(
+                        self._dir,
+                        {
+                            **prev_status,
+                            "last_status": "SKIPPED_EMPTY_PRESERVED_PREVIOUS",
+                            "last_attempt_ns": ref_ns,
+                            "publish_duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                            "defer_or_fail_reason": f"0 rows matched in {len(recorder_db_paths)} shard(s); preserved snapshot {prev_manifest.snapshot_id}",
+                        },
                     )
-                    for m_path in existing_manifests:
-                        try:
-                            existing_m = SnapshotManifest.from_json(m_path.read_text(encoding="utf-8"))
-                            if existing_m.row_count > 0 and (self._dir / existing_m.db_filename).exists():
-                                _write_snapshot_status(
-                                    self._dir,
-                                    {
-                                        **prev_status,
-                                        "last_status": "SKIPPED_EMPTY_PRESERVED_PREVIOUS",
-                                        "last_attempt_ns": ref_ns,
-                                        "publish_duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
-                                        "defer_or_fail_reason": f"0 rows matched in {len(recorder_db_paths)} shard(s); preserved snapshot {existing_m.snapshot_id}",
-                                    },
-                                )
-                                return existing_m
-                        except (OSError, ValueError, SnapshotError):
-                            continue
+                    return prev_manifest
 
                 manifest = self.publish_rows(rows, instruments=allowed_instruments, now_ns=ref_ns)
+                try:
+                    tmp_c = self._dir / f".tmp_{SNAPSHOT_CURSORS_FILENAME}_{uuid.uuid4().hex[:8]}"
+                    tmp_c.write_text(json.dumps(new_cursors, sort_keys=True), encoding="utf-8")
+                    os.replace(tmp_c, cursors_path)
+                except OSError:
+                    pass
                 dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 _write_snapshot_status(
                     self._dir,
@@ -445,6 +587,9 @@ class SnapshotPublisher:
                         "last_attempt_ns": ref_ns,
                         "publish_duration_ms": dur_ms,
                         "row_count": manifest.row_count,
+                        "incremental_mode": "INCREMENTAL_MERGE" if used_incremental_merge else "FULL_TAIL_SCAN",
+                        "new_rows_read": new_rows_read,
+                        "cursor_resets": cursor_resets,
                         "defer_or_fail_reason": None if manifest.row_count > 0 else f"0 rows matched in {len(recorder_db_paths)} shard(s)",
                     },
                 )
