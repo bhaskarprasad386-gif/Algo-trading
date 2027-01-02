@@ -66,6 +66,26 @@ else
   printf 'VMI_ENV_PRESERVED=%s\n' "$VMI_ENV_FILE"
 fi
 
+# Ensure absolute recorder DB path is set in vmi.env (WorkingDirectory=/var/lib/algo-vmi)
+if ! grep -q '^SHARED_INDEX_OBSERVATION_JOURNAL_DB=' "$VMI_ENV_FILE" 2>/dev/null; then
+  printf 'SHARED_INDEX_OBSERVATION_JOURNAL_DB=/opt/Algo-Trading/backend/shared_index_observations.sqlite3\n' >> "$VMI_ENV_FILE"
+  printf 'VMI_ENV_ADDED_RECORDER_PATH=true\n'
+fi
+
+if grep -qE '^GEMINI_API_KEY=.+' "$VMI_ENV_FILE" 2>/dev/null; then
+  printf 'VMI_GEMINI_API_KEY_STATUS=SET\n'
+else
+  printf 'VMI_GEMINI_API_KEY_STATUS=NOT_SET\n'
+fi
+
+# Grant algo-vmi strictly read-only access to existing recorder shards (if setfacl is available)
+if command -v setfacl >/dev/null 2>&1; then
+  setfacl -m u:algo-vmi:rx "$APP_DIR" "$APP_DIR/backend" 2>/dev/null || true
+  for shard in "$APP_DIR"/backend/shared_index_observations*.sqlite3*; do
+    [[ -e "$shard" ]] && setfacl -m u:algo-vmi:r "$shard" 2>/dev/null || true
+  done
+fi
+
 # 5. Validate Python dependencies for VMI
 if [[ ! -x "$VENV_PY" ]]; then
   printf 'VMI_DEPLOY_ABORTED: Python venv not found at %s\n' "$VENV_PY" >&2
@@ -74,10 +94,19 @@ fi
 PYTHONPATH="$APP_DIR/backend" SECRET_KEY="vmi-preflight-check-placeholder-not-used" LIVE_MARKET_DATA_PERSISTENCE_ENABLED=false \
   "$VENV_PY" -c "import app.vmi.service, app.vmi.snapshot, app.vmi.options_intelligence, PIL, httpx, pydantic; print('VMI_PY_DEPS_OK')"
 
-# 6. Install all VMI systemd units
+# 6. Install all VMI systemd units and block-device I/O bandwidth drop-ins
 install -m 0644 "$APP_DIR/deploy/algo-vmi.service" /etc/systemd/system/algo-vmi.service
 install -m 0644 "$APP_DIR/deploy/algo-vmi-snapshot.service" /etc/systemd/system/algo-vmi-snapshot.service
 install -m 0644 "$APP_DIR/deploy/algo-vmi-snapshot.timer" /etc/systemd/system/algo-vmi-snapshot.timer
+
+SRC_DEV="$(findmnt -no SOURCE /var/lib/algo-vmi 2>/dev/null || true)"
+PARENT_DISK="$(lsblk -no PKNAME "$SRC_DEV" 2>/dev/null | head -n1 || true)"
+if [[ -n "$PARENT_DISK" && -b "/dev/$PARENT_DISK" ]]; then
+  install -d -m 0755 /etc/systemd/system/algo-vmi.service.d /etc/systemd/system/algo-vmi-snapshot.service.d
+  printf '[Service]\nIOReadBandwidthMax=/dev/%s 20M\nIOWriteBandwidthMax=/dev/%s 10M\n' "$PARENT_DISK" "$PARENT_DISK" > /etc/systemd/system/algo-vmi.service.d/10-io-limits.conf
+  printf '[Service]\nIOReadBandwidthMax=/dev/%s 10M\nIOWriteBandwidthMax=/dev/%s 5M\n' "$PARENT_DISK" "$PARENT_DISK" > /etc/systemd/system/algo-vmi-snapshot.service.d/10-io-limits.conf
+  printf 'VMI_BLOCK_DEVICE=/dev/%s\n' "$PARENT_DISK"
+fi
 
 # 7. Verify systemd unit syntax
 if command -v systemd-analyze >/dev/null 2>&1; then
@@ -123,8 +152,19 @@ if [[ "$READY" != "true" ]]; then
   exit 1
 fi
 
-# Trigger one bounded snapshot run (non-fatal if recorder DB is not present yet)
+printf 'VMI_RECORDER_SHARDS=\n'
+ls -lh "$APP_DIR"/backend/shared_index_observations*.sqlite3 2>/dev/null || printf 'NO_RECORDER_SHARDS_FOUND\n'
+
+# Trigger one bounded snapshot run and print status
 systemctl start algo-vmi-snapshot.service || true
+
+printf 'VMI_CGROUP_LIMITS=\n'
+CGRP="/sys/fs/cgroup/system.slice/algo-vmi.service"
+for f in cpu.max cpu.weight memory.high memory.max memory.swap.max pids.max io.weight io.max; do
+  if [[ -r "$CGRP/$f" ]]; then
+    printf '%s=%s\n' "$f" "$(tr '\n' ' ' < "$CGRP/$f")"
+  fi
+done
 
 # 12. Record effective deployed commit SHA
 if [[ -z "$EXPECTED_SHA" && -d "$APP_DIR/.git" ]]; then

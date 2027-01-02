@@ -177,6 +177,7 @@ class Settings(BaseSettings):
     VMI_LEASE_DIR: str = "./var/vmi_leases"
     VMI_SERVICE_HOST: str = "127.0.0.1"
     VMI_SERVICE_PORT: int = 8011
+    VMI_INTERNAL_TOKEN: str = ""
     VMI_DISABLE_FLAG_PATH: str = "/etc/algo-vmi/disabled"
     VMI_MAX_UPLOAD_BYTES: int = 5 * 1024 * 1024
     VMI_MAX_UPLOAD_PIXELS: int = 16_000_000

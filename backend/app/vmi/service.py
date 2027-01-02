@@ -84,12 +84,16 @@ class VMIHealthServer:
             path = parts[1].split("?")[0] if len(parts) >= 2 else "/"
 
             content_length = 0
+            internal_token_hdr = ""
             for hline in lines[1:]:
-                if hline.lower().startswith("content-length:"):
+                low = hline.lower()
+                if low.startswith("content-length:"):
                     try:
                         content_length = min(131_072, max(0, int(hline.split(":", 1)[1].strip())))
                     except ValueError:
                         content_length = 0
+                elif low.startswith("x-vmi-internal-token:"):
+                    internal_token_hdr = hline.split(":", 1)[1].strip()
 
             req_body = b""
             if content_length > 0:
@@ -113,26 +117,30 @@ class VMIHealthServer:
                 else:
                     status_code, body = 200, job.model_dump()
             elif method == "POST" and path == "/internal/jobs/enqueue":
-                try:
-                    req_data = json.loads(req_body.decode("utf-8"))
-                    job, _ = self._store.enqueue_job(
-                        idempotency_key=str(req_data["idempotency_key"]),
-                        job_type=VMIJobType(req_data["job_type"]),
-                        instrument=SupportedInstrument(req_data["instrument"]),
-                        timeframe=SupportedTimeframe(req_data["timeframe"]),
-                        analysis_type=AnalysisType(req_data.get("analysis_type", "FULL_STRUCTURE")),
-                        payload=req_data.get("payload") or {},
-                        max_retries=int(req_data.get("max_retries", settings.VMI_JOB_MAX_RETRIES)),
-                    )
-                    status_code, body = 202, job.model_dump()
-                except VMIQueueFullError as exc:
-                    status_code, body = 429, {"detail": str(exc)}
-                except VMIDiskFullError as exc:
-                    status_code, body = 507, {"detail": str(exc)}
-                except (VMIJobPayloadTooLargeError, KeyError, ValueError, TypeError) as exc:
-                    status_code, body = 400, {"detail": str(exc)}
-                except VMIDatabaseError as exc:
-                    status_code, body = 503, {"detail": str(exc)}
+                expected_tok = (settings.VMI_INTERNAL_TOKEN or "").strip()
+                if expected_tok and internal_token_hdr != expected_tok:
+                    status_code, body = 403, {"detail": "Forbidden: invalid internal VMI token"}
+                else:
+                    try:
+                        req_data = json.loads(req_body.decode("utf-8"))
+                        job, _ = self._store.enqueue_job(
+                            idempotency_key=str(req_data["idempotency_key"]),
+                            job_type=VMIJobType(req_data["job_type"]),
+                            instrument=SupportedInstrument(req_data["instrument"]),
+                            timeframe=SupportedTimeframe(req_data["timeframe"]),
+                            analysis_type=AnalysisType(req_data.get("analysis_type", "FULL_STRUCTURE")),
+                            payload=req_data.get("payload") or {},
+                            max_retries=int(req_data.get("max_retries", settings.VMI_JOB_MAX_RETRIES)),
+                        )
+                        status_code, body = 202, job.model_dump()
+                    except VMIQueueFullError as exc:
+                        status_code, body = 429, {"detail": str(exc)}
+                    except VMIDiskFullError as exc:
+                        status_code, body = 507, {"detail": str(exc)}
+                    except (VMIJobPayloadTooLargeError, KeyError, ValueError, TypeError) as exc:
+                        status_code, body = 400, {"detail": str(exc)}
+                    except VMIDatabaseError as exc:
+                        status_code, body = 503, {"detail": str(exc)}
             elif method not in ("GET", "POST"):
                 status_code, body = 405, {"error": "Method not allowed"}
             else:
