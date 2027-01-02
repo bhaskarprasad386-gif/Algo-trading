@@ -30,10 +30,12 @@ if (( day <= 5 && 10#$clock >= 900 && 10#$clock <= 1545 )); then
   exit 2
 fi
 fs_id=$(stat -c '%Hd:%Ld' /srv)
-device=$(lsblk -nr -o PATH,MAJ:MIN | awk -v d="$fs_id" '$2==d {print $1}')
+# Resolve the unique kernel node, even if lsblk repeats the path under
+# multiple parents. The pinned worker still rejects unsupported topology.
+device=$(readlink -e "/dev/block/$fs_id")
 test -n "$device"
-device=$(readlink -f "$device")
 test -b "$device"
+test "$(lsblk -dnr -o MAJ:MIN "$device")" = "$fs_id"
 [[ "$device" =~ ^/dev/[A-Za-z0-9_-]+$ ]]
 test "$(stat -c %d /srv)" = "$(stat -c %d /var/lib)"
 echo "Disposable synthetic gate on filesystem device $device"
