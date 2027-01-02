@@ -10,6 +10,7 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import random
 import time
 from typing import Any, Protocol, Sequence
 
@@ -21,25 +22,70 @@ from app.vmi.contracts import AnalysisSource, AnalysisType, SupportedInstrument,
 class VisionProviderError(RuntimeError):
     """Base error for vision provider failures."""
 
+    retryable: bool = True
+    http_status: int | None = None
+
+    def __init__(self, message: str, *, retryable: bool | None = None, http_status: int | None = None) -> None:
+        super().__init__(message)
+        if retryable is not None:
+            self.retryable = retryable
+        if http_status is not None:
+            self.http_status = http_status
+
 
 class ProviderTimeoutError(VisionProviderError):
     """Raised when vision inference exceeds the configured timeout."""
+
+    retryable = True
 
 
 class ProviderQuotaExceededError(VisionProviderError):
     """Raised when RPM/RPD quota or upstream 429 rate limit is exhausted."""
 
+    retryable = True
+    http_status = 429
+
+
+class ProviderAuthError(VisionProviderError):
+    """Raised on HTTP 401/403 authentication or authorization failure (non-retryable)."""
+
+    retryable = False
+
+
+class ProviderNetworkError(VisionProviderError):
+    """Raised on DNS failure, connection reset, or network disconnect."""
+
+    retryable = True
+
 
 class ProviderMalformedResponseError(VisionProviderError):
-    """Raised when the provider returns non-JSON or structurally invalid output."""
+    """Raised when the provider returns non-JSON, partial, or structurally invalid output."""
+
+    retryable = False
 
 
 class ProviderUnavailableError(VisionProviderError):
-    """Raised when no vision provider is configured or reachable."""
+    """Raised when no vision provider is configured or reachable (e.g. HTTP 5xx)."""
+
+    retryable = True
 
 
 class CircuitBreakerOpenError(VisionProviderError):
     """Raised when the provider circuit breaker is open."""
+
+    retryable = True
+
+
+def _sanitize_error_text(text: str, secret: str = "") -> str:
+    cleaned = str(text or "")
+    if secret and len(secret) >= 4:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned[:512]
+
+
+def _backoff_with_jitter(attempt: int, *, base: float = 0.4, cap: float = 8.0) -> float:
+    exp = min(cap, base * (2 ** max(0, attempt)))
+    return exp + random.uniform(0.0, min(0.5, exp * 0.35))
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,8 +207,40 @@ class CircuitBreaker:
         }
 
 
+_SAFE_FACT_KEYS = frozenset({
+    "latest_close",
+    "session_open",
+    "session_high",
+    "session_low",
+    "ema_20",
+    "ema_50",
+    "rsi_14",
+    "vwap",
+    "bb_upper",
+    "bb_lower",
+    "bb_width_pct",
+    "pcr_oi",
+    "pcr_volume",
+    "atm_strike",
+    "candle_count",
+    "data_status",
+})
+
+
+def _minimize_numerical_facts(facts: dict[str, Any] | None) -> dict[str, Any]:
+    if not facts:
+        return {}
+    minimized: dict[str, Any] = {}
+    for k, v in facts.items():
+        if k not in _SAFE_FACT_KEYS:
+            continue
+        if isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 64):
+            minimized[k] = v
+    return minimized
+
+
 def build_vision_prompt(req: VisionAnalysisRequest) -> str:
-    facts_str = json.dumps(req.numerical_facts, sort_keys=True) if req.numerical_facts else "{}"
+    facts_str = json.dumps(_minimize_numerical_facts(req.numerical_facts), sort_keys=True)
     mode_rule = (
         "This is an AUTO_GENERATED chart from recorded broker observations. Cross-reference visual structure with the supplied numerical_facts."
         if req.source == AnalysisSource.AUTO_GENERATED
@@ -235,7 +313,7 @@ class GeminiVisionProvider:
 
     async def analyze(self, request: VisionAnalysisRequest) -> VisionRawResponse:
         if not self._api_key:
-            raise ProviderUnavailableError("GEMINI_API_KEY is not configured")
+            raise ProviderAuthError("GEMINI_API_KEY is not configured")
         if not request.images:
             raise ValueError("At least one image is required")
 
@@ -267,34 +345,59 @@ class GeminiVisionProvider:
             try:
                 async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
                     resp = await client.post(url, headers=headers, json=body)
+            except asyncio.CancelledError:
+                raise
             except httpx.TimeoutException as exc:
                 last_err = ProviderTimeoutError(f"Gemini Vision timed out after {self._timeout}s")
                 if attempt < self._max_retries:
-                    await asyncio.sleep(0.3 * (2 ** attempt))
+                    await asyncio.sleep(_backoff_with_jitter(attempt, base=0.3))
+                    continue
+                raise last_err from exc
+            except httpx.NetworkError as exc:
+                safe_msg = _sanitize_error_text(str(exc), self._api_key)
+                last_err = ProviderNetworkError(f"Gemini Vision network/DNS error: {safe_msg}")
+                if attempt < self._max_retries:
+                    await asyncio.sleep(_backoff_with_jitter(attempt, base=0.4))
                     continue
                 raise last_err from exc
             except httpx.HTTPError as exc:
-                last_err = ProviderUnavailableError(f"Gemini Vision HTTP error: {exc}")
+                safe_msg = _sanitize_error_text(str(exc), self._api_key)
+                last_err = ProviderUnavailableError(f"Gemini Vision HTTP error: {safe_msg}")
                 if attempt < self._max_retries:
-                    await asyncio.sleep(0.3 * (2 ** attempt))
+                    await asyncio.sleep(_backoff_with_jitter(attempt, base=0.3))
                     continue
                 raise last_err from exc
 
             latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            if resp.status_code in (401, 403):
+                raise ProviderAuthError(
+                    f"Gemini Vision authentication failed (HTTP {resp.status_code})",
+                    http_status=resp.status_code,
+                )
             if resp.status_code == 429:
-                last_err = ProviderQuotaExceededError("Gemini Vision upstream quota/rate limit (HTTP 429)")
+                last_err = ProviderQuotaExceededError(
+                    "Gemini Vision upstream quota/rate limit (HTTP 429)",
+                    http_status=429,
+                )
                 if attempt < self._max_retries:
-                    await asyncio.sleep(0.5 * (2 ** attempt))
+                    await asyncio.sleep(_backoff_with_jitter(attempt, base=0.5))
                     continue
                 raise last_err
             if resp.status_code >= 500:
-                last_err = ProviderUnavailableError(f"Gemini Vision upstream error HTTP {resp.status_code}")
+                last_err = ProviderUnavailableError(
+                    f"Gemini Vision upstream error HTTP {resp.status_code}",
+                    http_status=resp.status_code,
+                )
                 if attempt < self._max_retries:
-                    await asyncio.sleep(0.4 * (2 ** attempt))
+                    await asyncio.sleep(_backoff_with_jitter(attempt, base=0.4))
                     continue
                 raise last_err
             if resp.status_code >= 400:
-                raise ProviderUnavailableError(f"Gemini Vision rejected request (HTTP {resp.status_code})")
+                raise ProviderUnavailableError(
+                    f"Gemini Vision rejected request (HTTP {resp.status_code})",
+                    retryable=False,
+                    http_status=resp.status_code,
+                )
 
             try:
                 data = resp.json()
