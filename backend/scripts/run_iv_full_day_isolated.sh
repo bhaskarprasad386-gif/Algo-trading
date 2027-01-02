@@ -125,8 +125,8 @@ systemd-run --unit=algo-iv-offline-replay --wait --collect --pipe --service-type
   -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes \
   -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
   -p RestrictAddressFamilies=AF_UNIX -p RestrictSUIDSGID=yes \
-  -p 'InaccessiblePaths=-/run -/opt -/var/lib/algo-trading' \
-  -p 'TemporaryFileSystem=/tmp:size=128M' \
+  -p 'InaccessiblePaths=-/opt -/var/lib/algo-trading' \
+  -p 'TemporaryFileSystem=/run:ro,size=16M /tmp:size=128M' \
   -p "ReadOnlyPaths=$code $input /srv/iv-replay/venv" \
   /usr/bin/env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
   "PYTHONPATH=$code/backend" DATABASE_URL=sqlite:///:memory: IV_REPLAY_ISOLATED=1 \

@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import re
+import stat
 
 UNIT = "algo-iv-offline-replay.service"
 MAX_MEMORY = 768 * 1024 * 1024
@@ -10,6 +11,9 @@ MAX_WRITE = 1024 * 1024
 MAX_OUTPUT_BYTES = 2 * 1024**3
 MIN_FREE_BYTES = 3 * 1024**3
 MAX_OUTPUT_ENTRIES = 1024
+MAX_PRIVATE_RUN_BYTES = 16 * 1024**2
+MAX_PRIVATE_RUN_ENTRIES = 64
+MAX_PRIVATE_RUN_DEPTH = 8
 
 
 def _number(raw, label):
@@ -44,6 +48,84 @@ def validate_limits(read, *, device):
             "read_bytes_per_second":rbps,"write_bytes_per_second":wbps}
 
 
+def validate_private_run_mount(raw, device):
+    """Require an actual standalone private runtime mount, not a read-only host bind."""
+    mounts = []
+    for line in raw.splitlines():
+        left, sep, right = line.partition(" - ")
+        fields, fs = left.split(), right.split()
+        if not sep or len(fields) < 6 or len(fs) < 3:
+            raise ValueError("invalid replay mountinfo")
+        target = fields[4]
+        if target.startswith("/run/") or target == "/var/run" or target.startswith("/var/run/"):
+            raise ValueError("unexpected nested or aliased replay runtime mount")
+        if target == "/run":
+            mounts.append((fields, fs))
+    if len(mounts) != 1:
+        raise ValueError("unique private /run mount required")
+    fields, fs = mounts[0]
+    options = set(fields[5].split(","))
+    if (fields[2] != device or fields[3] != "/" or fs[0] != "tmpfs"
+            or fs[1] != "tmpfs" or not {"ro", "nosuid", "nodev"} <= options
+            or "rw" in options
+            or any(f.startswith(("shared:", "master:")) for f in fields[6:])):
+        raise ValueError("private /run must be a standalone read-only tmpfs")
+
+
+def verify_private_run_entries(root):
+    """Bounded, numeric-metadata-only traversal; no NSS or IPC connections.
+
+    systemd can create its own empty directories. Root-only directories that
+    cannot be traversed by the worker are harmless; readable/traversable
+    directories must contain only root-owned directories, never sockets,
+    symlinks, files or device nodes.
+    """
+    pending = [(root, 0)]
+    count = 0
+    while pending:
+        path, depth = pending.pop()
+        if not os.access(path, os.X_OK):
+            continue
+        if not os.access(path, os.R_OK):
+            raise ValueError("searchable but uninspectable private /run directory")
+        with os.scandir(path) as entries:
+            for entry in entries:
+                count += 1
+                if count > MAX_PRIVATE_RUN_ENTRIES or depth >= MAX_PRIVATE_RUN_DEPTH:
+                    raise ValueError("private /run directory inspection bound exceeded")
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
+                    raise ValueError("unexpected private /run entry: " + entry.path)
+                pending.append((entry.path, depth + 1))
+
+
+def verify_private_run():
+    """Measure runtime IPC isolation in this worker's own mount namespace."""
+    root = "/run"
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
+        raise ValueError("root-owned private /run directory required")
+    device = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+    validate_private_run_mount(Path("/proc/self/mountinfo").read_text(), device)
+    fs = os.statvfs(root)
+    if (not fs.f_flag & os.ST_RDONLY
+            or not 0 < fs.f_blocks * fs.f_frsize <= MAX_PRIVATE_RUN_BYTES
+            or os.access(root, os.W_OK)):
+        raise ValueError("private /run must be read-only and bounded to 16 MiB")
+    alias = os.stat("/var/run")
+    if (os.path.realpath("/var/run") != root
+            or (alias.st_dev, alias.st_ino) != (info.st_dev, info.st_ino)):
+        raise ValueError("/var/run must resolve to the same private /run")
+    verify_private_run_entries(root)
+    return True
+
+
+def verify_protected_paths():
+    for path in ("/opt", "/var/lib/algo-trading", "/home"):
+        if os.access(path, os.R_OK) or os.access(path, os.X_OK):
+            raise ValueError("replay production path accessible: " + path)
+
+
 def verify_worker(*, input_root, output_root):
     """No env-only bypass: production CLI requires the real dedicated cgroup."""
     import pwd
@@ -67,7 +149,9 @@ def verify_worker(*, input_root, output_root):
     interfaces={line.split(":",1)[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:] if ":" in line}
     if interfaces!={"lo"}:
         raise ValueError("replay requires a private loopback-only network namespace")
-    if os.access(input_root,os.W_OK) or os.access("/srv/iv-replay/code",os.W_OK):
+    private_run = verify_private_run()
+    verify_protected_paths()
+    if any(os.access(path,os.W_OK) for path in (input_root,"/srv/iv-replay/code","/srv/iv-replay/venv")):
         raise ValueError("research checkout and inputs must be read-only to replay user")
     if input_root!=Path("/srv/iv-replay/input") or output_root!=Path("/var/lib/algo-iv-offline-replay"):
         raise ValueError("fixed dedicated replay input and output roots required")
@@ -76,7 +160,8 @@ def verify_worker(*, input_root, output_root):
         raise ValueError("unexpected working directory or application dotenv file")
     guard_output(output_root)
     return {**limits,"cgroup":rows[0],"dedicated_uid":os.getuid(),"loopback_only":True,
-            "no_new_privileges":True,"seccomp_filter":True,"host_continuity_certified":False}
+            "no_new_privileges":True,"seccomp_filter":True,"private_run_ipc_isolated":private_run,
+            "host_continuity_certified":False}
 
 
 def guard_output(root):

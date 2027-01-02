@@ -982,3 +982,31 @@ This is a formatting correction, not a bypass: actual worker cgroup I/O
 limits remain mandatory and still require host qualification. The launcher
 helpers are sourceable only for read-only regression tests; sourcing does
 not run the launcher. Production files/services and replay policy unchanged.
+
+### Batch 18 — systemd runtime namespace compatibility
+
+Target Ubuntu 24.04/systemd 255 probes isolated exit 226/NAMESPACE to
+`InaccessiblePaths=-/run`. The replacement, a private read-only 16 MiB
+tmpfs at `/run`, successfully started a diagnostic unit on that host.
+Its systemd-private and D-Bus sockets were not visible; an internal
+`/run/systemd` directory was present, so absolute directory emptiness is
+not a valid acceptance criterion. The launcher now uses this private
+mount while retaining all other sandbox, resource and production-path
+restrictions. No global mount, permissions, systemd or AppArmor changes.
+
+Every actual worker (including preflight) checks its own mountinfo,
+mount device, read-only flags, size, and the `/var/run` alias. Nested
+runtime mounts are rejected. Bounded directory inspection uses numeric
+metadata only, rejects accessible non-directory entries (including sockets
+and symlinks), and permits root-owned internal directories with no worker
+traversal access. Production paths remain inaccessible. No IPC connection
+is attempted. Qualification v4 additionally requires explicit
+`private_run_ipc_isolated: true`; v3 and incomplete evidence are rejected
+by the existing manual admission/release gates. Unverifiable isolation
+fails closed, not by retrying with weaker sandbox settings.
+
+The target diagnostic was not the actual Python worker. A fresh exact-head
+CI run and manual date-free worker qualification remain necessary, including
+actual cgroup CPU, memory, swap, PID and block-device I/O enforcement.
+No production deployment, market data replay, live-continuity certification
+or permission to execute a historical session follows from this correction.

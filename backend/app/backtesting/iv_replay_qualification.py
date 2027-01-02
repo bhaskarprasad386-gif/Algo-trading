@@ -9,7 +9,7 @@ from pathlib import Path
 import socket
 import tempfile
 
-CONTRACT="iv-offline-worker-qualification-v3"
+CONTRACT="iv-offline-worker-qualification-v4"
 LOAD_CADENCE=5
 LOAD_COUNTS={"option_rows":216000,"futures_rows":9000,"spot_rows":9000,"frames":9000,
              "minute_buckets_per_index":375}
@@ -46,7 +46,7 @@ def socket_fence():
 
 
 def run_qualification(root,out,isolation,*,synthetic_load=False):
-    from app.backtesting.iv_replay_isolation import guard_output,worker_sample,worker_measurement
+    from app.backtesting.iv_replay_isolation import guard_output,worker_sample,worker_measurement,verify_protected_paths
     from app.backtesting.iv_replay_job import fsync_dir
     guard_output(out)
     started_at=datetime.now(timezone.utc).isoformat()
@@ -54,9 +54,9 @@ def run_qualification(root,out,isolation,*,synthetic_load=False):
     context=qualification_context(isolation)
     for path in (root,Path("/srv/iv-replay/code"),Path("/srv/iv-replay/venv")):
         if os.access(path,os.W_OK): raise ValueError("replay protected research path writable")
-    for path in ("/run","/opt","/var/lib/algo-trading","/home"):
-        if os.access(path,os.R_OK|os.X_OK):
-            raise ValueError("replay production path accessible: "+path)
+    if isolation.get("private_run_ipc_isolated") is not True:
+        raise ValueError("actual worker private /run IPC isolation not verified")
+    verify_protected_paths()
     denied=socket_fence()
     # Probe only worker-owned dedicated output; no production sentinel writes.
     with tempfile.TemporaryDirectory(dir=out,prefix=".iv-replay-qualification-") as temp:
@@ -82,7 +82,8 @@ def run_qualification(root,out,isolation,*,synthetic_load=False):
         ended_at=datetime.now(timezone.utc).isoformat()
         report={"contract":CONTRACT,"context":context,
                 "checks":{"internet_socket_families_denied":denied,"protected_paths_inaccessible":True,
-                          "research_roots_read_only":True,"private_output_roundtrip":True},
+                          "research_roots_read_only":True,"private_output_roundtrip":True,
+                          "private_run_ipc_isolated":True},
                 "worker_resource_measurement":telemetry,"status":"QUALIFIED_OFFLINE_WORKER",
                 "started_at":started_at,"ended_at":ended_at,"synthetic_reader_load":load,"evaluator_bootstrap":bootstrap,
                 "real_market_data_used":False,"evaluator_executed":False,
@@ -105,8 +106,9 @@ def validate_record(record,context,*,require_load=False):
             or record.get("production_recorder_certified") is not False):
         raise ValueError("replay worker qualification does not match current code, kernel, boot or limits")
     expected={"internet_socket_families_denied":{"AF_INET":True,"AF_INET6":True},
-              "protected_paths_inaccessible":True,"research_roots_read_only":True,"private_output_roundtrip":True}
-    if record.get("checks")!=expected:
+              "protected_paths_inaccessible":True,"research_roots_read_only":True,"private_output_roundtrip":True,
+              "private_run_ipc_isolated":True}
+    if record.get("checks")!=expected or record["checks"]["private_run_ipc_isolated"] is not True:
         raise ValueError("replay worker qualification checks incomplete")
     if require_load or record.get("synthetic_reader_load") is not None or record.get("evaluator_bootstrap") is not None:
         validate_load(record,context)
@@ -179,7 +181,7 @@ def verify_qualification(path,pin,isolation,*,require_load=False):
         raise ValueError("worker qualification record checksum mismatch")
     record=json.loads(raw)
     validate_record(record,qualification_context(isolation),require_load=require_load)
-    return {"qualification_sha256":pin,"qualified_offline_worker":True,
+    return {"qualification_sha256":pin,"qualified_offline_worker":True,"private_run_ipc_isolated":True,
             "synthetic_reader_load_qualified":record.get("synthetic_reader_load") is not None,
             "evaluator_bootstrap_qualified":record.get("evaluator_bootstrap") is not None,
             "live_feed_continuity_certified":False,"production_recorder_certified":False}
