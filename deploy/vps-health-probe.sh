@@ -529,6 +529,59 @@ journalctl -u algo-trading.service --since "20 minutes ago" --no-pager 2>/dev/nu
   grep -E 'Stopping|Stopped|Started|Starting|timeout|Failed|Main process exited|Killing|signal' |
   tail -80 || true
 
+# BEGIN FAILED_STARTUP_EVIDENCE
+report_failed_startup() {
+  local state invocation
+  state="$(systemctl show algo-trading.service --value -p ActiveState 2>/dev/null)" || return 0
+  [[ "$state" == "failed" ]] || return 0
+  echo "=== FAILED BACKEND STARTUP EVIDENCE ==="
+  invocation="$(systemctl show algo-trading.service --value -p InvocationID 2>/dev/null)" || invocation=""
+  # The last failed invocation may be hours old. Do not use a sliding
+  # 20-minute window or read the full journal on a live feed owner.
+  local evidence=""
+  if [[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != "00000000000000000000000000000000" ]]; then
+    evidence="$(timeout 5s journalctl -u algo-trading.service "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat -n 160 2>/dev/null)" || evidence=""
+  fi
+  if [[ -z "$evidence" || "$evidence" == "-- No entries --" ]]; then
+    echo "STARTUP_EVIDENCE_SCOPE=RECENT_UNIT_JOURNAL"
+    evidence="$(timeout 5s journalctl -u algo-trading.service --no-pager -o cat -n 160 2>/dev/null)" || {
+      echo "STARTUP_EVIDENCE_UNAVAILABLE"
+      return 0
+    }
+  else
+    echo "STARTUP_EVIDENCE_SCOPE=LAST_INVOCATION"
+  fi
+  printf '%s\n' "$evidence" | python3 -c '
+import re, sys
+count = 0
+for line in sys.stdin:
+    # Do not emit raw exception messages, source lines, SQL or broker data.
+    # Only traceback source paths under app/ and exception class identifiers.
+    frame = re.search(r"""File "/opt/Algo-Trading/backend/(app/[A-Za-z0-9_./-]+\.py)", line ([0-9]+), in ([A-Za-z0-9_<>]+)""", line)
+    if frame:
+        print("STARTUP_FRAME=" + ":".join(frame.groups()))
+        count += 1
+    exc = re.match(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Timeout)):", line)
+    if exc:
+        print("STARTUP_EXCEPTION=" + exc.group(1))
+        count += 1
+    for pattern, label in (
+        (r"recorder.*startup.*(timed out|timeout|deadline)", "RECORDER_STARTUP_TIMEOUT"),
+        (r"database is locked", "SQLITE_LOCKED"),
+        (r"disk I/O error", "SQLITE_IO_ERROR"),
+        (r"database or disk is full|no space left on device", "DISK_FULL"),
+        (r"application startup failed", "ASGI_STARTUP_FAILED"),
+        (r"start request repeated too quickly", "SYSTEMD_START_LIMIT"),
+    ):
+        if re.search(pattern, line, re.I):
+            print("STARTUP_SIGNATURE=" + label)
+            count += 1
+print("STARTUP_EVIDENCE_COUNT=" + str(count))
+' || echo "STARTUP_EVIDENCE_UNAVAILABLE"
+}
+# END FAILED_STARTUP_EVIDENCE
+report_failed_startup
+
 echo "=== SERVICE ==="
 echo "ACTIVE=$(systemctl is-active algo-trading.service 2>/dev/null || true)"
 echo "ENABLED=$(systemctl is-enabled algo-trading.service 2>/dev/null || true)"
