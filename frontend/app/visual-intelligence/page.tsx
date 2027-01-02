@@ -225,8 +225,39 @@ export default function VisualIntelligencePage() {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.detail || `Upload rejected (HTTP ${res.status})`);
       }
-      const data: VMIAnalysisResult = await res.json();
-      setManualResult(data);
+      const payload = await res.json();
+      if (payload && typeof payload.job_id === "string") {
+        // Poll queued job processed by isolated algo-vmi.service
+        const deadline = Date.now() + 45_000;
+        let finalJob = payload;
+        while (
+          Date.now() < deadline &&
+          !["COMPLETED", "FAILED", "CANCELLED"].includes(String(finalJob.status))
+        ) {
+          await new Promise((r) => setTimeout(r, 800));
+          const jobRes = await fetch(`${appConfig.apiBaseUrl}/api/v1/vmi/jobs/${finalJob.job_id}`, {
+            cache: "no-store",
+          });
+          if (jobRes.ok) {
+            finalJob = await jobRes.json();
+          }
+        }
+        if (finalJob.status === "COMPLETED" && finalJob.analysis_id) {
+          const analysisRes = await fetch(
+            `${appConfig.apiBaseUrl}/api/v1/vmi/analyses/${finalJob.analysis_id}`,
+            { cache: "no-store" },
+          );
+          if (analysisRes.ok) {
+            setManualResult(await analysisRes.json());
+          }
+        } else if (finalJob.status === "FAILED" || finalJob.status === "CANCELLED") {
+          throw new Error(finalJob.last_error || `VMI job ${finalJob.status.toLowerCase()}`);
+        } else {
+          setManualError("Upload queued for isolated VMI worker; refresh shortly to view result.");
+        }
+      } else {
+        setManualResult(payload as VMIAnalysisResult);
+      }
       await refreshAll();
     } catch (err) {
       setManualError(err instanceof Error ? err.message : "Manual upload failed");
@@ -253,6 +284,26 @@ export default function VisualIntelligencePage() {
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.detail || `Chart generation failed (HTTP ${res.status})`);
+      }
+      const payload = await res.json();
+      if (payload && typeof payload.job_id === "string") {
+        const deadline = Date.now() + 30_000;
+        let finalJob = payload;
+        while (
+          Date.now() < deadline &&
+          !["COMPLETED", "FAILED", "CANCELLED"].includes(String(finalJob.status))
+        ) {
+          await new Promise((r) => setTimeout(r, 700));
+          const jobRes = await fetch(`${appConfig.apiBaseUrl}/api/v1/vmi/jobs/${finalJob.job_id}`, {
+            cache: "no-store",
+          });
+          if (jobRes.ok) {
+            finalJob = await jobRes.json();
+          }
+        }
+        if (finalJob.status === "FAILED") {
+          throw new Error(finalJob.last_error || "VMI chart job failed");
+        }
       }
       await refreshAll();
     } catch (err) {
