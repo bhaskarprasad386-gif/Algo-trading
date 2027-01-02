@@ -193,3 +193,85 @@ both indices. A blocked preflight cannot run replay. The disposable real
 systemd CI additionally exercises the catalog preparation primitives using
 its own real synthetic qualification; it does not claim production identity
 or VPS acceptance from a runner with no live services.
+
+## Compact historical date handoff
+
+For the shared-disk VPS, prefer detached per-session compact inputs rather
+than transferring multi-gigabyte source databases for every requested day.
+The existing compact projection tool is included in this dashboard revision
+as `prepare_compact_input.py`; the exact replay worker checkout is unchanged.
+This is a separate researched-copy export, **never a live VPS workload**.
+The CLI refuses the known live/replay installation paths. An operator must
+also ensure the export host is not a production host and the source databases
+are consistent closed copies. A raw tick journal alone cannot recover missing
+Angel One native IV samples or replace the sampled IV/spot tables.
+
+On a separate research host, use the exact reviewed worker checkout
+`19a696e4d2e7562d2f31eef4f5a67402a81fc7f8` for the reader (verify HEAD and
+pristine tree before running), and this reviewed dashboard checkout for the
+exporter:
+
+```bash
+PYTHONPATH="$WORKER_CODE/backend" python3 -B deploy/iv-backtesting/prepare_compact_input.py \
+  --detached-research-host-only \
+  --source-root /research/closed-copies \
+  --output-root /research/compact-output \
+  --session "$DATE" --index BOTH \
+  --iv-db "$IV_COPY_NAME" --iv-sha256 "$IV_COPY_SHA256" \
+  --futures-db "$FUTURES_COPY_NAME" --futures-sha256 "$FUTURES_COPY_SHA256"
+```
+
+The output directory must already be private (0700) and non-overlapping
+with the source. Exact recorded rows are copied, compared with ordered
+projection digests, checked by the actual causal reader, and published with
+a pinned manifest and preparation report. No fake IV, interpolation,
+deduplication, receipt reconstruction or evaluator execution. Limits remain
+1 GiB per compact DB, 6 GiB initial free reserve and 4 GiB during projection,
+with the existing row/time/memory bounds. The tool refuses sidecars (including
+dangling symlinks), changed source identity, digest failure and existing
+target directories. No source DB copy, checkpoint, archive or transfer is
+scheduled automatically.
+
+After independent review of the report, manually transfer the **four compact
+artifacts only** to the fixed VPS input root with fresh root-owned mode-0444
+basenames, preserving their exact bytes. For a date such as `YYYY-MM-DD`:
+
+| Source artifact | Staged basename |
+| --- | --- |
+| `iv.sqlite3` | `YYYY-MM-DD-iv.sqlite3` |
+| `futures.sqlite3` | `YYYY-MM-DD-futures.sqlite3` |
+| `manifest.json` | `YYYY-MM-DD-manifest.json` |
+| `preparation.json` | `YYYY-MM-DD-preparation.json` |
+
+Use the exporter's reported exact `preparation_sha256`; do not derive it
+from an untrusted staged file. Explicitly choose each past date to include
+(no discovery or automatic replay):
+
+```bash
+sudo /usr/bin/python3 -I -B deploy/iv-backtesting/prepare_compact_input_plan.py \
+  --session "$DATE" "$PREPARATION_SHA256"
+```
+
+Repeat `--session DATE PREPARATION_SHA256` for additional dates. Optional
+`--move-bps` is explicit and defaults to null. The command writes only the
+canonical input-plan bytes to stdout, and status plus their SHA-256 to
+stderr. On failure stdout is empty; never install a failed plan. Root-owned
+staged report and manifest must match each other, both index populations,
+all 375 required minutes and exact file sizes; any reported partial coverage
+blocks the entire selected plan. The bridge **does not open or hash market
+SQLite bytes on the VPS**. The reported coverage is provisional, not live
+native receipt proof, production continuity evidence or certified parity.
+
+Save the successful exact stdout separately, stage it with its reported
+checksum, then use the previous manual `prepare_vps_catalog.py` step with
+the actual same-boot qualification. A subsequent explicit, isolated strict
+worker preflight independently hashes the archives and recalculates coverage.
+Only successful preflight can enable manual replay. No production services
+are restarted by these tools.
+
+The disposable real systemd CI now runs the exact compact export and handoff
+against its own synthetic-only source copies and qualification, feeds those
+date-named compact files to the unmodified isolated worker for strict
+preflight and evaluation, and verifies the HTTP result. This is still
+synthetic-only; it is not permission to attach to production or certify
+actual historical market coverage.

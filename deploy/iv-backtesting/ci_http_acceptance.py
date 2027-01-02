@@ -26,8 +26,8 @@ def run():
             and os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted","disposable root CI only")
     config=json.loads((CONFIG/"catalog.json").read_text())
     require(set(config["sessions"])=={DAY}
-            and config["sessions"][DAY]["iv"]["name"]=="synthetic-iv.sqlite"
-            and config["sessions"][DAY]["futures"]["name"]=="synthetic-futures.sqlite","synthetic catalog only")
+            and config["sessions"][DAY]["iv"]["name"]==DAY+"-iv.sqlite3"
+            and config["sessions"][DAY]["futures"]["name"]==DAY+"-futures.sqlite3","synthetic catalog only")
     for name in ("algo-trading","algo-vptx","algo-positioning","algo-frontend"):
         require(subprocess.check_output(["systemctl","show",name+".service","-p","LoadState","--value"],
                 text=True).strip()=="not-found","production service present, refusing acceptance")

@@ -115,32 +115,53 @@ p=pathlib.Path("/srv/iv-replay/input/qualification.json")
 with p.open("xb") as f:f.write(raw);f.flush();os.fsync(f.fileno())
 p.chmod(0o444)
 PY
-# Fixture generation uses an empty separate directory then copies only its
-# newly generated files to the fixed research input root (no live DB access).
-fixture=$(sudo mktemp -d /srv/iv-replay/ci-synthetic.XXXXXXXX)
+# Fixture generation and compaction use separate closed synthetic copies.
+# A disposable runner only; the production CLI explicitly rejects /srv/iv-replay.
+# Keep the fixture outside the fixed worker input root and production paths.
+fixture_root="$scratch_root"
+case "$fixture_root" in /home|/home/*) fixture_root=/var/tmp ;; esac
+fixture=$(sudo mktemp -d "$fixture_root/iv-dashboard-source.XXXXXXXX")
+compact=$(sudo mktemp -d "$fixture_root/iv-dashboard-compact.XXXXXXXX")
 sudo env -i PATH=/usr/bin:/bin PYTHONPATH=/srv/iv-replay/code/backend PYTHONDONTWRITEBYTECODE=1 \
   /srv/iv-replay/venv/bin/python -B "$dashboard/deploy/iv-backtesting/ci_fixture.py" \
   --synthetic-only --output "$fixture" > "$RUNNER_TEMP/iv-dashboard-fixture.json"
-sudo install -m 0444 "$fixture/synthetic-iv.sqlite" "$fixture/synthetic-futures.sqlite" /srv/iv-replay/input/
-# Exercise the same read-only catalog preparation primitives against the real
-# qualification and detached fixture. Do not manufacture production services
-# or pass the production identity gate on a disposable synthetic host.
-sudo /usr/bin/python3 -I -B - "$SHA" "$device" "$RUNNER_TEMP/iv-dashboard-fixture.json" "$dashboard/deploy/iv-backtesting" <<'PY'
+# Exercise the actual compact projection, pin/coverage handoff, and catalog
+# preparation against the same-boot qualification. No fake production units.
+sudo /srv/iv-replay/venv/bin/python -I -B - "$SHA" "$device" "$RUNNER_TEMP/iv-dashboard-fixture.json" "$dashboard/deploy/iv-backtesting" "$fixture" "$compact" <<'PY'
 from datetime import date
 from hashlib import sha256
-import json,os,pwd,secrets,sys
+import json,os,pwd,secrets,shutil,sys
 from pathlib import Path
-sha,dev,fixture,control=sys.argv[1:]
-sys.path.insert(0,control)
+sha,dev,fixture_meta,control,fixture,compact=sys.argv[1:]
+sys.path[:0]=[control,"/srv/iv-replay/code/backend"]
+from prepare_compact_input import prepare
+from prepare_compact_input_plan import compile_plan,stage_names
 from prepare_vps_catalog import WORKER_SHA,host_check,read_pinned,validate_qualification,compile_catalog
 assert sha==WORKER_SHA
-r=json.loads(Path(fixture).read_text())
+r=json.loads(Path(fixture_meta).read_text())
 assert r["synthetic_only"] is True and r["date"]=="2000-01-03"
 root=Path("/srv/iv-replay/input"); config=Path("/etc/algo-iv-backtesting")
-for p in r["session"].values(): assert sha256((root/p["name"]).read_bytes()).hexdigest()==p["sha256"]
-r["session"]["move_bps"]=10
+i,f=r["session"]["iv"],r["session"]["futures"]
+export=prepare(fixture,compact,session=r["date"],index="BOTH",
+               iv_db=i["name"],iv_sha256=i["sha256"],futures_db=f["name"],futures_sha256=f["sha256"])
+assert export["coverage"]["coverage_errors"]==[] and export["replay_executed"] is False
+assert export["projections"]["iv_option_observations"]["rows"]==r["options"]
+assert export["projections"]["iv_spot_observations"]["rows"]==r["spots"]
+assert export["projections"]["data_catalog"]["rows"]==r["futures"]
+names=stage_names(r["date"])
+for role,original in (("iv","iv.sqlite3"),("futures","futures.sqlite3"),
+                      ("preparation","preparation.json"),("manifest","manifest.json")):
+    source=Path(export["directory"])/original
+    target=root/names[role]
+    with source.open("rb") as src,target.open("xb") as dst:
+        shutil.copyfileobj(src,dst)
+        dst.flush();os.fsync(dst.fileno())
+    target.chmod(0o444)
+plan,handoff=compile_plan([(r["date"],export["preparation_sha256"])],today=date.today(),root=root,move_bps=10)
+assert len(handoff)==1 and handoff[0]["archive_hashes_verified_on_vps"] is False
+assert handoff[0]["coverage_recalculated_on_vps"] is False
+print("SYNTHETIC_COMPACT_EXPORT_HANDOFF_PASS")
 q={"name":"qualification.json","sha256":sha256((root/"qualification.json").read_bytes()).hexdigest()}
-plan={"contract":"iv-dashboard-detached-input-plan-v1","sessions":{r["date"]:r["session"]}}
 host=host_check(dev)
 validate_qualification(read_pinned(root,q),host)
 catalog,rows=compile_catalog(plan,q,dev,today=date.today(),root=root)
