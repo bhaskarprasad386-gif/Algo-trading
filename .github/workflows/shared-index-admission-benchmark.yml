@@ -3,6 +3,21 @@ name: Shared Index Admission Benchmark
 on:
   pull_request:
     paths:
+      - "backend/app/backtesting/iv_*.py"
+      - "backend/scripts/*iv*replay*.py"
+      - "backend/scripts/prepare_iv_manual_session.py"
+      - "backend/scripts/run_iv_full_day_isolated.sh"
+      - "backend/scripts/review_iv_original_publications.py"
+      - "backend/scripts/export_iv_compact_evidence.py"
+      - "backend/scripts/audit_iv_saved_session.py"
+      - "backend/tests/test_iv_replay_*.py"
+      - "backend/tests/test_iv_full_day.py"
+      - "backend/tests/test_iv_manual_session_plan.py"
+      - "backend/tests/test_iv_archive_readiness.py"
+      - "backend/tests/test_iv_tape_readiness.py"
+      - "backend/tests/test_iv_original_publication_review.py"
+      - "backend/tests/test_iv_signal_intelligence.py"
+      - ".github/workflows/iv-offline-engine-acceptance.yml"
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
@@ -149,6 +164,21 @@ on:
     branches:
       - main
     paths:
+      - "backend/app/backtesting/iv_*.py"
+      - "backend/scripts/*iv*replay*.py"
+      - "backend/scripts/prepare_iv_manual_session.py"
+      - "backend/scripts/run_iv_full_day_isolated.sh"
+      - "backend/scripts/review_iv_original_publications.py"
+      - "backend/scripts/export_iv_compact_evidence.py"
+      - "backend/scripts/audit_iv_saved_session.py"
+      - "backend/tests/test_iv_replay_*.py"
+      - "backend/tests/test_iv_full_day.py"
+      - "backend/tests/test_iv_manual_session_plan.py"
+      - "backend/tests/test_iv_archive_readiness.py"
+      - "backend/tests/test_iv_tape_readiness.py"
+      - "backend/tests/test_iv_original_publication_review.py"
+      - "backend/tests/test_iv_signal_intelligence.py"
+      - ".github/workflows/iv-offline-engine-acceptance.yml"
       - "backend/app/market_data/shared_index_consumer_hub.py"
       - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
       - "backend/tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py"
@@ -712,5 +742,3 @@ jobs:
           test "$AGGREGATE_RESULT" = success
           test "$MATRIX_RESULT" = success
           test "$COARSE_RESULT" = success
-
-

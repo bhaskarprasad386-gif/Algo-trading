@@ -3,7 +3,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from benchmarks.shared_index_primary_live_qualification import (
-    PrimaryLiveLatencyAudit, gate_paced_delivery, MEASUREMENT,
+    PrimaryLiveLatencyAudit, gate_paced_delivery, gate_profile_delivery,
+    requires_independent_primary, MEASUREMENT,
 )
 
 
@@ -92,3 +93,34 @@ class PrimaryPacedGateTests(TestCase):
         lanes["spot"]["status"] = "DEGRADED_HANDLER"
         self.assertIn("spot", gate_paced_delivery(lanes, 500, independent_primary=True,
                                                  primary_audit=primary))
+
+
+    def test_all_isolated_recorder_profiles_require_actual_primary_and_durable_receipts(self):
+        # This is the synchronous recorder-process/external-reader regression:
+        # durable publication can be slow while the independent live path
+        # remains healthy. It must not be mistaken for primary latency.
+        lanes = {lane: {"status": "RUNNING", "p99_ms": 509.749, "max_ms": 774.179}
+                 for lane in self.targets}
+        primary = self._audit().qualify(self.targets, 500, projection=_projection(), consumer=_consumer())
+        receipts = {"ipc_acked": 3, "ipc_ack_timeouts": 0, "ipc_uncertain": 0, "ipc_rejected": 0}
+        self.assertTrue(requires_independent_primary(recorder_process=True))
+        self.assertFalse(requires_independent_primary(recorder_process=False))
+        def gate(audit=primary, recorder=receipts, isolated=True):
+            return gate_profile_delivery(lanes, 500, recorder_process=isolated,
+                                         primary_audit=audit, recorder=recorder, expected=3)
+        self.assertEqual(gate(), [])
+        self.assertEqual(set(gate(isolated=False)), set(self.targets))
+        self.assertIn("primary_evidence_missing", gate(audit=None))
+        late = self._audit((10, 10, 500_000_001)).qualify(
+            self.targets, 500, projection=_projection(), consumer=_consumer())
+        self.assertIn("primary_options_max", gate(audit=late))
+        for key, invalid in (("ipc_acked", 2), ("ipc_ack_timeouts", 1),
+                             ("ipc_uncertain", 1), ("ipc_rejected", 1),
+                             ("ipc_ack_timeouts", False)):
+            with self.subTest(key=key, invalid=invalid):
+                self.assertIn(key, gate(recorder={**receipts, key: invalid}))
+        for key in receipts:
+            incomplete = dict(receipts); incomplete.pop(key)
+            self.assertIn(key, gate(recorder=incomplete))
+        lanes["options"]["status"] = "DEGRADED_HANDLER"
+        self.assertIn("options", gate())
