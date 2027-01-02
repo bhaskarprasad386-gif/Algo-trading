@@ -342,10 +342,13 @@ class SnapshotPublisher:
                 buckets: dict[tuple[str, str], list[tuple[str, str, int, str]]] = {
                     (inst, seg): [] for inst in allowed_instruments for seg in ("index", "deriv")
                 }
-                scan_limit = min(50_000, self._max_rows)
-                sources = (source,) if source else ("shared-index-runner", "angelone-live")
-                src_placeholders = ",".join("?" for _ in sources)
-                deadline_mono = t0 + 25.0
+                scan_limit = min(25_000, self._max_rows)
+                allowed_sources = (
+                    {source}
+                    if source
+                    else {"shared-index-runner", "angelone-live", "angelone-live-1s", "shared-index-market-data"}
+                )
+                deadline_mono = t0 + 15.0
 
                 for raw_path in recorder_db_paths:
                     if time.monotonic() >= deadline_mono:
@@ -362,16 +365,17 @@ class SnapshotPublisher:
                         src_conn.execute("PRAGMA query_only=ON")
                         src_conn.execute("PRAGMA busy_timeout=100")
                         cur = src_conn.execute(
-                            f"""
+                            """
                             SELECT source, instrument, timestamp_ns, payload_json
                             FROM data_catalog
-                            WHERE source IN ({src_placeholders})
                             ORDER BY rowid DESC
                             LIMIT ?
                             """,
-                            (*sources, scan_limit),
+                            (scan_limit,),
                         )
                         for r_source, r_inst, r_ts, r_payload in cur.fetchall():
+                            if str(r_source) not in allowed_sources:
+                                continue
                             ts_val = int(r_ts)
                             if ts_val < min_window_ns or ts_val > ref_ns:
                                 continue
