@@ -193,6 +193,8 @@ async def vmi_status() -> dict[str, Any]:
         "provider_health": {
             "primary_provider": settings.VMI_VISION_PROVIDER,
             "primary_model": settings.GEMINI_VISION_MODEL,
+            "api_key_configured": bool((settings.GEMINI_API_KEY or "").strip()),
+            "gemini_configured": bool((settings.GEMINI_API_KEY or "").strip()) and settings.VMI_VISION_PROVIDER == "gemini",
             "fallback_configured": bool(settings.VMI_ALT_VISION_BASE_URL.strip()),
             "circuit_breaker": {
                 "state": "UNKNOWN",
