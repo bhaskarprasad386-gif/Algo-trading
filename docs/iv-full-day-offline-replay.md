@@ -1040,3 +1040,38 @@ No historical input was read by the host probe. The actual worker still
 needs fresh exact-head CI and manual synthetic qualification; current
 probe evidence establishes mapping and configured limits, not successful
 full worker qualification or live production latency/continuity.
+
+### Batch 21 — fail-closed systemd runtime access and propagation fence
+
+The real Ubuntu 24.04/systemd 255 diagnostic showed an automatically inserted
+`/run/systemd/incoming` bind sourced from the host's per-unit propagation
+directory. The old tmpfs configuration also left the runtime root shared
+and traversable. The operator's subsequent probe succeeded using
+`MountFlags=private`, `RestrictNamespaces=yes`, an empty capability bounding
+set and a 16 MiB `/run:ro,nosuid,nodev,noexec,mode=000` tmpfs. Its actual
+mountinfo confirmed the two runtime mount records had no propagation peers,
+and the unprivileged process could not read, write or traverse /run.
+
+The launcher uses the observed configuration without changing any CPU,
+memory, I/O, PID, market-window, network or offline execution restriction.
+The worker independently checks mountinfo (including ancestor propagation),
+the exact per-unit incoming bind source and parent, no nested or alternate
+runtime aliases, mode 000/root ownership, effective access denial, read-only
+flags and size, /var/run identity, and permission-denied child lookups.
+Systemd's exact inaccessible-node masks on the same host tmpfs are allowed
+only if their targets independently deny access. Any unexpected mount,
+propagation, capability, reachable child or unverifiable access fails closed.
+The worker also requires all five kernel capability sets to be empty and
+rechecks the privilege and runtime fences at each resource measurement.
+No socket connection, directory enumeration, host mount change or elevated
+worker privileges are required. Private propagation is scoped to this
+bounded transient unit; it may pin host mounts until that unit exits.
+The offline acceptance workflow also runs the actual validator inside a
+metadata-only transient unit on its disposable Ubuntu 24.04 CI VM. This
+checks real kernel semantics rather than relying solely on fixture mountinfo;
+it neither qualifies the VPS nor starts the replay engine.
+Qualification v6 invalidates older evidence. Fresh actual worker qualification
+and exact-head CI are mandatory; the successful diagnostic by itself is
+not worker qualification, live-feed continuity certification or permission
+to run a historical replay. No automatic replay or production deployment.
+

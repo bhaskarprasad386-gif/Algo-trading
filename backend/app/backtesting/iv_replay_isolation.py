@@ -12,8 +12,6 @@ MAX_OUTPUT_BYTES = 2 * 1024**3
 MIN_FREE_BYTES = 3 * 1024**3
 MAX_OUTPUT_ENTRIES = 1024
 MAX_PRIVATE_RUN_BYTES = 16 * 1024**2
-MAX_PRIVATE_RUN_ENTRIES = 64
-MAX_PRIVATE_RUN_DEPTH = 8
 
 
 def _number(raw, label):
@@ -112,74 +110,120 @@ def validate_limits(read, *, device):
 
 
 def validate_private_run_mount(raw, device):
-    """Require an actual standalone private runtime mount, not a read-only host bind."""
-    mounts = []
+    """Reject host propagation and runtime aliases; recognize only systemd's
+    own per-unit incoming bind under the inaccessible private tmpfs.
+
+    This is mount metadata, not an access proof. verify_private_run additionally
+    requires root ownership, mode 000, effective access denial and a size cap.
+    """
+    device_identity(device)
+    all_mounts, roots, incoming = [], [], []
+    required = {"ro", "nosuid", "nodev", "noexec"}
     for line in raw.splitlines():
         left, sep, right = line.partition(" - ")
         fields, fs = left.split(), right.split()
-        if not sep or len(fields) < 6 or len(fs) < 3:
+        if not sep or len(fields) < 6 or len(fs) != 3:
             raise ValueError("invalid replay mountinfo")
+        # MountFlags=private must prevent propagation in both directions,
+        # including from an ancestor or unrelated mount into the namespace.
+        if any(f.startswith(("shared:", "master:", "propagate_from:")) for f in fields[6:]):
+            raise ValueError("replay mount propagation is not private: " + fields[4])
+        all_mounts.append((fields, fs))
         target = fields[4]
-        if target.startswith("/run/") or target == "/var/run" or target.startswith("/var/run/"):
-            raise ValueError("unexpected nested or aliased replay runtime mount")
         if target == "/run":
-            mounts.append((fields, fs))
-    if len(mounts) != 1:
+            roots.append((fields, fs))
+        elif target == "/run/systemd/incoming":
+            incoming.append((fields, fs))
+        elif target.startswith("/run/") or target == "/var/run" or target.startswith("/var/run/"):
+            raise ValueError("unexpected nested or aliased replay runtime mount: " + target)
+    if len(roots) != 1:
         raise ValueError("unique private /run mount required")
-    fields, fs = mounts[0]
-    options = set(fields[5].split(","))
-    if (fields[2] != device or fields[3] != "/" or fs[0] != "tmpfs"
-            or fs[1] != "tmpfs" or not {"ro", "nosuid", "nodev"} <= options
-            or "rw" in options
-            or any(f.startswith(("shared:", "master:")) for f in fields[6:])):
-        raise ValueError("private /run must be a standalone read-only tmpfs")
+    fields, fs = roots[0]
+    def hardened(row):
+        opts = set(row[5].split(","))
+        return required <= opts and "rw" not in opts and not row[6:]
+    if (fields[2] != device or fields[3] != "/" or fs[:2] != ["tmpfs", "tmpfs"]
+            or not hardened(fields)):
+        raise ValueError("private /run must be a hardened standalone read-only tmpfs")
+    if len(incoming) > 1:
+        raise ValueError("duplicate replay systemd incoming mount")
+    incoming_device = None
+    if incoming:
+        row, nested_fs = incoming[0]
+        # systemd 255 creates this unit-specific bind before exec. It is
+        # backed by host tmpfs, not the 16 MiB /run. Never accept a different
+        # source, a reachable ancestor, shared/slave mount, or any submount.
+        if (row[1] != fields[0] or row[2] == device
+                or row[3] != "/systemd/propagate/" + UNIT
+                or nested_fs[:2] != ["tmpfs", "tmpfs"] or not hardened(row)):
+            raise ValueError("unverified replay systemd incoming mount")
+        device_identity(row[2])
+        incoming_device = row[2]
+    masks = []
+    for row, fs in all_mounts:
+        if row[2] == device and row[4] != "/run":
+            raise ValueError("aliased replay runtime device: " + row[4])
+        if row[2] == incoming_device and row[4] != "/run/systemd/incoming":
+            # Other systemd sandbox controls can bind its mode-000
+            # inaccessible nodes from the same host tmpfs (e.g. /opt).
+            # Only those exact mask sources are safe candidates; the worker
+            # must then independently confirm each target denies all access.
+            if (row[3] not in ("/systemd/inaccessible/dir", "/systemd/inaccessible/reg",
+                               "/systemd/inaccessible/chr", "/systemd/inaccessible/blk",
+                               "/systemd/inaccessible/fifo", "/systemd/inaccessible/sock")
+                    or fs[:2] != ["tmpfs", "tmpfs"] or not row[4].startswith("/")):
+                raise ValueError("aliased replay runtime device: " + row[4])
+            # Mountinfo escapes whitespace and backslashes in paths.
+            masks.append(re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), row[4]))
+    return masks
 
 
-def verify_private_run_entries(root):
-    """Bounded, numeric-metadata-only traversal; no NSS or IPC connections.
-
-    systemd can create its own empty directories. Root-only directories that
-    cannot be traversed by the worker are harmless; readable/traversable
-    directories must contain only root-owned directories, never sockets,
-    symlinks, files or device nodes.
-    """
-    pending = [(root, 0)]
-    count = 0
-    while pending:
-        path, depth = pending.pop()
-        if not os.access(path, os.X_OK):
-            continue
-        if not os.access(path, os.R_OK):
-            raise ValueError("searchable but uninspectable private /run directory")
-        with os.scandir(path) as entries:
-            for entry in entries:
-                count += 1
-                if count > MAX_PRIVATE_RUN_ENTRIES or depth >= MAX_PRIVATE_RUN_DEPTH:
-                    raise ValueError("private /run directory inspection bound exceeded")
-                info = entry.stat(follow_symlinks=False)
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
-                    raise ValueError("unexpected private /run entry: " + entry.path)
-                pending.append((entry.path, depth + 1))
+def verify_privilege_fences(status):
+    """Require actual kernel privilege state, not just unit properties."""
+    if status.get("NoNewPrivs", "").strip() != "1" or status.get("Seccomp", "").strip() != "2":
+        raise ValueError("replay privilege and seccomp fences missing")
+    for key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+        if not re.fullmatch(r"0{16}", status.get(key, "").strip()):
+            raise ValueError("replay capability fence missing: " + key)
 
 
 def verify_private_run():
-    """Measure runtime IPC isolation in this worker's own mount namespace."""
+    """Prove the mode-000 boundary from the dedicated worker itself.
+
+    No directory listing or IPC connection: even looking up a child must be
+    denied before the kernel can reach systemd's internal incoming bind.
+    """
     root = "/run"
     info = os.lstat(root)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
-        raise ValueError("root-owned private /run directory required")
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) != 0):
+        raise ValueError("root-owned mode-000 private /run directory required")
     device = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
-    validate_private_run_mount(Path("/proc/self/mountinfo").read_text(), device)
+    masks = validate_private_run_mount(Path("/proc/self/mountinfo").read_text(), device)
     fs = os.statvfs(root)
     if (not fs.f_flag & os.ST_RDONLY
-            or not 0 < fs.f_blocks * fs.f_frsize <= MAX_PRIVATE_RUN_BYTES
-            or os.access(root, os.W_OK)):
+            or not 0 < fs.f_blocks * fs.f_frsize <= MAX_PRIVATE_RUN_BYTES):
         raise ValueError("private /run must be read-only and bounded to 16 MiB")
     alias = os.stat("/var/run")
     if (os.path.realpath("/var/run") != root
             or (alias.st_dev, alias.st_ino) != (info.st_dev, info.st_ino)):
         raise ValueError("/var/run must resolve to the same private /run")
-    verify_private_run_entries(root)
+    for path in masks:
+        if any(os.access(path, mode, effective_ids=True) for mode in (os.R_OK, os.W_OK, os.X_OK)):
+            raise ValueError("replay runtime mask accessible: " + path)
+    for path in (root, "/var/run"):
+        if any(os.access(path, mode, effective_ids=True) for mode in (os.R_OK, os.W_OK, os.X_OK)):
+            raise ValueError("replay runtime access fence not enforced: " + path)
+        for name in ("systemd/incoming", "systemd/private", "dbus/system_bus_socket"):
+            # A missing child is not sufficient: require actual traversal
+            # denial at the private root, even for a nonexistent socket.
+            try:
+                os.stat(path + "/" + name)
+            except PermissionError:
+                continue
+            except OSError as exc:
+                raise ValueError("replay runtime traversal denial not proven: " + path + "/" + name) from exc
+            raise ValueError("replay runtime child reachable: " + path + "/" + name)
     return True
 
 
@@ -192,7 +236,8 @@ def verify_protected_paths():
 def verify_worker(*, input_root, output_root):
     """No env-only bypass: production CLI requires the real dedicated cgroup."""
     import pwd
-    if os.getuid()==0 or os.getuid()!=pwd.getpwnam("algo-iv-replay").pw_uid:
+    if (os.getuid()==0 or os.getuid()!=pwd.getpwnam("algo-iv-replay").pw_uid
+            or os.geteuid()!=os.getuid() or os.getegid()!=os.getgid()):
         raise ValueError("dedicated non-root replay user required")
     if os.environ.get("DATABASE_URL")!="sqlite:///:memory:" or os.environ.get("IV_REPLAY_ISOLATED")!="1":
         raise ValueError("private replay environment required")
@@ -210,8 +255,7 @@ def verify_worker(*, input_root, output_root):
         filesystem_device,os.environ.get("IV_REPLAY_IO_DEVICE"))
     limits=validate_limits(lambda name:(cg/name).read_text(),device=io_device)
     status=dict(line.split(":",1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
-    if status.get("NoNewPrivs","").strip()!="1" or status.get("Seccomp","").strip()!="2":
-        raise ValueError("replay privilege and seccomp fences missing")
+    verify_privilege_fences(status)
     interfaces={line.split(":",1)[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:] if ":" in line}
     if interfaces!={"lo"}:
         raise ValueError("replay requires a private loopback-only network namespace")
@@ -269,6 +313,9 @@ def worker_sample(isolation):
     """Read only the replay's own cgroup; never poll production or broker endpoints."""
     import resource
     import time
+    # Re-prove runtime IPC and capability fences before/after every workload.
+    verify_privilege_fences(dict(line.split(":",1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line))
+    verify_private_run()
     cg=Path("/sys/fs/cgroup"+isolation["cgroup"])
     io_device=verify_device_topology(
         ("/srv/iv-replay/input","/var/lib/algo-iv-offline-replay","/srv/iv-replay/code","/srv/iv-replay/venv"),

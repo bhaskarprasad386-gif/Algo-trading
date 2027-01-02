@@ -196,116 +196,143 @@ class LauncherDeviceIdentityTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
 
 class PrivateRuntimeNamespaceTests(unittest.TestCase):
-    """Fail closed on host IPC visibility without starting services or connecting."""
-    MOUNT = "123 10 0:99 / /run ro,nosuid,nodev - tmpfs tmpfs ro,size=16384k"
-    HOST = "10 1 253:1 / / rw,relatime - ext4 /dev/vda1 rw"
+    """Model the successful Ubuntu 24.04/systemd 255 probe, never touch live IPC."""
+    HOST = "454 1 253:1 / / rw,relatime - ext4 /dev/vda1 rw"
+    MOUNT = "460 454 0:64 / /run ro,nosuid,nodev,noexec - tmpfs tmpfs rw,size=16384k,nr_inodes=409600,mode=000,inode64"
+    INCOMING = ("461 460 0:26 /systemd/propagate/algo-iv-offline-replay.service "
+                "/run/systemd/incoming ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs "
+                "rw,size=1224828k,mode=755,inode64")
+    MASK = "462 454 0:26 /systemd/inaccessible/dir /opt ro,nosuid,nodev - tmpfs tmpfs rw"
 
-    def test_mount_accepts_only_standalone_bounded_private_runtime(self):
+    def test_observed_systemd_topology_and_no_incoming_supported(self):
         from app.backtesting.iv_replay_isolation import validate_private_run_mount
-        validate_private_run_mount(self.HOST+"\n"+self.MOUNT, "0:99")
+        self.assertEqual(validate_private_run_mount("\n".join((self.HOST,self.MOUNT)), "0:64"), [])
+        self.assertEqual(validate_private_run_mount("\n".join((self.HOST,self.MOUNT,self.INCOMING)), "0:64"), [])
+        self.assertEqual(validate_private_run_mount("\n".join((self.HOST,self.MOUNT,self.INCOMING,self.MASK)), "0:64"), ["/opt"])
+
+    def test_mount_rejects_every_unsafe_runtime_root(self):
+        from app.backtesting.iv_replay_isolation import validate_private_run_mount
         for mount in (
-                "", self.MOUNT.replace("ro,nosuid,nodev","rw,nosuid,nodev"),
-                self.MOUNT.replace("ro,nosuid,nodev","ro,nodev"),
-                self.MOUNT.replace("ro,nosuid,nodev","ro,nosuid"),
+                "", self.MOUNT.replace("ro,nosuid,nodev,noexec","rw,nosuid,nodev,noexec"),
+                self.MOUNT.replace(",nosuid",""), self.MOUNT.replace(",nodev",""),
+                self.MOUNT.replace(",noexec",""),
                 self.MOUNT.replace("tmpfs tmpfs","ext4 /dev/vda1"),
-                self.MOUNT.replace("0:99 / /run","0:99 /host-run /run"),
-                self.MOUNT.replace("0:99","0:98"),
-                self.MOUNT.replace(" - "," shared:12 - "),
+                self.MOUNT.replace("0:64 / /run","0:64 /host-run /run"),
+                self.MOUNT.replace("0:64","0:98"),
+                self.MOUNT.replace(" - "," shared:564 - "),
+                self.MOUNT.replace(" - "," master:5 - "),
+                self.MOUNT.replace(" - "," propagate_from:5 - "),
                 self.MOUNT+"\n"+self.MOUNT,
                 self.MOUNT+"\n"+self.MOUNT.replace(" /run "," /run/systemd "),
                 self.MOUNT+"\n"+self.MOUNT.replace(" /run "," /var/run "),
-                self.MOUNT+"\n"+self.MOUNT.replace(" /run "," /var/run/dbus ")):
+                self.MOUNT+"\n"+self.MOUNT.replace(" /run "," /var/run/dbus "),
+                self.MOUNT+"\n"+self.MOUNT.replace(" /run "," /mnt/runtime-alias ")):
             with self.subTest(mount=mount), self.assertRaises(ValueError):
-                validate_private_run_mount(self.HOST+"\n"+mount, "0:99")
+                validate_private_run_mount(self.HOST+"\n"+mount, "0:64")
 
-    def test_real_entry_scan_allows_only_bounded_root_owned_directories(self):
+    def test_incoming_must_be_exact_private_unit_bind(self):
+        from app.backtesting.iv_replay_isolation import validate_private_run_mount
+        base=self.HOST+"\n"+self.MOUNT+"\n"
+        for nested in (
+                self.INCOMING.replace(" - "," master:5 - "),
+                self.INCOMING.replace(" - "," shared:5 - "),
+                self.INCOMING.replace(" - "," propagate_from:5 - "),
+                self.INCOMING.replace("algo-iv-offline-replay.service","other.service"),
+                self.INCOMING.replace("/systemd/propagate/algo-iv-offline-replay.service","/"),
+                self.INCOMING.replace("461 460 ","461 454 "),
+                self.INCOMING.replace("0:26","0:64"),
+                self.INCOMING.replace("tmpfs tmpfs","ext4 /dev/vda1"),
+                self.INCOMING.replace("ro,nosuid","rw,nosuid"),
+                self.INCOMING.replace(",noexec",""),
+                self.INCOMING+"\n"+self.INCOMING,
+                self.INCOMING+"\n"+self.INCOMING.replace(" /run/systemd/incoming "," /run/systemd/incoming/socket "),
+                self.INCOMING+"\n"+self.INCOMING.replace(" /run/systemd/incoming "," /mnt/host-run "),
+                self.INCOMING+"\n"+self.MASK.replace("/systemd/inaccessible/dir","/dbus")):
+            with self.subTest(nested=nested), self.assertRaises(ValueError):
+                validate_private_run_mount(base+nested, "0:64")
+
+    def test_original_failed_vps_mountinfo_and_ancestor_propagation_rejected(self):
+        from app.backtesting.iv_replay_isolation import validate_private_run_mount
+        old_root=self.MOUNT.replace("ro,nosuid,nodev,noexec -","ro,nodev shared:564 -").replace("mode=000","mode=755")
+        old_incoming=self.INCOMING.replace(" - "," master:5 - ")
+        for raw in ("\n".join((self.HOST,old_root,old_incoming)),
+                    "\n".join((self.HOST.replace(" - "," shared:1 - "),self.MOUNT,self.INCOMING))):
+            with self.assertRaisesRegex(ValueError,"propagation"):
+                validate_private_run_mount(raw,"0:64")
+
+    def test_worker_requires_mode_zero_readonly_size_alias_and_real_denial(self):
         from app.backtesting import iv_replay_isolation as iso
         from types import SimpleNamespace
         import os
         import stat
-        with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp)
-            (root/"systemd").mkdir()
-            (root/"systemd"/"unit-root").mkdir()
-            # CI runs unprivileged: model root ownership, use real directory scans.
-            real_scandir=os.scandir
-            class Entry:
-                def __init__(self, entry):
-                    self.entry=entry
-                    self.path=entry.path
-                def stat(self, *, follow_symlinks):
-                    info=self.entry.stat(follow_symlinks=follow_symlinks)
-                    mode=stat.S_IFSOCK|0o777 if self.entry.name=="socket-inode" else info.st_mode
-                    return SimpleNamespace(st_mode=mode,st_uid=0)
-            from contextlib import contextmanager
-            @contextmanager
-            def scan(path):
-                with real_scandir(path) as entries:
-                    yield (Entry(e) for e in entries)
-            with patch.object(iso.os,"scandir",side_effect=scan):
-                iso.verify_private_run_entries(temp)
-                for name in ("systemd/private","systemd/other"):
-                    file=root/name
-                    file.touch()
-                    with self.assertRaisesRegex(ValueError,"unexpected private /run entry"):
-                        iso.verify_private_run_entries(temp)
-                    file.unlink()
-                # Model socket inode metadata without creating any socket.
-                sock_path=root/"systemd"/"socket-inode"
-                sock_path.touch()
-                with self.assertRaisesRegex(ValueError,"unexpected private /run entry"):
-                    iso.verify_private_run_entries(temp)
-                sock_path.unlink()
-                link=root/"host-link"
-                link.symlink_to(root/"systemd",target_is_directory=True)
-                with self.assertRaisesRegex(ValueError,"unexpected private /run entry"):
-                    iso.verify_private_run_entries(temp)
-                link.unlink()
-                with patch.object(iso,"MAX_PRIVATE_RUN_ENTRIES",1):
-                    with self.assertRaisesRegex(ValueError,"bound exceeded"):
-                        iso.verify_private_run_entries(temp)
-                with patch.object(iso,"MAX_PRIVATE_RUN_DEPTH",1):
-                    with self.assertRaisesRegex(ValueError,"bound exceeded"):
-                        iso.verify_private_run_entries(temp)
-
-    def test_inaccessible_internal_directory_vs_searchable_uninspectable(self):
-        from app.backtesting import iv_replay_isolation as iso
-        import os
-        with patch.object(iso.os,"access",return_value=False), patch.object(iso.os,"scandir") as scan:
-            iso.verify_private_run_entries("/run/systemd/hidden")
-            scan.assert_not_called()
-        with patch.object(iso.os,"access",side_effect=lambda path,mode: mode==os.X_OK), \
-             patch.object(iso.os,"scandir") as scan:
-            with self.assertRaisesRegex(ValueError,"uninspectable"):
-                iso.verify_private_run_entries("/run/systemd/hidden")
-            scan.assert_not_called()
-
-    def test_worker_mount_size_readonly_and_alias_independently_verified(self):
-        from app.backtesting import iv_replay_isolation as iso
-        from types import SimpleNamespace
-        import os
-        import stat
-        info=SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,
-                             st_dev=os.makedev(0,99),st_ino=1)
+        info=SimpleNamespace(st_mode=stat.S_IFDIR,st_uid=0,
+                             st_dev=os.makedev(0,64),st_ino=1)
         fs=SimpleNamespace(f_flag=os.ST_RDONLY,f_blocks=4096,f_frsize=4096)
-        def check(*, filesystem=fs, alias=info, realpath="/run", writable=False):
-            with patch.object(iso.os,"lstat",return_value=info), \
-                 patch.object(iso.os,"stat",return_value=alias), \
+        def check(*, filesystem=fs, root=info, alias=info, realpath="/run",
+                  accessible=None, reachable=None, missing=None):
+            def stat_path(path):
+                if path == "/var/run":
+                    return alias
+                if path == reachable:
+                    return info
+                if path == missing:
+                    raise FileNotFoundError(path)
+                raise PermissionError(path)
+            def access(path,mode,*,effective_ids):
+                self.assertTrue(effective_ids)
+                return accessible == (path,mode)
+            with patch.object(iso.os,"lstat",return_value=root), \
+                 patch.object(iso.os,"stat",side_effect=stat_path) as st, \
                  patch.object(iso.os,"statvfs",return_value=filesystem), \
-                 patch.object(iso.os,"access",return_value=writable), \
+                 patch.object(iso.os,"access",side_effect=access), \
                  patch.object(iso.os.path,"realpath",return_value=realpath), \
-                 patch.object(iso.Path,"read_text",return_value=self.HOST+"\n"+self.MOUNT), \
-                 patch.object(iso,"verify_private_run_entries") as entries:
+                 patch.object(iso.Path,"read_text",return_value="\n".join((self.HOST,self.MOUNT,self.INCOMING,self.MASK))), \
+                 patch.object(iso.os,"scandir") as scan:
                 self.assertTrue(iso.verify_private_run())
-                entries.assert_called_once_with("/run")
+                scan.assert_not_called()
+                self.assertEqual(st.call_count,7)
         check()
         for args in ({"filesystem":SimpleNamespace(f_flag=0,f_blocks=4096,f_frsize=4096)},
                      {"filesystem":SimpleNamespace(f_flag=os.ST_RDONLY,f_blocks=4097,f_frsize=4096)},
                      {"filesystem":SimpleNamespace(f_flag=os.ST_RDONLY,f_blocks=0,f_frsize=4096)},
+                     {"root":SimpleNamespace(**{**vars(info),"st_mode":stat.S_IFDIR|0o755})},
+                     {"root":SimpleNamespace(**{**vars(info),"st_uid":994})},
                      {"alias":SimpleNamespace(st_dev=info.st_dev,st_ino=2)},
-                     {"realpath":"/host/run"},{"writable":True}):
+                     {"realpath":"/host/run"},
+                     {"accessible":("/opt",os.R_OK)},
+                     {"reachable":"/run/systemd/incoming"},
+                     {"reachable":"/var/run/dbus/system_bus_socket"},
+                     {"missing":"/run/systemd/private"}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 check(**args)
+        for path in ("/run","/var/run"):
+            for mode in (os.R_OK,os.W_OK,os.X_OK):
+                with self.subTest(path=path,mode=mode), self.assertRaisesRegex(ValueError,"access fence"):
+                    check(accessible=(path,mode))
+
+    def test_kernel_privilege_fences_fail_closed(self):
+        from app.backtesting.iv_replay_isolation import verify_privilege_fences
+        status={"NoNewPrivs":"1","Seccomp":"2",**dict.fromkeys(
+            ("CapInh","CapPrm","CapEff","CapBnd","CapAmb"),"0000000000000000")}
+        verify_privilege_fences(status)
+        for key in status:
+            missing=dict(status); missing.pop(key)
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                verify_privilege_fences(missing)
+            changed={**status,key:"0000000000000001" if key.startswith("Cap") else "0"}
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                verify_privilege_fences(changed)
+
+    def test_resource_sampling_rejects_runtime_fence_loss_before_cgroup_access(self):
+        from app.backtesting import iv_replay_isolation as iso
+        status="NoNewPrivs: 1\nSeccomp: 2\n"+"\n".join(k+": 0000000000000000" for k in
+            ("CapInh","CapPrm","CapEff","CapBnd","CapAmb"))
+        with patch.object(iso.Path,"read_text",return_value=status), \
+             patch.object(iso,"verify_private_run",side_effect=ValueError("runtime fence lost")), \
+             patch.object(iso,"verify_device_topology") as topology:
+            with self.assertRaisesRegex(ValueError,"runtime fence lost"):
+                iso.worker_sample({})
+            topology.assert_not_called()
 
     def test_previous_contract_and_missing_false_nonboolean_proof_rejected(self):
         ctx={"synthetic":True}
@@ -317,20 +344,24 @@ class PrivateRuntimeNamespaceTests(unittest.TestCase):
                 r["checks"]["private_run_ipc_isolated"]=value
             with self.assertRaisesRegex(ValueError,"checks incomplete"):
                 q.validate_record(r,ctx)
-        r=record(ctx); r["contract"]="iv-offline-worker-qualification-v3"
-        with self.assertRaisesRegex(ValueError,"does not match"):
-            q.validate_record(r,ctx)
+        for version in (3,4,5):
+            r=record(ctx); r["contract"]="iv-offline-worker-qualification-v"+str(version)
+            with self.assertRaisesRegex(ValueError,"does not match"):
+                q.validate_record(r,ctx)
 
-    def test_launcher_replaces_only_broken_runtime_mask(self):
+    def test_launcher_uses_verified_fence_without_resource_relaxation(self):
         import shlex
         launcher=Path(__file__).resolve().parents[1]/"scripts/run_iv_full_day_isolated.sh"
         tokens=shlex.split(launcher.read_text().replace(chr(92)+chr(10)," "),comments=True)
         for required in ("InaccessiblePaths=-/opt -/var/lib/algo-trading",
-                         "TemporaryFileSystem=/run:ro,size=16M /tmp:size=128M",
+                         "TemporaryFileSystem=/run:ro,nosuid,nodev,noexec,mode=000,size=16M /tmp:size=128M",
+                         "MountFlags=private","CapabilityBoundingSet=","RestrictNamespaces=yes",
                          "PrivateNetwork=yes","PrivateDevices=yes","PrivateTmp=yes",
                          "ProtectSystem=strict","ProtectHome=yes","NoNewPrivileges=yes",
                          "RestrictAddressFamilies=AF_UNIX","CPUQuota=25%","MemoryMax=768M",
-                         "MemorySwapMax=0","TasksMax=16"):
+                         "MemorySwapMax=0","TasksMax=16","IOWeight=10","IOSchedulingClass=idle",
+                         "IOReadBandwidthMax=$IV_REPLAY_BLOCK_DEVICE 4M",
+                         "IOWriteBandwidthMax=$IV_REPLAY_BLOCK_DEVICE 1M"):
             self.assertIn(required,tokens)
         self.assertFalse(any(t.startswith("InaccessiblePaths=") and "-/run" in t for t in tokens))
 

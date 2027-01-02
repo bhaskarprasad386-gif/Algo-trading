@@ -9,7 +9,7 @@ from pathlib import Path
 import socket
 import tempfile
 
-CONTRACT="iv-offline-worker-qualification-v5"
+CONTRACT="iv-offline-worker-qualification-v6"
 LOAD_CADENCE=5
 LOAD_COUNTS={"option_rows":216000,"futures_rows":9000,"spot_rows":9000,"frames":9000,
              "minute_buckets_per_index":375}

@@ -53,6 +53,40 @@ jobs:
           for test in test_iv_archive_readiness test_iv_full_day test_iv_manual_session_plan test_iv_original_publication_review test_iv_replay_acceptance test_iv_replay_admission test_iv_replay_comparison test_iv_replay_coverage test_iv_replay_job test_iv_replay_qualification test_iv_replay_receipts test_iv_replay_release test_iv_replay_session_analysis test_iv_signal_intelligence test_iv_tape_readiness; do
             python -B -m unittest discover -s backend/tests -p "$test.py"
           done
+      - name: Qualify actual systemd 255 runtime fence on disposable CI host
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This metadata-only unit is never a production service or replay.
+          # The checked-in validator must run outside ProtectHome, without
+          # write access to code and with the real systemd incoming mount.
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(cat /proc/1/comm)" = systemd
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin algo-iv-replay
+          scratch=$(sudo mktemp -d /srv/iv-runtime-ci.XXXXXXXX)
+          trap 'sudo rm -f -- "$scratch/validator.py"; sudo rmdir -- "$scratch"; sudo userdel algo-iv-replay' EXIT
+          sudo chmod 0755 "$scratch"
+          sudo install -m 0644 backend/app/backtesting/iv_replay_isolation.py "$scratch/validator.py"
+          sudo systemd-run --unit=algo-iv-offline-replay --wait --collect --pipe --service-type=exec \
+            -p User=algo-iv-replay -p Group=algo-iv-replay -p RuntimeMaxSec=30 \
+            -p CPUQuota=25% -p MemoryMax=768M -p MemorySwapMax=0 -p TasksMax=16 \
+            -p NoNewPrivileges=yes -p PrivateNetwork=yes -p PrivateDevices=yes \
+            -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes \
+            -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
+            -p RestrictAddressFamilies=AF_UNIX -p RestrictSUIDSGID=yes \
+            -p RestrictNamespaces=yes -p CapabilityBoundingSet= -p MountFlags=private \
+            -p 'InaccessiblePaths=-/opt -/var/lib/algo-trading' \
+            -p 'TemporaryFileSystem=/run:ro,nosuid,nodev,noexec,mode=000,size=16M /tmp:size=128M' \
+            /usr/bin/python3 -I -B -c '
+          import os, runpy, sys
+          from pathlib import Path
+          validator = runpy.run_path(sys.argv[1])
+          assert os.getuid() != 0 and os.getuid() == os.geteuid()
+          status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+          validator["verify_privilege_fences"](status)
+          assert validator["verify_private_run"]() is True
+          print("ACTUAL_CI_RUNTIME_FENCE_PASS (metadata only; not VPS qualification)")
+          ' "$scratch/validator.py"
       - name: Prepare pristine exact-head research checkout
         run: |
           set -eu
