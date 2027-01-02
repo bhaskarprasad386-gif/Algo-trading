@@ -64,6 +64,9 @@ interface VMIAnalysisResult {
 
 interface VMIStatusResponse {
   enabled: boolean;
+  service_reachable?: boolean;
+  degraded?: boolean;
+  degraded_reasons?: string[];
   auto_enabled: boolean;
   auto_shadow_mode: boolean;
   manual_enabled: boolean;
@@ -338,6 +341,16 @@ export default function VisualIntelligencePage() {
         title="Visual Market Intelligence (VMI)"
         description="Unified candlestick rendering, strict data-quality validation, and Gemini Vision analysis for NIFTY & BANKNIFTY. Live scanners, Angel One feed, and order routing remain completely isolated."
       />
+
+      {statusData && (!statusData.enabled || statusData.degraded || statusData.service_reachable === false) && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs theme-warning">
+          {!statusData.enabled
+            ? "VMI is currently DISABLED. Live feed, scanners, and historical recorder continue unaffected."
+            : statusData.service_reachable === false
+              ? "Isolated algo-vmi.service is currently unreachable (degraded). Queued jobs will resume when service recovers; live scanners remain unaffected."
+              : `VMI is running in DEGRADED mode (${(statusData.degraded_reasons ?? []).join(", ") || "check provider/snapshot health"}).`}
+        </div>
+      )}
 
       {/* Safety & Filter Bar */}
       <Card className="p-4">
@@ -763,13 +776,13 @@ export default function VisualIntelligencePage() {
               </div>
               <div className="rounded-xl border theme-border theme-surface-2 p-4 space-y-1.5">
                 <div className="font-bold theme-text">Vision Provider &amp; Quota</div>
-                <div className="theme-muted">Primary: {statusData.provider_health.primary_provider} ({statusData.provider_health.primary_model})</div>
-                <div className={`font-semibold ${statusTone(statusData.provider_health.circuit_breaker.state)}`}>
-                  Circuit Breaker: {statusData.provider_health.circuit_breaker.state}
+                <div className="theme-muted">Primary: {statusData.provider_health?.primary_provider ?? "gemini"} ({statusData.provider_health?.primary_model ?? "N/A"})</div>
+                <div className={`font-semibold ${statusTone(statusData.provider_health?.circuit_breaker?.state ?? "UNKNOWN")}`}>
+                  Circuit Breaker: {statusData.provider_health?.circuit_breaker?.state ?? "UNKNOWN"}
                 </div>
                 <div className="theme-muted">
-                  Quota: {statusData.provider_health.quota.rpm_used}/{statusData.provider_health.quota.rpm_limit} RPM ·{" "}
-                  {statusData.provider_health.quota.rpd_used}/{statusData.provider_health.quota.rpd_limit} RPD
+                  Quota: {statusData.provider_health?.quota?.rpm_used ?? 0}/{statusData.provider_health?.quota?.rpm_limit ?? 0} RPM ·{" "}
+                  {statusData.provider_health?.quota?.rpd_used ?? 0}/{statusData.provider_health?.quota?.rpd_limit ?? 0} RPD
                 </div>
               </div>
             </div>

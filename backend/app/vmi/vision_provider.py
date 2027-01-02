@@ -208,22 +208,18 @@ class CircuitBreaker:
 
 
 _SAFE_FACT_KEYS = frozenset({
-    "latest_close",
-    "session_open",
-    "session_high",
-    "session_low",
-    "ema_20",
-    "ema_50",
-    "rsi_14",
-    "vwap",
-    "bb_upper",
-    "bb_lower",
-    "bb_width_pct",
-    "pcr_oi",
-    "pcr_volume",
-    "atm_strike",
+    "status",
     "candle_count",
-    "data_status",
+    "complete_candles",
+    "missing_intervals",
+    "last_close",
+    "last_rsi14",
+    "last_vwap",
+    "bb_squeeze",
+    "bb_expansion",
+    "divergences",
+    "local_pcr",
+    "derivatives_scope",
 })
 
 
@@ -236,6 +232,8 @@ def _minimize_numerical_facts(facts: dict[str, Any] | None) -> dict[str, Any]:
             continue
         if isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 64):
             minimized[k] = v
+        elif isinstance(v, list) and all(isinstance(x, str) and len(x) <= 64 for x in v[:12]):
+            minimized[k] = v[:12]
     return minimized
 
 
@@ -254,6 +252,7 @@ def build_vision_prompt(req: VisionAnalysisRequest) -> str:
         "Identify ONLY visually supported patterns from: SIDEWAYS_CONSOLIDATION, BB_SQUEEZE, BB_EXPANSION, "
         "RSI_BULLISH_DIVERGENCE, RSI_BEARISH_DIVERGENCE, TREND_CONTINUATION, TREND_EXHAUSTION, "
         "DOUBLE_TOP, DOUBLE_BOTTOM, SUPPORT_REACTION, RESISTANCE_REACTION, BREAKOUT, RETEST, FALSE_BREAKOUT.\n"
+        "Distinguish direct visual observations from interpretations and list missing data explicitly.\n"
         "Respond with a single JSON object matching this exact structure:\n"
         "{\n"
         '  "summary": "concise 1-2 sentence objective observation",\n'
@@ -264,8 +263,14 @@ def build_vision_prompt(req: VisionAnalysisRequest) -> str:
         '    {"pattern": "...", "direction": "BULLISH"|"BEARISH"|"NEUTRAL", "confidence_score": 0.0-1.0, "region_label": "...", "evidence": "...", "uncertainty": "..."}\n'
         "  ],\n"
         '  "supporting_evidence": {\n'
+        '    "trend_context": "concise trend/range context",\n'
         '    "price_structure": ["..."],\n'
+        '    "support_resistance": ["..."],\n'
         '    "momentum_signals": ["..."],\n'
+        '    "reversal_evidence": ["..."],\n'
+        '    "bullish_evidence": ["..."],\n'
+        '    "bearish_evidence": ["..."],\n'
+        '    "conflicting_evidence": ["..."],\n'
         '    "derivatives_context": ["..."],\n'
         '    "data_limitations": ["..."]\n'
         "  }\n"

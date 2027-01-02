@@ -984,6 +984,15 @@ class VMIStore:
 
         return self._run_write_tx(_prune)
 
+    def check_health(self) -> bool:
+        """Bounded SQLite liveness check for /health/ready."""
+        try:
+            with self._lock:
+                row = self._conn.execute("SELECT 1 FROM vmi_jobs LIMIT 1").fetchone()
+            return row is None or row[0] == 1
+        except sqlite3.Error:
+            return False
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

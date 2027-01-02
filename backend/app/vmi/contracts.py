@@ -91,6 +91,12 @@ class SupportingEvidence(BaseModel):
     momentum_signals: list[str] = Field(default_factory=list, max_length=12)
     derivatives_context: list[str] = Field(default_factory=list, max_length=12)
     data_limitations: list[str] = Field(default_factory=list, max_length=12)
+    trend_context: str = Field(default="", max_length=256)
+    support_resistance: list[str] = Field(default_factory=list, max_length=12)
+    reversal_evidence: list[str] = Field(default_factory=list, max_length=12)
+    bullish_evidence: list[str] = Field(default_factory=list, max_length=12)
+    bearish_evidence: list[str] = Field(default_factory=list, max_length=12)
+    conflicting_evidence: list[str] = Field(default_factory=list, max_length=12)
 
 
 class NumericalValidation(BaseModel):

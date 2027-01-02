@@ -119,16 +119,39 @@ def _read_host_pressure() -> dict[str, Any]:
     }
 
 
+_STATUS_CACHE_TTL_SECONDS = 2.0
+_status_cache_ts: float = 0.0
+_status_cache_payload: dict[str, Any] | None = None
+
+
+def _reset_vmi_status_cache() -> None:
+    global _status_cache_ts, _status_cache_payload
+    _status_cache_ts = 0.0
+    _status_cache_payload = None
+
+
+def _read_snapshot_metrics_safe() -> dict[str, Any]:
+    from app.vmi.snapshot import read_snapshot_status
+
+    return read_snapshot_status(settings.VMI_SNAPSHOT_DIR)
+
+
 @router.get("/status")
 async def vmi_status() -> dict[str, Any]:
+    global _status_cache_ts, _status_cache_payload
+    now_mono = time.monotonic()
+    if _status_cache_payload is not None and (now_mono - _status_cache_ts) < _STATUS_CACHE_TTL_SECONDS:
+        return dict(_status_cache_payload)
+
     store = get_vmi_store()
     q_metrics = store.queue_metrics()
+    snap_metrics = _read_snapshot_metrics_safe()
     service_status: dict[str, Any] | None = None
     service_reachable = False
 
     url = f"http://{settings.VMI_SERVICE_HOST}:{settings.VMI_SERVICE_PORT}/status"
     try:
-        async with httpx.AsyncClient(timeout=0.4) as client:
+        async with httpx.AsyncClient(timeout=0.2) as client:
             resp = await client.get(url)
             if resp.status_code == 200:
                 service_status = resp.json()
@@ -138,13 +161,21 @@ async def vmi_status() -> dict[str, Any]:
 
     if service_status is not None and isinstance(service_status, dict):
         service_status["service_reachable"] = True
-        return service_status
+        service_status.setdefault("snapshot_metrics", snap_metrics)
+        _status_cache_payload = service_status
+        _status_cache_ts = now_mono
+        return dict(service_status)
 
-    return {
+    counts = q_metrics.get("counts", {})
+    degraded_reasons = [] if not settings.VMI_ENABLED else ["VMI_SERVICE_UNREACHABLE"]
+    fallback = {
         "enabled": settings.VMI_ENABLED,
         "service_mode": "isolated_process",
-        "service_reachable": service_reachable,
-        "degraded": not service_reachable,
+        "service_reachable": False,
+        "degraded": bool(degraded_reasons),
+        "degraded_reasons": degraded_reasons,
+        "snapshot_status": snap_metrics.get("last_status", "UNKNOWN"),
+        "snapshot_metrics": snap_metrics,
         "auto_enabled": settings.VMI_AUTO_ENABLED,
         "auto_shadow_mode": settings.VMI_AUTO_SHADOW_MODE,
         "manual_enabled": settings.VMI_MANUAL_ENABLED,
@@ -153,13 +184,33 @@ async def vmi_status() -> dict[str, Any]:
         "auto_queue_depth": q_metrics["queue_depth"],
         "auto_queue_max": q_metrics["queue_max"],
         "queue": q_metrics,
+        "dropped_auto_jobs": counts.get("CANCELLED", 0),
+        "skipped_under_pressure": counts.get("DEFERRED", 0),
+        "completed_auto": 0,
+        "completed_manual": 0,
+        "last_error": None,
         "system_pressure": _read_host_pressure(),
         "provider_health": {
             "primary_provider": settings.VMI_VISION_PROVIDER,
             "primary_model": settings.GEMINI_VISION_MODEL,
-            "circuit_breaker": {"state": "UNKNOWN" if not service_reachable else "CLOSED"},
+            "fallback_configured": bool(settings.VMI_ALT_VISION_BASE_URL.strip()),
+            "circuit_breaker": {
+                "state": "UNKNOWN",
+                "consecutive_failures": 0,
+                "cooldown_remaining_seconds": 0.0,
+            },
+            "quota": {
+                "rpm_used": 0,
+                "rpm_limit": settings.VMI_AI_RPM_LIMIT,
+                "rpd_used": 0,
+                "rpd_limit": settings.VMI_AI_RPD_LIMIT,
+            },
+            "cache_entries": 0,
         },
     }
+    _status_cache_payload = fallback
+    _status_cache_ts = now_mono
+    return dict(fallback)
 
 
 @router.get("/analyses", response_model=list[VMIAnalysisResult])

@@ -2,8 +2,10 @@
 
 Design invariants:
 - VMI never writes to, checkpoints, vacuums, or locks production recorder DBs.
-- Snapshot publication extracts only bounded time windows with strict LIMITs
-  using short read-only queries (?mode=ro, query_only=ON, busy_timeout=100ms).
+- Snapshot publication extracts only bounded time windows with strict per-instrument
+  LIMITs using short read-only queries (?mode=ro, query_only=ON, busy_timeout=100ms).
+- Single-instance execution protection via non-blocking fcntl.flock().
+- CPU and disk pressure admission control defers snapshots under host load.
 - Snapshots are materialized as single-file journal_mode=DELETE SQLite files,
   validated (integrity_check + sha256), fsynced, and atomically renamed.
 - Manifest is published LAST via os.replace() so partial files are never read.
@@ -14,16 +16,19 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import time
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Sequence
 import uuid
 
 SNAPSHOT_SCHEMA_VERSION = "vmi.snapshot.v1"
+SNAPSHOT_STATUS_FILENAME = "snapshot_status.json"
 
 
 class SnapshotError(RuntimeError):
@@ -36,6 +41,10 @@ class SnapshotMissingError(SnapshotError):
 
 class SnapshotCorruptError(SnapshotError):
     """Raised when a published snapshot fails integrity or checksum validation."""
+
+
+class SnapshotDeferredError(SnapshotError):
+    """Raised when snapshot publication is deferred due to lock, CPU, or disk pressure."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +123,72 @@ def _safe_snapshot_path(snapshot_dir: Path, filename: str) -> Path:
     return resolved
 
 
+def read_snapshot_status(snapshot_dir: Path | str, *, now_ns: int | None = None) -> dict[str, Any]:
+    sdir = Path(snapshot_dir)
+    status_path = sdir / SNAPSHOT_STATUS_FILENAME
+    ref_ns = now_ns if now_ns is not None else time.time_ns()
+    data: dict[str, Any] = {
+        "last_status": "UNKNOWN",
+        "last_success_ns": None,
+        "last_attempt_ns": None,
+        "publish_duration_ms": None,
+        "snapshot_age_seconds": None,
+        "row_count": None,
+        "defer_or_fail_reason": None,
+    }
+    if status_path.exists():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data.update(loaded)
+        except (OSError, ValueError):
+            pass
+    if data.get("last_success_ns"):
+        data["snapshot_age_seconds"] = round(
+            max(0.0, (ref_ns - int(data["last_success_ns"])) / 1_000_000_000),
+            2,
+        )
+    return data
+
+
+def _write_snapshot_status(snapshot_dir: Path, status: dict[str, Any]) -> None:
+    status_path = snapshot_dir / SNAPSHOT_STATUS_FILENAME
+    tmp = snapshot_dir / f".tmp_{SNAPSHOT_STATUS_FILENAME}_{uuid.uuid4().hex[:8]}"
+    try:
+        tmp.write_text(json.dumps(status, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, status_path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def check_publish_admission(
+    snapshot_dir: Path,
+    *,
+    max_cpu_load_ratio: float = 0.85,
+    min_free_disk_mb: int = 256,
+) -> tuple[bool, str | None, str | None]:
+    """Check CPU load and free disk space before touching recorder DBs."""
+    cpu_count = max(1, os.cpu_count() or 1)
+    try:
+        load_1m = os.getloadavg()[0]
+    except OSError:
+        load_1m = 0.0
+    if (load_1m / cpu_count) >= max_cpu_load_ratio:
+        return False, "DEFERRED_CPU_PRESSURE", f"CPU load ratio {load_1m / cpu_count:.2f} >= {max_cpu_load_ratio}"
+
+    try:
+        usage = shutil.disk_usage(snapshot_dir)
+        free_mb = usage.free // (1024 * 1024)
+        if free_mb < min_free_disk_mb:
+            return False, "DEFERRED_DISK_PRESSURE", f"Free disk {free_mb}MB < {min_free_disk_mb}MB"
+    except OSError:
+        pass
+    return True, None, None
+
+
 class SnapshotPublisher:
     """Publishes bounded, immutable read-only market-data snapshots for VMI."""
 
@@ -124,14 +199,35 @@ class SnapshotPublisher:
         max_rows_per_publish: int = 50_000,
         max_lookback_seconds: int = 7 * 86400,
         retain_snapshots: int = 3,
+        max_cpu_load_ratio: float = 0.85,
+        min_free_disk_mb: int = 256,
     ) -> None:
         self._dir = Path(snapshot_dir).resolve()
         self._dir.mkdir(parents=True, exist_ok=True)
         self._lease_dir = self._dir / ".leases"
         self._lease_dir.mkdir(parents=True, exist_ok=True)
+        self._lock_file = self._dir / ".snapshot_publisher.lock"
         self._max_rows = max(100, min(200_000, int(max_rows_per_publish)))
         self._max_lookback_ns = max(60, int(max_lookback_seconds)) * 1_000_000_000
         self._retain = max(1, int(retain_snapshots))
+        self._max_cpu_load_ratio = float(max_cpu_load_ratio)
+        self._min_free_disk_mb = int(min_free_disk_mb)
+
+    @contextmanager
+    def _single_instance_lock(self) -> Iterator[None]:
+        fh = self._lock_file.open("a+", encoding="utf-8")
+        try:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SnapshotDeferredError("DEFERRED_LOCK_HELD: another snapshot publisher is active") from exc
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fh.close()
 
     def publish_from_recorder_dbs(
         self,
@@ -140,57 +236,119 @@ class SnapshotPublisher:
         instruments: Sequence[str] = ("NIFTY", "BANKNIFTY"),
         source: str = "angelone-live",
         now_ns: int | None = None,
+        enforce_admission_guard: bool = False,
     ) -> SnapshotManifest:
-        """Extract a bounded window from recorder DBs (RO) and publish atomically."""
+        """Extract a bounded per-instrument window from recorder DBs (RO) and publish atomically."""
+        t0 = time.monotonic()
         ref_ns = now_ns if now_ns is not None else time.time_ns()
-        min_window_ns = max(1, ref_ns - self._max_lookback_ns)
-        allowed_instruments = tuple(i for i in instruments if i in ("NIFTY", "BANKNIFTY"))
-        if not allowed_instruments:
-            allowed_instruments = ("NIFTY", "BANKNIFTY")
+        prev_status = read_snapshot_status(self._dir, now_ns=ref_ns)
 
-        rows: list[tuple[str, str, int, str]] = []
-        remaining = self._max_rows
+        try:
+            with self._single_instance_lock():
+                if enforce_admission_guard:
+                    ok, defer_status, reason = check_publish_admission(
+                        self._dir,
+                        max_cpu_load_ratio=self._max_cpu_load_ratio,
+                        min_free_disk_mb=self._min_free_disk_mb,
+                    )
+                    if not ok:
+                        _write_snapshot_status(
+                            self._dir,
+                            {
+                                **prev_status,
+                                "last_status": defer_status,
+                                "last_attempt_ns": ref_ns,
+                                "defer_or_fail_reason": reason,
+                            },
+                        )
+                        raise SnapshotDeferredError(f"{defer_status}: {reason}")
 
-        for raw_path in recorder_db_paths:
-            db_path = Path(raw_path)
-            if not db_path.exists() or remaining <= 0:
-                continue
-            src_conn = None
-            try:
-                uri = f"{db_path.resolve().as_uri()}?mode=ro"
-                src_conn = sqlite3.connect(uri, uri=True, timeout=0.25, check_same_thread=False)
-                src_conn.execute("PRAGMA query_only=ON")
-                src_conn.execute("PRAGMA busy_timeout=100")
-                placeholders = ",".join("?" for _ in allowed_instruments)
-                cur = src_conn.execute(
-                    f"""
-                    SELECT source, instrument, timestamp_ns, payload_json
-                    FROM data_catalog
-                    WHERE source = ?
-                      AND instrument IN ({placeholders})
-                      AND timestamp_ns >= ?
-                      AND timestamp_ns <= ?
-                    ORDER BY timestamp_ns DESC
-                    LIMIT ?
-                    """,
-                    (source, *allowed_instruments, min_window_ns, ref_ns, remaining),
+                min_window_ns = max(1, ref_ns - self._max_lookback_ns)
+                allowed_instruments = tuple(i for i in instruments if i in ("NIFTY", "BANKNIFTY"))
+                if not allowed_instruments:
+                    allowed_instruments = ("NIFTY", "BANKNIFTY")
+
+                # Per-instrument bounded budget so NIFTY cannot starve BANKNIFTY
+                per_inst_budget = max(100, self._max_rows // len(allowed_instruments))
+                rows: list[tuple[str, str, int, str]] = []
+
+                for inst in allowed_instruments:
+                    remaining = per_inst_budget
+                    for raw_path in recorder_db_paths:
+                        db_path = Path(raw_path)
+                        if not db_path.exists() or remaining <= 0:
+                            continue
+                        src_conn = None
+                        try:
+                            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+                            src_conn = sqlite3.connect(uri, uri=True, timeout=0.25, check_same_thread=False)
+                            src_conn.execute("PRAGMA query_only=ON")
+                            src_conn.execute("PRAGMA busy_timeout=100")
+                            cur = src_conn.execute(
+                                """
+                                SELECT source, instrument, timestamp_ns, payload_json
+                                FROM data_catalog
+                                WHERE source = ?
+                                  AND instrument = ?
+                                  AND timestamp_ns >= ?
+                                  AND timestamp_ns <= ?
+                                ORDER BY timestamp_ns DESC
+                                LIMIT ?
+                                """,
+                                (source, inst, min_window_ns, ref_ns, remaining),
+                            )
+                            fetched = cur.fetchall()
+                            for r_source, r_inst, r_ts, r_payload in fetched:
+                                rows.append((str(r_source), str(r_inst), int(r_ts), str(r_payload)))
+                            remaining -= len(fetched)
+                        except sqlite3.Error:
+                            continue
+                        finally:
+                            if src_conn is not None:
+                                try:
+                                    src_conn.close()
+                                except sqlite3.Error:
+                                    pass
+
+                rows.sort(key=lambda r: r[2])
+                manifest = self.publish_rows(rows, instruments=allowed_instruments, now_ns=ref_ns)
+                dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                _write_snapshot_status(
+                    self._dir,
+                    {
+                        "last_status": "PUBLISHED",
+                        "last_success_ns": ref_ns,
+                        "last_attempt_ns": ref_ns,
+                        "publish_duration_ms": dur_ms,
+                        "row_count": manifest.row_count,
+                        "defer_or_fail_reason": None,
+                    },
                 )
-                fetched = cur.fetchall()
-                for r_source, r_inst, r_ts, r_payload in fetched:
-                    rows.append((str(r_source), str(r_inst), int(r_ts), str(r_payload)))
-                remaining -= len(fetched)
-            except sqlite3.Error:
-                continue
-            finally:
-                if src_conn is not None:
-                    try:
-                        src_conn.close()
-                    except sqlite3.Error:
-                        pass
-
-        # Sort ascending for deterministic snapshot layout
-        rows.sort(key=lambda r: r[2])
-        return self.publish_rows(rows, instruments=allowed_instruments, now_ns=ref_ns)
+                return manifest
+        except SnapshotDeferredError as exc:
+            if "DEFERRED_LOCK_HELD" in str(exc):
+                _write_snapshot_status(
+                    self._dir,
+                    {
+                        **prev_status,
+                        "last_status": "DEFERRED_LOCK_HELD",
+                        "last_attempt_ns": ref_ns,
+                        "defer_or_fail_reason": str(exc)[:256],
+                    },
+                )
+            raise
+        except Exception as exc:
+            _write_snapshot_status(
+                self._dir,
+                {
+                    **prev_status,
+                    "last_status": "FAILED",
+                    "last_attempt_ns": ref_ns,
+                    "publish_duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                    "defer_or_fail_reason": str(exc)[:256],
+                },
+            )
+            raise
 
     def publish_rows(
         self,
@@ -308,11 +466,7 @@ def open_verified_snapshot(
     max_age_seconds: float | None = None,
     now_ns: int | None = None,
 ) -> Iterator[tuple[sqlite3.Connection, SnapshotManifest]]:
-    """Validate and open the latest finalized snapshot in immutable read-only mode.
-
-    Acquires a lease file for the duration of the context so the publisher will
-    never delete the snapshot while a VMI reader is using it.
-    """
+    """Validate and open the latest finalized snapshot in immutable read-only mode."""
     sdir = Path(snapshot_dir).resolve()
     if not sdir.exists():
         raise SnapshotMissingError(f"Snapshot directory does not exist: {sdir}")
@@ -413,8 +567,14 @@ def main() -> int:
         max_rows_per_publish=50_000,
         max_lookback_seconds=7 * 86400,
         retain_snapshots=3,
+        max_cpu_load_ratio=settings.VMI_CPU_LOAD_LIMIT_RATIO,
     )
-    manifest = publisher.publish_from_recorder_dbs(shard_paths)
+    try:
+        manifest = publisher.publish_from_recorder_dbs(shard_paths, enforce_admission_guard=True)
+    except SnapshotDeferredError as exc:
+        log.warning("VMI snapshot deferred: %s", exc)
+        return 0
+
     log.info(
         "Published VMI snapshot %s (rows=%d, sources=%d)",
         manifest.snapshot_id,
@@ -427,4 +587,3 @@ def main() -> int:
 if __name__ == "__main__":
     import sys
     sys.exit(main())
-

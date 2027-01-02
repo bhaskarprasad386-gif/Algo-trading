@@ -112,6 +112,12 @@ def validate_and_normalize_analysis(
         momentum_signals=[str(x)[:256] for x in (raw_ev.get("momentum_signals") or [])[:12]],
         derivatives_context=[str(x)[:256] for x in (raw_ev.get("derivatives_context") or [])[:12]],
         data_limitations=[str(x)[:256] for x in (raw_ev.get("data_limitations") or [])[:12]],
+        trend_context=str(raw_ev.get("trend_context") or "")[:256],
+        support_resistance=[str(x)[:256] for x in (raw_ev.get("support_resistance") or [])[:12]],
+        reversal_evidence=[str(x)[:256] for x in (raw_ev.get("reversal_evidence") or [])[:12]],
+        bullish_evidence=[str(x)[:256] for x in (raw_ev.get("bullish_evidence") or [])[:12]],
+        bearish_evidence=[str(x)[:256] for x in (raw_ev.get("bearish_evidence") or [])[:12]],
+        conflicting_evidence=[str(x)[:256] for x in (raw_ev.get("conflicting_evidence") or [])[:12]],
     )
 
     # Check contradictory evidence (e.g., strong directional bias vs opposing only patterns)

@@ -589,3 +589,224 @@ def test_snapshot_publisher_production_wiring_and_systemd_units(tmp_path: Path):
             if not line.strip().startswith("#"):
                 assert forbidden not in line, f"Forbidden coupling {forbidden} in algo-vmi-snapshot.service"
 
+
+def test_vmi_health_server_port_conflict_and_storage_readiness(tmp_path: Path):
+    """Port bind conflict must abort startup explicitly; DB loss must flip /health/ready to 503."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        busy_port = int(occupied.getsockname()[1])
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "PYTHONPATH": str(REPO_ROOT / "backend"),
+                "SECRET_KEY": "ci-test-secret-key-not-for-production",
+                "DATABASE_URL": "sqlite:///:memory:",
+                "LIVE_MARKET_DATA_PERSISTENCE_ENABLED": "false",
+                "VMI_ENABLED": "true",
+                "VMI_DB_PATH": str(tmp_path / "vmi.sqlite3"),
+                "VMI_UPLOAD_DIR": str(tmp_path / "uploads"),
+                "VMI_CHART_CACHE_DIR": str(tmp_path / "charts"),
+                "VMI_SNAPSHOT_DIR": str(tmp_path / "snapshots"),
+                "VMI_DISABLE_FLAG_PATH": str(tmp_path / "disabled.flag"),
+                "VMI_SERVICE_HOST": "127.0.0.1",
+                "VMI_SERVICE_PORT": str(busy_port),
+            }
+        )
+        proc = subprocess.run(
+            [sys.executable, "-m", "app.vmi.service"],
+            cwd=str(REPO_ROOT / "backend"),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode != 0
+
+    # Verify /health/ready flips to 503 when storage becomes unavailable
+    from app.vmi.service import VMIHealthServer
+    from app.vmi.vision_provider import GeminiVisionProvider, VisionProviderRouter
+
+    store = VMIStore(
+        db_path=tmp_path / "vmi_ready.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        chart_dir=tmp_path / "charts",
+    )
+    worker = VMIWorker(
+        store=store,
+        vision_router=VisionProviderRouter(primary=GeminiVisionProvider(api_key="test-key")),
+        snapshot_dir=tmp_path / "snapshots",
+    )
+    port = _free_port()
+
+    async def _check_ready():
+        srv = VMIHealthServer(worker, store, host="127.0.0.1", port=port)
+        worker.start()
+        await srv.start()
+        try:
+            async with httpx.AsyncClient(timeout=1.0) as client:
+                r1 = await client.get(f"http://127.0.0.1:{port}/health/ready")
+                assert r1.status_code == 200
+                store.close()
+                r2 = await client.get(f"http://127.0.0.1:{port}/health/ready")
+                assert r2.status_code == 503
+                assert r2.json()["reason"] == "storage_unavailable"
+        finally:
+            await srv.stop()
+            await worker.stop(timeout_seconds=2.0)
+
+    asyncio.run(_check_ready())
+
+
+def test_fastapi_status_ttl_cache_and_complete_fallback(tmp_path: Path, monkeypatch):
+    from app.vmi.routes import _reset_vmi_status_cache
+
+    _reset_vmi_status_cache()
+    store = VMIStore(
+        db_path=tmp_path / "vmi.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        chart_dir=tmp_path / "charts",
+    )
+    configure_vmi_runtime(store)
+    monkeypatch.setattr(settings, "VMI_SERVICE_PORT", _free_port())
+    monkeypatch.setattr(settings, "VMI_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+    try:
+        client = TestClient(app)
+        t0 = time.perf_counter()
+        r1 = client.get("/api/v1/vmi/status")
+        r2 = client.get("/api/v1/vmi/status")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        body = r1.json()
+        assert body["service_reachable"] is False
+        assert body["degraded"] is True
+        assert "VMI_SERVICE_UNREACHABLE" in body["degraded_reasons"]
+        assert "quota" in body["provider_health"]
+        assert elapsed_ms < 500.0
+    finally:
+        _reset_vmi_status_cache()
+        configure_vmi_runtime(None)
+        store.close()
+
+
+def test_snapshot_overlap_lock_pressure_defer_and_per_instrument_fairness(tmp_path: Path):
+    import fcntl
+    from app.vmi.snapshot import SnapshotDeferredError, read_snapshot_status
+
+    rec_db = tmp_path / "rec.sqlite3"
+    snap_dir = tmp_path / "snaps"
+    now_ns = 1_790_000_000_000_000_000
+    conn = sqlite3.connect(str(rec_db))
+    conn.execute("CREATE TABLE data_catalog (source TEXT, instrument TEXT, timestamp_ns INTEGER, payload_json TEXT)")
+    # Insert 300 NIFTY ticks (newer) and 50 BANKNIFTY ticks (older)
+    for i in range(300):
+        conn.execute(
+            "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+            ("angelone-live", "NIFTY", now_ns - i * 1_000_000, json.dumps({"ltp": 24000.0 + i})),
+        )
+    for i in range(50):
+        conn.execute(
+            "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+            ("angelone-live", "BANKNIFTY", now_ns - 500_000_000 - i * 1_000_000, json.dumps({"ltp": 51000.0 + i})),
+        )
+    conn.commit()
+    conn.close()
+
+    # 1. Per-instrument bounded fairness with max_rows=200 -> 100 NIFTY + 50 BANKNIFTY
+    pub = SnapshotPublisher(snapshot_dir=snap_dir, max_rows_per_publish=200)
+    manifest = pub.publish_from_recorder_dbs([rec_db], now_ns=now_ns)
+    assert manifest.row_count == 150
+    with open_verified_snapshot(snap_dir) as (sconn, _):
+        bn_count = sconn.execute("SELECT COUNT(*) FROM data_catalog WHERE instrument = 'BANKNIFTY'").fetchone()[0]
+        assert bn_count == 50
+
+    # 2. Overlap lock protection
+    lock_path = snap_dir / ".snapshot_publisher.lock"
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(SnapshotDeferredError, match="DEFERRED_LOCK_HELD"):
+                pub.publish_from_recorder_dbs([rec_db], now_ns=now_ns + 1_000_000_000)
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    # 3. Disk pressure admission guard
+    pub_disk = SnapshotPublisher(snapshot_dir=snap_dir, min_free_disk_mb=999_999_999)
+    with pytest.raises(SnapshotDeferredError, match="DEFERRED_DISK_PRESSURE"):
+        pub_disk.publish_from_recorder_dbs([rec_db], now_ns=now_ns + 2_000_000_000, enforce_admission_guard=True)
+    st = read_snapshot_status(snap_dir)
+    assert st["last_status"] == "DEFERRED_DISK_PRESSURE"
+
+
+def test_gemini_structured_evidence_and_numerical_fact_alignment():
+    from app.vmi.validation_engine import validate_and_normalize_analysis
+    from app.vmi.vision_provider import VisionRawResponse, _minimize_numerical_facts
+
+    facts = {
+        "status": "VALID",
+        "candle_count": 30,
+        "last_close": 24125.5,
+        "last_rsi14": 58.2,
+        "bb_squeeze": True,
+        "divergences": ["BULLISH_RSI_DIVERGENCE"],
+        "secret_internal_path": "/etc/algo-vmi/vmi.env",
+    }
+    minimized = _minimize_numerical_facts(facts)
+    assert minimized["last_close"] == 24125.5
+    assert minimized["last_rsi14"] == 58.2
+    assert minimized["bb_squeeze"] is True
+    assert minimized["divergences"] == ["BULLISH_RSI_DIVERGENCE"]
+    assert "secret_internal_path" not in minimized
+
+    raw = VisionRawResponse(
+        provider="gemini",
+        model="gemini-2.5-flash",
+        model_version="v1",
+        latency_ms=35.0,
+        payload={
+            "summary": "Range compression near support.",
+            "bias": "BULLISH",
+            "confidence_score": 0.65,
+            "uncertainty_notes": "No options chain OI in snapshot.",
+            "pattern_candidates": [],
+            "supporting_evidence": {
+                "trend_context": "Higher lows above VWAP",
+                "price_structure": ["Compression"],
+                "support_resistance": ["Support 24080"],
+                "momentum_signals": ["RSI rising"],
+                "reversal_evidence": ["Double bottom"],
+                "bullish_evidence": ["VWAP reclaim"],
+                "bearish_evidence": [],
+                "conflicting_evidence": ["Low volume"],
+                "derivatives_context": [],
+                "data_limitations": ["Index-only snapshot"],
+            },
+        },
+    )
+    cov = contracts.DataCoverageSummary(
+        status=contracts.DataQualityStatus.VALID,
+        candle_count=30,
+        complete_candle_count=30,
+        missing_interval_count=0,
+    )
+    res = validate_and_normalize_analysis(
+        raw=raw,
+        instrument=contracts.SupportedInstrument.NIFTY,
+        timeframe=contracts.SupportedTimeframe.M5,
+        source=contracts.AnalysisSource.AUTO_GENERATED,
+        analysis_type=contracts.AnalysisType.FULL_STRUCTURE,
+        chart_timestamp_ns=1_790_000_000_000_000_000,
+        data_coverage=cov,
+        image_hashes=["a" * 32],
+        numerical_facts=minimized,
+    )
+    assert res.supporting_evidence.trend_context == "Higher lows above VWAP"
+    assert res.supporting_evidence.support_resistance == ["Support 24080"]
+    assert res.supporting_evidence.bullish_evidence == ["VWAP reclaim"]
+    assert res.supporting_evidence.conflicting_evidence == ["Low volume"]
+    assert res.is_calibrated_probability is False
+    assert res.research_only is True
+
+

@@ -659,14 +659,25 @@ class VMIWorker:
         return result
 
     def status(self) -> dict[str, Any]:
-        _, sys_info = read_system_pressure(
+        from app.vmi.snapshot import read_snapshot_status
+
+        under_pressure, sys_info = read_system_pressure(
             cpu_load_limit_ratio=self._cpu_limit,
             min_free_memory_mb=self._min_ram_mb,
         )
         q_metrics = self.store.queue_metrics()
         provider_health = self.vision_router.health()
         breaker_open = provider_health.get("circuit_breaker", {}).get("state") == "OPEN"
-        degraded = breaker_open or self._snapshot_status.startswith("DEGRADED")
+        snap_metrics = read_snapshot_status(self._snapshot_dir)
+
+        degraded_reasons: list[str] = []
+        if breaker_open:
+            degraded_reasons.append("GEMINI_CIRCUIT_BREAKER_OPEN")
+        if self._snapshot_status.startswith("DEGRADED"):
+            degraded_reasons.append(self._snapshot_status)
+        if under_pressure:
+            degraded_reasons.append("HOST_RESOURCE_PRESSURE")
+
         return {
             "enabled": settings.VMI_ENABLED,
             "service_mode": "isolated_process",
@@ -675,9 +686,11 @@ class VMIWorker:
             "manual_enabled": settings.VMI_MANUAL_ENABLED,
             "ai_scanner_influence_enabled": settings.VMI_AI_SCANNER_INFLUENCE_ENABLED,
             "auto_trading_enabled": settings.VMI_AUTO_TRADING_ENABLED,
-            "degraded": degraded,
+            "degraded": bool(degraded_reasons),
+            "degraded_reasons": degraded_reasons,
             "snapshot_status": self._snapshot_status,
             "last_snapshot_ref": self._last_snapshot_ref,
+            "snapshot_metrics": snap_metrics,
             "auto_queue_depth": q_metrics["queue_depth"],
             "auto_queue_max": q_metrics["queue_max"],
             "queue": q_metrics,
