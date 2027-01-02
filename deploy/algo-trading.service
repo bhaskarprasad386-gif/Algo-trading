@@ -25,6 +25,11 @@ Environment=ALGO_PRIMARY_LIVE_ISOLATION=1
 # Zero disables each preference; no hard quota or memory limit is introduced.
 Environment=ALGO_RECORDER_CPU_NICE_DELTA=1
 Environment=ALGO_RECORDER_OOM_SCORE_ADJ=100
+Environment=VMI_DB_PATH=/var/lib/algo-vmi/db/vmi_intelligence.sqlite3
+Environment=VMI_UPLOAD_DIR=/var/lib/algo-vmi/uploads
+Environment=VMI_CHART_CACHE_DIR=/var/lib/algo-vmi/charts
+Environment=VMI_SNAPSHOT_DIR=/var/lib/algo-vmi/snapshots
+Environment=VMI_LEASE_DIR=/var/lib/algo-vmi/leases
 EnvironmentFile=-/opt/Algo-Trading/backend/.env
 ExecStart=/usr/bin/env SHARED_INDEX_OWNER_LOCK=/run/lock/algo-trading-feed.lock SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE=true /opt/Algo-Trading/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --ws-max-size 65536 --ws-max-queue 8
 Restart=always

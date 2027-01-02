@@ -91,6 +91,12 @@ class SupportingEvidence(BaseModel):
     momentum_signals: list[str] = Field(default_factory=list, max_length=12)
     derivatives_context: list[str] = Field(default_factory=list, max_length=12)
     data_limitations: list[str] = Field(default_factory=list, max_length=12)
+    trend_context: str = Field(default="", max_length=256)
+    support_resistance: list[str] = Field(default_factory=list, max_length=12)
+    reversal_evidence: list[str] = Field(default_factory=list, max_length=12)
+    bullish_evidence: list[str] = Field(default_factory=list, max_length=12)
+    bearish_evidence: list[str] = Field(default_factory=list, max_length=12)
+    conflicting_evidence: list[str] = Field(default_factory=list, max_length=12)
 
 
 class NumericalValidation(BaseModel):
@@ -165,3 +171,43 @@ class VMIAnalysisResult(BaseModel):
         if value <= 0:
             raise ValueError("analysis_timestamp_ns must be positive")
         return value
+
+
+class VMIJobStatus(str, Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    DEFERRED = "DEFERRED"
+    CANCELLED = "CANCELLED"
+
+
+class VMIJobType(str, Enum):
+    AUTO_CHART = "AUTO_CHART"
+    MANUAL_UPLOAD = "MANUAL_UPLOAD"
+
+
+class VMIJobRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=8, max_length=64)
+    idempotency_key: str = Field(min_length=4, max_length=160)
+    job_type: VMIJobType
+    status: VMIJobStatus
+    priority: int = Field(ge=0, le=100)
+    instrument: SupportedInstrument
+    timeframe: SupportedTimeframe
+    analysis_type: AnalysisType = AnalysisType.FULL_STRUCTURE
+    attempt_count: int = Field(ge=0, default=0)
+    max_retries: int = Field(ge=0, default=2)
+    next_attempt_ns: int = Field(ge=0, default=0)
+    dead_letter_reason: str | None = Field(default=None, max_length=256)
+    last_error: str | None = Field(default=None, max_length=512)
+    analysis_id: str | None = Field(default=None, max_length=64)
+    duration_ms: float | None = Field(default=None, ge=0.0)
+    snapshot_ref: str | None = Field(default=None, max_length=128)
+    created_at_ns: int = Field(gt=0)
+    updated_at_ns: int = Field(gt=0)
+    started_at_ns: int | None = Field(default=None)
+    completed_at_ns: int | None = Field(default=None)
+

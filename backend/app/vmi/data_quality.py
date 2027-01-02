@@ -73,6 +73,9 @@ class RecordedTick:
     segment: str = "index"  # index | future | option
     option_type: str | None = None  # CE | PE | None
     strike: float | None = None
+    expiry: str | None = None
+    expiry_type: str | None = None  # WEEKLY | MONTHLY | None
+    instrument_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,3 +438,119 @@ class ReadOnlyShardReader:
                     except sqlite3.Error:
                         pass
         return ticks
+
+
+class ReadOnlySnapshotReader:
+    """Bounded reader over finalized, verified immutable VMI snapshots.
+
+    Never opens active WAL recorder databases and never runs unbounded queries.
+    """
+
+    def __init__(
+        self,
+        snapshot_dir: Path | str,
+        *,
+        lease_dir: Path | str | None = None,
+        max_rows: int = 20_000,
+        max_lookback_seconds: int = 7 * 86400,
+        max_snapshot_age_seconds: float | None = None,
+    ) -> None:
+        self._snapshot_dir = Path(snapshot_dir)
+        self._lease_dir = Path(lease_dir) if lease_dir is not None else None
+        self._max_rows = max(100, min(50_000, int(max_rows)))
+        self._max_lookback_ns = max(60, int(max_lookback_seconds)) * SECOND_NS
+        self._max_snapshot_age_seconds = max_snapshot_age_seconds
+
+    def read_ticks(
+        self,
+        *,
+        instrument: str,
+        start_ns: int,
+        end_ns: int,
+        source: str | None = None,
+        segment: str | None = None,
+        now_ns: int | None = None,
+    ) -> tuple[list[RecordedTick], str]:
+        from app.vmi.snapshot import open_verified_snapshot
+
+        if instrument not in ("NIFTY", "BANKNIFTY"):
+            raise ValueError(f"Unsupported VMI instrument: {instrument}")
+        clamped_start = max(int(start_ns), int(end_ns) - self._max_lookback_ns, 1)
+        ticks: list[RecordedTick] = []
+        with open_verified_snapshot(
+            self._snapshot_dir,
+            lease_dir=self._lease_dir,
+            max_age_seconds=self._max_snapshot_age_seconds,
+            now_ns=now_ns,
+        ) as (conn, manifest):
+            if source:
+                cur = conn.execute(
+                    """
+                    SELECT timestamp_ns, payload_json
+                    FROM data_catalog
+                    WHERE source = ?
+                      AND instrument = ?
+                      AND timestamp_ns >= ?
+                      AND timestamp_ns <= ?
+                    ORDER BY timestamp_ns ASC
+                    LIMIT ?
+                    """,
+                    (source, instrument, clamped_start, int(end_ns), self._max_rows),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    SELECT timestamp_ns, payload_json
+                    FROM data_catalog
+                    WHERE source IN ('shared-index-runner', 'angelone-live')
+                      AND instrument = ?
+                      AND timestamp_ns >= ?
+                      AND timestamp_ns <= ?
+                    ORDER BY timestamp_ns ASC
+                    LIMIT ?
+                    """,
+                    (instrument, clamped_start, int(end_ns), self._max_rows),
+                )
+            for ts_ns, payload_json in cur.fetchall():
+                try:
+                    payload = json.loads(payload_json)
+                except (TypeError, ValueError):
+                    continue
+                price = payload.get("ltp") or payload.get("price") or payload.get("close")
+                if price is None:
+                    continue
+                try:
+                    price_f = float(price)
+                except (TypeError, ValueError):
+                    continue
+                vol = payload.get("volume")
+                oi = payload.get("oi") or payload.get("open_interest")
+                iv = payload.get("iv")
+                opt_type = payload.get("option_type")
+                strike_raw = payload.get("strike")
+                inst_type = payload.get("instrument_type")
+                raw_seg = str(payload.get("segment") or "").lower()
+                if opt_type in ("CE", "PE") and strike_raw is not None:
+                    resolved_seg = "option"
+                elif str(inst_type or "").upper() in ("FUTIDX", "FUT") or raw_seg == "future":
+                    resolved_seg = "future"
+                else:
+                    resolved_seg = segment or "index"
+                ticks.append(
+                    RecordedTick(
+                        timestamp_ns=int(ts_ns),
+                        price=price_f,
+                        volume=int(vol) if vol is not None else None,
+                        oi=int(oi) if oi is not None else None,
+                        iv=float(iv) if iv is not None else None,
+                        instrument=instrument,
+                        segment=resolved_seg,
+                        option_type=opt_type,
+                        strike=float(strike_raw) if strike_raw is not None else None,
+                        expiry=str(payload["expiry"]) if payload.get("expiry") else None,
+                        expiry_type=str(payload["expiry_type"]).upper() if payload.get("expiry_type") else None,
+                        instrument_type=str(inst_type).upper() if inst_type else None,
+                    )
+                )
+            return ticks, manifest.snapshot_id
+
