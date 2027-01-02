@@ -96,6 +96,8 @@ A disagreement fails the gate with mount evidence; it never permits replay
 under an unverified namespace or substitutes diagnostic output for qualification.
 
 Runner evidence showed the internal incoming mount lacked noexec. The gate
-now pins the strengthened worker candidate with explicit NoExecPaths=/run.
+now pins the strengthened worker candidate with explicit
+NoExecPaths=/run/systemd/incoming. Whole-root NoExecPaths=/run was
+rejected by the unchanged validator because it removed the mode-000 tmpfs.
 The existing production catalog example stays pinned to the earlier
 VPS-qualified worker until a new actual VPS qualification is obtained.

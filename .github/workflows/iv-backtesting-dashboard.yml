@@ -46,7 +46,7 @@ jobs:
       - name: Checkout exact worker hardening candidate (separate repository tree)
         uses: actions/checkout@v4
         with:
-          ref: fbfd6df34a1be21e4d2bd392a347b3b801079ee5
+          ref: 19a696e4d2e7562d2f31eef4f5a67402a81fc7f8
           path: worker
           persist-credentials: false
       - name: Actual systemd gateway, dispatcher, qualification, preflight and evaluator
