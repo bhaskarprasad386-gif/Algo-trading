@@ -101,11 +101,17 @@ install -m 0644 "$APP_DIR/deploy/algo-vmi-snapshot.timer" /etc/systemd/system/al
 
 SRC_DEV="$(findmnt -no SOURCE /var/lib/algo-vmi 2>/dev/null || true)"
 PARENT_DISK="$(lsblk -no PKNAME "$SRC_DEV" 2>/dev/null | head -n1 || true)"
+BLOCK_DEV=""
 if [[ -n "$PARENT_DISK" && -b "/dev/$PARENT_DISK" ]]; then
+  BLOCK_DEV="/dev/$PARENT_DISK"
+elif [[ -n "$SRC_DEV" && -b "$SRC_DEV" ]]; then
+  BLOCK_DEV="$SRC_DEV"
+fi
+if [[ -n "$BLOCK_DEV" ]]; then
   install -d -m 0755 /etc/systemd/system/algo-vmi.service.d /etc/systemd/system/algo-vmi-snapshot.service.d
-  printf '[Service]\nIOReadBandwidthMax=/dev/%s 20M\nIOWriteBandwidthMax=/dev/%s 10M\n' "$PARENT_DISK" "$PARENT_DISK" > /etc/systemd/system/algo-vmi.service.d/10-io-limits.conf
-  printf '[Service]\nIOReadBandwidthMax=/dev/%s 10M\nIOWriteBandwidthMax=/dev/%s 5M\n' "$PARENT_DISK" "$PARENT_DISK" > /etc/systemd/system/algo-vmi-snapshot.service.d/10-io-limits.conf
-  printf 'VMI_BLOCK_DEVICE=/dev/%s\n' "$PARENT_DISK"
+  printf '[Service]\nIOReadBandwidthMax=%s 20M\nIOWriteBandwidthMax=%s 10M\n' "$BLOCK_DEV" "$BLOCK_DEV" > /etc/systemd/system/algo-vmi.service.d/10-io-limits.conf
+  printf '[Service]\nIOReadBandwidthMax=%s 10M\nIOWriteBandwidthMax=%s 5M\n' "$BLOCK_DEV" "$BLOCK_DEV" > /etc/systemd/system/algo-vmi-snapshot.service.d/10-io-limits.conf
+  printf 'VMI_BLOCK_DEVICE=%s\n' "$BLOCK_DEV"
 fi
 
 # 7. Verify systemd unit syntax
