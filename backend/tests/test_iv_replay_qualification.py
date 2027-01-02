@@ -355,7 +355,7 @@ class PrivateRuntimeNamespaceTests(unittest.TestCase):
         tokens=shlex.split(launcher.read_text().replace(chr(92)+chr(10)," "),comments=True)
         for required in ("InaccessiblePaths=-/opt -/var/lib/algo-trading",
                          "TemporaryFileSystem=/run:ro,nosuid,nodev,noexec,mode=000,size=16M /tmp:size=128M",
-                         "MountFlags=private","CapabilityBoundingSet=","RestrictNamespaces=yes",
+                         "MountFlags=private","CapabilityBoundingSet=","RestrictNamespaces=yes","NoExecPaths=/run",
                          "PrivateNetwork=yes","PrivateDevices=yes","PrivateTmp=yes",
                          "ProtectSystem=strict","ProtectHome=yes","NoNewPrivileges=yes",
                          "RestrictAddressFamilies=AF_UNIX","CPUQuota=25%","MemoryMax=768M",

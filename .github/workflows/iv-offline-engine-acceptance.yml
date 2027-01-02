@@ -50,7 +50,7 @@ jobs:
           set -eu
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           bash -n backend/scripts/run_iv_full_day_isolated.sh
-          for test in test_iv_archive_readiness test_iv_full_day test_iv_manual_session_plan test_iv_original_publication_review test_iv_replay_acceptance test_iv_replay_admission test_iv_replay_comparison test_iv_replay_coverage test_iv_replay_job test_iv_replay_qualification test_iv_replay_receipts test_iv_replay_release test_iv_replay_session_analysis test_iv_signal_intelligence test_iv_tape_readiness; do
+          for test in test_iv_archive_readiness test_iv_full_day test_iv_manual_session_plan test_iv_original_publication_review test_iv_replay_acceptance test_iv_replay_admission test_iv_replay_comparison test_iv_replay_compact_input test_iv_replay_coverage test_iv_replay_job test_iv_replay_qualification test_iv_replay_receipts test_iv_replay_release test_iv_replay_session_analysis test_iv_signal_intelligence test_iv_tape_readiness; do
             python -B -m unittest discover -s backend/tests -p "$test.py"
           done
       - name: Qualify actual systemd 255 runtime fence on disposable CI host
@@ -75,6 +75,7 @@ jobs:
             -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
             -p RestrictAddressFamilies=AF_UNIX -p RestrictSUIDSGID=yes \
             -p RestrictNamespaces=yes -p CapabilityBoundingSet= -p MountFlags=private \
+            -p 'NoExecPaths=/run' \
             -p 'InaccessiblePaths=-/opt -/var/lib/algo-trading' \
             -p 'TemporaryFileSystem=/run:ro,nosuid,nodev,noexec,mode=000,size=16M /tmp:size=128M' \
             /usr/bin/python3 -I -B -c '
