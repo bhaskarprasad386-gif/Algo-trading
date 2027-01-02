@@ -73,6 +73,9 @@ class RecordedTick:
     segment: str = "index"  # index | future | option
     option_type: str | None = None  # CE | PE | None
     strike: float | None = None
+    expiry: str | None = None
+    expiry_type: str | None = None  # WEEKLY | MONTHLY | None
+    instrument_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,8 +465,8 @@ class ReadOnlySnapshotReader:
         instrument: str,
         start_ns: int,
         end_ns: int,
-        source: str = "angelone-live",
-        segment: str = "index",
+        source: str | None = None,
+        segment: str | None = None,
         now_ns: int | None = None,
     ) -> tuple[list[RecordedTick], str]:
         from app.vmi.snapshot import open_verified_snapshot
@@ -477,19 +480,34 @@ class ReadOnlySnapshotReader:
             max_age_seconds=self._max_snapshot_age_seconds,
             now_ns=now_ns,
         ) as (conn, manifest):
-            cur = conn.execute(
-                """
-                SELECT timestamp_ns, payload_json
-                FROM data_catalog
-                WHERE source = ?
-                  AND instrument = ?
-                  AND timestamp_ns >= ?
-                  AND timestamp_ns <= ?
-                ORDER BY timestamp_ns ASC
-                LIMIT ?
-                """,
-                (source, instrument, clamped_start, int(end_ns), self._max_rows),
-            )
+            if source:
+                cur = conn.execute(
+                    """
+                    SELECT timestamp_ns, payload_json
+                    FROM data_catalog
+                    WHERE source = ?
+                      AND instrument = ?
+                      AND timestamp_ns >= ?
+                      AND timestamp_ns <= ?
+                    ORDER BY timestamp_ns ASC
+                    LIMIT ?
+                    """,
+                    (source, instrument, clamped_start, int(end_ns), self._max_rows),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    SELECT timestamp_ns, payload_json
+                    FROM data_catalog
+                    WHERE source IN ('shared-index-runner', 'angelone-live')
+                      AND instrument = ?
+                      AND timestamp_ns >= ?
+                      AND timestamp_ns <= ?
+                    ORDER BY timestamp_ns ASC
+                    LIMIT ?
+                    """,
+                    (instrument, clamped_start, int(end_ns), self._max_rows),
+                )
             for ts_ns, payload_json in cur.fetchall():
                 try:
                     payload = json.loads(payload_json)
@@ -505,6 +523,16 @@ class ReadOnlySnapshotReader:
                 vol = payload.get("volume")
                 oi = payload.get("oi") or payload.get("open_interest")
                 iv = payload.get("iv")
+                opt_type = payload.get("option_type")
+                strike_raw = payload.get("strike")
+                inst_type = payload.get("instrument_type")
+                raw_seg = str(payload.get("segment") or "").lower()
+                if opt_type in ("CE", "PE") and strike_raw is not None:
+                    resolved_seg = "option"
+                elif str(inst_type or "").upper() in ("FUTIDX", "FUT") or raw_seg == "future":
+                    resolved_seg = "future"
+                else:
+                    resolved_seg = segment or "index"
                 ticks.append(
                     RecordedTick(
                         timestamp_ns=int(ts_ns),
@@ -513,9 +541,12 @@ class ReadOnlySnapshotReader:
                         oi=int(oi) if oi is not None else None,
                         iv=float(iv) if iv is not None else None,
                         instrument=instrument,
-                        segment=segment,
-                        option_type=payload.get("option_type"),
-                        strike=float(payload["strike"]) if payload.get("strike") is not None else None,
+                        segment=resolved_seg,
+                        option_type=opt_type,
+                        strike=float(strike_raw) if strike_raw is not None else None,
+                        expiry=str(payload["expiry"]) if payload.get("expiry") else None,
+                        expiry_type=str(payload["expiry_type"]).upper() if payload.get("expiry_type") else None,
+                        instrument_type=str(inst_type).upper() if inst_type else None,
                     )
                 )
             return ticks, manifest.snapshot_id

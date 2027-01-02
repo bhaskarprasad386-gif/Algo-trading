@@ -189,6 +189,35 @@ def check_publish_admission(
     return True, None, None
 
 
+def _extract_underlying(raw_instrument: str, payload: dict[str, Any]) -> str | None:
+    """Strictly classify NIFTY vs BANKNIFTY; reject all other indices/stocks."""
+    for candidate in (
+        str(payload.get("underlying") or "").strip().upper(),
+        raw_instrument.strip().upper(),
+    ):
+        if candidate in ("NIFTY", "BANKNIFTY"):
+            return candidate
+    sym = str(payload.get("symbol") or "").strip().upper()
+    if sym.startswith("BANKNIFTY") or sym == "NIFTY BANK":
+        return "BANKNIFTY"
+    if sym.startswith("NIFTY") and not sym.startswith(("NIFTYNXT", "NIFTY500", "NIFTYMID", "NIFTYFIN", "NIFTYIT")):
+        # Match NIFTY, NIFTY 50, NIFTY27JAN..., etc.
+        if sym in ("NIFTY", "NIFTY 50", "NIFTY50") or (len(sym) > 5 and sym[5].isdigit()):
+            return "NIFTY"
+    return None
+
+
+def _classify_segment(payload: dict[str, Any]) -> str:
+    opt_type = payload.get("option_type")
+    if opt_type in ("CE", "PE") and payload.get("strike") is not None:
+        return "option"
+    inst_type = str(payload.get("instrument_type") or "").upper()
+    seg = str(payload.get("segment") or "").lower()
+    if inst_type in ("FUTIDX", "FUT") or seg == "future":
+        return "future"
+    return "index"
+
+
 class SnapshotPublisher:
     """Publishes bounded, immutable read-only market-data snapshots for VMI."""
 
@@ -234,11 +263,11 @@ class SnapshotPublisher:
         recorder_db_paths: Sequence[Path | str],
         *,
         instruments: Sequence[str] = ("NIFTY", "BANKNIFTY"),
-        source: str = "angelone-live",
+        source: str | None = None,
         now_ns: int | None = None,
         enforce_admission_guard: bool = False,
     ) -> SnapshotManifest:
-        """Extract a bounded per-instrument window from recorder DBs (RO) and publish atomically."""
+        """Extract a bounded per-instrument & per-segment window from recorder DBs (RO)."""
         t0 = time.monotonic()
         ref_ns = now_ns if now_ns is not None else time.time_ns()
         prev_status = read_snapshot_status(self._dir, now_ns=ref_ns)
@@ -268,47 +297,69 @@ class SnapshotPublisher:
                 if not allowed_instruments:
                     allowed_instruments = ("NIFTY", "BANKNIFTY")
 
-                # Per-instrument bounded budget so NIFTY cannot starve BANKNIFTY
                 per_inst_budget = max(100, self._max_rows // len(allowed_instruments))
-                rows: list[tuple[str, str, int, str]] = []
+                # Reserve at least 50% of each instrument's budget for spot index candles,
+                # and up to 50% for options/futures so options ticks never starve spot candles.
+                buckets: dict[tuple[str, str], list[tuple[str, str, int, str]]] = {
+                    (inst, seg): [] for inst in allowed_instruments for seg in ("index", "deriv")
+                }
+                scan_limit = min(400_000, self._max_rows * 4)
+                sources = (source,) if source else ("shared-index-runner", "angelone-live")
+                src_placeholders = ",".join("?" for _ in sources)
 
+                for raw_path in recorder_db_paths:
+                    db_path = Path(raw_path)
+                    if not db_path.exists():
+                        continue
+                    src_conn = None
+                    try:
+                        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+                        src_conn = sqlite3.connect(uri, uri=True, timeout=0.25, check_same_thread=False)
+                        src_conn.execute("PRAGMA query_only=ON")
+                        src_conn.execute("PRAGMA busy_timeout=100")
+                        cur = src_conn.execute(
+                            f"""
+                            SELECT source, instrument, timestamp_ns, payload_json
+                            FROM data_catalog
+                            WHERE source IN ({src_placeholders})
+                              AND timestamp_ns >= ?
+                              AND timestamp_ns <= ?
+                            ORDER BY timestamp_ns DESC
+                            LIMIT ?
+                            """,
+                            (*sources, min_window_ns, ref_ns, scan_limit),
+                        )
+                        for r_source, r_inst, r_ts, r_payload in cur.fetchall():
+                            try:
+                                payload = json.loads(r_payload)
+                            except (TypeError, ValueError):
+                                continue
+                            if not isinstance(payload, dict):
+                                continue
+                            underlying = _extract_underlying(str(r_inst), payload)
+                            if underlying not in allowed_instruments:
+                                continue
+                            seg_class = "index" if _classify_segment(payload) == "index" else "deriv"
+                            b_list = buckets[(underlying, seg_class)]
+                            if len(b_list) < per_inst_budget:
+                                b_list.append((str(r_source), underlying, int(r_ts), str(r_payload)))
+                    except sqlite3.Error:
+                        continue
+                    finally:
+                        if src_conn is not None:
+                            try:
+                                src_conn.close()
+                            except sqlite3.Error:
+                                pass
+
+                rows: list[tuple[str, str, int, str]] = []
                 for inst in allowed_instruments:
-                    remaining = per_inst_budget
-                    for raw_path in recorder_db_paths:
-                        db_path = Path(raw_path)
-                        if not db_path.exists() or remaining <= 0:
-                            continue
-                        src_conn = None
-                        try:
-                            uri = f"{db_path.resolve().as_uri()}?mode=ro"
-                            src_conn = sqlite3.connect(uri, uri=True, timeout=0.25, check_same_thread=False)
-                            src_conn.execute("PRAGMA query_only=ON")
-                            src_conn.execute("PRAGMA busy_timeout=100")
-                            cur = src_conn.execute(
-                                """
-                                SELECT source, instrument, timestamp_ns, payload_json
-                                FROM data_catalog
-                                WHERE source = ?
-                                  AND instrument = ?
-                                  AND timestamp_ns >= ?
-                                  AND timestamp_ns <= ?
-                                ORDER BY timestamp_ns DESC
-                                LIMIT ?
-                                """,
-                                (source, inst, min_window_ns, ref_ns, remaining),
-                            )
-                            fetched = cur.fetchall()
-                            for r_source, r_inst, r_ts, r_payload in fetched:
-                                rows.append((str(r_source), str(r_inst), int(r_ts), str(r_payload)))
-                            remaining -= len(fetched)
-                        except sqlite3.Error:
-                            continue
-                        finally:
-                            if src_conn is not None:
-                                try:
-                                    src_conn.close()
-                                except sqlite3.Error:
-                                    pass
+                    idx_rows = buckets[(inst, "index")]
+                    drv_rows = buckets[(inst, "deriv")]
+                    idx_cap = max(per_inst_budget // 2, per_inst_budget - len(drv_rows))
+                    drv_cap = per_inst_budget - min(len(idx_rows), idx_cap)
+                    rows.extend(idx_rows[:idx_cap])
+                    rows.extend(drv_rows[:drv_cap])
 
                 rows.sort(key=lambda r: r[2])
                 manifest = self.publish_rows(rows, instruments=allowed_instruments, now_ns=ref_ns)

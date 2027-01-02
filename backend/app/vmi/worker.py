@@ -373,14 +373,19 @@ class VMIWorker:
         timeframe: SupportedTimeframe,
         now_ns: int,
     ) -> tuple[list[RecordedTick], DerivativesMetrics]:
+        from app.vmi.options_intelligence import compute_options_intelligence, compute_previous_day_levels
+
         period_s = TIMEFRAME_SECONDS[timeframe.value]
         lookback_ns = period_s * 120 * SECOND_NS
-        start_ns = max(1, now_ns - lookback_ns)
+        candle_start_ns = max(1, now_ns - lookback_ns)
+        # Ensure at least 4 calendar days of lookback for previous-trading-day PDH/PDL/PDC
+        pd_lookback_ns = max(lookback_ns, 4 * 86400 * SECOND_NS)
+        start_ns = max(1, now_ns - pd_lookback_ns)
 
-        ticks: list[RecordedTick] = []
+        all_ticks: list[RecordedTick] = []
         if self._shard_paths_provider is not None:
             reader = ReadOnlyShardReader(self._shard_paths_provider(), max_rows=20_000)
-            ticks = reader.read_ticks(instrument=instrument.value, start_ns=start_ns, end_ns=now_ns)
+            all_ticks = reader.read_ticks(instrument=instrument.value, start_ns=start_ns, end_ns=now_ns)
             self._snapshot_status = "DIRECT_RO_SHARD_TEST"
         else:
             snap_reader = ReadOnlySnapshotReader(
@@ -389,7 +394,7 @@ class VMIWorker:
                 max_snapshot_age_seconds=settings.VMI_SNAPSHOT_MAX_AGE_SECONDS,
             )
             try:
-                ticks, snap_ref = snap_reader.read_ticks(
+                all_ticks, snap_ref = snap_reader.read_ticks(
                     instrument=instrument.value,
                     start_ns=start_ns,
                     end_ns=now_ns,
@@ -400,11 +405,11 @@ class VMIWorker:
             except SnapshotMissingError as exc:
                 self._snapshot_status = "DEGRADED_MISSING"
                 self._last_error = str(exc)[:256]
-                ticks = []
+                all_ticks = []
             except SnapshotCorruptError as exc:
                 self._snapshot_status = "DEGRADED_CORRUPT"
                 self._last_error = str(exc)[:256]
-                ticks = []
+                all_ticks = []
 
         if self._shared_cache_getter is not None:
             cache = self._shared_cache_getter()
@@ -413,7 +418,7 @@ class VMIWorker:
                     snap = cache.get(suffix)
                     if isinstance(snap, dict) and snap.get("ltp"):
                         ts = int(snap.get("timestamp_ns") or now_ns)
-                        ticks.append(
+                        all_ticks.append(
                             RecordedTick(
                                 timestamp_ns=ts,
                                 price=float(snap["ltp"]),
@@ -423,8 +428,25 @@ class VMIWorker:
                         )
                         break
 
-        deriv = compute_derivatives_metrics([], futures_price=None, futures_oi=None)
-        return ticks, deriv
+        all_spot_ticks = [t for t in all_ticks if t.segment == "index"]
+        pd_levels = compute_previous_day_levels(all_spot_ticks, now_ns=now_ns)
+        spot_ticks = [t for t in all_spot_ticks if t.timestamp_ns >= candle_start_ns]
+        option_ticks = [t for t in all_ticks if t.segment == "option"]
+        future_ticks = [t for t in all_ticks if t.segment == "future"]
+        spot_price = max(spot_ticks, key=lambda t: t.timestamp_ns).price if spot_ticks else (
+            max(all_spot_ticks, key=lambda t: t.timestamp_ns).price if all_spot_ticks else None
+        )
+
+        deriv, opt_summary = compute_options_intelligence(
+            instrument=instrument.value,
+            spot_price=spot_price,
+            option_ticks=option_ticks,
+            future_ticks=future_ticks,
+            now_ns=now_ns,
+        )
+        self._last_options_summary = opt_summary
+        self._last_pd_levels = pd_levels
+        return spot_ticks, deriv
 
     async def generate_auto_chart(
         self,
@@ -444,6 +466,8 @@ class VMIWorker:
         else:
             loaded_ticks = list(ticks)
             deriv = derivatives if derivatives is not None else DerivativesMetrics(available=False, scope="NONE")
+            self._last_options_summary = None
+            self._last_pd_levels = None
 
         async with self._render_sem:
             series = await asyncio.to_thread(
@@ -477,11 +501,39 @@ class VMIWorker:
             derivatives=derivatives,
             now_ns=ref_ns,
         )
+        opt_summary = getattr(self, "_last_options_summary", None)
+        pd_levels = getattr(self, "_last_pd_levels", None)
+        extra_notes = list(opt_summary.limitations) if opt_summary else []
         coverage = summarize_coverage(
             series,
             has_derivatives=deriv.available,
             derivatives_scope=deriv.scope,
+            extra_notes=extra_notes,
         )
+        enriched_facts = dict(chart.numerical_facts)
+        if pd_levels and pd_levels.available:
+            enriched_facts.update({
+                "pdh": pd_levels.pdh,
+                "pdl": pd_levels.pdl,
+                "pdc": pd_levels.pdc,
+                "prev_day_date": pd_levels.prev_day_date,
+            })
+        if opt_summary is not None:
+            enriched_facts.update({
+                "pcr_scope": opt_summary.pcr_scope,
+                "atm_strike": opt_summary.atm_strike,
+                "atm_window_pcr": opt_summary.atm_window_pcr,
+                "available_strikes_pcr": opt_summary.available_strikes_pcr,
+                "full_chain_pcr": opt_summary.full_chain_pcr,
+                "atm_window_strikes_paired": opt_summary.atm_window_strikes_paired,
+                "selected_expiry": opt_summary.selected_expiry,
+                "expiry_status": opt_summary.expiry_status,
+                "call_oi_wall": opt_summary.call_oi_wall,
+                "put_oi_wall": opt_summary.put_oi_wall,
+                "futures_price": opt_summary.futures_price,
+                "futures_oi": opt_summary.futures_oi,
+                "spot_futures_basis": opt_summary.spot_futures_basis,
+            })
         candle_close_ns = series.candles[-1].end_ns if series.candles else ref_ns
 
         if not run_ai or series.status == DataQualityStatus.MISSING_DATA:
@@ -516,7 +568,7 @@ class VMIWorker:
                 image_hash=chart.image_sha256,
                 image_hashes=[chart.image_sha256],
                 chart_available=True,
-                numerical_facts=chart.numerical_facts,
+                numerical_facts=enriched_facts,
             )
             chart_file = self.store.save_chart_png(result.analysis_id, chart.png_bytes)
             self.store.save_analysis(result, chart_file_name=chart_file)
@@ -542,7 +594,7 @@ class VMIWorker:
             candle_close_ns=candle_close_ns,
             images=(VisionImageInput(chart.png_bytes, "image/png", chart.image_sha256),),
             data_status=series.status.value,
-            numerical_facts=chart.numerical_facts,
+            numerical_facts=enriched_facts,
         )
         async with self._ai_sem:
             raw_resp, cache_hit = await self.vision_router.analyze(req)
@@ -565,7 +617,7 @@ class VMIWorker:
             chart_timestamp_ns=candle_close_ns,
             data_coverage=coverage,
             image_hashes=[chart.image_sha256],
-            numerical_facts=chart.numerical_facts,
+            numerical_facts=enriched_facts,
             chart_available=True,
             now_ns=ref_ns,
         )

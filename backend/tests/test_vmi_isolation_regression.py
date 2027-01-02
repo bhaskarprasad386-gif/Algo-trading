@@ -810,3 +810,139 @@ def test_gemini_structured_evidence_and_numerical_fact_alignment():
     assert res.research_only is True
 
 
+def test_production_recorder_schema_options_pcr_expiry_and_pdh_pdl_pdc(tmp_path: Path):
+    """Verify shared-index-runner schema -> SnapshotPublisher -> VMIWorker options/PDH/PDL/PDC."""
+    from datetime import datetime
+    from app.vmi.data_quality import IST, MINUTE_NS, SECOND_NS
+    from app.vmi.vision_provider import GeminiVisionProvider, VisionProviderRouter
+
+    rec_db = tmp_path / "shared_index_observations_2027_01_02.sqlite3"
+    snap_dir = tmp_path / "snapshots"
+    prev_day_ns = int(datetime(2027, 1, 1, 10, 0, 0, tzinfo=IST).timestamp() * SECOND_NS)
+    today_ns = int(datetime(2027, 1, 2, 10, 30, 0, tzinfo=IST).timestamp() * SECOND_NS)
+
+    conn = sqlite3.connect(str(rec_db))
+    conn.execute("CREATE TABLE data_catalog (source TEXT, instrument TEXT, timestamp_ns INTEGER, payload_json TEXT)")
+
+    # Previous day NIFTY spot ticks (PDH=24100, PDL=23900, PDC=24020)
+    for idx, px in enumerate((23900.0, 24100.0, 24020.0)):
+        conn.execute(
+            "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+            (
+                "shared-index-runner",
+                "NSE:NSE:99926000",
+                prev_day_ns + idx * MINUTE_NS,
+                json.dumps({"underlying": "NIFTY", "symbol": "NIFTY", "segment": "NSE", "ltp": px, "volume": 1000 + idx * 100}),
+            ),
+        )
+
+    # Today NIFTY spot ticks (25 minutes of 5m candles, latest=24010 -> ATM=24000)
+    for m in range(25):
+        conn.execute(
+            "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+            (
+                "shared-index-runner",
+                "NSE:NSE:99926000",
+                today_ns - (25 - m) * MINUTE_NS,
+                json.dumps({"underlying": "NIFTY", "symbol": "NIFTY", "segment": "NSE", "ltp": 24000.0 + (m % 5) * 2.5, "volume": 5000 + m * 50}),
+            ),
+        )
+
+    # Today NIFTY futures tick (24065 -> basis = +55.0)
+    conn.execute(
+        "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+        (
+            "shared-index-runner",
+            "NFO:NFO:50001",
+            today_ns - 10 * SECOND_NS,
+            json.dumps({"underlying": "NIFTY", "symbol": "NIFTY27JANFUT", "instrument_type": "FUTIDX", "segment": "NFO", "ltp": 24065.0, "oi": 12_000_000}),
+        ),
+    )
+
+    # Today NIFTY weekly options (ATM=24000, step=50, omit strike 24500 CE to test partial ATM window)
+    for offset in range(-10, 11):
+        strike = 24000.0 + offset * 50.0
+        for opt_type in ("CE", "PE"):
+            if strike == 24500.0 and opt_type == "CE":
+                continue
+            oi = 500_000 if (strike == 24100.0 and opt_type == "CE") else (700_000 if (strike == 23900.0 and opt_type == "PE") else 100_000)
+            conn.execute(
+                "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+                (
+                    "shared-index-runner",
+                    f"NFO:NFO:{int(strike)}_{opt_type}",
+                    today_ns - 5 * SECOND_NS,
+                    json.dumps({
+                        "underlying": "NIFTY",
+                        "symbol": f"NIFTY07JAN27{int(strike)}{opt_type}",
+                        "instrument_type": "OPTIDX",
+                        "segment": "NFO",
+                        "expiry": "2027-01-07",
+                        "expiry_type": "WEEKLY",
+                        "strike": strike,
+                        "option_type": opt_type,
+                        "ltp": 120.0,
+                        "oi": oi,
+                    }),
+                ),
+            )
+
+    # Out-of-scope FINNIFTY row -> must be filtered out
+    conn.execute(
+        "INSERT INTO data_catalog VALUES (?, ?, ?, ?)",
+        (
+            "shared-index-runner",
+            "NSE:NSE:99926037",
+            today_ns - 5 * SECOND_NS,
+            json.dumps({"underlying": "FINNIFTY", "symbol": "FINNIFTY", "segment": "NSE", "ltp": 22000.0}),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    pub = SnapshotPublisher(snapshot_dir=snap_dir, max_rows_per_publish=5000, max_lookback_seconds=7 * 86400)
+    manifest = pub.publish_from_recorder_dbs([rec_db], now_ns=today_ns)
+    assert manifest.row_count > 0
+
+    with open_verified_snapshot(snap_dir) as (sconn, _):
+        fin_cnt = sconn.execute("SELECT COUNT(*) FROM data_catalog WHERE instrument = 'FINNIFTY'").fetchone()[0]
+        assert fin_cnt == 0
+
+    store = VMIStore(
+        db_path=tmp_path / "vmi.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        chart_dir=tmp_path / "charts",
+    )
+    try:
+        worker = VMIWorker(
+            store=store,
+            vision_router=VisionProviderRouter(primary=GeminiVisionProvider(api_key="test-key")),
+            snapshot_dir=snap_dir,
+        )
+        res = asyncio.run(
+            worker.run_auto_analysis(
+                instrument=contracts.SupportedInstrument.NIFTY,
+                timeframe=contracts.SupportedTimeframe.M5,
+                run_ai=False,
+                now_ns=today_ns,
+            )
+        )
+        facts = res.numerical_facts
+        assert facts["pdh"] == 24100.0
+        assert facts["pdl"] == 23900.0
+        assert facts["pdc"] == 24020.0
+        assert facts["selected_expiry"] == "2027-01-07"
+        assert facts["expiry_status"] == "ACTIVE"
+        assert facts["atm_strike"] == 24000.0
+        assert facts["atm_window_strikes_paired"] == 20
+        assert facts["pcr_scope"] == "ATM_WINDOW_PARTIAL"
+        assert facts["full_chain_pcr"] is None
+        assert facts["call_oi_wall"] == 24100.0
+        assert facts["put_oi_wall"] == 23900.0
+        assert facts["futures_price"] == 24065.0
+        assert facts["spot_futures_basis"] == 55.0
+    finally:
+        store.close()
+
+
+

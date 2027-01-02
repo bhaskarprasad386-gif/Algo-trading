@@ -220,6 +220,22 @@ _SAFE_FACT_KEYS = frozenset({
     "divergences",
     "local_pcr",
     "derivatives_scope",
+    "pcr_scope",
+    "atm_strike",
+    "atm_window_pcr",
+    "available_strikes_pcr",
+    "full_chain_pcr",
+    "atm_window_strikes_paired",
+    "selected_expiry",
+    "expiry_status",
+    "call_oi_wall",
+    "put_oi_wall",
+    "futures_price",
+    "futures_oi",
+    "spot_futures_basis",
+    "pdh",
+    "pdl",
+    "pdc",
 })
 
 

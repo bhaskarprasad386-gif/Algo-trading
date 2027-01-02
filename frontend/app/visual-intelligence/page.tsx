@@ -46,6 +46,12 @@ interface VMIAnalysisResult {
     momentum_signals: string[];
     derivatives_context: string[];
     data_limitations: string[];
+    trend_context?: string;
+    support_resistance?: string[];
+    reversal_evidence?: string[];
+    bullish_evidence?: string[];
+    bearish_evidence?: string[];
+    conflicting_evidence?: string[];
   };
   numerical_validation: {
     status: string;
@@ -676,6 +682,38 @@ export default function VisualIntelligencePage() {
                       ))}
                     </div>
                   )}
+                  {(item.supporting_evidence.trend_context ||
+                    (item.supporting_evidence.support_resistance?.length ?? 0) > 0 ||
+                    (item.supporting_evidence.bullish_evidence?.length ?? 0) > 0 ||
+                    (item.supporting_evidence.bearish_evidence?.length ?? 0) > 0 ||
+                    (item.supporting_evidence.conflicting_evidence?.length ?? 0) > 0) && (
+                    <div className="grid gap-2 pt-1 text-[11px] md:grid-cols-2">
+                      {item.supporting_evidence.trend_context && (
+                        <div className="theme-muted"><span className="font-semibold theme-text">Trend:</span> {item.supporting_evidence.trend_context}</div>
+                      )}
+                      {(item.supporting_evidence.support_resistance?.length ?? 0) > 0 && (
+                        <div className="theme-muted"><span className="font-semibold theme-text">S/R:</span> {item.supporting_evidence.support_resistance?.join("; ")}</div>
+                      )}
+                      {(item.supporting_evidence.bullish_evidence?.length ?? 0) > 0 && (
+                        <div className="theme-success"><span className="font-semibold">Bullish:</span> {item.supporting_evidence.bullish_evidence?.join("; ")}</div>
+                      )}
+                      {(item.supporting_evidence.bearish_evidence?.length ?? 0) > 0 && (
+                        <div className="theme-danger"><span className="font-semibold">Bearish:</span> {item.supporting_evidence.bearish_evidence?.join("; ")}</div>
+                      )}
+                      {(item.supporting_evidence.conflicting_evidence?.length ?? 0) > 0 && (
+                        <div className="theme-warning"><span className="font-semibold">Conflicting:</span> {item.supporting_evidence.conflicting_evidence?.join("; ")}</div>
+                      )}
+                    </div>
+                  )}
+                  <div className="text-[11px] theme-muted">
+                    Options/PCR:{" "}
+                    {item.data_coverage.has_derivatives
+                      ? `${String(item.numerical_facts?.pcr_scope ?? item.data_coverage.derivatives_scope)} (PCR=${String(item.numerical_facts?.local_pcr ?? "N/A")}, ATM=${String(item.numerical_facts?.atm_strike ?? "N/A")}, Expiry=${String(item.numerical_facts?.selected_expiry ?? "UNAVAILABLE")})`
+                      : `UNAVAILABLE (${item.data_coverage.derivatives_scope})`}
+                    {item.numerical_facts?.pdh != null && (
+                      <> · Prev Day H/L/C: {String(item.numerical_facts.pdh)} / {String(item.numerical_facts.pdl)} / {String(item.numerical_facts.pdc)}</>
+                    )}
+                  </div>
                   <div className="text-[11px] theme-muted">
                     Model: {item.provider.provider}/{item.provider.model} ({item.provider.model_version}) · Uncertainty: {item.uncertainty_notes}
                   </div>
