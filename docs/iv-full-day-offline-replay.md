@@ -1075,3 +1075,57 @@ and exact-head CI are mandatory; the successful diagnostic by itself is
 not worker qualification, live-feed continuity certification or permission
 to run a historical replay. No automatic replay or production deployment.
 
+
+## Batch 24 — compact per-session input preparation (separate research host)
+
+This explicitly manual tool prepares compact, reader-compatible SQLite copies
+from two independently copied, closed, SHA-pinned source databases. **Never
+point it at the live VPS or an active database.** Acquire consistent, detached
+copies separately; a production main SQLite file with WAL/SHM is not eligible.
+Do not copy live DB files piecemeal, checkpoint production or start an automatic
+backup/restore. The host flag is an operator acknowledgment, not host identity
+attestation. Keep the existing qualified worker revision unchanged until a new
+worker revision is deliberately requalified.
+
+```sh
+cd backend
+PYTHONPATH=. python -B scripts/prepare_iv_replay_compact_input.py \
+  --detached-research-host-only \
+  --source-root /research/closed-copies \
+  --output-root /research/compact-output \
+  --session "$OPERATOR_CHOSEN_DATE" --index BOTH \
+  --iv-db "$IV_COPY_NAME" --iv-sha256 "$IV_COPY_SHA256" \
+  --futures-db "$JOURNAL_COPY_NAME" --futures-sha256 "$JOURNAL_COPY_SHA256"
+```
+
+Both roots must already exist and be canonical and non-overlapping. The
+output root must be private mode 0700, owned by the exporter. Only the
+selected date's regular-session reader predicates (option sampled clock, spot
+receive clock and futures source clock) and selected NIFTY/BANKNIFTY scope are
+projected. No downsampling or source-row deduplication is done; NULLs, original
+timestamps, native receipt references, non-native/REST rows, duplicates, and
+raw futures payload bytes/hash are preserved for the existing reader to
+validate. A raw journal cannot replace the sampled option and spot tables.
+No missing native IV is inferred and no current contract master is consulted.
+
+The builder compares ordered, length-delimited SHA256 projections of every
+selected source row and the completed destination rows, checks source
+identity, runs the existing causal archive reader (not evaluator), records
+coverage including gaps, and publishes a new session directory atomically with:
+read-only IV/futures SQLite files, compatible pinned archive manifest, and
+preparation report with source pins, row counts, digests and coverage. It
+does not fabricate a native receipt bundle. A separately supplied genuine
+receipt bundle or original sealed tape remains necessary for stronger
+provenance. Partial data is reported rather than certified; successful
+preparation does not authorize worker execution. Use existing exact-pin
+worker preflight independently.
+
+The tool refuses existing destination, sidecars, unsupported source schemas,
+pin mismatches, corrupt futures digests, copy verification mismatch and
+resource exhaustion. Limits: 1 GiB per compact database, at least 4 GiB free
+reserve (6 GiB at admission), existing 10M rows/table and 20M discovery rows,
+one-hour cooperative deadline, standalone 768 MiB address-space limit.
+The separate research host should provide sufficient additional scratch for
+SQLite ordering and source copies; no production archive I/O or live feed
+latency is certified by these limits. No automatic execution, orders,
+Telegram, source mutation, merge or deployment follows.
