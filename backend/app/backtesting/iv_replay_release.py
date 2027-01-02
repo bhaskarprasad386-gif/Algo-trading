@@ -7,7 +7,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from app.backtesting.iv_replay_qualification import validate_record, MAX_RECORD
-from app.backtesting.iv_replay_isolation import validate_limits, UNIT
+from app.backtesting.iv_replay_isolation import validate_limits, device_identity, UNIT
 
 IST=ZoneInfo("Asia/Kolkata")
 SHA=re.compile(r"[a-f0-9]{40}")
@@ -51,6 +51,8 @@ def validate_worker_record(doc, replay_sha):
         require(isinstance(ctx[name],str) and DIGEST.fullmatch(ctx[name]),"invalid qualification identity")
     c=ctx["controls"]
     require(positive(c["dedicated_uid"]) and Path(c["cgroup"]).name==UNIT,"wrong worker identity")
+    # Detached record checks syntax only; the actual worker verifies sysfs lineage.
+    device_identity(c.get("filesystem_device"))
     # Reuse the existing limit policy, not a new set of looser thresholds.
     kernel={"cpu.max":f'{c["cpu_quota_us"]} {c["cpu_period_us"]}',
             "memory.max":str(c["memory_max_bytes"]),"memory.swap.max":str(c["swap_max_bytes"]),

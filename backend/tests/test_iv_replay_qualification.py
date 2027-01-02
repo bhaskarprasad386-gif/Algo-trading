@@ -16,7 +16,7 @@ def record(context):
             "real_market_data_used":False,"evaluator_executed":False,"live_feed_continuity_certified":False,
             "production_recorder_certified":False,"checks":{"internet_socket_families_denied":{"AF_INET":True,"AF_INET6":True},
               "protected_paths_inaccessible":True,"research_roots_read_only":True,"private_output_roundtrip":True,
-                      "private_run_ipc_isolated":True}}
+                      "private_run_ipc_isolated":True,"io_device_topology_verified":True}}
 
 
 class QualificationTests(unittest.TestCase):
@@ -333,3 +333,104 @@ class PrivateRuntimeNamespaceTests(unittest.TestCase):
                          "MemorySwapMax=0","TasksMax=16"):
             self.assertIn(required,tokens)
         self.assertFalse(any(t.startswith("InaccessiblePaths=") and "-/run" in t for t in tokens))
+
+
+class KernelBlockTopologyTests(unittest.TestCase):
+    """Model sysfs metadata only, including real VPS partition-to-disk identity."""
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.sysfs=Path(self.temp.name)
+        self.disk=self.sysfs/"devices/pci/virtio/block/vda"
+        self.part=self.disk/"vda1"
+        self.part.mkdir(parents=True)
+        (self.disk/"slaves").mkdir()
+        (self.disk/"dev").write_text("253:0\n")
+        (self.disk/"uevent").write_text("DEVTYPE=disk\n")
+        (self.part/"dev").write_text("253:1\n")
+        (self.part/"uevent").write_text("DEVTYPE=partition\n")
+        (self.part/"partition").write_text("1\n")
+        self.links=self.sysfs/"dev/block"
+        self.links.mkdir(parents=True)
+        (self.links/"253:0").symlink_to(self.disk)
+        (self.links/"253:1").symlink_to(self.part)
+
+    def resolve(self, device):
+        from app.backtesting.iv_replay_isolation import resolve_io_device
+        return resolve_io_device(device,sysfs=self.sysfs)
+
+    def test_partition_and_direct_disk(self):
+        self.assertEqual(self.resolve("253:1"),"253:0")
+        self.assertEqual(self.resolve("253:0"),"253:0")
+
+    def test_stacked_or_missing_topology_rejected(self):
+        (self.disk/"slaves"/"sda").symlink_to(self.part)
+        with self.assertRaisesRegex(ValueError,"underlying I/O disk"):
+            self.resolve("253:1")
+        (self.disk/"slaves"/"sda").unlink()
+        (self.links/"253:0").unlink()
+        with self.assertRaises(OSError):
+            self.resolve("253:1")
+
+    def test_unrelated_parent_and_mismatched_partition_rejected(self):
+        (self.part/"dev").write_text("253:2\n")
+        with self.assertRaisesRegex(ValueError,"mismatched"):
+            self.resolve("253:1")
+        (self.part/"dev").write_text("253:1\n")
+        (self.links/"253:0").unlink()
+        (self.links/"253:0").symlink_to(self.part)
+        with self.assertRaisesRegex(ValueError,"underlying I/O disk"):
+            self.resolve("253:1")
+        with self.assertRaisesRegex(ValueError,"major:minor"):
+            self.resolve("../../etc")
+
+    def test_virtual_storage_is_not_guessed(self):
+        virtual=self.sysfs/"devices/virtual/block/loop0"
+        virtual.mkdir(parents=True)
+        (virtual/"dev").write_text("7:0\n")
+        (self.links/"7:0").symlink_to(virtual)
+        with self.assertRaisesRegex(ValueError,"unsupported"):
+            self.resolve("7:0")
+
+    def test_worker_requires_both_actual_mount_and_parent(self):
+        from app.backtesting import iv_replay_isolation as iso
+        from types import SimpleNamespace
+        import os
+        info=SimpleNamespace(st_dev=os.makedev(253,1))
+        with patch.object(iso.os,"stat",return_value=info), \
+             patch.object(iso,"resolve_io_device",return_value="253:0"):
+            self.assertEqual(iso.verify_device_topology(["/input","/output"],"253:1","253:0"),"253:0")
+            with self.assertRaisesRegex(ValueError,"parent disk"):
+                iso.verify_device_topology(["/input"],"253:1","8:0")
+            with self.assertRaisesRegex(ValueError,"filesystem device changed"):
+                iso.verify_device_topology(["/input"],"253:2","253:0")
+
+    def test_exact_observed_kernel_row_only_and_no_limit_relaxation(self):
+        from app.backtesting.iv_replay_isolation import validate_limits
+        controls={"cpu.max":"25000 100000","memory.max":"805306368",
+                  "memory.swap.max":"0","pids.max":"16"}
+        observed="253:0 rbps=4000000 wbps=1000000 riops=max wiops=max"
+        def check(row):
+            return validate_limits({**controls,"io.max":row}.__getitem__,device="253:0")
+        self.assertEqual(check(observed)["write_bytes_per_second"],1000000)
+        for row in (observed.replace("253:0","253:1"),
+                    observed.replace("253:0","8:0"),
+                    observed.replace("4000000","max"),
+                    observed.replace("1000000","1048577"),
+                    observed+"\n"+observed, observed+" wbps=1"):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                check(row)
+
+    def test_v4_or_missing_topology_evidence_rejected(self):
+        ctx={"synthetic":True}
+        r=record(ctx); r["contract"]="iv-offline-worker-qualification-v4"
+        with self.assertRaisesRegex(ValueError,"does not match"):
+            q.validate_record(r,ctx)
+        for value in (None,False,1,"true"):
+            r=record(ctx)
+            if value is None:
+                r["checks"].pop("io_device_topology_verified")
+            else:
+                r["checks"]["io_device_topology_verified"]=value
+            with self.assertRaisesRegex(ValueError,"checks incomplete"):
+                q.validate_record(r,ctx)

@@ -84,7 +84,7 @@ device=$(normalize_device_identity "$raw_device") || {
 }
 for dir in "$input" "$output" "$code" /srv/iv-replay/venv; do
   verify_research_mount_device "$dir" "$device" || {
-    echo "Research path not on throttled device: $dir" >&2; exit 2;
+    echo "Research path not on verified filesystem device: $dir" >&2; exit 2;
   }
 done
 # Test discretionary access under the actual dedicated UID/GID without PAM
@@ -97,6 +97,13 @@ for dir in "$input" "$code" /srv/iv-replay/venv; do
 done
 "${as_worker[@]}" test -r "$code/backend/app/backtesting/iv_full_day.py"
 "${as_worker[@]}" test -x "$python"
+# Resolve kernel parent independently of util-linux display names. The actual
+# worker repeats this check in its own namespace before opening any archive.
+raw_io_device=$("${as_worker[@]}" /usr/bin/env -i PATH=/usr/bin:/bin "$python" -I -B "$code/backend/app/backtesting/iv_replay_isolation.py" --resolve-io-device "$device")
+io_device=$(normalize_device_identity "$raw_io_device") || {
+  echo 'Unambiguous underlying I/O disk required.' >&2; exit 2;
+}
+
 # Require pre-provisioned private state, preventing systemd from recursively
 # fixing a mismatched state-directory owner on the shared trading host.
 [[ $(stat -c '%u:%g:%a' -- "$output") == "$uid:$gid:700" ]] || { echo 'Dedicated output must already have worker UID:GID and mode 0700.' >&2; exit 2; }
@@ -107,7 +114,7 @@ for envfile in "$output/.env" "$code/.env" "$code/backend/.env"; do
   [[ ! -e "$envfile" && ! -L "$envfile" ]] || { echo 'Unexpected dotenv file in research tree.' >&2; exit 2; }
 done
 if $check_only; then
-  printf '{"status":"HOST_PREREQUISITES_OBSERVED","candidate_sha":"%s","device":"%s","dedicated_uid":%s,"dedicated_gid":%s,"actual_worker_qualified":false,"service_started":false,"replay_executed":false,"production_certified":false}\n' "$revision" "$device" "$uid" "$gid"
+  printf '{"status":"HOST_PREREQUISITES_OBSERVED","candidate_sha":"%s","device":"%s","io_device":"%s","dedicated_uid":%s,"dedicated_gid":%s,"actual_worker_qualified":false,"service_started":false,"replay_executed":false,"production_certified":false}\n' "$revision" "$device" "$io_device" "$uid" "$gid"
   exit 0
 fi
 # Same fixed unit name prevents concurrent jobs. No Restart=, no timer, no
@@ -136,5 +143,5 @@ systemd-run --unit=algo-iv-offline-replay --wait --collect --pipe --service-type
   SHARED_INDEX_LIVE_ONLY_ISOLATION_PROFILE=false SHARED_INDEX_RECORDER_PROCESS_ENABLED=false \
   SHOONYA_MARKET_DATA_ENABLED=false VMI_ENABLED=false VMI_AUTO_ENABLED=false VMI_MANUAL_ENABLED=false \
   VMI_AI_SCANNER_INFLUENCE_ENABLED=false VMI_AUTO_TRADING_ENABLED=false \
-  "IV_REPLAY_CODE_SHA=$revision" "IV_REPLAY_DEVICE=$device" "$python" -m app.backtesting.iv_full_day \
+  "IV_REPLAY_CODE_SHA=$revision" "IV_REPLAY_DEVICE=$device" "IV_REPLAY_IO_DEVICE=$io_device" "$python" -m app.backtesting.iv_full_day \
   "$@" --input-root "$input" --output "$output"

@@ -9,13 +9,13 @@ from pathlib import Path
 import socket
 import tempfile
 
-CONTRACT="iv-offline-worker-qualification-v4"
+CONTRACT="iv-offline-worker-qualification-v5"
 LOAD_CADENCE=5
 LOAD_COUNTS={"option_rows":216000,"futures_rows":9000,"spot_rows":9000,"frames":9000,
              "minute_buckets_per_index":375}
 MAX_RECORD=64*1024
 LIMIT_KEYS=("cpu_quota_us","cpu_period_us","memory_max_bytes","swap_max_bytes","tasks_max",
-            "device","read_bytes_per_second","write_bytes_per_second","cgroup","dedicated_uid")
+            "device","filesystem_device","read_bytes_per_second","write_bytes_per_second","cgroup","dedicated_uid")
 
 
 def qualification_context(isolation):
@@ -56,6 +56,8 @@ def run_qualification(root,out,isolation,*,synthetic_load=False):
         if os.access(path,os.W_OK): raise ValueError("replay protected research path writable")
     if isolation.get("private_run_ipc_isolated") is not True:
         raise ValueError("actual worker private /run IPC isolation not verified")
+    if isolation.get("io_device_topology_verified") is not True:
+        raise ValueError("actual worker filesystem/I/O disk topology not verified")
     verify_protected_paths()
     denied=socket_fence()
     # Probe only worker-owned dedicated output; no production sentinel writes.
@@ -83,7 +85,7 @@ def run_qualification(root,out,isolation,*,synthetic_load=False):
         report={"contract":CONTRACT,"context":context,
                 "checks":{"internet_socket_families_denied":denied,"protected_paths_inaccessible":True,
                           "research_roots_read_only":True,"private_output_roundtrip":True,
-                          "private_run_ipc_isolated":True},
+                          "private_run_ipc_isolated":True,"io_device_topology_verified":True},
                 "worker_resource_measurement":telemetry,"status":"QUALIFIED_OFFLINE_WORKER",
                 "started_at":started_at,"ended_at":ended_at,"synthetic_reader_load":load,"evaluator_bootstrap":bootstrap,
                 "real_market_data_used":False,"evaluator_executed":False,
@@ -107,8 +109,8 @@ def validate_record(record,context,*,require_load=False):
         raise ValueError("replay worker qualification does not match current code, kernel, boot or limits")
     expected={"internet_socket_families_denied":{"AF_INET":True,"AF_INET6":True},
               "protected_paths_inaccessible":True,"research_roots_read_only":True,"private_output_roundtrip":True,
-              "private_run_ipc_isolated":True}
-    if record.get("checks")!=expected or record["checks"]["private_run_ipc_isolated"] is not True:
+              "private_run_ipc_isolated":True,"io_device_topology_verified":True}
+    if record.get("checks")!=expected or any(record["checks"][k] is not True for k in ("private_run_ipc_isolated","io_device_topology_verified")):
         raise ValueError("replay worker qualification checks incomplete")
     if require_load or record.get("synthetic_reader_load") is not None or record.get("evaluator_bootstrap") is not None:
         validate_load(record,context)

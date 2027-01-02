@@ -1010,3 +1010,33 @@ CI run and manual date-free worker qualification remain necessary, including
 actual cgroup CPU, memory, swap, PID and block-device I/O enforcement.
 No production deployment, market data replay, live-continuity certification
 or permission to execute a historical session follows from this correction.
+
+### Batch 20 — filesystem partition versus effective kernel I/O disk
+
+The actual isolated Python worker reached kernel validation but rejected the
+missing partition row. The target host probe now confirms `/dev/vda1`
+(253:1) is a partition of `/dev/vda` (253:0), and systemd's existing
+4M/1M bandwidth properties produce the following actual cgroup records:
+
+```text
+io.max: 253:0 rbps=4000000 wbps=1000000 riops=max wiops=max
+io.stat: 253:0 rbytes=4096 wbytes=0 rios=1 wios=0 dbytes=0 dios=0
+```
+
+The launcher still verifies all four filesystem roots against the actual
+partition (findmnt plus st_dev). It resolves that identity through kernel
+sysfs using a metadata-only helper as the dedicated user, not an arbitrary
+matching io.max row. The actual worker checks all four roots' st_dev and
+independently resolves the same disk through sysfs; direct unstacked disks
+and their partitions are supported. Unknown, virtual/stacked, mismatched
+or ambiguous topologies fail closed. Systemd bandwidth properties are
+unchanged; validation and resource accounting now use the proven parent
+disk, rechecking topology and caps at each measurement. The observed SI
+byte rates are below the existing maximums of 4 MiB/s and 1 MiB/s.
+Qualification v5 pins both filesystem and effective I/O device identity
+and the mandatory topology check; older evidence is invalid.
+
+No historical input was read by the host probe. The actual worker still
+needs fresh exact-head CI and manual synthetic qualification; current
+probe evidence establishes mapping and configured limits, not successful
+full worker qualification or live production latency/continuity.

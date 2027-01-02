@@ -22,10 +22,69 @@ def _number(raw, label):
     return int(raw)
 
 
+def device_identity(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+:[0-9]+", value):
+        raise ValueError("verified block-device major:minor required")
+    return value
+
+
+def resolve_io_device(filesystem_device, *, sysfs=Path("/sys")):
+    """Resolve a direct disk or its partition via kernel sysfs, never by guessing.
+
+    Stacked/virtual devices (dm, md, loop, etc.) need a separate verified
+    multi-layer policy. Reject rather than selecting an arbitrary I/O row.
+    """
+    filesystem_device = device_identity(filesystem_device)
+    devices = (sysfs / "devices").resolve(strict=True)
+    links = sysfs / "dev/block"
+    def read_identity(node):
+        return device_identity((node / "dev").read_text().strip())
+    def kind(node):
+        rows = [line.split("=", 1)[1] for line in (node/"uevent").read_text().splitlines()
+                if line.startswith("DEVTYPE=")]
+        if len(rows) != 1:
+            raise ValueError("ambiguous kernel block topology")
+        return rows[0]
+    node = (links / filesystem_device).resolve(strict=True)
+    if (not node.is_relative_to(devices) or node.is_relative_to(devices/"virtual")
+            or read_identity(node) != filesystem_device):
+        raise ValueError("unsupported or mismatched filesystem block topology")
+    if kind(node) == "partition":
+        if _number((node/"partition").read_text(), "partition") <= 0:
+            raise ValueError("invalid kernel partition")
+        disk = node.parent
+    elif kind(node) == "disk" and not (node/"partition").exists():
+        disk = node
+    else:
+        raise ValueError("unsupported filesystem block topology")
+    io_device = read_identity(disk)
+    if (kind(disk) != "disk" or (disk/"partition").exists()
+            or (links/io_device).resolve(strict=True) != disk
+            or any((disk/"slaves").iterdir())):
+        raise ValueError("unsupported or ambiguous underlying I/O disk")
+    if (disk == node) != (io_device == filesystem_device):
+        raise ValueError("inconsistent filesystem and I/O device identities")
+    return io_device
+
+
+def verify_device_topology(paths, filesystem_device, expected_io_device):
+    """Independently check the worker's mounted roots and kernel disk lineage."""
+    filesystem_device = device_identity(filesystem_device)
+    expected_io_device = device_identity(expected_io_device)
+    for path in paths:
+        info = os.stat(path)
+        actual = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+        if actual != filesystem_device:
+            raise ValueError("research filesystem device changed: " + str(path))
+    observed = resolve_io_device(filesystem_device)
+    if observed != expected_io_device:
+        raise ValueError("research parent disk identity differs from reviewed launcher")
+    return observed
+
+
 def validate_limits(read, *, device):
     """Validate observed kernel controls; read is relative to the unit cgroup."""
-    if not re.fullmatch(r"[0-9]+:[0-9]+", device or ""):
-        raise ValueError("verified block-device major:minor required")
+    device_identity(device)
     quota, period = read("cpu.max").split()
     quota, period = _number(quota,"cpu.max"), _number(period,"cpu.max period")
     if not 0 < quota * 4 <= period:
@@ -35,11 +94,15 @@ def validate_limits(read, *, device):
     tasks = _number(read("pids.max"),"pids.max")
     if not 0 < memory <= MAX_MEMORY or swap != 0 or not 0 < tasks <= 16:
         raise ValueError("replay memory/swap/task limit not enforced")
-    records = [line.split()[1:] for line in read("io.max").splitlines()
-               if line.split() and line.split()[0] == device]
+    rows = [line.split() for line in read("io.max").splitlines() if line.strip()]
+    records = [row[1:] for row in rows if row[0] == device]
     if len(records)!=1:
-        raise ValueError("missing unique replay device I/O cap")
-    caps = dict(field.split("=",1) for field in records[0])
+        raise ValueError(f"missing unique replay device I/O cap for {device}; observed: " +
+                         ",".join(row[0] for row in rows))
+    pairs = [field.split("=",1) for field in records[0]]
+    caps = dict(pairs)
+    if len(caps) != len(pairs):
+        raise ValueError("duplicate replay device I/O cap fields")
     rbps, wbps = (_number(caps.get(k,""),k) for k in ("rbps","wbps"))
     if not 0 < rbps <= MAX_READ or not 0 < wbps <= MAX_WRITE:
         raise ValueError("replay I/O bandwidth cap not enforced")
@@ -141,8 +204,11 @@ def verify_worker(*, input_root, output_root):
     if len(rows)!=1 or Path(rows[0]).name!=UNIT:
         raise ValueError("actual dedicated cgroup-v2 systemd unit required")
     cg=Path("/sys/fs/cgroup"+rows[0])
-    limits=validate_limits(lambda name:(cg/name).read_text(),
-                           device=os.environ.get("IV_REPLAY_DEVICE"))
+    filesystem_device=os.environ.get("IV_REPLAY_DEVICE")
+    io_device=verify_device_topology(
+        (input_root,output_root,"/srv/iv-replay/code","/srv/iv-replay/venv"),
+        filesystem_device,os.environ.get("IV_REPLAY_IO_DEVICE"))
+    limits=validate_limits(lambda name:(cg/name).read_text(),device=io_device)
     status=dict(line.split(":",1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
     if status.get("NoNewPrivs","").strip()!="1" or status.get("Seccomp","").strip()!="2":
         raise ValueError("replay privilege and seccomp fences missing")
@@ -159,7 +225,7 @@ def verify_worker(*, input_root, output_root):
         output_root/".env",Path("/srv/iv-replay/code/.env"),Path("/srv/iv-replay/code/backend/.env"))):
         raise ValueError("unexpected working directory or application dotenv file")
     guard_output(output_root)
-    return {**limits,"cgroup":rows[0],"dedicated_uid":os.getuid(),"loopback_only":True,
+    return {**limits,"filesystem_device":filesystem_device,"io_device_topology_verified":True,"cgroup":rows[0],"dedicated_uid":os.getuid(),"loopback_only":True,
             "no_new_privileges":True,"seccomp_filter":True,"private_run_ipc_isolated":private_run,
             "host_continuity_certified":False}
 
@@ -204,7 +270,10 @@ def worker_sample(isolation):
     import resource
     import time
     cg=Path("/sys/fs/cgroup"+isolation["cgroup"])
-    limits=validate_limits(lambda name:(cg/name).read_text(),device=isolation["device"])
+    io_device=verify_device_topology(
+        ("/srv/iv-replay/input","/var/lib/algo-iv-offline-replay","/srv/iv-replay/code","/srv/iv-replay/venv"),
+        isolation["filesystem_device"],isolation["device"])
+    limits=validate_limits(lambda name:(cg/name).read_text(),device=io_device)
     for key,value in limits.items():
         if isolation[key]!=value:
             raise ValueError("replay worker resource controls changed during run")
@@ -242,3 +311,10 @@ def worker_measurement(before,after):
             "memory_peak_bytes":after["memory_peak_bytes"],"memory_current_bytes":after["memory_current_bytes"],
             "process_peak_rss_bytes":after["process_peak_rss_bytes"],
             "live_feed_continuity_certified":False,"production_latency_measured":False}
+
+if __name__ == "__main__":
+    # Metadata-only host prerequisite helper, invoked unprivileged with -I -B.
+    import sys
+    if len(sys.argv) != 3 or sys.argv[1] != "--resolve-io-device":
+        raise SystemExit("use --resolve-io-device MAJ:MIN")
+    print(resolve_io_device(sys.argv[2]))
